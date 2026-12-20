@@ -61,6 +61,33 @@ export function schemaContract(schema: JsonSchema, turn: SchemaContractTurn): st
   ].join("\n");
 }
 
+/**
+ * The most UTF-16 code units of a failure's message a retry repeats to the
+ * worker, an ellipsis marking the cut. An engine that bounds the prompt it
+ * can be given carries every failure through `carriedFailure`, so a prompt
+ * judged to fit before the worker spawns still fits on each retry.
+ */
+export const CARRIED_FAILURE_MESSAGE_CHARACTERS = 2_000;
+
+/**
+ * The longest failure a retry can carry: the most characters of a message
+ * a correction repeats, each of them three bytes in UTF-8 (the most one
+ * UTF-16 code unit takes), with the ellipsis that marks the cut, under a
+ * kind longer than any the runtime or an engine names. An engine judges
+ * its prompt bound with this in the place of a real failure.
+ */
+export const LONGEST_CARRIED_FAILURE: PreviousAttemptFailure = {
+  kind: "x".repeat(64),
+  message: "\uFFFF".repeat(CARRIED_FAILURE_MESSAGE_CHARACTERS + 1)
+};
+
+/** The failure as a worker is told of it, its message cut to `CARRIED_FAILURE_MESSAGE_CHARACTERS`. */
+export function carriedFailure(failure: PreviousAttemptFailure): PreviousAttemptFailure {
+  return failure.message.length > CARRIED_FAILURE_MESSAGE_CHARACTERS
+    ? { ...failure, message: `${failure.message.slice(0, CARRIED_FAILURE_MESSAGE_CHARACTERS)}…` }
+    : failure;
+}
+
 /** What a fresh worker is told of the attempt before it, which it cannot see. */
 export function previousFailureNotice(failure: PreviousAttemptFailure): string {
   return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;

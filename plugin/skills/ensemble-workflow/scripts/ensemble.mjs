@@ -21584,6 +21584,14 @@ function schemaContract(schema, turn) {
     JSON.stringify(schema)
   ].join("\n");
 }
+var CARRIED_FAILURE_MESSAGE_CHARACTERS = 2e3;
+var LONGEST_CARRIED_FAILURE = {
+  kind: "x".repeat(64),
+  message: "\uFFFF".repeat(CARRIED_FAILURE_MESSAGE_CHARACTERS + 1)
+};
+function carriedFailure(failure) {
+  return failure.message.length > CARRIED_FAILURE_MESSAGE_CHARACTERS ? { ...failure, message: `${failure.message.slice(0, CARRIED_FAILURE_MESSAGE_CHARACTERS)}\u2026` } : failure;
+}
 function previousFailureNotice(failure) {
   return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
 }
@@ -28241,14 +28249,6 @@ ${task}`;
 var sessionIdsOfFailures = /* @__PURE__ */ new WeakMap();
 function sessionIdOfFailure(error) {
   return error instanceof Error ? sessionIdsOfFailures.get(error) ?? null : null;
-}
-var CORRECTION_MESSAGE_CHARACTERS = 2e3;
-var LONGEST_CARRIED_FAILURE = {
-  kind: "x".repeat(64),
-  message: "\uFFFF".repeat(CORRECTION_MESSAGE_CHARACTERS + 1)
-};
-function carriedFailure(failure) {
-  return failure.message.length > CORRECTION_MESSAGE_CHARACTERS ? { ...failure, message: `${failure.message.slice(0, CORRECTION_MESSAGE_CHARACTERS)}\u2026` } : failure;
 }
 function openingRunPrompt(task, schema, previousFailure) {
   return openingPrompt({

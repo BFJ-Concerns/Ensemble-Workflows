@@ -1387,7 +1387,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   a held session's retry sends the whole turn again rather than a
   correction, since the session never held the turn whole. The same holds
   for a held turn that agy cut and that then ended without a reply, at a
-  deadline for instance. Each retry's message is judged on its own. Where
+  deadline for instance: the cut is found when the retry is prepared, and
+  shapes the retry's message without being added to the earlier attempt's
+  record. Each retry's message is judged on its own. Where
   the record is absent or unreadable, the turn's answer stands.
 - **What agy leaves behind:** each session leaves its conversation database
   under `~/.gemini/antigravity-cli/conversations/` and each process a

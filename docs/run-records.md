@@ -1044,11 +1044,14 @@ The fields present throughout a record's lifetime are:
     `code`, `type`, `message` and attribution `reason` and `source`, or
     `null`), `session_id`, `exit_code`, `signal`, and the tail of `stderr`
     where there was any.
-    An agy attempt supplies `diagnostics.agy`: the `session_id`, the
-    turn's `stop_reason` (`null` without a prompt reply), the JSON-RPC
-    `error` (`code` and `message`) where agy answered the prompt with one,
-    and `prompt_cut` (`kept_bytes`, `cut_bytes` and the `record` that
-    shows the cut) where agy's own record shows it cut the turn's message.
+    An agy attempt that sent its message supplies `diagnostics.agy`: the
+    `session_id`, the turn's `stop_reason` (`null` without a prompt
+    reply), the JSON-RPC `error` (`code` and `message`) where agy answered
+    the prompt with one, and `prompt_cut` (`kept_bytes`, `cut_bytes` and
+    the `record` that shows the cut) where the turn replied and agy's own
+    record shows it cut the turn's message. A turn that ended without a
+    reply carries no `prompt_cut`, and an attempt that sent nothing
+    (`agy-message-too-long`) carries no `diagnostics.agy`.
     A failed Claude launch supplies `diagnostics.claudeLaunch`: `failure`
     keeps the launch's account, and `cleanupConfirmed` says whether it was
     safe to reject after teardown. `command` contains the dispatch command's `ok`, `exitCode`, `signal`, `stdout` and

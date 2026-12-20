@@ -928,7 +928,25 @@ a transcript normally fails as `claude-first-life-timeout`, an availability
 failure. A retained launch whose cleanup is unconfirmed remains an
 unclassified delivery failure even without a transcript, so it cannot advance
 fallback.
-A model context rejection after exact delivery retains its own diagnostic
+
+An exact receipt shows what Claude Code accepted. The model may see only
+part of it. If the request exceeds the model's context window, Claude Code
+can save a long message to a file and retry within the same Ensemble
+attempt. This applies to opening and later turns. In Claude Code 2.1.353
+with Haiku 5.5, this recovery starts at 333,334 UTF-16 code units in the
+submitted message, including any framing. That is a threshold for recovery
+after a context error. A longer message that fits can still go through
+whole.
+
+On retry the model sees the file path and the first and last 2,000 UTF-16
+code units. It must use tools to read the middle. The archived Claude
+transcript contains a `prompt_as_file` attachment and a notice that the
+message was saved. A reply can still give a `complete` record even if the
+worker never opened the file. Keep instructions short and pass a path to
+large inputs.
+
+If a context rejection reaches Ensemble after exact delivery, the failed
+attempt retains the diagnostic
 under failure kind `claude-worker-diagnostic`. With API error evidence in
 the transcript, its classification is `unclassified` with rule
 `claude.api-refusal` unless the status or code matches an availability rule.
@@ -1556,8 +1574,9 @@ await builder.close();
   mismatch. Ensemble applies no whitespace conversion to the caller's task;
   delivery compares the complete framed message where tags are needed. Any
   other transformation by native submission still fails equality.
-  Model context limits still apply after successful delivery; a subsequent
-  context rejection retains the model's diagnostic on the failed attempt.
+  Claude Code can [retry a long message by file](#claude-opening-delivery)
+  after a context error. If the rejection reaches Ensemble, the failed
+  attempt retains the model's diagnostic.
   Without tmux, follow-ups and corrections fail rather than starting a fresh worker.
 
 ## Holds

@@ -85,13 +85,14 @@ Workers are Claude Code background sessions.
 - **Prompt size:** the runtime sets no limit on a Claude prompt. It counts
   a prompt as delivered only when the session's transcript records exactly
   the text sent, and fails the attempt otherwise. That receipt covers what
-  Claude Code took in, not what the model was shown. Past a size that
-  Claude Code sets, it saves the prompt to a file and gives the model the
-  file to read in place of the text. The worker then reads as much of the
-  file as it chooses, and its reply returns as an ordinary answer on a
-  record that reads `complete`; only a notice from Claude Code in the
-  worker's archived transcript ([run-evidence.md](run-evidence.md)) says
-  the prompt went by file. So a long prompt can be delivered exactly and
+  Claude Code took in, not what the model was shown.
+  On a context error Claude Code can save the message to a file and retry,
+  on opening or later turns. With Claude Code 2.1.353 and Haiku 5.5 this
+  recovery starts at 333,334 UTF-16 code units including framing. The model
+  gets the path and the first and last 2,000 units, and chooses how much of
+  the file to read. Its reply can give a `complete` record. Look for the
+  `prompt_as_file` attachment and notice in the worker's archived transcript
+  ([run-evidence.md](run-evidence.md)). A prompt can be delivered exactly and
   still be answered from part of it. Keep the prompt to the instructions
   and pass a path to large material in place of the material: the worker
   then reads the material knowing what it is for.

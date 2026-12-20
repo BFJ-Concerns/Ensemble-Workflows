@@ -126,13 +126,15 @@ import type {
   TerminalErrorRecord
 } from "./run-record.js";
 import { unknownWorktreeRecord } from "./worktree-isolation.js";
+import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
 
-/** Refuses before spawn a prompt the target's engine cannot be given; only zcode bounds one. */
+/** Refuses before spawn a prompt the target's engine cannot be given whole; zcode and agy bound one. */
 function assertPromptFits(engine: EngineName, prompt: string, schema: JsonSchema | undefined): void {
   if (engine === "zcode") assertZCodePromptFits(prompt, schema);
+  if (engine === "agy") assertAgyPromptFits(prompt, schema);
 }
 
 function assertValidAgentPrompt(prompt: unknown): asserts prompt is string {

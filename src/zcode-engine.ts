@@ -21,7 +21,14 @@ import {
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { subtractUsage } from "./usage-summary.js";
-import { inSessionCorrection, laterTurnPrompt, openingPrompt, previousFailureNotice } from "./worker-instructions.js";
+import {
+  carriedFailure,
+  inSessionCorrection,
+  laterTurnPrompt,
+  LONGEST_CARRIED_FAILURE,
+  openingPrompt,
+  previousFailureNotice
+} from "./worker-instructions.js";
 import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 import { parseZCodeModel, type ZCodeModelSelection } from "./zcode-model.js";
 import { defaultZCodeConcurrency } from "./concurrency-defaults.js";
@@ -597,32 +604,6 @@ const sessionIdsOfFailures = new WeakMap<Error, string>();
 
 function sessionIdOfFailure(error: unknown): string | null {
   return error instanceof Error ? sessionIdsOfFailures.get(error) ?? null : null;
-}
-
-/**
- * The most UTF-16 code units of a failure's message a retry repeats to the
- * worker, an ellipsis marking the cut. A run takes its prompt as one
- * command-line argument, so a correction riding it is bounded for the
- * prompt's own bound to hold on every attempt.
- */
-const CORRECTION_MESSAGE_CHARACTERS = 2_000;
-
-/**
- * The longest failure a retry can carry: the most characters of a message
- * a correction repeats, each of them three bytes in UTF-8 (the most one
- * UTF-16 code unit takes), with the ellipsis that marks the cut, under a
- * kind longer than any the runtime or an engine names.
- */
-const LONGEST_CARRIED_FAILURE: PreviousAttemptFailure = {
-  kind: "x".repeat(64),
-  message: "\uFFFF".repeat(CORRECTION_MESSAGE_CHARACTERS + 1)
-};
-
-/** The failure as a worker is told of it, its message cut to `CORRECTION_MESSAGE_CHARACTERS`. */
-function carriedFailure(failure: PreviousAttemptFailure): PreviousAttemptFailure {
-  return failure.message.length > CORRECTION_MESSAGE_CHARACTERS
-    ? { ...failure, message: `${failure.message.slice(0, CORRECTION_MESSAGE_CHARACTERS)}…` }
-    : failure;
 }
 
 /**

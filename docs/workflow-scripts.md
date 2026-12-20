@@ -1356,6 +1356,41 @@ signed in to, and the `agy` binary is found on the worker environment's
   is recorded with `rule: null`: what a reached usage limit looks like has
   not been observed. In a held session, a worker that is gone is
   `session-lost`.
+- **Prompt size:** agy (1.5.29 and 1.6.1) takes a prompt's text as one
+  user request, wraps it in sections of its own (the local time, and the
+  model on a first turn) and shows the worker at most 192,000 bytes of the
+  result. Past that it cuts the end off, raises no error, and the worker
+  answers from what it was shown. Sending the text as several blocks or as
+  embedded resources does not escape the bound. Ensemble keeps 4,096 of
+  those bytes for agy's wrapper, which measured 411 to 414 bytes, and
+  judges the opening prompt (the worker preamble, any schema, room for a
+  retry's correction, which repeats at most 2000 characters of the
+  failure's message, and the task) against the rest. A prompt that does
+  not fit is refused before the worker spawns
+  (`AgentPromptRejectedError`), the error naming the bound and how many
+  bytes of prompt fit. Without a schema that is 181,545 bytes. The check
+  runs for every chain entry on `agy`, as it does for `zcode`. Every
+  message is checked again as it is sent. A call that has grown past the
+  bound since it was admitted, as when the script enlarges its schema
+  object after making the call, fails that attempt without sending it
+  (`agy-message-too-long`, `agy.message-too-long`, unclassified). The
+  attempt retries within the bound, and the call resolves its failure
+  value. agy records
+  each message it took in its own record of the conversation
+  (`$HOME/.gemini/antigravity-cli/brain/<session id>/.system_generated/logs/transcript_full.jsonl`
+  under the worker's home), and marks a cut there with `<truncated N bytes>`.
+  After a turn replies, Ensemble reads that record. If it shows the turn's
+  message cut, the attempt fails as `agy-prompt-cut` (`agy.prompt-cut`,
+  unclassified) instead of answering. The message gives the bytes kept and
+  cut and names the record. The attempt retries within the bound like any
+  other failure. A one-shot retry is a fresh worker sent the whole prompt;
+  a held session's retry sends the whole turn again rather than a
+  correction, since the session never held the turn whole. The same holds
+  for a held turn that agy cut and that then ended without a reply, at a
+  deadline for instance: the cut is found when the retry is prepared, and
+  shapes the retry's message without being added to the earlier attempt's
+  record. Each retry's message is judged on its own. Where
+  the record is absent or unreadable, the turn's answer stands.
 - **What agy leaves behind:** each session leaves its conversation database
   under `~/.gemini/antigravity-cli/conversations/` and each process a
   presence lock, which agy itself never removes.

@@ -121,6 +121,13 @@ Each worker is one session of Google's Antigravity CLI.
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the
   answer.
+- **Prompt size:** `agy` shows a worker at most 192,000 bytes of one
+  message, its own wrapper included, and silently cuts the rest. A prompt
+  that would not arrive whole is refused before the worker spawns: about
+  181,500 bytes fit, less any schema. A turn that `agy`'s own record shows
+  was cut fails as `agy-prompt-cut` rather than answering, and is retried
+  whole within the attempt bound. Pass a path to large material in place
+  of the material.
 
 ## `zcode`
 

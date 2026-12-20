@@ -26,6 +26,7 @@
 //   { raw: "..." }              write a line as it stands
 //   { stderr: "..." }           write to stderr
 //   { untilCancelled: true }    wait for session/cancel, end the turn `cancelled`
+//   { untilExists: path }       wait until the file exists, then go on
 //   { stop: "refusal" }         end the turn with this stop reason
 //   { error: { code, message } } end the turn with a JSON-RPC error
 //   { result: {...} }           send a custom prompt result
@@ -35,6 +36,7 @@ import { Buffer } from "node:buffer";
 import { homedir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { setTimeout } from "node:timers";
 import { createInterface } from "node:readline";
 
 const script = JSON.parse(process.env.SCRIPTED_ACP_AGENT ?? "{}");
@@ -145,6 +147,9 @@ async function playTurn(id, sessionId, prompt, steps) {
       process.stdout.write(update(sessionId, {
         sessionUpdate: "tool_call_update", toolCallId: step.permission, status: allowed ? "completed" : "failed", rawOutput: { answer }
       }));
+    }
+    if (step.untilExists !== undefined) {
+      while (!existsSync(step.untilExists)) await new Promise((resolve) => setTimeout(resolve, 10));
     }
     if (step.untilCancelled === true) {
       await new Promise((resolve) => (session.cancelled = resolve));

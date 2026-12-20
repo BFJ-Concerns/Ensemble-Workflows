@@ -11,7 +11,7 @@ import { AcpClient } from "../../src/acp-client.js";
 import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../src/agy-engine.js";
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
-import { EngineRegistry, type EngineAttemptResult } from "../../src/engines.js";
+import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
 import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -432,8 +432,14 @@ function inProcessAgent(t: TestContext, options: {
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+/**
+ * Flushes until the condition holds, for up to five seconds of real time:
+ * a held session reads agy's record from disk between turns, so the wait
+ * is bounded by the clock the tests do not mock, not by a count of ticks.
+ */
 async function until(condition: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 200 && !condition(); tries += 1) await flush();
+  const deadline = performance.now() + 5_000;
+  while (!condition() && performance.now() < deadline) await flush();
   assert.ok(condition(), "the condition was never met");
 }
 
@@ -968,7 +974,7 @@ test("an agy turn whose message agy's own record shows cut fails and retries wit
   const record = runtime.lastAgentRecord();
   assert.equal(record?.status, "failed");
   assert.deepEqual(record?.attempts.map((attempt) => attempt.failure?.kind), ["agy-prompt-cut", "agy-prompt-cut", "agy-prompt-cut"],
-    "each retry is a fresh worker sent the whole prompt, judged on its own message");
+    "each retry is judged on its own message");
   const attempt = record?.attempts[0];
   assert.deepEqual(attempt?.classification, { class: "unclassified", rule: "agy.prompt-cut" });
   const agy = (attempt?.diagnostics as { agy?: { session_id: string; prompt_cut?: unknown } } | undefined)?.agy;
@@ -980,13 +986,57 @@ test("an agy turn whose message agy's own record shows cut fails and retries wit
   assert.deepEqual(agy?.prompt_cut, { kept_bytes: 600, cut_bytes: cutBytes, record: agyRecord });
 });
 
-test("a one-shot agy retry after a cut answers once agy keeps its message whole", async (t) => {
+test("a one-shot agy retry after a cut sends a fresh worker the whole task, and answers once agy keeps it whole", async (t) => {
   const { dir } = await scriptedAgy(t);
   const { runtime } = await scriptedRuntime(t, {
-    counter: path.join(dir, "turns"), record: { bound: [600, 192_000] }, turns: [[say("part")], [say("whole")]]
+    counter: path.join(dir, "turns"), record: { bound: [600, 192_000] }, turns: [[say("part")], [ECHO]]
   });
-  assert.equal(await runtime.agent("x".repeat(1_000), { engine: "agy" }), "whole");
-  assert.deepEqual(runtime.lastAgentRecord()?.attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", null]);
+  const task = "x".repeat(1_000);
+  const answer = await runtime.agent(task, { engine: "agy" });
+  const attempts = runtime.lastAgentRecord()!.attempts;
+  assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", null]);
+  const failure = attempts[0]!.failure!;
+  assert.equal(answer, openingPrompt({ task, previousFailure: { kind: failure.kind, message: failure.message } }));
+});
+
+test("a held agy session catches a cut after its first message: a later turn, and a retry that is itself cut", async (t) => {
+  const later = await scriptedRuntime(t, { record: { bound: [192_000, 1_000] }, turns: [[say("first")], [say("part")]] }, 1);
+  const session = later.runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  assert.equal(await session.send("short"), "first");
+  assert.equal(await session.send("x".repeat(2_000)), null);
+  assert.equal(later.runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-prompt-cut");
+
+  const task = "x".repeat(2_000);
+  const retried = await scriptedRuntime(t, { record: { bound: [1_000, 1_000, 192_000] }, turns: [[say("p1")], [say("p2")], [ECHO]] }, 3);
+  const held = retried.runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => held.close());
+  const answer = await held.send(task);
+  const attempts = retried.runtime.lastAgentRecord()!.attempts;
+  assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", "agy-prompt-cut", null]);
+  const failure = attempts[1]!.failure!;
+  assert.equal(answer, `${previousFailureNotice({ kind: failure.kind, message: failure.message })}\n\n${laterTurnPrompt({ task })}`);
+});
+
+test("a prompt agy cannot be given is refused before the primary opens when agy is only a fallback entry", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { turns: [[say("never sent")]] });
+  let opened = 0;
+  const primary: EngineAdapter = {
+    name: "claude",
+    concurrency: 1,
+    schedule: async (task) => task(),
+    createInvocation: () => { opened += 1; return { runAttempt: () => assert.fail("the primary ran") }; },
+    createSession: () => { opened += 1; return { beginTurn: () => ({ runAttempt: () => assert.fail("the primary ran") }), close: async () => undefined }; },
+    close: async () => undefined
+  };
+  const runtime = new EnsembleRuntime({ engines: new EngineRegistry([primary, adapter]), cwd: process.cwd(), defaultMaxAttempts: 1 });
+  t.after(() => runtime.close());
+  const long = "x".repeat(200_000);
+  await assert.rejects(runtime.agent(long, { engine: "claude", fallback: [{ engine: "agy", model: "tiered-model" }] }), AgentPromptRejectedError);
+  const session = runtime.createWorkerSession({ engine: "claude", fallback: [{ engine: "agy", model: "tiered-model" }] });
+  await assert.rejects(session.send(long), AgentPromptRejectedError);
+  await session.close();
+  assert.equal(opened, 0);
 });
 
 test("a held agy turn whose message agy cut is retried by sending it again whole, never by a correction", async (t) => {
@@ -1041,21 +1091,27 @@ test("a schema that grows while an agy attempt runs fails the retry unsent, as a
     assert.ok(existsSync(file), "the first attempt's prompt reached the agent");
   };
   for (const held of [false, true]) {
-    const counter = path.join((await scriptedAgy(t)).dir, "turns");
-    const { runtime } = await scriptedRuntime(t, { counter, record: { bound: 200 }, turns: [[{ untilCancelled: true }], [say("42")]] }, 2);
+    const { dir } = await scriptedAgy(t);
+    const counter = path.join(dir, "turns");
+    const grown = path.join(dir, "grown");
+    // The first attempt fails only once the schema has grown, so its retry always meets the grown schema.
+    const { runtime } = await scriptedRuntime(t, {
+      counter, turns: [[{ untilExists: grown }, { error: { code: -32099, message: "failed after the schema grew" } }], [say("42")]]
+    }, 2);
     const schema = { type: "integer", description: "short" };
     let pending: Promise<unknown>;
     if (held) {
-      const session = runtime.createWorkerSession({ engine: "agy", timeoutMs: 300 });
+      const session = runtime.createWorkerSession({ engine: "agy" });
       t.after(() => session.close());
       pending = session.send("go", { schema });
     } else {
-      pending = runtime.agent("go", { engine: "agy", schema, timeoutMs: 300 });
+      pending = runtime.agent("go", { engine: "agy", schema });
     }
     await waitFor(counter);
     schema.description = "x".repeat(200_000);
+    await writeFile(grown, "");
     assert.equal(await pending, null, held ? "held" : "one-shot");
-    assert.deepEqual(runtime.lastAgentRecord()?.attempts.map((attempt) => attempt.failure?.kind), ["TurnTimeoutError", "agy-message-too-long"]);
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts.map((attempt) => attempt.failure?.kind), ["agy-prompt-error", "agy-message-too-long"]);
   }
 });
 

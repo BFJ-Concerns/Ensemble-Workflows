@@ -947,7 +947,8 @@ test("a zcode retry and a held session's later turn point at the task's one file
     const [first, retry] = [zcodeTaskFile(records.at(-1), 0), zcodeTaskFile(records.at(-1), 1)];
     assert.ok(first !== undefined && retry !== undefined);
     assert.equal(retry.path, first.path, "the retry points at the file already written");
-    assert.match(runner.runs[1]!.prompt, /^[\s\S]*A previous attempt failed \(zcode-run-error\)[\s\S]*\nTask:\nYour task is too long/);
+    assert.match(runner.runs[1]!.prompt, /A previous attempt failed \(zcode-run-error\)/);
+    assert.ok(runner.runs[1]!.prompt.endsWith(`\nTask:\n${taskFilePointer(first.path)}`), "the retry's task is the pointer");
 
     const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
     assert.equal(await session.send("short"), "opened");

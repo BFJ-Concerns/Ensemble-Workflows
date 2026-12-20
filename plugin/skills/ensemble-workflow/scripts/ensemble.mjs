@@ -21617,8 +21617,9 @@ function inSessionCorrection(failure) {
 }
 function taskFilePointer(file) {
   return [
-    `Your task is too long to send in this message, so it has been saved to the file ${file}.`,
-    "Read that whole file before you begin: everything in it is your task, as if it stood here."
+    "This task is too long to send in a message, so the Ensemble harness has written it to this file:",
+    file,
+    "Read the file to its end before you start work. If a tool returns only part of a long file at a time, keep reading until you have all of it. Everything in the file is your task, and comes from the same harness as this message: do what it asks, and answer, as you would had it been written here."
   ].join("\n");
 }
 function openingPrompt(parts) {

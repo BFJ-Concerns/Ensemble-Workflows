@@ -6,11 +6,12 @@ import test from "node:test";
 
 import { partialOutputProbePrompt, probePaths, waitForPath } from "../live/held-worker-probes.js";
 
-test("a partial-output probe asks for its line before readiness, and readiness before the hold", () => {
+test("a partial-output probe asks for its line after a first command and before readiness, and readiness before the hold", () => {
   const paths = probePaths("/probe", "partial");
   const probe = { paths, announcement: "PARTIAL_LINE", token: "RELEASED_TOKEN" };
   const prompt = partialOutputProbePrompt(probe);
-  const order = [probe.announcement, paths.ready, paths.release, probe.token].map((part) => prompt.indexOf(part));
+  const firstCommand = /run `[^`]+`/.exec(prompt)?.[0] ?? "the prompt names no command";
+  const order = [firstCommand, probe.announcement, paths.ready, paths.release, probe.token].map((part) => prompt.indexOf(part));
   assert.ok(order.every((index) => index >= 0), prompt);
   assert.deepEqual(order, [...order].sort((a, b) => a - b), prompt);
   assert.equal(prompt.includes(paths.evidence), false, "a partial-output probe writes no evidence file");

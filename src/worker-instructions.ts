@@ -28,6 +28,10 @@ import type { JsonSchema } from "./types.js";
  *   to do now. Restating the task there would spend the session's cache on
  *   what it already knows.
  *
+ * Where a task is too long for its engine to send whole, the task goes to
+ * a file and `taskFilePointer` stands in the message where the task would
+ * (`task-files.ts`), so the rest of the message is unchanged.
+ *
  * `openingPrompt` and `laterTurnPrompt` assemble a whole message for an
  * engine whose only channel is the prompt. An engine that places the parts
  * itself — Claude Code, whose opening must begin with the task so a leading
@@ -131,6 +135,17 @@ export function inSessionCorrection(failure: PreviousAttemptFailure): string {
         "Please complete the task and output your final answer now."
       );
   }
+}
+
+/**
+ * What a worker is sent in place of a task too long for its engine to send
+ * whole: where the task is, and that the whole file is the task.
+ */
+export function taskFilePointer(file: string): string {
+  return [
+    `Your task is too long to send in this message, so it has been saved to the file ${file}.`,
+    "Read that whole file before you begin: everything in it is your task, as if it stood here."
+  ].join("\n");
 }
 
 /** What one message to a worker is assembled from. */

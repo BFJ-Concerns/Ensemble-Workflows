@@ -123,12 +123,21 @@ export function openCodeResources(env: EngineResourceEnvironment): ResourceRequi
   ];
 }
 
+/**
+ * Where an engine whose messages are bounded writes a task too long to send
+ * whole, for its worker to read (`task-files.ts`): the launcher makes the
+ * files, so they go under its own temporary directory.
+ */
+function taskFilesRequirement(owner: EngineName, env: EngineResourceEnvironment): ResourceRequirement {
+  return { owner, role: "task files", access: "create-entries", ...temporaryLocation(env.launcher, process.cwd(), "launcher ") };
+}
+
 /** agy 1.5.14 keeps its conversations and presence locks under one directory of its home. */
 export function agyResources(env: EngineResourceEnvironment): ResourceRequirement[] {
   return [{
     owner: "agy", role: "Antigravity CLI home", access: "create-entries",
     ...defaultDirectory({ rule: "$HOME/.gemini/antigravity-cli", movedBy: "HOME" }, homeRoot(env.written, env.cwd), ".gemini", "antigravity-cli")
-  }];
+  }, taskFilesRequirement("agy", env)];
 }
 
 /**
@@ -143,7 +152,8 @@ export function zcodeResources(env: EngineResourceEnvironment): ResourceRequirem
     : defaultDirectory({ rule: "$HOME/.zcode", movedBy: "ZCODE_DATA_BASE_DIR" }, homeRoot(env.written, env.cwd), ".zcode");
   return [
     { owner: "zcode", role: "ZCode home", access: "create-entries", ...home },
-    { owner: "zcode", role: "ZCode scratch files", access: "create-entries", ...temporaryLocation(env.written, env.cwd) }
+    { owner: "zcode", role: "ZCode scratch files", access: "create-entries", ...temporaryLocation(env.written, env.cwd) },
+    taskFilesRequirement("zcode", env)
   ];
 }
 

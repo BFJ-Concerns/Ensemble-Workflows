@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -21,7 +21,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
 import { WhitespaceStream } from "../../src/whitespace-stream.js";
-import { laterTurnPrompt, openingPrompt, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
+import { laterTurnPrompt, openingPrompt, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import {
   ZCodeEngineAdapter,
   assertZCodePromptFits,
@@ -883,45 +883,78 @@ test("a credential zcode reports missing or rejected is an authentication failur
   }
 });
 
-test("a prompt longer than one command-line argument can carry is refused before a zcode worker spawns, naming the limit", async () => {
+/** The bytes `--prompt=<text>` takes as one argument, its terminating NUL included. */
+const argumentBytes = (text: string): number => Buffer.byteLength(`--prompt=${text}`, "utf8") + 1;
+
+/** The task file an attempt's diagnostics name, or undefined where its task went whole. */
+const zcodeTaskFile = (record: RuntimeAgentRecord | undefined, attempt = 0): { path: string; bytes: number } | undefined =>
+  (record?.attempts[attempt]?.diagnostics as { zcode?: { task_file?: { path: string; bytes: number } } } | undefined)?.zcode?.task_file;
+
+test("a zcode task too long for one command-line argument goes to the worker as a file the prompt names, and the file goes when the run ends", async () => {
+  // A run takes `--prompt=<text>` as one argument of at most 131072 bytes.
+  const room = 131_072 - argumentBytes(openingPrompt({ task: "" }));
+  const fits = "x".repeat(room);
+  const long = `${"x".repeat(room)}\u20ac`;
+  const runner = new FakeZCodeRunner([finishedRun("sess_w", "whole"), finishedRun("sess_f", "filed")]);
+  const { runtime, records } = runtimeWith(runner);
+  let taskFile: { path: string; bytes: number } | undefined;
+  try {
+    assert.equal(await runtime.agent(fits, { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "whole");
+    assert.equal(runner.runs[0]!.prompt, openingPrompt({ task: fits }));
+    assert.equal(zcodeTaskFile(records.at(-1)), undefined, "a task that fits goes whole");
+
+    assert.equal(await runtime.agent(long, { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "filed");
+    taskFile = zcodeTaskFile(records.at(-1));
+    assert.ok(taskFile !== undefined, "the attempt's diagnostics name the task file");
+    assert.equal(taskFile.bytes, Buffer.byteLength(long, "utf8"));
+    assert.equal(await readFile(taskFile.path, "utf8"), long);
+    assert.equal(runner.runs[1]!.prompt, openingPrompt({ task: taskFilePointer(taskFile.path) }));
+    assert.equal(records.at(-1)!.prompt, long, "the call's record holds the whole task");
+  } finally {
+    await runtime.close();
+  }
+  await assert.rejects(stat(taskFile.path), { code: "ENOENT" });
+});
+
+test("a zcode call is refused before any worker spawns only where its schema alone passes the argument bound", async () => {
+  assert.doesNotThrow(() => assertZCodePromptFits("x".repeat(1_000_000), undefined));
+  const schema = { type: "string", description: "x".repeat(130 * 1024) };
+  assert.throws(() => assertZCodePromptFits("go", schema),
+    (error: unknown) => error instanceof AgentPromptRejectedError &&
+      /131072 bytes \(128 KiB\).*goes to the worker as a file.*schema is \d+ bytes/.test(error.message));
   const runner = new FakeZCodeRunner([]);
   const { runtime } = runtimeWith(runner);
-  const prompt = "x".repeat(130 * 1024);
   try {
-    await assert.rejects(runtime.agent(prompt, { engine: "zcode", model: "gateway/gpt-6.2-sol" }),
-      (error: unknown) => error instanceof AgentPromptRejectedError && /131072 bytes \(128 KiB\)/.test(error.message));
+    await assert.rejects(runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", schema }), AgentPromptRejectedError);
     const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
-    await assert.rejects(session.send(prompt), AgentPromptRejectedError);
+    await assert.rejects(session.send("go", { schema }), AgentPromptRejectedError);
     await session.close();
     assert.equal(runner.runs.length, 0);
   } finally {
     await runtime.close();
   }
-  assert.doesNotThrow(() => assertZCodePromptFits("x".repeat(100 * 1024), undefined));
 });
 
-test("a zcode prompt is judged with room for the longest correction a retry adds, to the byte", async () => {
-  // A run takes `--prompt=<text>` as one argument of at most 131072 bytes,
-  // its terminating NUL included. The room kept is the opening prompt's
-  // growth when it carries the longest failure a retry repeats: 2000
-  // characters of message, three bytes each, cut with an ellipsis.
-  const argumentBytes = (text: string) => Buffer.byteLength(`--prompt=${text}`, "utf8") + 1;
-  const alone = argumentBytes(openingPrompt({ task: "" }));
-  const withRoom = argumentBytes(openingPrompt({
-    task: "",
-    previousFailure: { kind: "x".repeat(64), message: `${"\uFFFF".repeat(2_000)}…` }
-  }));
-  const largestTaken = 131_072 - withRoom;
-  const refused = "x".repeat(largestTaken + 1);
-  assert.ok(alone + refused.length <= 131_072, "the refused prompt fits one argument without the room");
-
-  assert.doesNotThrow(() => assertZCodePromptFits("x".repeat(largestTaken), undefined));
-  assert.throws(() => assertZCodePromptFits(refused, undefined), AgentPromptRejectedError);
-  const runner = new FakeZCodeRunner([]);
-  const { runtime } = runtimeWith(runner);
+test("a zcode retry and a held session's later turn point at the task's one file, and a correction stays in the session", async () => {
+  const long = "y".repeat(140_000);
+  const runner = new FakeZCodeRunner([
+    failedRun("sess_a", "the model stream ended early"), finishedRun("sess_b", "first"),
+    finishedRun("sess_c", "opened"), finishedRun("sess_c", "later")
+  ]);
+  const { runtime, records } = runtimeWith(runner);
   try {
-    await assert.rejects(runtime.agent(refused, { engine: "zcode", model: "gateway/gpt-6.2-sol" }), AgentPromptRejectedError);
-    assert.equal(runner.runs.length, 0);
+    assert.equal(await runtime.agent(long, { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "first");
+    const [first, retry] = [zcodeTaskFile(records.at(-1), 0), zcodeTaskFile(records.at(-1), 1)];
+    assert.ok(first !== undefined && retry !== undefined);
+    assert.equal(retry.path, first.path, "the retry points at the file already written");
+    assert.match(runner.runs[1]!.prompt, /^[\s\S]*A previous attempt failed \(zcode-run-error\)[\s\S]*\nTask:\nYour task is too long/);
+
+    const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
+    assert.equal(await session.send("short"), "opened");
+    assert.equal(await session.send(long), "later");
+    assert.equal(runner.runs[3]!.prompt, laterTurnPrompt({ task: taskFilePointer(first.path) }));
+    assert.equal(runner.runs[3]!.resume, "sess_c");
+    await session.close();
   } finally {
     await runtime.close();
   }
@@ -990,7 +1023,7 @@ test("a zcode strip of agents is recorded as enforced, as one of skills is", asy
   }
 });
 
-test("a held session's creating turn is refused before it starts when a zcode fallback could not be given its prompt", async () => {
+test("a held session's creating turn is refused before it starts when a zcode fallback could not be given its schema", async () => {
   /** A Codex stand-in that holds sessions and records whether one was ever created. */
   class SessionEngine extends ChainEngine {
     sessions = 0;
@@ -1010,7 +1043,7 @@ test("a held session's creating turn is refused before it starts when a zcode fa
     const session = runtime.createWorkerSession({
       engine: "codex", model: "gpt-6.2-sol", fallback: [{ engine: "zcode", model: "gateway/claude-haiku-5-5" }]
     });
-    await assert.rejects(session.send("x".repeat(140_000)), AgentPromptRejectedError);
+    await assert.rejects(session.send("go", { schema: { type: "string", description: "x".repeat(140_000) } }), AgentPromptRejectedError);
     assert.equal(codex.sessions, 0);
     assert.equal(runner.runs.length, 0);
     await session.close();

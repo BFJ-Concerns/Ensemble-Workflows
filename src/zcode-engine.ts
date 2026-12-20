@@ -22,12 +22,21 @@ import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { subtractUsage } from "./usage-summary.js";
 import {
+  deliverableMessage,
+  LONGEST_TASK_FILE_PATH,
+  taskFileDiagnostics,
+  TaskFiles,
+  type DeliverableMessage,
+  type TaskFile
+} from "./task-files.js";
+import {
   carriedFailure,
   inSessionCorrection,
   laterTurnPrompt,
   LONGEST_CARRIED_FAILURE,
   openingPrompt,
-  previousFailureNotice
+  previousFailureNotice,
+  taskFilePointer
 } from "./worker-instructions.js";
 import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 import { parseZCodeModel, type ZCodeModelSelection } from "./zcode-model.js";
@@ -281,6 +290,7 @@ export class ZCodeEngineAdapter implements EngineAdapter {
   #listing: Promise<ZCodeListing> | null = null;
   #inspectionAbort = new AbortController();
   #active = new Set<{ close(): Promise<void> }>();
+  #files = new TaskFiles();
   #closed = false;
 
   constructor(options: ZCodeEngineAdapterOptions = {}) {
@@ -354,6 +364,7 @@ export class ZCodeEngineAdapter implements EngineAdapter {
     this.#inspectionAbort.abort(shutdown);
     const workers = [...this.#active].map(async (worker) => worker.close());
     await Promise.allSettled([this.#usage, this.#listing, ...workers]);
+    await this.#files.close();
   }
 
   #turnSettings(options: EngineTurnOptions): ZCodeTurnSettings {
@@ -363,6 +374,7 @@ export class ZCodeEngineAdapter implements EngineAdapter {
       options,
       cwd: options.cwd ?? this.#cwd,
       runner: this.#runner,
+      files: this.#files,
       listing: async () => {
         // Direct adapter callers can dispatch without runtime preparation.
         await this.#checkStrip(options.strip);
@@ -443,6 +455,7 @@ interface ZCodeTurnSettings {
   options: EngineTurnOptions;
   cwd: string;
   runner: ZCodeRunner;
+  files: TaskFiles;
   listing: () => Promise<ZCodeListing>;
   onEvent: ((event: RuntimeEvent) => void) | undefined;
 }
@@ -463,12 +476,16 @@ class ZCodeEngineInvocation implements EngineInvocation {
   }
 
   async runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = runZCodeAttempt(this.#settings, {
-      prompt: openingRunPrompt(this.#prompt, this.#settings.options.schema, context.previousFailure),
-      resume: undefined,
-      signal: this.#abort.signal,
-      context
-    });
+    const settlement = (async () => {
+      const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
+      return runZCodeAttempt(this.#settings, {
+        prompt: sent.message,
+        taskFile: sent.taskFile,
+        resume: undefined,
+        signal: this.#abort.signal,
+        context
+      });
+    })();
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -538,22 +555,24 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     if (this.#closed) throw new EngineShutdownError("zcode");
     const resume = this.#sessionId ?? undefined;
     const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
-    let message: string;
-    if (!this.#opened || resume === undefined) {
-      message = openingRunPrompt(prompt, schema, context.previousFailure);
-    } else if (turnDelivered && failure !== undefined) {
-      message = inSessionCorrection(failure);
-    } else {
-      const task = laterTurnPrompt({ task: prompt, ...(schema !== undefined ? { schema } : {}) });
-      message = failure === undefined ? task : `${previousFailureNotice(failure)}\n\n${task}`;
-    }
-    const settlement = runZCodeAttempt(this.#settings, {
-      prompt: message,
-      resume,
-      signal: this.#abort.signal,
-      context,
-      onPromptDelivered
-    });
+    const opening = !this.#opened || resume === undefined;
+    const settlement = (async () => {
+      const sent: DeliverableMessage = !opening && turnDelivered && failure !== undefined
+        ? { message: inSessionCorrection(failure), taskFile: null }
+        : await zcodeMessage(prompt, (task) => {
+          if (opening) return openingRunPrompt(task, schema, context.previousFailure);
+          const later = laterTurnPrompt({ task, ...(schema !== undefined ? { schema } : {}) });
+          return failure === undefined ? later : `${previousFailureNotice(failure)}\n\n${later}`;
+        }, this.#settings.files);
+      return runZCodeAttempt(this.#settings, {
+        prompt: sent.message,
+        taskFile: sent.taskFile,
+        resume,
+        signal: this.#abort.signal,
+        context,
+        onPromptDelivered
+      });
+    })();
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -618,24 +637,43 @@ function openingRunPrompt(task: string, schema: JsonSchema | undefined, previous
   });
 }
 
+/** Whether a run can be given this message: zcode takes it only as one command-line argument (`--prompt=`). */
+function zcodeMessageFits(message: string): boolean {
+  return fitsOneArgument(`--prompt=${message}`);
+}
+
+/** A message for zcode: the whole task where it fits one argument, else a pointer to the task's file. */
+function zcodeMessage(task: string, assemble: (task: string) => string, files: TaskFiles): Promise<DeliverableMessage> {
+  return deliverableMessage(task, assemble, zcodeMessageFits, files);
+}
+
 /**
- * Refuses, before any worker spawns, a prompt zcode cannot be given. A run
- * takes its prompt only as one command-line argument (`--prompt=`), which
- * Linux bounds at 128 KiB; the bound is judged on the longest text a run is
- * sent, the opening prompt with room for the longest failure a retry
- * carries. A later turn's prompt and an in-session correction are shorter.
+ * Refuses, before any worker spawns, a call zcode could not be given even
+ * with its task in a file: one whose schema alone, with the worker's
+ * instructions, passes the one command-line argument a run takes its
+ * prompt as, which Linux bounds at 128 KiB. A task of any length fits,
+ * since one too long for the argument goes to the worker as a file. The
+ * bound is judged on the longest text a run is sent, the opening prompt
+ * with room for the longest failure a retry carries and a pointer naming
+ * the longest path a task file can have. A later turn's prompt and an
+ * in-session correction are shorter.
  */
 export function assertZCodePromptFits(prompt: string, schema: JsonSchema | undefined): void {
-  if (fitsOneArgument(`--prompt=${openingRunPrompt(prompt, schema, LONGEST_CARRIED_FAILURE)}`)) return;
+  const longest = (task: string): string => openingRunPrompt(task, schema, LONGEST_CARRIED_FAILURE);
+  if (zcodeMessageFits(longest(prompt)) || zcodeMessageFits(longest(taskFilePointer(LONGEST_TASK_FILE_PATH)))) return;
   throw new AgentPromptRejectedError(
-    `the zcode engine cannot be given this prompt: zcode takes a prompt only as one command-line argument, ` +
-    `which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes (128 KiB), and this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes` +
-    `${schema !== undefined ? " before its schema" : ""}; shorten it, or dispatch it on an engine that takes longer prompts`
+    `the zcode engine cannot be given this call: zcode takes a prompt only as one command-line argument, ` +
+    `which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes (128 KiB); a task too long for that goes to the worker as a file, ` +
+    `but this call's schema is ${Buffer.byteLength(JSON.stringify(schema ?? null), "utf8")} bytes, too long to send even then ` +
+    "once the worker's instructions and room for a retry's correction are counted; shorten the schema, " +
+    "or dispatch it on an engine that takes longer prompts"
   );
 }
 
 interface ZCodeAttemptRequest {
   prompt: string;
+  /** The file the turn's task went to, where it was too long for the argument. */
+  taskFile: TaskFile | null;
   resume: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
@@ -748,7 +786,7 @@ async function runZCodeTurn(
     transcripts: evidence.transcripts,
     ...(evidence.resolvedModel !== null ? { resolvedModel: evidence.resolvedModel } : {}),
     ...(evidence.resolvedEffort !== null ? { resolvedEffort: evidence.resolvedEffort } : {}),
-    diagnostics: { zcode: evidence.diagnostics(run) } as JsonObject
+    diagnostics: { zcode: { ...evidence.diagnostics(run), ...taskFileDiagnostics(request.taskFile) } } as JsonObject
   } satisfies EngineAttemptResult;
 
   if (request.signal.aborted) {

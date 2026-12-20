@@ -43,8 +43,8 @@ export function agyConversationRecordPath(env: NodeJS.ProcessEnv, cwd: string, s
   return path.join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 
-/** agy's mark where it cut a step's content. */
-const CUT_MARK = /\n<truncated (\d+) bytes>\n/g;
+/** agy's mark where it cut a step's content; the newline after it is left unconsumed, so a mark directly before another still matches. */
+const CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 
 /**
  * The cut in one step's content, or null where it holds none. Every section

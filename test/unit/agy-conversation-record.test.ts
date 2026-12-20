@@ -24,6 +24,10 @@ test("agy's record of a session sits under the home its process runs with", () =
 test("a cut is agy's mark after the last section it closed, and a mark the prompt quotes is not one", () => {
   assert.deepEqual(cutOfUserInput(CUT), { keptBytes: Buffer.byteLength(CUT.slice(0, CUT.indexOf("\n<truncated")), "utf8"), cutBytes: 18_445 });
   assert.equal(cutOfUserInput(WHOLE), null);
+  // A prompt whose kept text ends in a mark of its own, directly before agy's.
+  const quotedThenCut = CUT.replace("\n<truncated 18445 bytes>", "\n<truncated 5 bytes>\n<truncated 18445 bytes>");
+  assert.deepEqual(cutOfUserInput(quotedThenCut),
+    { keptBytes: Buffer.byteLength(quotedThenCut.slice(0, quotedThenCut.indexOf("\n<truncated 18445")), "utf8"), cutBytes: 18_445 });
   assert.equal(cutOfUserInput("<USER_REQUEST>\nshort\n</USER_REQUEST>"), null);
 });
 

@@ -26009,7 +26009,7 @@ function agyConversationRecordPath(env, cwd, sessionId) {
   const home = env.HOME !== void 0 && env.HOME.length > 0 ? path18.resolve(cwd, env.HOME) : homedir4();
   return path18.join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
-var CUT_MARK = /\n<truncated (\d+) bytes>\n/g;
+var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
   const mark = [...content.matchAll(CUT_MARK)].at(-1);
   if (mark === void 0 || content.lastIndexOf("</") > mark.index) return null;

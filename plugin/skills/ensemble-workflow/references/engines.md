@@ -82,6 +82,19 @@ Workers are Claude Code background sessions.
   call fails at once as `claude-command-not-skill` without a retry. A
   `lean` worker loads none of the operator's installed skills. To send text
   that starts with a slash as text, put something before it.
+- **Prompt size:** the runtime sets no limit on a Claude prompt. It counts
+  a prompt as delivered only when the session's transcript records exactly
+  the text sent, and fails the attempt otherwise. That receipt covers what
+  Claude Code took in, not what the model was shown. Past a size that
+  Claude Code sets, it saves the prompt to a file and gives the model the
+  file to read in place of the text. The worker then reads as much of the
+  file as it chooses, and its reply returns as an ordinary answer on a
+  record that reads `complete`; only a notice from Claude Code in the
+  worker's archived transcript ([run-evidence.md](run-evidence.md)) says
+  the prompt went by file. So a long prompt can be delivered exactly and
+  still be answered from part of it. Keep the prompt to the instructions
+  and pass a path to large material in place of the material: the worker
+  then reads the material knowing what it is for.
 - **Budget:** Claude spend counts cache reads, and every call re-reads
   Claude Code's own system prompt and tool definitions. A short answer from
   a fresh worker still spends tens of thousands of budget tokens.

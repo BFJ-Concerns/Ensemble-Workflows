@@ -752,6 +752,12 @@ async function importWorkflowBody(workflow: ExtractedWorkflow, filename: string)
     if (!(error instanceof SyntaxError)) {
       throw error;
     }
+    // A runtime name's collision is its own diagnosis whatever else the body
+    // holds: text resembling a defaults export (in a comment or a string)
+    // must not turn it into an inconclusive placement report.
+    if (redeclaredRuntimeName(error, workflow) !== null) {
+      throw workflowSyntaxError(error, workflow, filename);
+    }
 
     const bodyWithoutDefaultsExport = workflow.bodySource.replace(
       /\bexport(?=\s+const\s+defaults\s*=)/g,

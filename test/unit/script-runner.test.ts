@@ -1766,6 +1766,51 @@ test("a script that declares a name the runtime provides is told to choose anoth
   }
 });
 
+test("text resembling a defaults export does not hide a runtime name's collision", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-runtime-name-defaults-text-"));
+  const scriptPath = path.join(directory, "workflow.js");
+  for (const { lines, name, line } of [
+    { lines: ["// export const defaults = {};", "const log = console.log;"], name: "log", line: 3 },
+    { lines: ['const note = "export const defaults = {}";', "function phase() {}"], name: "phase", line: 3 },
+    { lines: ["const agent = 1;", "/* export const defaults = {}; */"], name: "agent", line: 2 }
+  ]) {
+    const source = ['export const meta = { name: "runtime-name-defaults-text" };', ...lines, "return 1;", ""].join("\n");
+    await assert.rejects(
+      runWorkflowScript({ filename: scriptPath, runtime, log: () => {}, source }),
+      (error: unknown) => {
+        assert.ok(error instanceof WorkflowScriptError);
+        assert.ok(
+          error.message.startsWith(`Syntax error in ${scriptPath}:${line}:`) &&
+            error.message.includes(`'${name}' is a name the runtime provides to every workflow script`),
+          `${lines.join(" / ")}: ${error.message}`
+        );
+        return true;
+      }
+    );
+  }
+});
+
+test("a composed workflow that declares a runtime name is told so", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-runtime-name-child-"));
+  const child = path.join(directory, "child.js");
+  await writeFile(
+    child,
+    ['export const meta = { name: "runtime-name-child" };', "// export const defaults = {};", "const tally = 0;", "return tally;", ""].join("\n")
+  );
+  const source = ['export const meta = { name: "runtime-name-parent" };', "return await workflow({ scriptPath: \"./child.js\" });", ""].join("\n");
+  await assert.rejects(
+    runWorkflowScript({ filename: path.join(directory, "parent.js"), runtime, log: () => {}, source }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(
+        error.message.includes(`${child}:3:`) && error.message.includes("'tally' is a name the runtime provides"),
+        error.message
+      );
+      return true;
+    }
+  );
+});
+
 test("a body that declares its own name twice keeps the engine's redeclaration message", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-own-redeclaration-"));
   const scriptPath = path.join(directory, "workflow.js");

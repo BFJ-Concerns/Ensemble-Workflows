@@ -38954,6 +38954,9 @@ async function importWorkflowBody(workflow, filename) {
     if (!(error instanceof SyntaxError)) {
       throw error;
     }
+    if (redeclaredRuntimeName(error, workflow) !== null) {
+      throw workflowSyntaxError(error, workflow, filename);
+    }
     const bodyWithoutDefaultsExport = workflow.bodySource.replace(
       /\bexport(?=\s+const\s+defaults\s*=)/g,
       "      "

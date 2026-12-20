@@ -637,11 +637,13 @@ is an availability failure, so a remaining fallback entry runs instead.
   without spending an attempt.
 - Each attempt is one headless run, `zcode --prompt=<text> --output-format
   stream-json`, in the worker's `cwd`. zcode takes a prompt only as that one
-  command-line argument, which Linux bounds at 128 KiB, so a longer prompt
-  (with the worker preamble, any schema and room for a retry's correction,
-  which repeats at most 2000 characters of the failure's message)
-  is refused before the worker spawns (`AgentPromptRejectedError`), the error
-  naming the limit. A held worker's later turns resume
+  command-line argument, which Linux bounds at 128 KiB. A message whose task
+  would take it past that sends the task as a file instead (see
+  [Long tasks](#long-tasks)). A call whose schema alone, with the worker
+  preamble and room for a retry's correction (which repeats at most 2000
+  characters of the failure's message), passes the bound is refused before
+  the worker spawns (`AgentPromptRejectedError`), the error naming the limit
+  and the schema's size. A held worker's later turns resume
   the ZCode session its first run created (`--resume`); if zcode no longer
   finds that session, the session is lost. A retry sends only the correction
   if the session it resumes already accepted that turn. If a retry opens a
@@ -660,6 +662,38 @@ is an availability failure, so a remaining fallback entry runs instead.
 - zcode finds its settings, providers and sessions under `.zcode` in
   `ZCODE_DATA_BASE_DIR`, else the home directory; declare either in the
   [worker environment](configuration.md#worker_environment) to move them.
+
+### Long tasks
+
+agy and zcode bound the message a worker is sent: agy shows a worker at most
+192,000 bytes of one message and cuts the rest without an error, and zcode
+takes its prompt as one command-line argument, which Linux bounds at 128 KiB.
+On both, a message whose task would take it past the bound carries the task
+as a file instead:
+
+- The task, exactly as the call gave it, is written to a file in a directory
+  of the run's own under the launcher's temporary directory (`TMPDIR`, then
+  `TMP`, `TEMP`, else `/tmp`), readable only by the user running Ensemble.
+  Every worker runs as that user and can read it.
+- The worker is sent the message it would otherwise get, with a short
+  pointer to the file standing where the task would: the worker's
+  instructions, the turn's schema contract and a retry's notice of the
+  failure stay in the message.
+- Each message is judged on its own. A retry or a later turn of a held
+  session with a task too long to send points at the same file, which is
+  named for its content; an in-session correction is short and never needs
+  one. On agy, a message that points at a file is still checked against
+  agy's own record for a cut (`agy-prompt-cut`).
+- The attempt's `diagnostics.agy` or `diagnostics.zcode` names the file
+  (`task_file`), and the agent record's `prompt` holds the whole task.
+- The files are removed when the run ends. A run killed before its ending
+  leaves its directory (`ensemble-tasks-*`) for the system's temporary-file
+  clean-up.
+- What is still refused before any worker spawns is a call whose schema is
+  too long to send even with the task in a file.
+
+opencode takes a prompt too long for one command-line argument on its
+standard input. Codex and Claude workers are sent the task as given.
 
 ### Permissions and `strip`
 
@@ -862,9 +896,9 @@ cannot pass silently:
    `$HOME/.gemini/antigravity-cli`; and zcode's `.zcode` under
    `ZCODE_DATA_BASE_DIR` (else `$HOME/.zcode`), plus its temporary
    directory. Claude's dispatch
-  settings scratch files use the launcher's `TMPDIR` (then `TMP`, `TEMP`,
-  `/tmp`), and reply valve sockets use its `TMUX_TMPDIR` (else `/tmp`),
-  independently of worker overrides. Claude's own scratch files use
+  settings scratch files and agy's and zcode's task files use the
+  launcher's `TMPDIR` (then `TMP`, `TEMP`, `/tmp`), and reply valve sockets
+  use its `TMUX_TMPDIR` (else `/tmp`), independently of worker overrides. Claude's own scratch files use
   `CLAUDE_CODE_TMPDIR` or its temporary directory, under `claude-<uid>`.
   Relative `CLAUDE_CONFIG_DIR` values resolve from the launcher's working
   directory so dispatch and roster commands share one home.
@@ -1363,14 +1397,16 @@ signed in to, and the `agy` binary is found on the worker environment's
   answers from what it was shown. Sending the text as several blocks or as
   embedded resources does not escape the bound. Ensemble keeps 4,096 of
   those bytes for agy's wrapper, which measured 411 to 414 bytes, and
-  judges the opening prompt (the worker preamble, any schema, room for a
-  retry's correction, which repeats at most 2000 characters of the
-  failure's message, and the task) against the rest. A prompt that does
-  not fit is refused before the worker spawns
-  (`AgentPromptRejectedError`), the error naming the bound and how many
-  bytes of prompt fit. Without a schema that is 181,545 bytes. The check
-  runs for every chain entry on `agy`, as it does for `zcode`. Every
-  message is checked again as it is sent. A call that has grown past the
+  judges each message against the rest. A message whose task would take
+  it past the bound (on a first turn with no schema, more than 187,666
+  bytes of task) sends the task as a file instead (see
+  [Long tasks](#long-tasks)). A call whose schema alone, with the worker
+  preamble and room for a retry's correction (which repeats at most 2000
+  characters of the failure's message), passes the bound is refused
+  before the worker spawns (`AgentPromptRejectedError`), the error naming
+  the bound and the schema's size. The check runs for every chain entry
+  on `agy`, as it does for `zcode`. Every message is checked again as it
+  is sent. A call that has grown past the
   bound since it was admitted, as when the script enlarges its schema
   object after making the call, fails that attempt without sending it
   (`agy-message-too-long`, `agy.message-too-long`, unclassified). The

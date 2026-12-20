@@ -122,12 +122,14 @@ Each worker is one session of Google's Antigravity CLI.
   keeps the worker open until they end and takes the follow-up as the
   answer.
 - **Prompt size:** `agy` shows a worker at most 192,000 bytes of one
-  message, its own wrapper included, and silently cuts the rest. A prompt
-  that would not arrive whole is refused before the worker spawns: about
-  181,500 bytes fit, less any schema. A turn that `agy`'s own record shows
-  was cut fails as `agy-prompt-cut` rather than answering, and is retried
-  whole within the attempt bound. Pass a path to large material in place
-  of the material.
+  message, its own wrapper included, and silently cuts the rest. A task
+  that would take the message past that (about 187,600 bytes with no
+  schema) is written to a file and the worker is sent a pointer to it in
+  its place; the attempt's `diagnostics.agy.task_file` names the file. Only
+  a schema too long to send on its own is refused before the worker
+  spawns. A turn that `agy`'s own record shows was cut fails as
+  `agy-prompt-cut` rather than answering, and is retried within the
+  attempt bound.
 
 ## `zcode`
 
@@ -144,8 +146,11 @@ Each turn is one headless run of the ZCode CLI.
 - **Effort:** clamped to the levels ZCode lists for the model. A call with
   no `effort` runs at the model's highest listed level.
 - **Prompt size:** ZCode takes the prompt as one command-line argument,
-  which Linux bounds at 128 KiB. A longer prompt is refused before the
-  worker spawns. Pass a path to large material in place of the material.
+  which Linux bounds at 128 KiB. A task that would take the prompt past
+  that is written to a file and the worker is sent a pointer to it in its
+  place; the attempt's `diagnostics.zcode.task_file` names the file. Only
+  a schema too long to send on its own is refused before the worker
+  spawns.
 - **No `lean`.**
 
 ## When an engine cannot be reached

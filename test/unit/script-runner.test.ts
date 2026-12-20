@@ -1745,7 +1745,9 @@ test("a script that declares a name the runtime provides is told to choose anoth
     { declaration: "const log = (line) => console.log(line);", name: "log", column: 7 },
     { declaration: "function phase(label) { return label; }", name: "phase", column: 10 },
     { declaration: "let { agent } = { agent: null };", name: "agent", column: 7 },
-    { declaration: "class parallel {}", name: "parallel", column: 7 }
+    { declaration: "class parallel {}", name: "parallel", column: 7 },
+    { declaration: "const { log } = console;\nfunction log(message) { console.log(message); }", name: "log", column: 9 },
+    { declaration: "var session = 1;\nvar session = 2;", name: "session", column: 5 }
   ]) {
     const source = ['export const meta = { name: "runtime-name" };', declaration, "return 1;", ""].join("\n");
     await assert.rejects(
@@ -1759,7 +1761,7 @@ test("a script that declares a name the runtime provides is told to choose anoth
           ),
           `${declaration}: ${error.message}`
         );
-        assert.ok(error.message.includes(`\n  ${declaration}\n`), error.message);
+        assert.ok(error.message.includes(`\n  ${declaration.split("\n")[0]}\n`), error.message);
         return true;
       }
     );
@@ -1795,7 +1797,14 @@ test("a composed workflow that declares a runtime name is told so", async () => 
   const child = path.join(directory, "child.js");
   await writeFile(
     child,
-    ['export const meta = { name: "runtime-name-child" };', "// export const defaults = {};", "const tally = 0;", "return tally;", ""].join("\n")
+    [
+      'export const meta = { name: "runtime-name-child" };',
+      "// export const defaults = {};",
+      "const tally = 0;",
+      "function tally() {}",
+      "return tally;",
+      ""
+    ].join("\n")
   );
   const source = ['export const meta = { name: "runtime-name-parent" };', "return await workflow({ scriptPath: \"./child.js\" });", ""].join("\n");
   await assert.rejects(

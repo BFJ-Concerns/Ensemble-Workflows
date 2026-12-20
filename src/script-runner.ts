@@ -589,7 +589,7 @@ const WORKFLOW_BINDINGS_LINE = `const { ${HOOK_BINDING_NAMES.join(", ")} } = __e
 
 function buildWrappedSource(workflow: ExtractedWorkflow, { bindHooks = true } = {}): string {
   return `export default async (__ensembleHooks) => {
-${bindHooks ? WORKFLOW_BINDINGS_LINE : ""}
+${bindHooks ? WORKFLOW_BINDINGS_LINE : " ".repeat(WORKFLOW_BINDINGS_LINE.length)}
 ${workflow.bodySource}${WORKFLOW_WRAPPER_SUFFIX}`;
 }
 
@@ -856,24 +856,38 @@ function workflowSyntaxError(error: SyntaxError, workflow: ExtractedWorkflow, fi
  * The runtime name a body's top-level declaration collided with, or `null`.
  * V8 reports the collision as a redeclaration at the author's own line,
  * which leaves the other declaration — the wrapper's binding — unseen. The
- * name is the runtime's only when the same body, parsed without the
- * wrapper's bindings, no longer redeclares it; a body that declares one of
- * these names twice itself keeps V8's own message.
+ * collision is the runtime's unless the same body, parsed without the
+ * wrapper's bindings, reports the same redeclaration at the same place:
+ * then the body declares the name twice itself (in a nested scope, say)
+ * and keeps V8's own message. A body that both collides with the runtime
+ * and redeclares the name again later is reported at the first collision.
  */
 function redeclaredRuntimeName(error: SyntaxError, workflow: ExtractedWorkflow): string | null {
   const name = /^Identifier '([^']+)' has already been declared$/.exec(error.message)?.[1];
   if (name === undefined || !(HOOK_BINDING_NAMES as readonly string[]).includes(name)) {
     return null;
   }
+  const bound = redeclarationOffset(buildWrappedSource(workflow), error.message);
+  const unbound = redeclarationOffset(buildWrappedSource(workflow, { bindHooks: false }), error.message);
+  return bound !== null && bound === unbound ? null : name;
+}
+
+/**
+ * Where acorn reports the redeclaration V8 described, or `null` when acorn
+ * reports none. Acorn words a redeclaration as V8 does, with its position
+ * appended. Omitting the bindings leaves spaces of the same length in
+ * their place, so offsets compare between the bound and unbound sources.
+ */
+function redeclarationOffset(wrappedSource: string, v8Message: string): number | null {
   try {
-    acorn.parse(buildWrappedSource(workflow, { bindHooks: false }), { ecmaVersion: "latest", sourceType: "module" });
-  } catch (unboundError) {
-    // Acorn words a redeclaration as V8 does, with its position appended.
-    if (unboundError instanceof SyntaxError && unboundError.message.startsWith(error.message)) {
-      return null;
+    acorn.parse(wrappedSource, { ecmaVersion: "latest", sourceType: "module" });
+  } catch (parseError) {
+    const offset = (parseError as { pos?: unknown }).pos;
+    if (parseError instanceof SyntaxError && parseError.message.startsWith(v8Message) && typeof offset === "number") {
+      return offset;
     }
   }
-  return name;
+  return null;
 }
 
 /** Find an author brace that closed the wrapper before its own suffix did. */

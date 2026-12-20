@@ -38873,7 +38873,7 @@ var WORKFLOW_WRAPPER_SUFFIX = "\n};";
 var WORKFLOW_BINDINGS_LINE = `const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;`;
 function buildWrappedSource(workflow, { bindHooks = true } = {}) {
   return `export default async (__ensembleHooks) => {
-${bindHooks ? WORKFLOW_BINDINGS_LINE : ""}
+${bindHooks ? WORKFLOW_BINDINGS_LINE : " ".repeat(WORKFLOW_BINDINGS_LINE.length)}
 ${workflow.bodySource}${WORKFLOW_WRAPPER_SUFFIX}`;
 }
 var registeredWorkflowModules = /* @__PURE__ */ new Map();
@@ -39021,14 +39021,20 @@ function redeclaredRuntimeName(error, workflow) {
   if (name === void 0 || !HOOK_BINDING_NAMES.includes(name)) {
     return null;
   }
+  const bound = redeclarationOffset(buildWrappedSource(workflow), error.message);
+  const unbound = redeclarationOffset(buildWrappedSource(workflow, { bindHooks: false }), error.message);
+  return bound !== null && bound === unbound ? null : name;
+}
+function redeclarationOffset(wrappedSource, v8Message) {
   try {
-    parse3(buildWrappedSource(workflow, { bindHooks: false }), { ecmaVersion: "latest", sourceType: "module" });
-  } catch (unboundError) {
-    if (unboundError instanceof SyntaxError && unboundError.message.startsWith(error.message)) {
-      return null;
+    parse3(wrappedSource, { ecmaVersion: "latest", sourceType: "module" });
+  } catch (parseError) {
+    const offset2 = parseError.pos;
+    if (parseError instanceof SyntaxError && parseError.message.startsWith(v8Message) && typeof offset2 === "number") {
+      return offset2;
     }
   }
-  return name;
+  return null;
 }
 function prematureWrapperClose(wrappedSource, bodyEndOffset, origin) {
   try {

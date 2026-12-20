@@ -9,6 +9,12 @@ import {
   type AcpSessionUpdate,
   type AcpUsage
 } from "./acp-client.js";
+import {
+  AGY_USER_REQUEST_BYTES,
+  agyConversationRecordPath,
+  readAgyConversationRecord,
+  type AgyRecordedCut
+} from "./agy-conversation-record.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
@@ -17,6 +23,7 @@ import {
   AcpExitedError,
   AcpProtocolError,
   AcpRequestError,
+  AgentPromptRejectedError,
   AgySubstrateRefusedError,
   EngineShutdownError,
   InvalidAgentOptionValueError,
@@ -31,7 +38,14 @@ import {
 import { Scheduler } from "./scheduler.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
-import { inSessionCorrection, laterTurnPrompt, openingPrompt, previousFailureNotice } from "./worker-instructions.js";
+import {
+  carriedFailure,
+  inSessionCorrection,
+  laterTurnPrompt,
+  LONGEST_CARRIED_FAILURE,
+  openingPrompt,
+  previousFailureNotice
+} from "./worker-instructions.js";
 
 import type { LeanStartSupport } from "./lean-start.js";
 import type { EngineCapabilityTable } from "./capability-stripping.js";
@@ -71,6 +85,11 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  * - **The answer is the final message**, including agy's automatic follow-up
  *   when shell commands outlive the prompt reply. The whole attempt's text
  *   is kept as `deltaText`.
+ * - **A message agy would cut is never sent.** agy shows a worker at most
+ *   `AGY_USER_REQUEST_BYTES` of a message and cuts the rest without an
+ *   error, so a longer prompt is refused before the worker spawns
+ *   (`assertAgyPromptFits`), and a turn agy's own record shows it cut fails
+ *   rather than answering (`agy-prompt-cut`).
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -92,6 +111,36 @@ const SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 const AGY_AUTHENTICATION_REQUIRED = -32000;
 /** agy's JSON-RPC code for a setting value it does not offer. */
 const AGY_INVALID_PARAMS = -32602;
+
+/**
+ * Room kept within `AGY_USER_REQUEST_BYTES` for the sections agy wraps a
+ * message in. agy 1.5.29 and 1.6.1 wrapped a first turn in 411 to 414
+ * bytes, the spread following the length of the model's display name.
+ */
+const AGY_WRAPPER_RESERVE_BYTES = 4_096;
+
+/** The most bytes of one message the engine sends a worker: what agy shows whole. */
+export const AGY_MESSAGE_BYTES = AGY_USER_REQUEST_BYTES - AGY_WRAPPER_RESERVE_BYTES;
+
+/**
+ * Refuses, before any worker spawns, a prompt agy would not show its worker
+ * whole. The bound is judged on the longest message a worker is sent, the
+ * opening prompt with room for the longest failure a retry carries; a later
+ * turn's prompt and an in-session correction are shorter.
+ */
+export function assertAgyPromptFits(prompt: string, schema: JsonSchema | undefined): void {
+  const longest = (task: string): number => Buffer.byteLength(openingPrompt({
+    task, ...(schema !== undefined ? { schema } : {}), previousFailure: LONGEST_CARRIED_FAILURE
+  }), "utf8");
+  if (longest(prompt) <= AGY_MESSAGE_BYTES) return;
+  const room = Math.max(0, AGY_MESSAGE_BYTES - longest(""));
+  throw new AgentPromptRejectedError(
+    `the agy engine cannot be given this prompt: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, ` +
+    `its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, ` +
+    `and at most ${room} fit${schema !== undefined ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; ` +
+    "shorten it, or dispatch it on an engine that takes longer prompts"
+  );
+}
 
 /** Grants every approval, once where agy offers that. */
 export const AGY_PERMISSION_POLICY: AcpPermissionPolicy = (request) => acpPermissionChoice(request, "allow_once", "allow_always");
@@ -130,12 +179,22 @@ class AgyWorker {
   #listener: ((update: AcpSessionUpdate) => void) | null = null;
   #exitListener: ((exit: AcpExit) => void) | undefined;
   #stop: Promise<CommandStop> | null = null;
+  /** agy's own record of this session's conversation. */
+  #record: string;
+  /** How many of the record's steps earlier turns have judged. */
+  #judgedSteps = 0;
+  /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
+  #unjudged = false;
 
-  private constructor(client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, route: (worker: AgyWorker) => void) {
+  private constructor(
+    client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, record: string,
+    route: (worker: AgyWorker) => void
+  ) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
+    this.#record = record;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
   }
@@ -173,7 +232,8 @@ class AgyWorker {
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       const effort = await applySettings(session, settings);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), (worker) => {
+      const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
+      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
@@ -195,6 +255,29 @@ class AgyWorker {
   listen(listener: ((update: AcpSessionUpdate) => void) | null, onExit?: (exit: AcpExit) => void): void {
     this.#listener = listener;
     this.#exitListener = onExit;
+  }
+
+  /**
+   * Readies agy's record for a turn about to be sent: where an earlier turn
+   * ended unjudged, its steps are passed over, so a held session's turn is
+   * judged only on its own message.
+   */
+  async beforeTurn(): Promise<void> {
+    if (!this.#unjudged) return;
+    this.#judgedSteps = (await readAgyConversationRecord(this.#record, this.#judgedSteps)).steps;
+    this.#unjudged = false;
+  }
+
+  /** The cut agy's record shows in the message of the turn that just replied, or null where it shows none. */
+  async recordedCut(): Promise<AgyRecordedCut | null> {
+    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
+    this.#judgedSteps = reading.steps;
+    return reading.cut;
+  }
+
+  /** Notes a turn that ended without a reply to judge. */
+  leaveUnjudged(): void {
+    this.#unjudged = true;
   }
 
   /** Stops the process; every call shares the one stop. */
@@ -328,6 +411,8 @@ interface AgyTurn {
   transcript: string[];
   /** Stops of the turn's worker, for the attempt's account: the caller adds the stop of a worker that is gone or was stopped. */
   stops: CommandStop[];
+  /** The cut agy's own record shows in the turn's message, or null where it shows none. */
+  promptCut: AgyRecordedCut | null;
 }
 
 /** Track agy's shell commands by tool-call ID, including updates that only name the ID. */
@@ -346,12 +431,14 @@ function trackCommand(commands: Set<string>, { name, toolCallId, status }: JsonO
  * silence after the prompt reply has a bound of its own.
  */
 async function runTurn(worker: AgyWorker, message: string, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
+  await worker.beforeTurn();
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
     reply: null, finalText: "", allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
-    stops: []
+    stops: [],
+    promptCut: null
   };
   let stopping: AgyTurnStop | null = null;
   let grace: NodeJS.Timeout | undefined;
@@ -455,6 +542,9 @@ async function runTurn(worker: AgyWorker, message: string, timeoutMs: number | u
     worker.listen(null);
     turn.endedAt = Date.now();
   }
+  // Only a reply can pass for an answer, so only a replied turn is judged.
+  if (turn.ending.kind === "replied") turn.promptCut = await worker.recordedCut();
+  else worker.leaveUnjudged();
   return turn;
 }
 
@@ -559,7 +649,10 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
       agy: {
         session_id: worker.session.id,
         stop_reason: reply?.stopReason ?? null,
-        ...(requestError !== undefined ? { error: { code: requestError.code ?? null, message: requestError.message } } : {})
+        ...(requestError !== undefined ? { error: { code: requestError.code ?? null, message: requestError.message } } : {}),
+        ...(turn.promptCut !== null
+          ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } }
+          : {})
       },
       ...unestablishedStopDiagnostics(turn.stops)
     }
@@ -575,7 +668,9 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   const ending = turn.ending;
   switch (ending.kind) {
     case "replied":
-      if (ending.reply.stopReason !== "end_turn") {
+      if (turn.promptCut !== null) {
+        evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
+      } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       }
       return evidence;
@@ -610,6 +705,13 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
       return evidence;
     }
   }
+}
+
+/** What a turn whose message agy cut failed with: what agy kept and cut, and where it says so. */
+function promptCutMessage(cut: AgyRecordedCut): string {
+  return `agy showed the worker the first ${cut.keptBytes} bytes of this turn's message, its own wrapper included, ` +
+    `and cut the last ${cut.cutBytes} without an error (its record ${cut.record} marks the step <truncated ${cut.cutBytes} bytes>), ` +
+    "so the worker's reply was set aside; shorten the prompt, or dispatch it on an engine that takes longer prompts";
 }
 
 /**
@@ -674,7 +776,7 @@ export class AgyEngineInvocation implements EngineInvocation {
       const message = openingPrompt({
         task: this.#options.prompt,
         ...(options.schema !== undefined ? { schema: options.schema } : {}),
-        ...(context.previousFailure !== undefined ? { previousFailure: context.previousFailure } : {})
+        ...(context.previousFailure !== undefined ? { previousFailure: carriedFailure(context.previousFailure) } : {})
       });
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
       const turn = await runTurn(worker, message, options.timeoutMs, context);
@@ -750,9 +852,10 @@ class AgyWorkerSession implements EngineWorkerSession {
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        const message = turnDelivered && context.previousFailure !== undefined
-          ? inSessionCorrection(context.previousFailure)
-          : this.#turnMessage(prompt, turn.schema, context.previousFailure);
+        const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
+        const message = turnDelivered && failure !== undefined
+          ? inSessionCorrection(failure)
+          : this.#turnMessage(prompt, turn.schema, failure);
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {

@@ -6,13 +6,18 @@
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
-//     protocolVersion?: number, turns?: Step[][], counter?: path }
+//     protocolVersion?: number, turns?: Step[][], counter?: path,
+//     record?: { bound: number } }
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
 // has no steps. With `counter`, the count is kept in that file, so an agent
 // started after another one exited plays on from where it stopped. A turn
 // ends `end_turn` with usage unless a step ends it.
+// With `record`, every prompt is first kept as agy 1.5.29 keeps it: a
+// `USER_INPUT` step in $HOME/.gemini/antigravity-cli/brain/<session id>/
+// .system_generated/logs/transcript_full.jsonl, its text wrapped in agy's
+// sections and cut past `bound` bytes with agy's `<truncated N bytes>` mark.
 //   { update: {...} }           send one session/update
 //   { permission: toolCallId }  ask approval, then report the answer received
 //   { echo: true }              send the prompt's text back as a message chunk
@@ -23,7 +28,10 @@
 //   { error: { code, message } } end the turn with a JSON-RPC error
 //   { result: {...} }           send a custom prompt result
 //   { exit: code }              exit at once, the turn unanswered
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { homedir } from "node:os";
+import path from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
 
@@ -76,6 +84,26 @@ function setConfigOption(id, session, { configId, value }) {
     return send({ id, error: { code: -32602, message: `Thinking level "${value}" is not offered for model "${session.model}"` } });
   }
   send({ id, result: { configOptions: configOptions(session) } });
+}
+
+/** Keeps the prompt as agy's record of the conversation keeps it. */
+function recordUserInput(sessionId, prompt, bound) {
+  const text = (prompt ?? []).map((block) => block.text ?? block.resource?.text ?? "").join("");
+  const wrapped = Buffer.from(
+    `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${new Date().toISOString().slice(0, 19)}Z.\n</ADDITIONAL_METADATA>`
+  );
+  const content = wrapped.length <= bound ? wrapped.toString() :
+    `${wrapped.subarray(0, bound).toString()}\n<truncated ${wrapped.length - bound} bytes>\n\n` +
+    "NOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.";
+  const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  const record = path.join(logs, "transcript_full.jsonl");
+  const steps = existsSync(record) ? readFileSync(record, "utf8").split("\n").filter(Boolean).length : 0;
+  const at = new Date().toISOString();
+  appendFileSync(record, [
+    { step_index: steps, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content },
+    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "Planned." }
+  ].map((step) => `${JSON.stringify(step)}\n`).join(""));
 }
 
 async function playTurn(id, sessionId, prompt, steps) {
@@ -141,7 +169,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   const session = sessions.get(params?.sessionId);
   if (method === "session/set_config_option") return setConfigOption(id, session, params);
-  if (method === "session/prompt") return void playTurn(id, params.sessionId, params.prompt, nextTurn());
+  if (method === "session/prompt") {
+    if (script.record !== undefined) recordUserInput(params.sessionId, params.prompt, script.record.bound);
+    return void playTurn(id, params.sessionId, params.prompt, nextTurn());
+  }
   if (method === "session/cancel") return session?.cancelled?.();
   send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
 });

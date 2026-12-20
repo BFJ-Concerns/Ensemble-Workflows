@@ -140,6 +140,7 @@ export interface EngineAttemptFailure {
     | "agy-prompt-error"
     | "agy-invalid-prompt-reply"
     | "agy-worker-lost"
+    | "agy-prompt-cut"
     | "zcode-run-error"
     | "zcode-worker-lost";
   message: string;

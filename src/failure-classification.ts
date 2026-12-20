@@ -61,6 +61,8 @@ const SETTLING_FAILURE_KINDS: ReadonlySet<string> = new Set([
   SESSION_LOST_KIND,
   // The engine had to stop the native session to end its whitespace stream.
   "ClaudeHeldWhitespaceStreamError",
+  // agy cut the message it showed the worker, and a retry sends the same message or a longer one.
+  "agy-prompt-cut",
   // Claude Code ran no skill for the command the task opens with, and a retry sends the same opening.
   "claude-command-not-skill"
 ]);
@@ -333,6 +335,8 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
   ["agy-stop-reason", { class: "unclassified", rule: "agy.stop-reason" }],
   ["agy-background-silence", { class: "unclassified", rule: "agy.background-silence" }],
+  // agy's own record shows it cut the turn's message: the reply answered part of the prompt.
+  ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 

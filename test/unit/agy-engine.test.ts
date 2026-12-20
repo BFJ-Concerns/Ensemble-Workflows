@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,15 +8,15 @@ import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 
 import { AcpClient } from "../../src/acp-client.js";
-import { AgyEngineAdapter } from "../../src/agy-engine.js";
+import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../src/agy-engine.js";
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAttemptResult } from "../../src/engines.js";
-import { AgySubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
+import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
-import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection } from "../../src/worker-instructions.js";
+import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE } from "../../src/worker-instructions.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
 import type { TokenUsageEvent } from "../../src/types.js";
@@ -28,6 +29,7 @@ interface AgentScript {
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
+  record?: { bound: number };
 }
 
 const say = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
@@ -49,7 +51,8 @@ async function scriptedAdapter(t: TestContext, script: AgentScript, events: unkn
   const commands = new CommandContainment(new NoWorkerScopes());
   const adapter = new AgyEngineAdapter({
     bin, cwd: dir, commands,
-    workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script) },
+    // agy keeps its record of a conversation under HOME; the test's directory holds it.
+    workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir },
     onEvent: (event) => events.push(event)
   });
   t.after(async () => {
@@ -926,4 +929,90 @@ test("a one-shot agy worker that finishes opening after its invocation closed is
   await closing;
   assert.equal(agent.stops(), 1, "the worker the close raced is not left running");
   assert.equal(agent.prompts.length, 0, "nothing was prompted");
+});
+
+test("an agy prompt is judged against what agy shows whole, with room for agy's wrapper and the longest correction a retry adds, to the byte", async (t) => {
+  // agy shows a worker at most 192,000 bytes of one message, its own wrapper
+  // included; 4096 of those are kept for the wrapper, which agy 1.5.29 and
+  // 1.6.1 made 411 to 414 bytes.
+  assert.equal(AGY_MESSAGE_BYTES, 192_000 - 4_096);
+  const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
+  for (const turnSchema of [undefined, schema]) {
+    const room = AGY_MESSAGE_BYTES - Buffer.byteLength(openingPrompt({
+      task: "", ...(turnSchema !== undefined ? { schema: turnSchema } : {}), previousFailure: LONGEST_CARRIED_FAILURE
+    }), "utf8");
+    assert.doesNotThrow(() => assertAgyPromptFits("x".repeat(room), turnSchema));
+    assert.throws(() => assertAgyPromptFits("x".repeat(room + 1), turnSchema),
+      (error: unknown) => error instanceof AgentPromptRejectedError &&
+        new RegExp(`at most 192000 bytes of one message.*at most ${room} fit`).test(error.message));
+  }
+  // Bytes, not characters: three-byte characters reach the bound at a third of the length.
+  assert.throws(() => assertAgyPromptFits("\u20ac".repeat(70_000), undefined), AgentPromptRejectedError);
+
+  const counter = path.join((await scriptedAgy(t)).dir, "turns");
+  const { runtime } = await scriptedRuntime(t, { counter, turns: [[say("never sent")]] });
+  const long = "x".repeat(200_000);
+  await assert.rejects(runtime.agent(long, { engine: "agy" }), AgentPromptRejectedError);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  await assert.rejects(session.send(long), AgentPromptRejectedError);
+  await session.close();
+  assert.ok(!existsSync(counter), "no agy worker was given a turn");
+});
+
+test("an agy turn whose message agy's own record shows cut fails without a retry, and its reply is not the answer", async (t) => {
+  const { runtime, dir } = await scriptedRuntime(t, { record: { bound: 600 }, turns: [[say("I only saw part of it.")], [say("second")]] });
+  assert.equal(await runtime.agent("x".repeat(1_000), { engine: "agy" }), null);
+  const record = runtime.lastAgentRecord();
+  assert.equal(record?.status, "failed");
+  assert.equal(record?.attempts.length, 1, "a retry would send the same message, so the call settles");
+  const attempt = record?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "agy-prompt-cut");
+  assert.deepEqual(attempt?.classification, { class: "unclassified", rule: "agy.prompt-cut" });
+  const agyRecord = path.join(dir, ".gemini/antigravity-cli/brain/session-1/.system_generated/logs/transcript_full.jsonl");
+  // The scripted agent wraps a message in 125 bytes, as agy wraps it in its own sections.
+  const cutBytes = Buffer.byteLength(openingPrompt({ task: "x".repeat(1_000) }), "utf8") + 125 - 600;
+  assert.match(String(attempt?.failure?.message), new RegExp(`first 600 bytes .* cut the last ${cutBytes} .*<truncated ${cutBytes} bytes>`));
+  assert.ok(String(attempt?.failure?.message).includes(agyRecord));
+  assert.deepEqual((attempt?.diagnostics as { agy?: { prompt_cut?: unknown } } | undefined)?.agy?.prompt_cut,
+    { kept_bytes: 600, cut_bytes: cutBytes, record: agyRecord });
+});
+
+test("an agy message agy keeps whole answers, a mark the prompt itself quotes included, as does a turn with no record of agy's to read", async (t) => {
+  const quoted = "Explain this line from a log:\n<truncated 12 bytes>\n";
+  const { runtime } = await scriptedRuntime(t, { record: { bound: 192_000 }, turns: [[say("whole")]] });
+  assert.equal(await runtime.agent(quoted, { engine: "agy" }), "whole");
+  const unrecorded = await scriptedRuntime(t, { turns: [[say("unrecorded")]] });
+  assert.equal(await unrecorded.runtime.agent("x".repeat(1_000), { engine: "agy" }), "unrecorded");
+});
+
+test("a held agy turn is judged on its own message: a cut turn fails and the next turn, kept whole, answers", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { record: { bound: 1_000 }, turns: [[say("part")], [say("whole")]] });
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  assert.equal(await session.send("x".repeat(2_000)), null);
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-prompt-cut");
+  assert.equal(await session.send("short"), "whole");
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure, null);
+});
+
+test("an agy retry repeats at most 2000 characters of the failure's message", async (t) => {
+  const { dir } = await scriptedAgy(t);
+  const { runtime } = await scriptedRuntime(t, {
+    counter: path.join(dir, "turns"), turns: [[{ error: { code: -32099, message: "y".repeat(5_000) } }], [ECHO]]
+  });
+  const answer = await runtime.agent("work", { engine: "agy" });
+  const failure = runtime.lastAgentRecord()!.attempts[0]!.failure!;
+  assert.ok(failure.message.length > 2_000);
+  assert.equal(answer, openingPrompt({ task: "work", previousFailure: { kind: failure.kind, message: `${failure.message.slice(0, 2_000)}…` } }));
+});
+
+test("a held agy turn that ended without a reply leaves its cut message behind, and the next turn is not blamed for it", async (t) => {
+  const { runtime } = await scriptedRuntime(t, {
+    record: { bound: 1_000 }, turns: [[{ error: { code: -32099, message: "refused" } }], [say("whole")]]
+  }, 1);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  assert.equal(await session.send("x".repeat(2_000)), null);
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-prompt-error");
+  assert.equal(await session.send("short"), "whole");
 });

@@ -1044,6 +1044,11 @@ The fields present throughout a record's lifetime are:
     `code`, `type`, `message` and attribution `reason` and `source`, or
     `null`), `session_id`, `exit_code`, `signal`, and the tail of `stderr`
     where there was any.
+    An agy attempt supplies `diagnostics.agy`: the `session_id`, the
+    turn's `stop_reason` (`null` without a prompt reply), the JSON-RPC
+    `error` (`code` and `message`) where agy answered the prompt with one,
+    and `prompt_cut` (`kept_bytes`, `cut_bytes` and the `record` that
+    shows the cut) where agy's own record shows it cut the turn's message.
     A failed Claude launch supplies `diagnostics.claudeLaunch`: `failure`
     keeps the launch's account, and `cleanupConfirmed` says whether it was
     safe to reject after teardown. `command` contains the dispatch command's `ok`, `exitCode`, `signal`, `stdout` and
@@ -1221,6 +1226,7 @@ on the same target.
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |
 | `agy.stop-reason` | `unclassified` | agy ended the turn other than normally: a refusal, a token or request limit, or a cancel it made itself |
 | `agy.background-silence` | `unclassified` | agy sent no session updates for 15 minutes while Ensemble waited for a background command or its automatic follow-up |
+| `agy.prompt-cut` | `unclassified` | agy's own record of the conversation shows it cut the turn's message, so the reply answered part of the prompt (kind `agy-prompt-cut`); *settles* |
 | `agy.deadline` | `unclassified` | The call's `timeoutMs` cancelled the turn |
 | `null` | `unclassified` | No rule recognised the failure |
 

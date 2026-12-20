@@ -29,7 +29,7 @@ interface AgentScript {
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
-  record?: { bound: number };
+  record?: { bound: number | number[] };
 }
 
 const say = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
@@ -959,22 +959,75 @@ test("an agy prompt is judged against what agy shows whole, with room for agy's 
   assert.ok(!existsSync(counter), "no agy worker was given a turn");
 });
 
-test("an agy turn whose message agy's own record shows cut fails without a retry, and its reply is not the answer", async (t) => {
-  const { runtime, dir } = await scriptedRuntime(t, { record: { bound: 600 }, turns: [[say("I only saw part of it.")], [say("second")]] });
+test("an agy turn whose message agy's own record shows cut fails and retries within the bound, and its reply is never the answer", async (t) => {
+  const { dir } = await scriptedAgy(t);
+  const { runtime, dir: home } = await scriptedRuntime(t, {
+    counter: path.join(dir, "turns"), record: { bound: 600 }, turns: [[say("I only saw part of it.")], [say("again")], [say("and again")]]
+  });
   assert.equal(await runtime.agent("x".repeat(1_000), { engine: "agy" }), null);
   const record = runtime.lastAgentRecord();
   assert.equal(record?.status, "failed");
-  assert.equal(record?.attempts.length, 1, "a retry would send the same message, so the call settles");
+  assert.deepEqual(record?.attempts.map((attempt) => attempt.failure?.kind), ["agy-prompt-cut", "agy-prompt-cut", "agy-prompt-cut"],
+    "each retry is a fresh worker sent the whole prompt, judged on its own message");
   const attempt = record?.attempts[0];
-  assert.equal(attempt?.failure?.kind, "agy-prompt-cut");
   assert.deepEqual(attempt?.classification, { class: "unclassified", rule: "agy.prompt-cut" });
-  const agyRecord = path.join(dir, ".gemini/antigravity-cli/brain/session-1/.system_generated/logs/transcript_full.jsonl");
+  const agy = (attempt?.diagnostics as { agy?: { session_id: string; prompt_cut?: unknown } } | undefined)?.agy;
+  const agyRecord = path.join(home, ".gemini/antigravity-cli/brain", String(agy?.session_id), ".system_generated/logs/transcript_full.jsonl");
   // The scripted agent wraps a message in 125 bytes, as agy wraps it in its own sections.
   const cutBytes = Buffer.byteLength(openingPrompt({ task: "x".repeat(1_000) }), "utf8") + 125 - 600;
   assert.match(String(attempt?.failure?.message), new RegExp(`first 600 bytes .* cut the last ${cutBytes} .*<truncated ${cutBytes} bytes>`));
   assert.ok(String(attempt?.failure?.message).includes(agyRecord));
-  assert.deepEqual((attempt?.diagnostics as { agy?: { prompt_cut?: unknown } } | undefined)?.agy?.prompt_cut,
-    { kept_bytes: 600, cut_bytes: cutBytes, record: agyRecord });
+  assert.deepEqual(agy?.prompt_cut, { kept_bytes: 600, cut_bytes: cutBytes, record: agyRecord });
+});
+
+test("a one-shot agy retry after a cut answers once agy keeps its message whole", async (t) => {
+  const { dir } = await scriptedAgy(t);
+  const { runtime } = await scriptedRuntime(t, {
+    counter: path.join(dir, "turns"), record: { bound: [600, 192_000] }, turns: [[say("part")], [say("whole")]]
+  });
+  assert.equal(await runtime.agent("x".repeat(1_000), { engine: "agy" }), "whole");
+  assert.deepEqual(runtime.lastAgentRecord()?.attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", null]);
+});
+
+test("a held agy turn whose message agy cut is retried by sending it again whole, never by a correction", async (t) => {
+  const task = "x".repeat(2_000);
+  const resent = (failure: { kind: string; message: string }): string => `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}`;
+  const replied = await scriptedRuntime(t, { record: { bound: [1_000, 192_000] }, turns: [[say("part")], [ECHO]] }, 2);
+  const session = replied.runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  const answer = await session.send(task);
+  const failure = replied.runtime.lastAgentRecord()!.attempts[0]!.failure!;
+  assert.equal(failure.kind, "agy-prompt-cut");
+  assert.equal(answer, resent({ kind: failure.kind, message: failure.message }));
+
+  // A turn that ended without a reply is judged before its retry: a deadline, or a reply agy malformed.
+  for (const [ending, timeoutMs, kind] of [[{ untilCancelled: true }, 300, "TurnTimeoutError"], [{ result: {} }, undefined, "agy-invalid-prompt-reply"]] as const) {
+    const { runtime } = await scriptedRuntime(t, { record: { bound: [1_000, 192_000] }, turns: [[ending], [ECHO]] }, 2);
+    const held = runtime.createWorkerSession({ engine: "agy", ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
+    t.after(() => held.close());
+    const echoed = await held.send(task);
+    const first = runtime.lastAgentRecord()!.attempts[0]!.failure!;
+    assert.equal(first.kind, kind);
+    assert.ok(String(echoed).endsWith(`\n\n${task}`), `${kind}: the retry sent the task again`);
+    assert.ok(!String(echoed).startsWith("Your last turn"), `${kind}: the retry was not a correction`);
+  }
+});
+
+test("a call whose schema grows past agy's bound after it was made is refused before its message is sent", async (t) => {
+  const counter = path.join((await scriptedAgy(t)).dir, "turns");
+  const { runtime } = await scriptedRuntime(t, { counter, turns: [[say("42")]] });
+  const oneShot = { type: "integer", description: "short" };
+  const pending = runtime.agent("go", { engine: "agy", schema: oneShot });
+  oneShot.description = "x".repeat(200_000);
+  await assert.rejects(pending, (error: unknown) => error instanceof AgentPromptRejectedError && /grew after it was made/.test(error.message));
+
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  const held = { type: "integer", description: "short" };
+  const sent = session.send("go", { schema: held });
+  held.description = "x".repeat(200_000);
+  await assert.rejects(sent, AgentPromptRejectedError);
+  assert.ok(!existsSync(counter), "no message reached agy");
 });
 
 test("an agy message agy keeps whole answers, a mark the prompt itself quotes included, as does a turn with no record of agy's to read", async (t) => {
@@ -986,7 +1039,7 @@ test("an agy message agy keeps whole answers, a mark the prompt itself quotes in
 });
 
 test("a held agy turn is judged on its own message: a cut turn fails and the next turn, kept whole, answers", async (t) => {
-  const { runtime } = await scriptedRuntime(t, { record: { bound: 1_000 }, turns: [[say("part")], [say("whole")]] });
+  const { runtime } = await scriptedRuntime(t, { record: { bound: 1_000 }, turns: [[say("part")], [say("whole")]] }, 1);
   const session = runtime.createWorkerSession({ engine: "agy" });
   t.after(() => session.close());
   assert.equal(await session.send("x".repeat(2_000)), null);

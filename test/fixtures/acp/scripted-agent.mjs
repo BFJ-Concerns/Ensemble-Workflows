@@ -7,7 +7,7 @@
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
-//     record?: { bound: number } }
+//     record?: { bound: number | number[] } }
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
@@ -18,6 +18,8 @@
 // `USER_INPUT` step in $HOME/.gemini/antigravity-cli/brain/<session id>/
 // .system_generated/logs/transcript_full.jsonl, its text wrapped in agy's
 // sections and cut past `bound` bytes with agy's `<truncated N bytes>` mark.
+// A list of bounds gives the nth turn (counted as `turns` are) the nth, the
+// last serving the rest.
 //   { update: {...} }           send one session/update
 //   { permission: toolCallId }  ask approval, then report the answer received
 //   { echo: true }              send the prompt's text back as a message chunk
@@ -48,12 +50,17 @@ const sessions = new Map();
 const awaitingClient = new Map();
 let nextRequestId = 0;
 let turnsPlayed = 0;
+/** The index in `turns` of the turn being played. */
+let turnIndex = 0;
 
 function nextTurn() {
-  if (script.counter === undefined) return turns[turnsPlayed++] ?? [];
-  const played = existsSync(script.counter) ? Number(readFileSync(script.counter, "utf8")) : 0;
-  writeFileSync(script.counter, String(played + 1));
-  return turns[played] ?? [];
+  if (script.counter === undefined) {
+    turnIndex = turnsPlayed++;
+  } else {
+    turnIndex = existsSync(script.counter) ? Number(readFileSync(script.counter, "utf8")) : 0;
+    writeFileSync(script.counter, String(turnIndex + 1));
+  }
+  return turns[turnIndex] ?? [];
 }
 
 const frame = (value) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
@@ -158,7 +165,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (script.signInAfterFirstRefusal !== undefined) writeFileSync(script.signInAfterFirstRefusal, "");
       return send({ id, error: { code: -32000, message: "Authentication required" } });
     }
-    const sessionId = `session-${sessions.size + 1}`;
+    // agy names a session by a UUID; with a record, ids differ across agents as agy's do.
+    const sessionId = script.record === undefined ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`;
     const session = { model: "tiered-model", level: "high", cancelled: undefined };
     sessions.set(sessionId, session);
     // One write, so the update can reach the client in the same read as the reply.
@@ -170,8 +178,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const session = sessions.get(params?.sessionId);
   if (method === "session/set_config_option") return setConfigOption(id, session, params);
   if (method === "session/prompt") {
-    if (script.record !== undefined) recordUserInput(params.sessionId, params.prompt, script.record.bound);
-    return void playTurn(id, params.sessionId, params.prompt, nextTurn());
+    const steps = nextTurn();
+    if (script.record !== undefined) {
+      const bounds = [script.record.bound].flat();
+      recordUserInput(params.sessionId, params.prompt, bounds[Math.min(turnIndex, bounds.length - 1)]);
+    }
+    return void playTurn(id, params.sessionId, params.prompt, steps);
   }
   if (method === "session/cancel") return session?.cancelled?.();
   send({ id, error: { code: -32601, message: `Method not found: ${method}` } });

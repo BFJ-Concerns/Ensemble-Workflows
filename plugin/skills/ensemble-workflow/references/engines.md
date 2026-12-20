@@ -125,8 +125,9 @@ Each worker is one session of Google's Antigravity CLI.
   message, its own wrapper included, and silently cuts the rest. A prompt
   that would not arrive whole is refused before the worker spawns: about
   181,500 bytes fit, less any schema. A turn that `agy`'s own record shows
-  was cut fails as `agy-prompt-cut` rather than answering. Pass a path to
-  large material in place of the material.
+  was cut fails as `agy-prompt-cut` rather than answering, and is retried
+  whole within the attempt bound. Pass a path to large material in place
+  of the material.
 
 ## `zcode`
 

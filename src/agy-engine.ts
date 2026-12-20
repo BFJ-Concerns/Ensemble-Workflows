@@ -88,8 +88,10 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  * - **A message agy would cut is never sent.** agy shows a worker at most
  *   `AGY_USER_REQUEST_BYTES` of a message and cuts the rest without an
  *   error, so a longer prompt is refused before the worker spawns
- *   (`assertAgyPromptFits`), and a turn agy's own record shows it cut fails
- *   rather than answering (`agy-prompt-cut`).
+ *   (`assertAgyPromptFits`), every message is checked again as it is sent,
+ *   and a turn agy's own record shows it cut fails rather than answering
+ *   (`agy-prompt-cut`). A held session never corrects a turn whose message
+ *   agy cut: its retry sends the turn again whole.
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -139,6 +141,22 @@ export function assertAgyPromptFits(prompt: string, schema: JsonSchema | undefin
     `its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, ` +
     `and at most ${room} fit${schema !== undefined ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; ` +
     "shorten it, or dispatch it on an engine that takes longer prompts"
+  );
+}
+
+/**
+ * Refuses a message about to be sent that agy would not show its worker
+ * whole. `assertAgyPromptFits` admits a call on the longest message it can
+ * send, so this holds only where the call changed after admission, as a
+ * schema object the script altered once the call was made.
+ */
+function assertAgyMessageFits(message: string): void {
+  const bytes = Buffer.byteLength(message, "utf8");
+  if (bytes <= AGY_MESSAGE_BYTES) return;
+  throw new AgentPromptRejectedError(
+    `the agy engine did not send this turn's message: it is ${bytes} bytes, and agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes ` +
+    `of one message, its own wrapper included, and cuts the rest without an error; the call was admitted at a size that fitted, ` +
+    "so its prompt or schema grew after it was made"
   );
 }
 
@@ -258,14 +276,16 @@ class AgyWorker {
   }
 
   /**
-   * Readies agy's record for a turn about to be sent: where an earlier turn
-   * ended unjudged, its steps are passed over, so a held session's turn is
-   * judged only on its own message.
+   * Judges the steps an earlier turn that ended without a reply left in
+   * agy's record, and returns the cut they show, or null. Called before a
+   * held session's next message, so that message is judged on its own, and
+   * a retry knows whether the message it would correct reached the worker
+   * whole.
    */
-  async beforeTurn(): Promise<void> {
-    if (!this.#unjudged) return;
-    this.#judgedSteps = (await readAgyConversationRecord(this.#record, this.#judgedSteps)).steps;
+  async judgeUnjudged(): Promise<AgyRecordedCut | null> {
+    if (!this.#unjudged) return null;
     this.#unjudged = false;
+    return this.recordedCut();
   }
 
   /** The cut agy's record shows in the message of the turn that just replied, or null where it shows none. */
@@ -431,7 +451,6 @@ function trackCommand(commands: Set<string>, { name, toolCallId, status }: JsonO
  * silence after the prompt reply has a bound of its own.
  */
 async function runTurn(worker: AgyWorker, message: string, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
-  await worker.beforeTurn();
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
@@ -768,16 +787,17 @@ export class AgyEngineInvocation implements EngineInvocation {
   async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
+    const message = openingPrompt({
+      task: this.#options.prompt,
+      ...(options.schema !== undefined ? { schema: options.schema } : {}),
+      ...(context.previousFailure !== undefined ? { previousFailure: carriedFailure(context.previousFailure) } : {})
+    });
+    assertAgyMessageFits(message);
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
-      const message = openingPrompt({
-        task: this.#options.prompt,
-        ...(options.schema !== undefined ? { schema: options.schema } : {}),
-        ...(context.previousFailure !== undefined ? { previousFailure: carriedFailure(context.previousFailure) } : {})
-      });
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
       const turn = await runTurn(worker, message, options.timeoutMs, context);
       // The containment says whose stop this is: one the run's ending
@@ -849,17 +869,25 @@ class AgyWorkerSession implements EngineWorkerSession {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
+        const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
+        // A turn that would be sent whole is checked before any worker opens for it.
+        if (!turnDelivered || failure === undefined) assertAgyMessageFits(this.#turnMessage(prompt, turn.schema, failure));
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
+        // An earlier attempt that ended without a reply is judged now. A
+        // correction builds on the message the session holds, so where agy
+        // cut that message the turn is sent again whole instead.
+        if (await worker.judgeUnjudged() !== null) turnDelivered = false;
         const message = turnDelivered && failure !== undefined
           ? inSessionCorrection(failure)
           : this.#turnMessage(prompt, turn.schema, failure);
+        assertAgyMessageFits(message);
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
-          turnDelivered = true;
+          // A message agy cut did not reach the worker whole: a retry sends it again rather than correcting it.
+          turnDelivered = ran.promptCut === null;
           this.#opened = true;
         }
         const gone = ran.ending.kind === "lost" || worker.closed;

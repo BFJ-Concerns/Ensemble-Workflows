@@ -19826,8 +19826,6 @@ var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
   SESSION_LOST_KIND,
   // The engine had to stop the native session to end its whitespace stream.
   "ClaudeHeldWhitespaceStreamError",
-  // agy cut the message it showed the worker, and a retry sends the same message or a longer one.
-  "agy-prompt-cut",
   // Claude Code ran no skill for the command the task opens with, and a retry sends the same opening.
   "claude-command-not-skill"
 ]);
@@ -26126,6 +26124,13 @@ function assertAgyPromptFits(prompt, schema) {
     `the agy engine cannot be given this prompt: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, and at most ${room} fit${schema !== void 0 ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; shorten it, or dispatch it on an engine that takes longer prompts`
   );
 }
+function assertAgyMessageFits(message) {
+  const bytes = Buffer.byteLength(message, "utf8");
+  if (bytes <= AGY_MESSAGE_BYTES) return;
+  throw new AgentPromptRejectedError(
+    `the agy engine did not send this turn's message: it is ${bytes} bytes, and agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; the call was admitted at a size that fitted, so its prompt or schema grew after it was made`
+  );
+}
 var AGY_PERMISSION_POLICY = (request) => acpPermissionChoice(request, "allow_once", "allow_always");
 var AgyWorker = class _AgyWorker {
   client;
@@ -26208,14 +26213,16 @@ var AgyWorker = class _AgyWorker {
     this.#exitListener = onExit;
   }
   /**
-   * Readies agy's record for a turn about to be sent: where an earlier turn
-   * ended unjudged, its steps are passed over, so a held session's turn is
-   * judged only on its own message.
+   * Judges the steps an earlier turn that ended without a reply left in
+   * agy's record, and returns the cut they show, or null. Called before a
+   * held session's next message, so that message is judged on its own, and
+   * a retry knows whether the message it would correct reached the worker
+   * whole.
    */
-  async beforeTurn() {
-    if (!this.#unjudged) return;
-    this.#judgedSteps = (await readAgyConversationRecord(this.#record, this.#judgedSteps)).steps;
+  async judgeUnjudged() {
+    if (!this.#unjudged) return null;
     this.#unjudged = false;
+    return this.recordedCut();
   }
   /** The cut agy's record shows in the message of the turn that just replied, or null where it shows none. */
   async recordedCut() {
@@ -26323,7 +26330,6 @@ function trackCommand(commands, { name, toolCallId, status }) {
   }
 }
 async function runTurn(worker, message, timeoutMs, context) {
-  await worker.beforeTurn();
   const startedAt = Date.now();
   const turn = {
     ending: { kind: "lost", error: new Error("unsettled") },
@@ -26604,15 +26610,16 @@ var AgyEngineInvocation = class {
   async #runAttempt(context) {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
+    const message = openingPrompt({
+      task: this.#options.prompt,
+      ...options.schema !== void 0 ? { schema: options.schema } : {},
+      ...context.previousFailure !== void 0 ? { previousFailure: carriedFailure(context.previousFailure) } : {}
+    });
+    assertAgyMessageFits(message);
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
       if (this.#closed) throw new EngineShutdownError("agy");
-      const message = openingPrompt({
-        task: this.#options.prompt,
-        ...options.schema !== void 0 ? { schema: options.schema } : {},
-        ...context.previousFailure !== void 0 ? { previousFailure: carriedFailure(context.previousFailure) } : {}
-      });
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
       const turn = await runTurn(worker, message, options.timeoutMs, context);
       turn.stops.push(await worker.close());
@@ -26661,15 +26668,18 @@ var AgyWorkerSession = class {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
+        const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
+        if (!turnDelivered || failure === void 0) assertAgyMessageFits(this.#turnMessage(prompt, turn.schema, failure));
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
+        if (await worker.judgeUnjudged() !== null) turnDelivered = false;
         const message = turnDelivered && failure !== void 0 ? inSessionCorrection(failure) : this.#turnMessage(prompt, turn.schema, failure);
+        assertAgyMessageFits(message);
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
-          turnDelivered = true;
+          turnDelivered = ran.promptCut === null;
           this.#opened = true;
         }
         const gone = ran.ending.kind === "lost" || worker.closed;

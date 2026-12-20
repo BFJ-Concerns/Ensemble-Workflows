@@ -61,8 +61,6 @@ const SETTLING_FAILURE_KINDS: ReadonlySet<string> = new Set([
   SESSION_LOST_KIND,
   // The engine had to stop the native session to end its whitespace stream.
   "ClaudeHeldWhitespaceStreamError",
-  // agy cut the message it showed the worker, and a retry sends the same message or a longer one.
-  "agy-prompt-cut",
   // Claude Code ran no skill for the command the task opens with, and a retry sends the same opening.
   "claude-command-not-skill"
 ]);

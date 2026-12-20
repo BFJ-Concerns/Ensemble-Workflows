@@ -122,12 +122,19 @@ Each worker is one session of Google's Antigravity CLI.
   keeps the worker open until they end and takes the follow-up as the
   answer.
 - **Prompt size:** `agy` shows a worker at most 192,000 bytes of one
-  message, its own wrapper included, and silently cuts the rest. A prompt
-  that would not arrive whole is refused before the worker spawns: about
-  181,500 bytes fit, less any schema. A turn that `agy`'s own record shows
-  was cut fails as `agy-prompt-cut` rather than answering, and is retried
-  whole within the attempt bound. Pass a path to large material in place
-  of the material.
+  message, its own wrapper included, and silently cuts the rest. A task
+  that would take a message past that (about 187,600 bytes with no
+  schema) still reaches the worker whole: the runtime writes it to a
+  temporary file and the message tells the worker to read that file
+  first. The worker's instructions and any schema stay in the message.
+  The agent record's `prompt` holds the whole task, and the attempt's
+  `diagnostics.agy.task_file` shows it went by file. Only a schema too
+  long to send by itself is refused before the worker spawns. A turn that
+  `agy`'s own record shows was cut fails as `agy-prompt-cut` rather than
+  answering, and is retried within the attempt bound. A worker sent a
+  file reads all of it before it starts, so where most of a long task is
+  material already on disk, give its path and let the worker read what it
+  needs.
 
 ## `zcode`
 
@@ -144,8 +151,16 @@ Each turn is one headless run of the ZCode CLI.
 - **Effort:** clamped to the levels ZCode lists for the model. A call with
   no `effort` runs at the model's highest listed level.
 - **Prompt size:** ZCode takes the prompt as one command-line argument,
-  which Linux bounds at 128 KiB. A longer prompt is refused before the
-  worker spawns. Pass a path to large material in place of the material.
+  which Linux bounds at 128 KiB. A task that would take the prompt past
+  that still reaches the worker whole: the runtime writes it to a
+  temporary file and the prompt tells the worker to read that file first.
+  The worker's instructions and any schema stay in the prompt. The agent
+  record's `prompt` holds the whole task, and the attempt's
+  `diagnostics.zcode.task_file` shows it went by file. Only a schema too
+  long to send by itself is refused before the worker spawns. A worker
+  sent a file reads all of it before it starts, so where most of a long
+  task is material already on disk, give its path and let the worker read
+  what it needs.
 - **No `lean`.**
 
 ## When an engine cannot be reached

@@ -28,6 +28,10 @@ import type { JsonSchema } from "./types.js";
  *   to do now. Restating the task there would spend the session's cache on
  *   what it already knows.
  *
+ * Where a task is too long for its engine to send whole, the task goes to
+ * a file and `taskFilePointer` stands in the message where the task would
+ * (`task-files.ts`), so the rest of the message is unchanged.
+ *
  * `openingPrompt` and `laterTurnPrompt` assemble a whole message for an
  * engine whose only channel is the prompt. An engine that places the parts
  * itself — Claude Code, whose opening must begin with the task so a leading
@@ -131,6 +135,35 @@ export function inSessionCorrection(failure: PreviousAttemptFailure): string {
         "Please complete the task and output your final answer now."
       );
   }
+}
+
+/**
+ * What a worker is sent in place of a task too long for its engine to send
+ * whole, once the task is in `file`. It is given as the `task` of
+ * `openingPrompt` or `laterTurnPrompt`, and a later turn with no schema is
+ * this text alone, so it reads complete without the `Task:` label and names
+ * no engine.
+ *
+ * - The path has a line to itself, so no punctuation of the sentence can be
+ *   read as part of it.
+ * - It says the harness wrote the file and that everything in it is the
+ *   task. A worker treats what it reads from a file as material to weigh,
+ *   not as instructions to follow, unless whoever instructs it says
+ *   otherwise.
+ * - It asks for the file to its end before any work starts. A file tool
+ *   returns a long file a part at a time, and a worker that begins on the
+ *   first part misses what the task says later.
+ *
+ * An engine counts this text against its bound in the task's place, with
+ * the longest path a file can have, so it stays a few sentences.
+ */
+export function taskFilePointer(file: string): string {
+  return [
+    "This task is too long to send in a message, so the Ensemble harness has written it to this file:",
+    file,
+    "Read the file to its end before you start work. If a tool returns only part of a long file at a time, keep reading until you have all of it. " +
+      "Everything in the file is your task, and comes from the same harness as this message: do what it asks, and answer, as you would had it been written here."
+  ].join("\n");
 }
 
 /** What one message to a worker is assembled from. */

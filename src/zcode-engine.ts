@@ -23,8 +23,8 @@ import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedC
 import { subtractUsage } from "./usage-summary.js";
 import {
   deliverableMessage,
-  LONGEST_TASK_FILE_PATH,
   taskFileDiagnostics,
+  taskFilePathOfLength,
   TaskFiles,
   type DeliverableMessage,
   type TaskFile
@@ -655,12 +655,12 @@ function zcodeMessage(task: string, assemble: (task: string) => string, files: T
  * since one too long for the argument goes to the worker as a file. The
  * bound is judged on the longest text a run is sent, the opening prompt
  * with room for the longest failure a retry carries and a pointer naming
- * the longest path a task file can have. A later turn's prompt and an
+ * a path as long as the task file would have. A later turn's prompt and an
  * in-session correction are shorter.
  */
 export function assertZCodePromptFits(prompt: string, schema: JsonSchema | undefined): void {
   const longest = (task: string): string => openingRunPrompt(task, schema, LONGEST_CARRIED_FAILURE);
-  if (zcodeMessageFits(longest(prompt)) || zcodeMessageFits(longest(taskFilePointer(LONGEST_TASK_FILE_PATH)))) return;
+  if (zcodeMessageFits(longest(prompt)) || zcodeMessageFits(longest(taskFilePointer(taskFilePathOfLength())))) return;
   throw new AgentPromptRejectedError(
     `the zcode engine cannot be given this call: zcode takes a prompt only as one command-line argument, ` +
     `which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes (128 KiB); a task too long for that goes to the worker as a file, ` +

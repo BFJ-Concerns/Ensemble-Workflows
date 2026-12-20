@@ -33,6 +33,7 @@ import {
   zcodeRunArguments
 } from "../../src/zcode-engine.js";
 import { parseZCodeModel } from "../../src/zcode-model.js";
+import { taskFilePathOfLength } from "../../src/task-files.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import type { StreamedCommandResult } from "../../src/streamed-command.js";
@@ -930,6 +931,26 @@ test("a zcode call is refused before any worker spawns only where its schema alo
     await assert.rejects(session.send("go", { schema }), AgentPromptRejectedError);
     await session.close();
     assert.equal(runner.runs.length, 0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a zcode call is admitted to the byte with room for the task file's real path, not a worst-case path", async () => {
+  const pointer = taskFilePointer(taskFilePathOfLength());
+  const base = argumentBytes(openingPrompt({
+    task: pointer, schema: { type: "string", description: "" }, previousFailure: { kind: "x".repeat(64), message: `${"\uFFFF".repeat(2_000)}…` }
+  }));
+  const fitting = { type: "string", description: "x".repeat(131_072 - base) };
+  const long = "y".repeat(140_000);
+  assert.doesNotThrow(() => assertZCodePromptFits(long, fitting));
+  assert.throws(() => assertZCodePromptFits(long, { ...fitting, description: `${fitting.description}x` }), AgentPromptRejectedError);
+  const runner = new FakeZCodeRunner([finishedRun("sess_s", "\"ok\"")]);
+  const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent(long, { engine: "zcode", model: "gateway/gpt-6.2-sol", schema: fitting }), "ok");
+    assert.ok(zcodeTaskFile(records.at(-1)) !== undefined, "its task went by file");
+    assert.equal(runner.runs[0]!.prompt.endsWith(`\nTask:\n${taskFilePointer(zcodeTaskFile(records.at(-1))!.path)}`), true);
   } finally {
     await runtime.close();
   }

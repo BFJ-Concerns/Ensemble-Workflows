@@ -40,8 +40,8 @@ import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
   deliverableMessage,
-  LONGEST_TASK_FILE_PATH,
   taskFileDiagnostics,
+  taskFilePathOfLength,
   TaskFiles,
   type DeliverableMessage,
   type TaskFile
@@ -146,15 +146,15 @@ function agyMessageFits(message: string): boolean {
  * instructions, passes the bound. A task of any length fits, since one too
  * long for the message goes to the worker as a file. The bound is judged on
  * the longest message a worker is sent, the opening prompt with room for
- * the longest failure a retry carries and a pointer naming the longest
- * path a task file can have; a later turn's prompt and an in-session
+ * the longest failure a retry carries and a pointer naming a path as long
+ * as the task file would have; a later turn's prompt and an in-session
  * correction are shorter.
  */
 export function assertAgyPromptFits(prompt: string, schema: JsonSchema | undefined): void {
   const longest = (task: string): string => openingPrompt({
     task, ...(schema !== undefined ? { schema } : {}), previousFailure: LONGEST_CARRIED_FAILURE
   });
-  if (agyMessageFits(longest(prompt)) || agyMessageFits(longest(taskFilePointer(LONGEST_TASK_FILE_PATH)))) return;
+  if (agyMessageFits(longest(prompt)) || agyMessageFits(longest(taskFilePointer(taskFilePathOfLength())))) return;
   throw new AgentPromptRejectedError(
     `the agy engine cannot be given this call: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, ` +
     `its own wrapper included, and cuts the rest without an error; a task too long for that goes to the worker as a file, ` +

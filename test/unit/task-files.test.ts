@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { deliverableMessage, TaskFiles } from "../../src/task-files.js";
+import { deliverableMessage, taskFilePathOfLength, TaskFiles } from "../../src/task-files.js";
 import { taskFilePointer } from "../../src/worker-instructions.js";
 
 test("a task is written once to a file named for its content, private to the user, and every file goes when the store closes", async (t) => {
@@ -23,6 +23,8 @@ test("a task is written once to a file named for its content, private to the use
   assert.equal(first.bytes, 8);
   assert.equal((await stat(first.path)).mode & 0o777, 0o600);
   assert.equal((await stat(path.dirname(first.path))).mode & 0o777, 0o700);
+
+  assert.equal(first.path.length, taskFilePathOfLength(root).length, "the admission judgement names a path as long as the one written");
 
   await files.close();
   assert.ok(!existsSync(path.dirname(first.path)), "the directory is removed");

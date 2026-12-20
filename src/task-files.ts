@@ -28,15 +28,31 @@ export interface DeliverableMessage {
   taskFile: TaskFile | null;
 }
 
-/**
- * The longest path a pointer can name (Linux's `PATH_MAX`). An engine
- * judges, before any worker spawns, whether a message naming a task file
- * fits its bound; the file does not exist yet, so the judgement takes the
- * longest path it could have.
- */
-export const LONGEST_TASK_FILE_PATH = "/".repeat(4_096);
-
 const DIRECTORY_PREFIX = "ensemble-tasks-";
+/** The characters `mkdtemp` appends to the directory's prefix. */
+const DIRECTORY_SUFFIX_CHARACTERS = 6;
+/** The hex digits of the task's SHA-256 a file's name keeps. */
+const NAME_DIGEST_CHARACTERS = 16;
+
+/** Where task files go by default: the launcher's temporary directory. */
+function defaultTaskFileRoot(): string {
+  return temporaryDirectory(process.env, process.cwd()).path;
+}
+
+function taskFileName(digest: string): string {
+  return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
+}
+
+/**
+ * A path as long as any task file this run's adapters write, for judging
+ * before any worker spawns whether a message naming one fits an engine's
+ * bound: the file does not exist yet, but its path's length follows from
+ * the launcher's temporary directory and the fixed shape of the names
+ * below it. The bound is judged again on each message as it is sent.
+ */
+export function taskFilePathOfLength(root: string = defaultTaskFileRoot()): string {
+  return path.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+}
 
 /**
  * One engine adapter's task files. The directory is made on the first
@@ -54,7 +70,7 @@ export class TaskFiles {
   #written = new Map<string, Promise<TaskFile>>();
   #closed = false;
 
-  constructor(root: () => string = () => temporaryDirectory(process.env, process.cwd()).path) {
+  constructor(root: () => string = defaultTaskFileRoot) {
     this.#root = root;
   }
 
@@ -74,7 +90,7 @@ export class TaskFiles {
 
   async #writeFile(digest: string, task: string): Promise<TaskFile> {
     const directory = await this.#ensureDirectory();
-    const file = path.join(directory, `task-${digest.slice(0, 16)}.md`);
+    const file = path.join(directory, taskFileName(digest));
     try {
       await writeFile(file, task, { encoding: "utf8", mode: 0o600 });
     } catch (error) {

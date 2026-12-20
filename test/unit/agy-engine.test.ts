@@ -16,7 +16,8 @@ import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
-import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, taskFilePointer } from "../../src/worker-instructions.js";
+import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE, taskFilePointer } from "../../src/worker-instructions.js";
+import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
@@ -979,6 +980,23 @@ test("an agy call is refused before any worker spawns only where its schema alon
   await assert.rejects(session.send("go", { schema }), AgentPromptRejectedError);
   await session.close();
   assert.ok(!existsSync(counter), "no agy worker was given a turn");
+});
+
+test("an agy call is admitted to the byte with room for the task file's real path, not a worst-case path", async (t) => {
+  const pointer = taskFilePointer(taskFilePathOfLength());
+  assert.ok(taskFilePathOfLength().length < 4_096 - 1_000, "the launcher's own temporary directory gives a path far shorter than PATH_MAX");
+  const base = Buffer.byteLength(openingPrompt({
+    task: pointer, schema: { type: "string", description: "" }, previousFailure: LONGEST_CARRIED_FAILURE
+  }), "utf8");
+  const fitting = { type: "string", description: "x".repeat(AGY_MESSAGE_BYTES - base) };
+  const long = "x".repeat(200_000);
+  assert.doesNotThrow(() => assertAgyPromptFits(long, fitting));
+  assert.throws(() => assertAgyPromptFits(long, { ...fitting, description: `${fitting.description}x` }), AgentPromptRejectedError);
+  const { runtime } = await scriptedRuntime(t, { turns: [[say("sent")]] }, 1);
+  await runtime.agent(long, { engine: "agy", schema: fitting });
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.notEqual(attempt?.failure?.kind, "agy-message-too-long", "the admitted call's message was sent");
+  assert.ok(agyTaskFile(runtime.lastAgentRecord()) !== undefined, "its task went by file");
 });
 
 test("agy's record still judges a message that points at a task file: a cut fails, and the retry points at the same file", async (t) => {

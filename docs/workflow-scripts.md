@@ -690,7 +690,10 @@ as a file instead:
   leaves its directory (`ensemble-tasks-*`) for the system's temporary-file
   clean-up.
 - What is still refused before any worker spawns is a call whose schema is
-  too long to send even with the task in a file.
+  too long to send even with the task in a file. That judgement counts the
+  pointer with a path as long as the file's will be, which follows from the
+  launcher's temporary directory, so a longer `TMPDIR` leaves a little less
+  room for the schema.
 
 opencode takes a prompt too long for one command-line argument on its
 standard input. Codex and Claude workers are sent the task as given.

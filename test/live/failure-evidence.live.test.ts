@@ -178,7 +178,12 @@ test("an opencode partial-output observer terminates the process after reading i
   let testFailed = false;
   try {
     await writeFile(path.join(directory, "opencode-worker.pid"), String(child.pid));
-    await writeFile(stream, JSON.stringify({ type: "text", part: { type: "text", text } }) + "\n");
+    await writeFile(stream, [
+      { type: "reasoning", part: { type: "reasoning", text: "private reasoning" } },
+      { type: "tool_use", part: { type: "tool", state: { output: "started" } } },
+      { type: "text", part: { type: "text", text: "  " } },
+      { type: "text", part: { type: "text", text } }
+    ].map(event => JSON.stringify(event) + "\n").join(""));
     assert.equal(await stopOpenCodeWorkerAfterText(stream, directory, t.signal), text);
     assert.equal(await closed, "SIGKILL");
   } catch (error) {
@@ -494,7 +499,7 @@ function openCodeTextOf(event: unknown): string | null {
     event.part.type !== "text" ||
     !("text" in event.part) ||
     typeof event.part.text !== "string" ||
-    event.part.text.length === 0
+    event.part.text.trim().length === 0
   ) {
     return null;
   }

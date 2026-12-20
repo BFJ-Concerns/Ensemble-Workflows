@@ -585,10 +585,11 @@ function validateWorkflowDefaults(value: unknown, openCodeModelRegistry?: OpenCo
 }
 
 const WORKFLOW_WRAPPER_SUFFIX = "\n};";
+const WORKFLOW_BINDINGS_LINE = `const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;`;
 
-function buildWrappedSource(workflow: ExtractedWorkflow): string {
+function buildWrappedSource(workflow: ExtractedWorkflow, { bindHooks = true } = {}): string {
   return `export default async (__ensembleHooks) => {
-const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;
+${bindHooks ? WORKFLOW_BINDINGS_LINE : ""}
 ${workflow.bodySource}${WORKFLOW_WRAPPER_SUFFIX}`;
 }
 
@@ -816,8 +817,14 @@ function workflowSyntaxError(error: SyntaxError, workflow: ExtractedWorkflow, fi
       : wrappedPosition === null
         ? null
         : authorPositionOf(origin, wrappedPosition.line, wrappedPosition.column));
+  const runtimeName = redeclaredRuntimeName(error, workflow);
+  const reason = runtimeName === null
+    ? error.message
+    : `'${runtimeName}' is a name the runtime provides to every workflow script, ` +
+      "so the script cannot declare it; choose another name. " +
+      `The runtime provides: ${HOOK_BINDING_NAMES.join(", ")}`;
   if (authorPosition === null) {
-    return new WorkflowScriptError(`Syntax error in ${filename}: ${error.message}`, { cause: error });
+    return new WorkflowScriptError(`Syntax error in ${filename}: ${reason}`, { cause: error });
   }
 
   const sourceLine = workflow.source.split(/\r\n|[\r\n\u2028\u2029]/)[authorPosition.line - 1] ?? "";
@@ -831,12 +838,36 @@ function workflowSyntaxError(error: SyntaxError, workflow: ExtractedWorkflow, fi
     ? "Unexpected closing '}' in workflow body"
     : pointsPastBody
       ? "Unexpected end of workflow body"
-      : error.message;
+      : reason;
   return new WorkflowScriptError(
     `Syntax error in ${filename}:${authorPosition.line}:${authorPosition.column}: ${message}\n` +
       `  ${snippet}\n  ${caret}`,
     { cause: error }
   );
+}
+
+/**
+ * The runtime name a body's top-level declaration collided with, or `null`.
+ * V8 reports the collision as a redeclaration at the author's own line,
+ * which leaves the other declaration — the wrapper's binding — unseen. The
+ * name is the runtime's only when the same body, parsed without the
+ * wrapper's bindings, no longer redeclares it; a body that declares one of
+ * these names twice itself keeps V8's own message.
+ */
+function redeclaredRuntimeName(error: SyntaxError, workflow: ExtractedWorkflow): string | null {
+  const name = /^Identifier '([^']+)' has already been declared$/.exec(error.message)?.[1];
+  if (name === undefined || !(HOOK_BINDING_NAMES as readonly string[]).includes(name)) {
+    return null;
+  }
+  try {
+    acorn.parse(buildWrappedSource(workflow, { bindHooks: false }), { ecmaVersion: "latest", sourceType: "module" });
+  } catch (unboundError) {
+    // Acorn words a redeclaration as V8 does, with its position appended.
+    if (unboundError instanceof SyntaxError && unboundError.message.startsWith(error.message)) {
+      return null;
+    }
+  }
+  return name;
 }
 
 /** Find an author brace that closed the wrapper before its own suffix did. */

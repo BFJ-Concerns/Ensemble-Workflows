@@ -145,19 +145,25 @@ export function assertAgyPromptFits(prompt: string, schema: JsonSchema | undefin
 }
 
 /**
- * Refuses a message about to be sent that agy would not show its worker
- * whole. `assertAgyPromptFits` admits a call on the longest message it can
- * send, so this holds only where the call changed after admission, as a
- * schema object the script altered once the call was made.
+ * The failed attempt of a message agy would not show its worker whole,
+ * returned without sending it; null where the message fits.
+ * `assertAgyPromptFits` admits a call on the longest message it can send, so
+ * this fails only a call that changed after admission, as one whose schema
+ * object the script enlarged once the call was made. The call has been
+ * admitted, so the failure is a value that spends an attempt, not a throw.
  */
-function assertAgyMessageFits(message: string): void {
+function unsentOversizedMessage(message: string): EngineAttemptResult | null {
   const bytes = Buffer.byteLength(message, "utf8");
-  if (bytes <= AGY_MESSAGE_BYTES) return;
-  throw new AgentPromptRejectedError(
-    `the agy engine did not send this turn's message: it is ${bytes} bytes, and agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes ` +
-    `of one message, its own wrapper included, and cuts the rest without an error; the call was admitted at a size that fitted, ` +
-    "so its prompt or schema grew after it was made"
-  );
+  if (bytes <= AGY_MESSAGE_BYTES) return null;
+  return {
+    text: "", deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],
+    attemptFailure: {
+      kind: "agy-message-too-long",
+      message: `the agy engine did not send this attempt's message: it is ${bytes} bytes, over the ${AGY_MESSAGE_BYTES} agy shows a worker whole ` +
+        `(${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, the rest cut without an error); ` +
+        "the call was admitted at a size that fitted, so its prompt or schema grew after it was made"
+    }
+  };
 }
 
 /** Grants every approval, once where agy offers that. */
@@ -792,7 +798,8 @@ export class AgyEngineInvocation implements EngineInvocation {
       ...(options.schema !== undefined ? { schema: options.schema } : {}),
       ...(context.previousFailure !== undefined ? { previousFailure: carriedFailure(context.previousFailure) } : {})
     });
-    assertAgyMessageFits(message);
+    const unsent = unsentOversizedMessage(message);
+    if (unsent !== null) return unsent;
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
@@ -871,7 +878,10 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
         // A turn that would be sent whole is checked before any worker opens for it.
-        if (!turnDelivered || failure === undefined) assertAgyMessageFits(this.#turnMessage(prompt, turn.schema, failure));
+        if (!turnDelivered || failure === undefined) {
+          const unsent = unsentOversizedMessage(this.#turnMessage(prompt, turn.schema, failure));
+          if (unsent !== null) return unsent;
+        }
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
@@ -882,7 +892,8 @@ class AgyWorkerSession implements EngineWorkerSession {
         const message = turnDelivered && failure !== undefined
           ? inSessionCorrection(failure)
           : this.#turnMessage(prompt, turn.schema, failure);
-        assertAgyMessageFits(message);
+        const unsent = unsentOversizedMessage(message);
+        if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {

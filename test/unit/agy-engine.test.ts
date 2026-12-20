@@ -1013,21 +1013,50 @@ test("a held agy turn whose message agy cut is retried by sending it again whole
   }
 });
 
-test("a call whose schema grows past agy's bound after it was made is refused before its message is sent", async (t) => {
+test("a call whose schema grows past agy's bound after it was made fails each attempt unsent, and resolves its failure value", async (t) => {
   const counter = path.join((await scriptedAgy(t)).dir, "turns");
-  const { runtime } = await scriptedRuntime(t, { counter, turns: [[say("42")]] });
+  const { runtime } = await scriptedRuntime(t, { counter, turns: [[say("42")]] }, 2);
   const oneShot = { type: "integer", description: "short" };
   const pending = runtime.agent("go", { engine: "agy", schema: oneShot });
   oneShot.description = "x".repeat(200_000);
-  await assert.rejects(pending, (error: unknown) => error instanceof AgentPromptRejectedError && /grew after it was made/.test(error.message));
+  assert.equal(await pending, null);
+  const attempts = runtime.lastAgentRecord()!.attempts;
+  assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind), ["agy-message-too-long", "agy-message-too-long"]);
+  assert.deepEqual(attempts[0]?.classification, { class: "unclassified", rule: "agy.message-too-long" });
+  assert.match(String(attempts[0]?.failure?.message), /did not send this attempt's message: it is \d+ bytes, over the 187904/);
 
   const session = runtime.createWorkerSession({ engine: "agy" });
   t.after(() => session.close());
   const held = { type: "integer", description: "short" };
   const sent = session.send("go", { schema: held });
   held.description = "x".repeat(200_000);
-  await assert.rejects(sent, AgentPromptRejectedError);
+  assert.equal(await sent, null);
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-message-too-long");
   assert.ok(!existsSync(counter), "no message reached agy");
+});
+
+test("a schema that grows while an agy attempt runs fails the retry unsent, as a value, on a one-shot call and a held turn", async (t) => {
+  const waitFor = async (file: string): Promise<void> => {
+    for (let tries = 0; tries < 500 && !existsSync(file); tries += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(existsSync(file), "the first attempt's prompt reached the agent");
+  };
+  for (const held of [false, true]) {
+    const counter = path.join((await scriptedAgy(t)).dir, "turns");
+    const { runtime } = await scriptedRuntime(t, { counter, record: { bound: 200 }, turns: [[{ untilCancelled: true }], [say("42")]] }, 2);
+    const schema = { type: "integer", description: "short" };
+    let pending: Promise<unknown>;
+    if (held) {
+      const session = runtime.createWorkerSession({ engine: "agy", timeoutMs: 300 });
+      t.after(() => session.close());
+      pending = session.send("go", { schema });
+    } else {
+      pending = runtime.agent("go", { engine: "agy", schema, timeoutMs: 300 });
+    }
+    await waitFor(counter);
+    schema.description = "x".repeat(200_000);
+    assert.equal(await pending, null, held ? "held" : "one-shot");
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts.map((attempt) => attempt.failure?.kind), ["TurnTimeoutError", "agy-message-too-long"]);
+  }
 });
 
 test("an agy message agy keeps whole answers, a mark the prompt itself quotes included, as does a turn with no record of agy's to read", async (t) => {

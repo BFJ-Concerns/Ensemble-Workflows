@@ -1369,9 +1369,13 @@ signed in to, and the `agy` binary is found on the worker environment's
   not fit is refused before the worker spawns
   (`AgentPromptRejectedError`), the error naming the bound and how many
   bytes of prompt fit. Without a schema that is 181,545 bytes. The check
-  runs for every chain entry on `agy`, as it does for `zcode`, and every
-  message is checked again as it is sent, so a schema object the script
-  enlarges after making the call is refused the same way. agy records
+  runs for every chain entry on `agy`, as it does for `zcode`. Every
+  message is checked again as it is sent. A call that has grown past the
+  bound since it was admitted, as when the script enlarges its schema
+  object after making the call, fails that attempt without sending it
+  (`agy-message-too-long`, `agy.message-too-long`, unclassified). The
+  attempt retries within the bound, and the call resolves its failure
+  value. agy records
   each message it took in its own record of the conversation
   (`$HOME/.gemini/antigravity-cli/brain/<session id>/.system_generated/logs/transcript_full.jsonl`
   under the worker's home), and marks a cut there with `<truncated N bytes>`.

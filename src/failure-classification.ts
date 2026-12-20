@@ -335,6 +335,8 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-background-silence", { class: "unclassified", rule: "agy.background-silence" }],
   // agy's own record shows it cut the turn's message: the reply answered part of the prompt.
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
+  // The call grew past what agy shows whole after it was admitted, and the message was not sent.
+  ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 

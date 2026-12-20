@@ -20006,6 +20006,8 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-background-silence", { class: "unclassified", rule: "agy.background-silence" }],
   // agy's own record shows it cut the turn's message: the reply answered part of the prompt.
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
+  // The call grew past what agy shows whole after it was admitted, and the message was not sent.
+  ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 function classifyAttemptFailure(evidence) {
@@ -26124,12 +26126,21 @@ function assertAgyPromptFits(prompt, schema) {
     `the agy engine cannot be given this prompt: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, and at most ${room} fit${schema !== void 0 ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; shorten it, or dispatch it on an engine that takes longer prompts`
   );
 }
-function assertAgyMessageFits(message) {
+function unsentOversizedMessage(message) {
   const bytes = Buffer.byteLength(message, "utf8");
-  if (bytes <= AGY_MESSAGE_BYTES) return;
-  throw new AgentPromptRejectedError(
-    `the agy engine did not send this turn's message: it is ${bytes} bytes, and agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; the call was admitted at a size that fitted, so its prompt or schema grew after it was made`
-  );
+  if (bytes <= AGY_MESSAGE_BYTES) return null;
+  return {
+    text: "",
+    deltaText: "",
+    durationMs: null,
+    firstDeltaMs: null,
+    items: {},
+    tokenUsageEvents: [],
+    attemptFailure: {
+      kind: "agy-message-too-long",
+      message: `the agy engine did not send this attempt's message: it is ${bytes} bytes, over the ${AGY_MESSAGE_BYTES} agy shows a worker whole (${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, the rest cut without an error); the call was admitted at a size that fitted, so its prompt or schema grew after it was made`
+    }
+  };
 }
 var AGY_PERMISSION_POLICY = (request) => acpPermissionChoice(request, "allow_once", "allow_always");
 var AgyWorker = class _AgyWorker {
@@ -26615,7 +26626,8 @@ var AgyEngineInvocation = class {
       ...options.schema !== void 0 ? { schema: options.schema } : {},
       ...context.previousFailure !== void 0 ? { previousFailure: carriedFailure(context.previousFailure) } : {}
     });
-    assertAgyMessageFits(message);
+    const unsent = unsentOversizedMessage(message);
+    if (unsent !== null) return unsent;
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
@@ -26669,13 +26681,17 @@ var AgyWorkerSession = class {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
-        if (!turnDelivered || failure === void 0) assertAgyMessageFits(this.#turnMessage(prompt, turn.schema, failure));
+        if (!turnDelivered || failure === void 0) {
+          const unsent2 = unsentOversizedMessage(this.#turnMessage(prompt, turn.schema, failure));
+          if (unsent2 !== null) return unsent2;
+        }
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (await worker.judgeUnjudged() !== null) turnDelivered = false;
         const message = turnDelivered && failure !== void 0 ? inSessionCorrection(failure) : this.#turnMessage(prompt, turn.schema, failure);
-        assertAgyMessageFits(message);
+        const unsent = unsentOversizedMessage(message);
+        if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {

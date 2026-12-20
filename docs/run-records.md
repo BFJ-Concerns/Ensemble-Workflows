@@ -1227,6 +1227,7 @@ on the same target.
 | `agy.stop-reason` | `unclassified` | agy ended the turn other than normally: a refusal, a token or request limit, or a cancel it made itself |
 | `agy.background-silence` | `unclassified` | agy sent no session updates for 15 minutes while Ensemble waited for a background command or its automatic follow-up |
 | `agy.prompt-cut` | `unclassified` | agy's own record of the conversation shows it cut the turn's message, so the reply answered part of the prompt (kind `agy-prompt-cut`) |
+| `agy.message-too-long` | `unclassified` | The attempt's message had grown past what agy shows whole since the call was admitted, and was not sent (kind `agy-message-too-long`) |
 | `agy.deadline` | `unclassified` | The call's `timeoutMs` cancelled the turn |
 | `null` | `unclassified` | No rule recognised the failure |
 

@@ -97,7 +97,7 @@ export function heldProbePrompt(probe: HeldProbe): string {
     `2. Signal that you are ready: run ${shell(`: > ${quote(paths.ready)}`)}`,
     "   Create this file only after step 1 has succeeded.",
     "",
-    ...waitingSteps(probe),
+    ...waitingSteps(probe, 3),
     "",
     `4. Reply. Once the release file exists, reply with exactly ${token} and nothing else: no explanation, no punctuation, no formatting. If you stopped waiting because the time limit in step 3 passed, reply with exactly ${UNRELEASED_REPLY} instead.`
   ].join("\n");
@@ -115,20 +115,25 @@ export function heldProbeFollowUpPrompt(probe: HeldProbe): string {
     "",
     `1. Write the evidence: run ${evidenceCommand(probe)}`,
     `2. Signal that you are ready: run ${shell(`: > ${quote(paths.ready)}`)}`,
-    ...waitingSteps(probe),
+    ...waitingSteps(probe, 3),
     `4. Reply with exactly ${token} once the release file exists, or exactly ${UNRELEASED_REPLY} if you stopped waiting because the time limit passed.`
   ].join("\n");
 }
 
 /**
- * A held probe whose evidence is its own reply text: the worker writes one
- * line as assistant text, then signals readiness and holds exactly as a
- * {@link HeldProbe} does. It is for a claim about text a worker had produced
- * when something happened to it mid-turn — stopped, timed out, lost — where
- * the text must be on the engine's transport while the worker is certainly
- * still alive. How long a model goes on writing is the model's to decide, so
- * a test never asks for a length of output; it asks for one line and a hold
- * it controls.
+ * A held probe whose evidence is its own reply text: the worker runs one
+ * command, writes one line as reply text, then signals readiness and holds
+ * exactly as a {@link HeldProbe} does. It is for a claim about text a worker
+ * had produced when something happened to it mid-turn — stopped, timed out,
+ * lost — where the text must be on the engine's transport while the worker
+ * is certainly still alive. How long a model goes on writing is the model's
+ * to decide, so a test never asks for a length of output; it asks for one
+ * line and a hold it controls.
+ *
+ * The line follows a first command because what a model writes ahead of its
+ * first tool call is not reliably reply text: an engine may carry it as
+ * reasoning, which no transport reports as text and no record archives as
+ * output. Between two tool calls the same line is an ordinary message.
  *
  * The test observes in this order. Wait on `ready`: the worker's shell
  * created it after the line was written, so the line's text part is complete
@@ -149,9 +154,9 @@ export interface PartialOutputProbe {
   /** `ready` and `release` as for a held probe; this probe writes no evidence file. */
   paths: Pick<ProbePaths, "ready" | "release">;
   /**
-   * The one line the worker writes as reply text before its first command.
-   * Choose it fresh per turn (`PARTIAL_<uuid>`), so text seen on a transport
-   * is this turn's.
+   * The one line the worker writes as reply text, after its first command
+   * and before it signals readiness. Choose it fresh per turn
+   * (`PARTIAL_<uuid>`), so text seen on a transport is this turn's.
    */
   announcement: string;
   /** The worker's whole final reply once released, as {@link HeldProbe.token}. */
@@ -161,24 +166,28 @@ export interface PartialOutputProbe {
 }
 
 /**
- * The turn's text for a {@link PartialOutputProbe}. Its steps keep the held
- * probe's numbering and share its waiting step, so the two procedures differ
- * only in what the worker leaves behind before it signals readiness.
+ * The turn's text for a {@link PartialOutputProbe}: a first command, the
+ * line, readiness, the held probe's waiting step, the reply. The first
+ * command does nothing the test reads; it is there so that the line comes
+ * after a tool call.
  */
 export function partialOutputProbePrompt(probe: PartialOutputProbe): string {
   const { paths, token } = probe;
   return [
-    "You are a probe in an automated test. Carry out the four steps below in order and do nothing else. Step 1 is a line you write yourself; steps 2 and 3 are commands for your shell tool, each run exactly as written, one command per tool call.",
+    "You are a probe in an automated test. Carry out the five steps below in order and do nothing else. Steps 1, 3 and 4 are commands for your shell tool, each run exactly as written, one command per tool call. Step 2 is a line you write yourself.",
     "",
-    `1. Announce yourself. Before you call any tool, write this line as ordinary reply text, exactly as shown: ${announcementLine(probe.announcement)}`,
-    "   The test reads this line from your output while you are still working, so it comes ahead of your first tool call and is not saved for your final reply. Writing it does not finish your turn: go straight on to step 2 in the same response.",
+    `1. Start: run ${shell("echo started")}`,
+    "   Make this tool call on its own and wait for its result before you go on.",
     "",
-    `2. Signal that you are ready: run ${shell(`: > ${quote(paths.ready)}`)}`,
-    "   Create this file only after you have written the line in step 1.",
+    `2. Announce yourself. Now that the command in step 1 has returned, and before you call any other tool, write this line as ordinary reply text, exactly as shown: ${announcementLine(probe.announcement)}`,
+    "   The test reads this line from your visible output while you are still working, and text written ahead of a first tool call does not reliably reach it, which is why step 1 comes first. So send the line as a message of its own, the way you would send a progress update: a line you only think, or put inside a command, never reaches the test, and your final reply is too late for it. Writing the line does not finish your turn: go straight on to step 3 in the same response.",
     "",
-    ...waitingSteps(probe),
+    `3. Signal that you are ready: run ${shell(`: > ${quote(paths.ready)}`)}`,
+    "   Create this file only after you have written the line in step 2.",
     "",
-    `4. Reply. Once the release file exists, reply with exactly ${token} and nothing else: no explanation, no punctuation, no formatting. If you stopped waiting because the time limit in step 3 passed, reply with exactly ${UNRELEASED_REPLY} instead.`
+    ...waitingSteps(probe, 4),
+    "",
+    `5. Reply. Once the release file exists, reply with exactly ${token} and nothing else: no explanation, no punctuation, no formatting. If you stopped waiting because the time limit in step 4 passed, reply with exactly ${UNRELEASED_REPLY} instead.`
   ].join("\n");
 }
 
@@ -211,11 +220,12 @@ export async function waitForPath(target: string, timeoutMs: number, signal?: Ab
   }
 }
 
-function waitingSteps(probe: { paths: Pick<ProbePaths, "release">; holdLimitSeconds?: number }): string[] {
+/** The waiting step, numbered `step` in the procedure that holds it. */
+function waitingSteps(probe: { paths: Pick<ProbePaths, "release">; holdLimitSeconds?: number }, step: number): string[] {
   const limitSeconds = probe.holdLimitSeconds ?? DEFAULT_HOLD_LIMIT_SECONDS;
   const limitMinutes = Math.max(1, Math.round(limitSeconds / 60));
   return [
-    `3. Wait to be released. Until the file ${probe.paths.release} exists, repeat this one command as its own tool call: ${shell(`sleep ${POLL_INTERVAL_SECONDS}; test -e ${quote(probe.paths.release)} && echo released || echo waiting`)}`,
+    `${step}. Wait to be released. Until the file ${probe.paths.release} exists, repeat this one command as its own tool call: ${shell(`sleep ${POLL_INTERVAL_SECONDS}; test -e ${quote(probe.paths.release)} && echo released || echo waiting`)}`,
     `   Each repetition is a separate tool call; never combine them into a loop or a single longer wait, and do no other work between them. If the file has still not appeared after about ${limitMinutes} ${limitMinutes === 1 ? "minute" : "minutes"} of waiting, stop waiting.`
   ];
 }

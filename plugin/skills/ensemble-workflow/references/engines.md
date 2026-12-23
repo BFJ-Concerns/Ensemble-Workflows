@@ -123,14 +123,18 @@ Workers are Claude Code background sessions.
   stay open, exit at once or fail to start, and Claude Code can also find
   no editor to open at all. When the runtime sees any of these, it closes
   an editor that is still open and attaches once more, which normally
-  delivers the message.
-  When the second attachment fails as well, an opening prompt fails as
-  `claude-prompt-editor`, an availability failure: nothing was submitted,
-  and the session has been stopped. A later message into a live session
-  fails as `claude-valve-error` with the same account in its message. That
-  covers a follow-up turn, the correction a retry sends, and the runtime's
-  own nudge to a worker blocked on input. It is unclassified, and is
-  retried in the same session.
+  delivers the message. It does not attach again where it cannot close
+  that editor.
+  When the second attachment fails as well, or there was none, an opening
+  prompt fails as `claude-prompt-editor`, an availability failure: nothing
+  was submitted, and the session has been stopped. A later message into a
+  live session fails as `claude-valve-error` with the same account in its
+  message. That covers a follow-up turn, the correction a retry sends, and
+  the runtime's own nudge to a worker blocked on input. It is
+  unclassified. The retry sends the refused message again in the same
+  session while that session and `tmux` remain available. Without them a
+  one-shot call dispatches its task afresh, and a held session, which is
+  never restarted, fails the turn.
   The message gives one of three accounts. For an editor that was still
   open, it names the command Claude Code ran. For one that had already
   exited or could not be started, it says that Claude Code came back from
@@ -464,7 +468,7 @@ Each turn is one headless run of the ZCode CLI.
 | A `strip` or `lean` call on `opencode` is refused, and the refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the refusal, with the command it names, and the directory where it names one. Do not run that command yourself. See *A refused start that names an opencode command* under `opencode` |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |
-| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again, closing another editor that was still open, and that failed too. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
+| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again and failed again, or could not close another editor that was still open; the message says which. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
 
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.

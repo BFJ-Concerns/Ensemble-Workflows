@@ -1249,7 +1249,7 @@ on the same target.
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
-| `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open, on two attachments, so the opening was never submitted (kind `claude-prompt-editor`) |
+| `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
 | `claude.no-first-life` | `availability` | The session registered but never wrote a transcript |
 | `claude.api-refusal` | `unclassified` | The API refused the turn with any other status or code |
 | `claude.client-diagnostic` | `unclassified` | Claude Code reported an error with no API status behind it |

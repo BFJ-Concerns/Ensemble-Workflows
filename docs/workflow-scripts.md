@@ -1091,15 +1091,16 @@ take the prompt to its own editor. Ensemble sees that its copy helper was not
 the editor opened, whether the other one is still open, has already exited or
 could not be started. It closes one that is still open and attaches once more,
 which delivers the message. An editor already open on the prompt before the
-delivery is left alone. If the second attachment goes the same way, the
-opening fails as `claude-prompt-editor`, an availability failure, without
-waiting out the thirty-second bound on the copy. The message names the command
-of an editor that was still open. For one that had exited or never started it
-says that Claude Code came back without Ensemble's helper having run, and
-quotes the reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`,
-where it showed one. Otherwise it says that Claude Code found no editor to
-open. A follow-up, correction or nudge fails as `claude-valve-error` with the
-same account.
+delivery is left alone. If the second attachment goes the same way, or Ensemble
+cannot close the other editor and so does not attach again, the opening fails
+as `claude-prompt-editor`, an availability failure, without waiting out the
+thirty-second bound on the copy. The message names the command of an editor
+that was still open. For one that had exited or never started it says that
+Claude Code came back without Ensemble's helper having run, and quotes the
+reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`, where it
+showed one. Otherwise it says that Claude Code found no editor to open. A
+follow-up, correction or nudge fails as `claude-valve-error` with the same
+account.
 
 If no other terminal is attached to the session, restart Claude Code's daemon:
 that cleared the fault when it was last seen. A restart ends every background

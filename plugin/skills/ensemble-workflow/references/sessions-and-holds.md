@@ -73,11 +73,13 @@ them.
 
 **On `claude`**, follow-up turns are delivered through `tmux` and fail
 without it. A follow-up that begins with `/name` runs as a command, as an
-opening prompt does. A follow-up that fails as `claude-valve-error` was
-never submitted, and is sent again in the same session within the
-attempt bound. One cause is another terminal attaching to the worker's
-session: see *Another terminal on a worker's session* under `claude` in
-[engines.md](engines.md).
+opening prompt does. A turn that fails as `claude-valve-error` had a message
+that was never submitted: the follow-up itself, or a correction or a nudge
+sent after the worker had received the follow-up. The retry sends that
+message again in the same session, within the attempt bound, while the
+session and `tmux` remain available. One cause is another terminal attaching
+to the worker's session: see *Another terminal on a worker's session* under
+`claude` in [engines.md](engines.md).
 
 **Keeping the check.** A session gives one worker a long memory, which is
 also one family's view carried forward. Have a worker of another family

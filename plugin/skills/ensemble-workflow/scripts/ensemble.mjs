@@ -26158,7 +26158,8 @@ async function readAgyConversationRecord(record, judged) {
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 var COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
+var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(.*))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
+var JSON_ANSWER = /^: (?:[^"()A-Za-z]|true|false|null|"(?:[^"\\]|\\.)*(?:"|$))*$/u;
 async function readAgyModelCalls(record) {
   let text;
   try {
@@ -26196,7 +26197,7 @@ async function readAgyModelCalls(record) {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].flatMap(([, first, last]) => [first, last]));
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map(([, first, rest, last]) => JSON_ANSWER.test(rest) ? first : last));
     }
   }
   return calls;

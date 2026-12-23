@@ -229,18 +229,24 @@ test("a call cancelled before it was answered vouches for no later message", asy
   assert.deepEqual(checked.guard.enforcement, HELD);
 });
 
-test("each agent of a workflow is found whatever its prompt and answer read like, and nothing an answer names is taken for one", async (t) => {
-  const [first, quoting, brief, earlier, other] = ["3bf88cc0-271c-4c22-8c1c-dfe5817e0c59", "e8c81e8a-3870-4fc1-a787-3028af3b42e1", "39f7b494-70ac-4b06-9156-d131958a0c88", "b143605c-dd7a-4214-9292-996f651c48f7", "3903ed13-c5c6-43a8-b0da-b31fecd2bb69"] as const;
-  const agents = [first, AGENT_ID, quoting, brief];
+test("each agent of a workflow is found whatever its prompt and answer read like, and nothing they name is taken for one", async (t) => {
+  const [first, quoting, brief, nested, copying, unclosed, earlier, other] = [
+    "3bf88cc0-271c-4c22-8c1c-dfe5817e0c59", "e8c81e8a-3870-4fc1-a787-3028af3b42e1", "39f7b494-70ac-4b06-9156-d131958a0c88", "8000b900-d278-471b-8989-7b02ca9a15c0",
+    "a6c80054-5b45-4e4a-ba39-1e5bce29f47f", "c8aac191-4151-4d90-953d-808ef8be70b3", "b143605c-dd7a-4214-9292-996f651c48f7", "3903ed13-c5c6-43a8-b0da-b31fecd2bb69"
+  ] as const;
+  const agents = [first, AGENT_ID, quoting, brief, nested, copying, unclosed];
   const lines = [
     `- [agent:self] First: done (${first}): "Tests: passed (unit), last run: done (${other})"`,
     `- [agent:self] ${"\u{1f600}".repeat(59)}…: done (${AGENT_ID}): {"k":"v"}`,
-    `- [agent:self] Redo: done (${earlier}): error (${quoting}): failed to run agent "${quoting}"`,
-    `- [agent:self] Go: done (${brief}): "x: done (${earlier})"`
+    `- [agent:self] Redo: done (${earlier}): error (${quoting}): failed to run agent "${quoting}": last run: done (${other})`,
+    `- [agent:self] Go: done (${brief}): "x: done (${earlier})"`,
+    `- [agent:self] Do: done (${nested}): {"a":"b: done (${earlier})"}`,
+    `- [agent:self] A: done (${earlier}): "ok": done (${copying}): "b"`,
+    `- [agent:self] B: done (${earlier}): "ok: done (${unclosed}): "b"`
   ];
   const recordOf = await records(t, {
     [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${lines.join("\n")}\nLog: x`) + said(3),
-    ...Object.fromEntries([...agents, other].map((agent) => [agent, asked(0) + said(1)]))
+    ...Object.fromEntries([...agents, earlier, other].map((agent) => [agent, asked(0) + said(1)]))
   });
   for (const unhooked of [null, ...agents]) {
     const { guard, call } = await guarded();
@@ -264,7 +270,7 @@ test("a checked turn still running as agy replies does not hold the answer back"
   assert.equal(await guard.unproven(recordOf, ANSWERED), null, "nor once it has called a tool");
 });
 
-test("a check begun before a message was sent does not mark where its answer may start", async (t) => {
+test("no call of a turn begun before a message was sent marks where its answer may start", async (t) => {
   const look = Promise.withResolvers<void>();
   let looks = 0;
   const { guard, call } = await guarded(() => (looks += 1) === 2 ? look.promise : Promise.resolve());
@@ -275,6 +281,7 @@ test("a check begun before a message was sent does not mark where its answer may
   guard.sending(OWN);
   look.resolve();
   assert.equal(await late, true);
+  await call(OWN, 3, 1);
   await call(OWN, 5);
   assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/);
 });

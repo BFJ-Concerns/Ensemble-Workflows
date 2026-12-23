@@ -134,11 +134,13 @@ const WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool 
 const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
 /**
  * Such a line: the first line of the agent's prompt, cut to 60 characters,
- * then how it ended, its conversation, and its answer or error. The prompt
- * and the answer can each hold text that reads like the part between them, so
- * this takes the first and the last conversation that can be the agent's.
+ * then how it ended, its conversation, and its answer as JSON or its error.
+ * The prompt and the answer can each quote another conversation in the same
+ * form, so this takes the first and the last [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} near enough to be the agent's.
  */
-const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
+const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(.*))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
+/** What follows an agent's [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} where its answer is JSON, which agy can cut short: no word or bracket but JSON's own outside a string. */
+const JSON_ANSWER = /^: (?:[^"()A-Za-z]|true|false|null|"(?:[^"\\]|\\.)*(?:"|$))*$/u;
 
 /**
  * Reads every model call a conversation's record shows, whether or not agy
@@ -187,7 +189,7 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]!);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].flatMap(([, first, last]) => [first!, last!]));
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map(([, first, rest, last]) => JSON_ANSWER.test(rest!) ? first! : last!));
     }
   }
   return calls;

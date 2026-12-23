@@ -252,7 +252,7 @@ neither throws before any worker spawns.
 | `codex` | The Codex CLI | `codex`, signed in | Optional | Yes | Yes | No |
 | `claude` | Claude Code background sessions | `claude`, signed in; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
 | `opencode` | The opencode CLI | `opencode`; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
-| `agy` | Google's Antigravity CLI | `agy`, signed in | Optional | Yes | No | No |
+| `agy` | Google's Antigravity CLI | `agy`, signed in | Optional | Yes | Yes | No |
 | `zcode` | The ZCode CLI | A `zcode` that accepts a run's provider, model and reasoning level and prints its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
 
 All five honour the same contract: the answer text, or with a `schema` a

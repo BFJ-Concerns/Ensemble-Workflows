@@ -7,7 +7,9 @@
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
-//     record?: { bound: number | number[] } }
+//     record?: { bound: number | number[] },
+//     skills?: path[], unhideable?: path[], agentsFail?: true | "signed-in",
+//     launches?: path }
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
@@ -20,6 +22,17 @@
 // sections and cut past `bound` bytes with agy's `<truncated N bytes>` mark.
 // A list of bounds gives the nth turn (counted as `turns` are) the nth, the
 // last serving the rest.
+// It loads `--agent` and `--add-dir` as agy 1.6.2 does. A session started
+// with `--add-dir` lists its commands just after it opens, a loaded agent's
+// or added directory's skills among them. A named agent that cannot load is
+// silently the default one: `agentsFail` makes every one fail, or only those
+// of a session without a stand-in gateway. Started with AGY_LLM_GATEWAY_URL,
+// a prompt posts a title request and then one carrying its tools and the
+// skills it lists, and the refusal ends the turn in a notice. `skills` are
+// the skill directories the session finds, hidden by a skills.json that
+// excludes their names; `unhideable` ones are listed regardless. `launches`
+// is a file that gains one JSON line per start: its arguments, and whether a
+// gateway was set.
 //   { update: {...} }           send one session/update
 //   { permission: toolCallId }  ask approval, then report the answer received
 //   { echo: true }              send the prompt's text back as a message chunk
@@ -31,7 +44,7 @@
 //   { error: { code, message } } end the turn with a JSON-RPC error
 //   { result: {...} }           send a custom prompt result
 //   { exit: code }              exit at once, the turn unanswered
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Buffer } from "node:buffer";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -47,6 +60,53 @@ const LEVELS = {
   "gpt-oss-120b-medium": []
 };
 const USAGE = { inputTokens: 100, outputTokens: 7, cachedReadTokens: 40, cachedWriteTokens: 0, thoughtTokens: 3, totalTokens: 110 };
+
+const DEFAULT_TOOLS = [
+  "read_file", "run_command", "manage_task", "update_steps", "send_message", "schedule", "invoke_subagent", "define_subagent",
+  "manage_subagents", "write_file", "edit_file", "search_web", "run_workflow", "swarm", "ask_question"
+];
+const gateway = process.env.AGY_LLM_GATEWAY_URL;
+const argument = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
+const surface = loadSurface(argument("--agent"), argument("--add-dir"));
+if (script.launches !== undefined) {
+  appendFileSync(script.launches, `${JSON.stringify({ args: process.argv.slice(2), gateway: gateway !== undefined })}\n`);
+}
+
+/** The commands, tools and skills a session has under the agent and directory it was started with. */
+function loadSurface(agent, directory) {
+  const loaded = { commands: ["goal", "swarm"], tools: DEFAULT_TOOLS, skills: script.skills ?? [] };
+  if (directory !== undefined) {
+    const root = path.join(directory, ".agents");
+    if (existsSync(path.join(root, "skills"))) loaded.commands.push(...readdirSync(path.join(root, "skills")));
+    if (existsSync(path.join(root, "skills.json"))) {
+      const { exclude } = JSON.parse(readFileSync(path.join(root, "skills.json"), "utf8"));
+      loaded.skills = loaded.skills.filter((skill) => !exclude.includes(path.basename(skill)));
+    }
+    const fails = script.agentsFail === true || (script.agentsFail === "signed-in" && gateway === undefined);
+    if (agent !== undefined && !fails) {
+      const definition = readFileSync(path.join(root, "agents", `${agent}.md`), "utf8");
+      const field = (name) => JSON.parse(new RegExp(`^${name}: (.*)$`, "m").exec(definition)[1]);
+      loaded.tools = field("tools");
+      loaded.commands = ["schedule", ...field("skills").map((skill) => path.basename(skill))];
+    }
+  }
+  loaded.skills = [...loaded.skills, ...(script.unhideable ?? [])];
+  return loaded;
+}
+
+/** Sends a turn's model requests to the stand-in gateway and ends the turn as its refusal does. */
+async function playGatewayTurn(id, sessionId) {
+  const post = (body) => globalThis.fetch(`${gateway}/v1beta/models/m:streamGenerateContent`, { method: "POST", body: JSON.stringify(body) });
+  const listing = surface.skills.map((skill) => `- ${path.basename(skill)} (${skill}/SKILL.md): Does something.\n`).join("");
+  await post({ contents: [], systemInstruction: { parts: [{ text: "Name this conversation." }] } });
+  await post({
+    contents: [],
+    systemInstruction: { parts: [{ text: `<identity>\n</identity>\n${listing === "" ? "" : `<skills>\nAvailable skills:\n${listing}</skills>\n`}` }] },
+    tools: [{ functionDeclarations: surface.tools.map((name) => ({ name })) }]
+  });
+  process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: "notice", content: { type: "text", text: "\n⚠ refused\n" } }));
+  send({ id, result: { stopReason: "end_turn" } });
+}
 
 const sessions = new Map();
 const awaitingClient = new Map();
@@ -177,11 +237,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     // One write, so the update can reach the client in the same read as the reply.
     return process.stdout.write(
       frame({ id, result: { sessionId, configOptions: configOptions(session), _meta: { scripted: { cwd: params.cwd } } } }) +
-      update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 })
+      update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 }) +
+      (argument("--add-dir") === undefined ? "" :
+        update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: surface.commands.map((name) => ({ name, description: name })) }))
     );
   }
   const session = sessions.get(params?.sessionId);
   if (method === "session/set_config_option") return setConfigOption(id, session, params);
+  if (method === "session/prompt" && gateway !== undefined) return void playGatewayTurn(id, params.sessionId);
   if (method === "session/prompt") {
     const steps = nextTurn();
     if (script.record !== undefined) {

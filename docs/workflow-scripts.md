@@ -556,7 +556,7 @@ lists the accepted type names, and invalid `properties` asks for a JSON object.
 | `effort` | Resolved per model before thread creation | Resolved before session creation (`none` and `minimal` become `low`) | Canonical level resolved per model, or a declared raw `variant` | Resolved per model against the levels agy lists for it, then set as the session's thought level | Resolved per model against the reasoning levels zcode lists for it |
 | `schema` | Enforced by the Codex backend and checked again by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble |
 | `timeoutMs` | Ends the turn | Ends the wait for the session | Kills the subprocess | Cancels the turn, including any background follow-up. Ensemble stops the worker unless agy confirms within ten seconds with a prompt reply or, after the original reply, a failed update for the last outstanding background command | Kills the subprocess |
-| `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Not supported: throws before the worker spawns | Enforced by withholding zcode's tools for the run |
+| `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Enforced through a custom agent and agy's skill exclusions, confirmed before the worker spawns | Enforced by withholding zcode's tools for the run |
 | `lean` | Not supported: throws before the worker spawns | Custom context disabled with safe mode at dispatch | Isolated configuration with provider settings and permissions | Not supported: throws before the worker spawns | Not supported: throws before the worker spawns |
 | `fallback` entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
 | `session()` | Yes | Yes | No: throws before the worker spawns | Yes | Yes |
@@ -780,10 +780,33 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   and agent permission rules before launching the worker. The dispatch
   refuses the strip if a rule overrides a deny or an active external
   plugin can change the permissions after configuration loads.
-- **agy** rejects any strip before the worker spawns. Its `session/new`
-  takes a `DisableBuiltInTools` setting, read from agy 1.5.14 and never
-  driven, so no route that withholds its skills or subagent tools has been
-  established.
+- **agy** loads a stripped worker's restrictions from a private directory
+  in the system's temporary directory, passed with `--add-dir` and removed
+  when the run ends.
+  - An `agents` strip runs the worker as a custom agent (`--agent`) whose
+    tools leave out `invoke_subagent`, `define_subagent`,
+    `manage_subagents`, `send_message`, `run_workflow` and `swarm`. The
+    worker keeps agy's other tools, the operator's rules, skills and MCP
+    servers. It loses the skills agy itself ships and the parts of agy's
+    own prompt about subagents and slash commands.
+  - A `skills` strip excludes every skill agy lists, by directory name, in
+    a `skills.json`. agy has no skill tool: it lists skills for the model
+    to read, so a stripped worker is told of none, and could still read a
+    `SKILL.md` it came upon. agy's exclusions do not reach skills in
+    `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` or a plugin. If
+    agy still lists one, the call is refused, naming it.
+
+  Before the first such worker in a directory starts, Ensemble opens one or
+  two short agy sessions whose model provider is a stand-in on this
+  machine, reads the tools and skills agy would have sent a model, and
+  refuses the strip if one it should have removed is there. No model is
+  called. The result is kept for the run, for each directory and set of
+  strips. If agy cannot start or is signed out, that is an availability
+  failure and a remaining fallback entry is tried. Every stripped worker is
+  then checked again as it opens, and is stopped before its prompt if agy
+  did not load the restrictions. The worker sees the private directory,
+  which is read-only, as a second workspace. Its shell can still run `agy`
+  itself.
 - **zcode** withholds whole tools for the run with `--disallowed-tools`: a
   `skills` strip withholds the `Skill` tool, an `agents` strip the `Agent`
   subagent tool and the `CreateWorkflow` dynamic-workflow tool. A withheld
@@ -1473,7 +1496,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   the record is absent or unreadable, the turn's answer stands.
 - **What agy leaves behind:** each session leaves its conversation database
   under `~/.gemini/antigravity-cli/conversations/` and each process a
-  presence lock, which agy itself never removes.
+  presence lock, which agy itself never removes. The sessions that confirm
+  a strip leave the same.
 
 ### Budgets
 

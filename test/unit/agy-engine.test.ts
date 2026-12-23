@@ -12,7 +12,7 @@ import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
-import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
+import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
@@ -32,6 +32,10 @@ interface AgentScript {
   turns?: Record<string, unknown>[][];
   counter?: string;
   record?: { bound: number | number[] };
+  skills?: string[];
+  unhideable?: string[];
+  agentsFail?: true | "signed-in";
+  launches?: string;
 }
 
 /** A message agy sends in one chunk of its own, as it sends its notices, and the reply it ends such a turn with. */
@@ -55,7 +59,7 @@ async function scriptedAdapter(t: TestContext, script: AgentScript, events: unkn
   const { bin, dir } = await scriptedAgy(t);
   const commands = new CommandContainment(new NoWorkerScopes());
   const adapter = new AgyEngineAdapter({
-    bin, cwd: dir, commands,
+    bin, cwd: dir, commands, stripLoadTimeoutMs: 1_000,
     // agy keeps its record of a conversation under HOME; the test's directory holds it.
     workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir },
     onEvent: (event) => events.push(event)
@@ -394,14 +398,88 @@ test("a held agy turn that met a notice is sent again whole", async (t) => {
   assert.ok(String(await session.send("the task")).includes("the task"));
 });
 
-test("agy refuses a capability strip and a lean start before any worker spawns", async (t) => {
+test("agy refuses a lean start before any worker spawns", async (t) => {
   const agent = inProcessAgent(t);
   const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new AgyEngineAdapter({ commands: agent.commands })]) });
   t.after(() => runtime.close());
-  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["skills"] }), /agy/);
-  assert.equal(agent.started(), 0);
   await assert.rejects(runtime.agent("go", { engine: "agy", lean: true }), /agy/);
   assert.equal(agent.started(), 0);
+});
+
+/** A runtime on a scripted agy, with an account of every `agy` it started. */
+async function launchedRuntime(t: TestContext, script: AgentScript): Promise<{
+  runtime: EnsembleRuntime; adapter: AgyEngineAdapter; launches: () => Promise<{ args: string[]; gateway: boolean }[]>;
+}> {
+  const log = path.join(await mkdtemp(path.join(tmpdir(), "ensemble-agy-launches-")), "launches");
+  t.after(() => rm(path.dirname(log), { recursive: true, force: true }));
+  const { adapter, dir } = await scriptedAdapter(t, { ...script, launches: log, counter: await turnCounter(t) });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter]) });
+  t.after(() => runtime.close());
+  return {
+    runtime, adapter,
+    launches: async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; gateway: boolean }) : []
+  };
+}
+
+test("a stripped agy worker runs as an agent without subagent tools, and with every listed skill excluded", async (t) => {
+  const { runtime, adapter, launches } = await launchedRuntime(t, { skills: ["/skills/review", "/project/.agents/skills/deploy"], turns: [[say("one")], [say("two")]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"] }), "one");
+  const strip = runtime.lastAgentRecord()?.strip;
+  assert.deepEqual(strip?.requested, ["skills", "agents"]);
+  assert.equal(strip?.enforcement.skills?.route, "config");
+  assert.match(strip?.enforcement.skills?.detail ?? "", /deploy, review/);
+  assert.equal(strip?.enforcement.agents?.route, "config");
+  assert.doesNotMatch(strip?.enforcement.agents?.detail ?? "", /invoke_subagent/);
+
+  assert.equal(await runtime.agent("again", { engine: "agy", strip: ["skills", "agents"] }), "two");
+  const started = await launches();
+  assert.deepEqual(started.map(({ gateway }) => gateway), [true, true, false, false], "one preparation serves both calls, and no worker keeps its gateway");
+  assert.deepEqual(started[2]?.args, started[1]?.args, "the worker loads what the preparation confirmed");
+  const directory = started[2]!.args.at(-1)!;
+  assert.ok(existsSync(directory));
+  await adapter.close();
+  assert.ok(!existsSync(directory), "the strip's directory goes with the adapter");
+});
+
+test("a held agy worker is stripped when it opens", async (t) => {
+  const { runtime, launches } = await launchedRuntime(t, { turns: [[say("one")], [say("two")]] });
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["agents"] });
+  t.after(() => session.close());
+  assert.equal(await session.send("first"), "one");
+  assert.equal(await session.send("second"), "two");
+  const started = await launches();
+  assert.deepEqual(started.map(({ gateway }) => gateway), [true, false]);
+  assert.deepEqual(started.map(({ args }) => args.slice(0, 2)), [["acp", "--agent"], ["acp", "--agent"]]);
+});
+
+test("agy starts no worker for a strip it does not deliver", async (t) => {
+  const cases: [AgentScript, "skills" | "agents", RegExp][] = [
+    [{ unhideable: ["/home/.gemini/antigravity-cli/skills/pinned"] }, "skills", /still lists \/home\/\.gemini\/antigravity-cli\/skills\/pinned/],
+    [{ agentsFail: true }, "agents", /did not show the strip loaded/]
+  ];
+  await Promise.all(cases.map(async ([script, capability, reason]) => {
+    const { runtime, launches } = await launchedRuntime(t, script);
+    await assert.rejects(runtime.agent("go", { engine: "agy", strip: [capability] }), reason);
+    assert.ok((await launches()).every(({ gateway }) => gateway), "only the preparation's sessions started");
+  }));
+});
+
+test("an agy worker that does not load its prepared strip is stopped before its prompt", async (t) => {
+  const { runtime } = await launchedRuntime(t, { agentsFail: "signed-in", turns: [[say("unstripped")]] });
+  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["agents"] }), CapabilityStripUnsupportedError);
+});
+
+test("an agy dispatch carrying a strip nobody prepared refuses", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("unstripped")]] });
+  const invocation = adapter.createInvocation("go", { cwd: dir, strip: ["skills"] });
+  await assert.rejects(invocation.runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError);
+});
+
+test("a stripped call steps past an agy that is not signed in", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { signedOut: true });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, answeringCodex]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"], fallback: [{ engine: "codex", model: "m" }] }), "from codex");
 });
 
 /**

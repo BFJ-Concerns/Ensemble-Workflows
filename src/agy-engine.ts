@@ -10,6 +10,14 @@ import {
   type AcpUsage
 } from "./acp-client.js";
 import {
+  AgyStripPreparer,
+  agyPromptSurface,
+  customisationArgs,
+  isPreparedAgyStrip,
+  type AgyCustomisation,
+  type AgyPromptSurface
+} from "./agy-strip-preparation.js";
+import {
   AGY_USER_REQUEST_BYTES,
   agyConversationRecordPath,
   readAgyConversationRecord,
@@ -25,6 +33,7 @@ import {
   AcpRequestError,
   AgentPromptRejectedError,
   AgySubstrateRefusedError,
+  CapabilityStripUnsupportedError,
   EngineShutdownError,
   InvalidAgentOptionValueError,
   TurnTimeoutError,
@@ -35,6 +44,7 @@ import {
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
+import { startCaptureProvider } from "./provider-capture.js";
 import { Scheduler } from "./scheduler.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
@@ -57,7 +67,7 @@ import {
 } from "./worker-instructions.js";
 
 import type { LeanStartSupport } from "./lean-start.js";
-import type { EngineCapabilityTable } from "./capability-stripping.js";
+import type { EngineCapabilityTable, PreparedStrip, StrippableCapability } from "./capability-stripping.js";
 import type {
   EngineAdapter,
   EngineAttemptContext,
@@ -69,7 +79,8 @@ import type {
   EngineSessionTurn,
   EngineTurnOptions,
   EngineWorkerSession,
-  PreviousAttemptFailure
+  PreviousAttemptFailure,
+  StripPreparationContext
 } from "./engines.js";
 import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent } from "./types.js";
 
@@ -108,6 +119,9 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   a reached quota among the causes, agy ends the turn as it ends any
  *   other and sends a notice in place of the reply. The turn fails with the
  *   notice as its message (`noticeFailure`).
+ * - **A strip is loaded from a private directory** prepared and confirmed
+ *   before the worker starts (`agy-strip-preparation.ts`), and a worker that
+ *   does not show it loaded is stopped before its first prompt.
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -121,6 +135,9 @@ const FOLLOW_UP_SETTLE_MS = 250;
 
 /** Bound on silence after the prompt replies with outstanding shell commands. */
 const FOLLOW_UP_SILENCE_MS = 15 * 60_000;
+
+/** How long a session may take to list its commands, which show whether a strip loaded; agy 1.6.2 took milliseconds. */
+const STRIP_LOAD_MS = 10_000;
 
 /**
  * The form of agy's own notice, which it sends whole as one message chunk:
@@ -214,6 +231,8 @@ export interface AgyLaunch {
   clientInfo: { name: string; version: string };
   /** The bound on every request but a prompt. */
   requestTimeoutMs?: number;
+  /** The bound on a session showing that its strip loaded. */
+  stripLoadTimeoutMs?: number;
   /** Receives the `transport/decodeFailed` event for a frame the client could not use. */
   onEvent?: (event: RuntimeEvent) => void;
 }
@@ -223,6 +242,8 @@ interface AgyWorkerSettings {
   cwd: string;
   model?: string;
   effort?: string;
+  /** The prepared strip the worker loads. */
+  customisation?: AgyCustomisation;
 }
 
 /**
@@ -263,7 +284,9 @@ class AgyWorker {
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, and with `InvalidAgentOptionValueError`
-   * for a model agy does not list or a level the model does not offer;
+   * for a model agy does not list or a level the model does not offer, and
+   * with `CapabilityStripUnsupportedError` where agy did not load the
+   * worker's strip;
    * every rejection stops the process first.
    */
   static async open(launch: AgyLaunch, settings: AgyWorkerSettings): Promise<AgyWorker> {
@@ -272,7 +295,7 @@ class AgyWorker {
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
-        args: ["acp"],
+        args: ["acp", ...customisationArgs(settings.customisation)],
         cwd: settings.cwd,
         env: launch.env,
         commands: launch.commands,
@@ -288,9 +311,13 @@ class AgyWorker {
     } catch (error) {
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
-    let deliver: (update: AcpSessionUpdate) => void = () => undefined;
+    const loaded = Promise.withResolvers<boolean>();
+    let deliver = (update: AcpSessionUpdate): void => {
+      if (settings.customisation !== undefined && listsCommand(update, settings.customisation.marker)) loaded.resolve(true);
+    };
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
+      if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
       return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, (worker) => {
@@ -298,7 +325,7 @@ class AgyWorker {
       });
     } catch (error) {
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError) throw error;
+      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
@@ -358,6 +385,55 @@ function refusal(detail: string, cause: unknown): AgySubstrateRefusedError {
   const refused = new AgySubstrateRefusedError(`${detail}: ${reason}`, cause instanceof Error ? cause : undefined);
   const exit = workerExitStatusOf(cause);
   return exit === null ? refused : attachWorkerExitStatus(refused, exit);
+}
+
+function listsCommand(update: AcpSessionUpdate, name: string): boolean {
+  const commands = update.kind === "available_commands_update" ? update.body.availableCommands : undefined;
+  return Array.isArray(commands) && commands.some((command) => (command as { name?: unknown } | null)?.name === name);
+}
+
+/** Waits for the session to list its strip's marker, and rejects where it does not within the bound. */
+async function confirmLoaded(client: AcpClient, loaded: PromiseWithResolvers<boolean>, timeoutMs: number): Promise<void> {
+  const bound = setTimeout(() => loaded.resolve(false), timeoutMs);
+  const ended = client.exited.then((exit) => { throw new AcpExitedError(describeExit(exit)); });
+  try {
+    if (await Promise.race([loaded.promise, ended])) return;
+  } finally {
+    clearTimeout(bound);
+    ended.catch(() => undefined);
+  }
+  throw new CapabilityStripUnsupportedError("agy", "requested",
+    `the worker's session did not show the strip loaded within ${timeoutMs}ms, and was stopped before its prompt`);
+}
+
+/**
+ * What agy would show a model for a session in `cwd`, read by pointing its
+ * model gateway at a stand-in that refuses every request, so no model is
+ * called and the operator's sign-in is not used.
+ */
+async function readPromptSurface(
+  launch: AgyLaunch, cwd: string, customisation: AgyCustomisation | undefined, signal: AbortSignal
+): Promise<AgyPromptSurface | null> {
+  signal.throwIfAborted();
+  const provider = await startCaptureProvider();
+  try {
+    const worker = await AgyWorker.open({
+      ...launch,
+      env: { ...launch.env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
+    }, { cwd, ...(customisation !== undefined ? { customisation } : {}) });
+    const abort = (): void => { void worker.close(); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      await worker.session.prompt("hello");
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await worker.close();
+    }
+    return agyPromptSurface(provider.requests());
+  } finally {
+    await provider.close();
+  }
 }
 
 /**
@@ -907,8 +983,18 @@ function workerSettings(cwd: string, options: EngineTurnOptions): AgyWorkerSetti
   return {
     cwd,
     ...(options.model !== undefined ? { model: options.model } : {}),
-    ...(options.effort !== undefined ? { effort: options.effort } : {})
+    ...(options.effort !== undefined ? { effort: options.effort } : {}),
+    ...strippedBy(options)
   };
+}
+
+/** The prepared strip a dispatch loads: a strip nobody prepared refuses rather than run unstripped. */
+function strippedBy({ strip = [], preparedStrip }: EngineTurnOptions): Pick<AgyWorkerSettings, "customisation"> {
+  if (strip.length === 0) return {};
+  if (!isPreparedAgyStrip(preparedStrip) || !strip.every((capability) => preparedStrip.requested.includes(capability))) {
+    throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
+  }
+  return { customisation: preparedStrip.customisation };
 }
 
 interface AgySessionOptions {
@@ -1095,6 +1181,8 @@ export interface AgyEngineAdapterOptions {
   commands?: CommandContainment;
   clientInfo?: { name: string; version: string };
   requestTimeoutMs?: number;
+  /** The bound on a session showing that its strip loaded (10 seconds by default). */
+  stripLoadTimeoutMs?: number;
   /** Routes agy token usage and decode diagnostics into the runtime. */
   onEvent?: (event: RuntimeEvent) => void;
 }
@@ -1102,16 +1190,10 @@ export interface AgyEngineAdapterOptions {
 export class AgyEngineAdapter implements EngineAdapter {
   readonly name = "agy" as const;
   readonly concurrency: number;
-  /** A strip refuses before dispatch: agy's `DisableBuiltInTools` and its skills were never driven. */
+  /** Both routes are prepared and confirmed per working directory (`prepareStrip`). */
   readonly capabilities: EngineCapabilityTable = {
-    skills: {
-      route: "unsupported",
-      detail: "no route that withholds agy's skills from one session has been established"
-    },
-    agents: {
-      route: "unsupported",
-      detail: "no route that withholds agy's subagent tools from one session has been established (DisableBuiltInTools on session/new is undriven)"
-    }
+    skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
+    agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
   };
 
   readonly leanStart: LeanStartSupport = {
@@ -1127,6 +1209,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   #sessions = new Set<AgyWorkerSession>();
   #catalogue: Promise<AgyModelCatalogue> | null = null;
   #files = new TaskFiles();
+  #strips: AgyStripPreparer;
   #closed = false;
 
   constructor(options: AgyEngineAdapterOptions = {}) {
@@ -1140,8 +1223,17 @@ export class AgyEngineAdapter implements EngineAdapter {
       commands: options.commands ?? new CommandContainment(new NoWorkerScopes()),
       clientInfo: options.clientInfo ?? { name: "ensemble-workflows", version: "0" },
       ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+      ...(options.stripLoadTimeoutMs !== undefined ? { stripLoadTimeoutMs: options.stripLoadTimeoutMs } : {}),
       ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {})
     };
+    this.#strips = new AgyStripPreparer({
+      env: this.#launch.env,
+      probe: (cwd, customisation, signal) => readPromptSurface(this.#launch, cwd, customisation, signal)
+    });
+  }
+
+  prepareStrip(strip: readonly StrippableCapability[], context: StripPreparationContext): Promise<PreparedStrip> {
+    return this.#strips.prepare(strip, context.cwd);
   }
 
   schedule<T>(task: () => Promise<T>): Promise<T> {
@@ -1198,7 +1290,8 @@ export class AgyEngineAdapter implements EngineAdapter {
       this.#catalogue?.catch(() => undefined)
     ]);
     try {
-      await this.#files.close();
+      // Last, since a live worker reads its task's file and its strip's directory.
+      await Promise.all([this.#files.close(), this.#strips.close()]);
     } finally {
       if (this.#ownsCommands) await this.#launch.commands.close();
     }

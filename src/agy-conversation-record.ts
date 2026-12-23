@@ -33,14 +33,15 @@ export interface AgyRecordedCut {
   record: string;
 }
 
-/**
- * The record of the session `sessionId` for an agy whose environment is
- * `env`, started in `cwd`: agy keeps it under its home, which a relative
- * `HOME` names from the directory agy starts in.
- */
-export function agyConversationRecordPath(env: NodeJS.ProcessEnv, cwd: string, sessionId: string): string {
+/** agy's own directory for an agy whose environment is `env`, started in `cwd`: a relative `HOME` names it from there. */
+export function agyHome(env: NodeJS.ProcessEnv, cwd: string): string {
   const home = env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
-  return path.join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path.join(home, ".gemini", "antigravity-cli");
+}
+
+/** The record of the session `sessionId`, which agy keeps under its home. */
+export function agyConversationRecordPath(env: NodeJS.ProcessEnv, cwd: string, sessionId: string): string {
+  return path.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 
 /** agy's mark where it cut a step's content; the newline after it is left unconsumed, so a mark directly before another still matches. */

@@ -958,6 +958,8 @@ The fields present throughout a record's lifetime are:
   succeeds; a refused preparation claims no enforcement or live inventory.
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
+  agy's `agents` detail names the built-in tools the worker kept, and its
+  `skills` detail every skill excluded.
 - `lean`: `{ requested: true, route, detail }` for a lean worker, recording
   the dispatching engine's route, or `null` when no lean start was requested.
   A missing `lean` field means the context mode is unrecorded.
@@ -1237,7 +1239,7 @@ on the same target.
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
-| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, or opened no session; no prompt was sent |
+| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared; no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |

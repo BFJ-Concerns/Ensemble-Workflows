@@ -39,3 +39,21 @@ test("a held agy worker answers on the named model and level, remembers its firs
   for (const { event } of runtime.budget.events) t.diagnostic(JSON.stringify({ agy: event.raw.usage, last: event.last }));
   passed = true;
 });
+
+// One turn, whose reply is not read: the preparation confirms the surface on
+// what agy sends a model, and refuses the call where agy no longer honours it.
+test("agy delivers a strip of skills and agents to a worker that answers", { skip, timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
+  let passed = false;
+  t.after(() => removeTestDirectory(dir, !passed));
+  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2 });
+  t.after(() => runtime.close());
+  const answer = await runtime.agent("Reply with the single word: ready.", {
+    engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills", "agents"]
+  });
+  assert.equal(typeof answer, "string");
+  const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
+  assert.equal(enforcement?.skills?.route, "config");
+  assert.equal(enforcement?.agents?.route, "config");
+  passed = true;
+});

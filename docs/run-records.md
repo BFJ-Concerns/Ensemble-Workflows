@@ -103,8 +103,9 @@ turn's reply, and zcode from each completed model request in its event
 stream. These are
 usage updates, not a token-by-token meter. Engines start at `spent: 0`, and a
 worker's `spent` stays `null` until its own usage is observed. On opencode,
-engine spend advances during execution while worker spend appears at
-settlement. agy applies the usage from the prompt reply when the attempt
+the engine's and the worker's spend both grow with each step the worker
+finishes, and its subagents' share is added when the attempt ends.
+agy applies the usage from the prompt reply when the attempt
 settles, so the worker's `spent` is `null` while its first attempt runs.
 A running retry can show spend from earlier attempts. Neither an engine's
 zero nor a worker's `null` proves that an active worker has consumed no
@@ -695,9 +696,13 @@ families; their versions are listed in [Schema versions](#schema-versions).
   so a count recorded before the run ended is in the archive whether or not
   the run finished cleanly. `tallies_unavailable` is `"none-recorded"` while
   the map is empty and `null` once the script records a count, including zero.
-- `git`: start and end HEAD, dirty flag, and the archived diff's path when
-  tracked files differ (`null` when only untracked files do); all `null`
-  outside a git repository. These inspections disable git's optional locks,
+- `git`: `start` and `end`, the state of the repository the run was launched
+  in when the run began and ended. `end` is `null` until the run ends. Each
+  holds `root` (the absolute path of the working tree's top directory),
+  `head` (the commit checked out, `null` before the first one), `dirty`, and
+  `diffPath` (the archived diff's path when tracked files differ, `null` when
+  only untracked files do or nothing does). All four are `null` outside a git
+  repository. These inspections disable git's optional locks,
   so recording a run does not refresh or lock the repository's index.
 - `environment`: OS architecture, platform and release, Node version, and the
   versions of `agy`, `claude`, `codex`, `git`, `opencode`, and `zcode` where available.
@@ -1042,9 +1047,15 @@ The fields present throughout a record's lifetime are:
     from the first turn, or `null` if that answer came from a literal entry.
   - `started_at`, `ended_at`, `duration_ms` (the engine's own measurement
     where it reports one, otherwise the attempt's recorded endpoints, so a
-    settled attempt never has a `null` duration), and `first_delta_ms`.
+    settled attempt never has a `null` duration), and `first_delta_ms` (from
+    the turn's start to the first text the worker streamed). `first_delta_ms`
+    is `null` where the engine reports no such moment, which on Claude and
+    opencode is every attempt, a completed one included, and on the other
+    engines one whose worker streamed no text.
   - `raw_output`, `validated_output`, `resolved_model` (including a held
-    session's observed model on later turns), and `resolved_effort`.
+    session's observed model on later turns), and `resolved_effort`. Each is
+    `null` where there is none: no text was received, no answer was accepted,
+    or the engine did not report the model or the effort.
   - `effort_resolution`: the target's harness resolution, with the same shape
     as the agent-level field; `null` for omitted effort or a raw opencode
     variant. An abandoned attempt retains the resolution persisted at start.
@@ -1079,7 +1090,9 @@ The fields present throughout a record's lifetime are:
     subagents: `{ status: "counted", sessions }`, with how many there were, or
     `{ status: "unavailable", error }` where opencode could not be asked and
     the usage is the worker's own alone. It is absent where no subagent was
-    found. An attempt stopped by its deadline or for streaming only whitespace
+    found, and where none could be looked for because the worker never named
+    its session, so its absence does not prove there was none. An attempt
+    stopped by its deadline or for streaming only whitespace
     supplies `subagent_sessions` alone, and a cancelled one none of these: its
     subagents are not counted. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no

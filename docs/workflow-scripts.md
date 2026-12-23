@@ -889,8 +889,9 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   On both releases the provider settings, keys included, reach the worker's
   private profile through a file that has no name on disk: only your user can
   read it, while Ensemble has it open, and it is gone once Ensemble ends,
-  even by SIGKILL. (That needs Linux. Elsewhere it is an ordinary file that
-  only your user can read, removed with the profile.)
+  even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start is
+  refused where your opencode configuration has provider settings, and works
+  where it has none.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.

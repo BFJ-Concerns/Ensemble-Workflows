@@ -14178,7 +14178,7 @@ import path25 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile13, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir6, hostname as hostname5 } from "node:os";
 import path24 from "node:path";
 import { parseArgs } from "node:util";
@@ -27716,9 +27716,37 @@ import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:cry
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path21 from "node:path";
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject3(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject3(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -27752,7 +27780,7 @@ async function sweepAbandonedOpenCodeProfiles() {
     }
   }
 }
-async function createOpenCodeLeanProfile() {
+async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
   const directory = await mkdtemp6(path21.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
   const configFile = path21.join(directory, "opencode.json");
@@ -27773,20 +27801,21 @@ async function createOpenCodeLeanProfile() {
     configFile,
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      const file = path21.join(directory, "opencode.jsonc");
-      const text = resolvedConfigText(credentials);
-      if (process.platform === "linux") unnamed = await writeUnnamed(file, text);
-      else await writeFile9(file, text, { mode: 384 });
+      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      unnamed = await writeUnnamed(path21.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
 }
-async function writeUnnamed(file, text) {
+async function writeUnnamed(file, text, procRoot) {
   const handle = await open(file, "wx+", 384);
   try {
     await rm8(file);
     await handle.writeFile(text);
-    await symlink(`/proc/${process.pid}/fd/${handle.fd}`, file);
+    await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
+    if (await readFile11(file, "utf8").catch(() => null) !== text) {
+      throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
+    }
     return handle;
   } catch (error) {
     await handle.close();
@@ -27795,32 +27824,6 @@ async function writeUnnamed(file, text) {
 }
 function resolvedConfigText(config) {
   return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
-}
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
 }
 
 // src/opencode-launch-config.ts
@@ -33956,7 +33959,7 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
-import { access as access4, readFile as readFile12, stat as stat8 } from "node:fs/promises";
+import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import path23 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
@@ -39656,7 +39659,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants4 } from "node:fs";
-import { access as access3, readdir as readdir10, readFile as readFile11 } from "node:fs/promises";
+import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import path22 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
@@ -39755,7 +39758,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     }
     const scriptPath = path22.join(dir, entry.name);
     try {
-      const source = await readFile11(scriptPath, "utf8");
+      const source = await readFile12(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
       if (meta === null) {
         notes.push({ scriptPath, message: "meta.name must be a string" });
@@ -40364,7 +40367,7 @@ function acornSyntaxErrorPosition(wrappedSource) {
 }
 async function readWorkflowScript(scriptPath) {
   try {
-    return await readFile12(scriptPath, "utf8");
+    return await readFile13(scriptPath, "utf8");
   } catch (error) {
     throw workflowScriptReadError(scriptPath, error);
   }
@@ -42346,7 +42349,7 @@ async function parseJsonValue(value, cwd, flagName) {
     const filePath = path24.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
-      source = await readFile13(filePath, "utf8");
+      source = await readFile14(filePath, "utf8");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);

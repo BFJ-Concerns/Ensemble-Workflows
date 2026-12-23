@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { CapabilityStripUnsupportedError, LeanStartUnsupportedError } from "../../src/errors.js";
+import { createOpenCodeLeanProfile } from "../../src/opencode-lean-profile.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
 import { readProcessStartTicks } from "../../src/process-owner-evidence.js";
 import { prepareOpenCode1Launch } from "../../src/opencode-launch-config.js";
@@ -168,12 +169,30 @@ test("a lean opencode 1 worker is refused where opencode reports no key but the 
     /opencode serve did not return readable configuration/.test(error.message)), "server.close() && process.exit(1)");
 });
 
+test("a lean profile that cannot keep a credential off disk is refused, and one that carries none is not", async () => {
+  // Without a Linux /proc, as on macOS.
+  const profile = await createOpenCodeLeanProfile(path.join(tmpdir(), "no-such-proc"));
+  try {
+    await profile.write({ permission: {} }, { $schema: "schema", provider: undefined, identities: {} });
+    assert.deepEqual((await readdir(profile.directory)).sort(), ["opencode.json", "owner.json"]);
+    await assert.rejects(profile.write({ permission: {} }, { provider: { gateway: { options: { apiKey: "fixture-key" } } } }),
+      (error: unknown) => error instanceof LeanStartUnsupportedError && /leaving the key on disk/.test(error.message) &&
+        /Remove the lean request/.test(error.message));
+    for (const file of await readdir(profile.directory)) {
+      assert.doesNotMatch(await readFile(path.join(profile.directory, file), "utf8").catch(() => ""), /fixture-key/, file);
+    }
+  } finally {
+    await profile.close();
+  }
+  await assert.rejects(access(profile.directory), { code: "ENOENT" });
+});
+
 for (const [ending, statement] of [
   ["is killed", 'process.kill(process.pid, "SIGKILL");'],
   ["exits without clearing up", "process.exit(1);"],
   ["is refused by its own error", 'throw new Error("unhandled");']
 ] as const) {
-  test(`a launcher that ${ending} leaves no credential in its lean profile`, { skip: process.platform !== "linux" }, async () => {
+  test(`a launcher that ${ending} leaves no credential in its lean profile`, async () => {
     const root = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-left-key-"));
     try {
       // Both releases' own readings, reduced to what a profile is made of.

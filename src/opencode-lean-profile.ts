@@ -1,9 +1,11 @@
 import { constants } from "node:fs";
-import { lstat, mkdtemp, open, readdir, rm, stat, symlink, writeFile, type FileHandle } from "node:fs/promises";
+import { lstat, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile, type FileHandle } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
+import { LeanStartUnsupportedError } from "./errors.js";
+import { isObject } from "./opencode-json.js";
 import type { JsonObject } from "./types.js";
 
 const LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
@@ -55,13 +57,14 @@ export interface OpenCodeLeanProfile {
    * Writes the configuration in the two files opencode reads from the
    * directory and merges: the settings, and whatever can hold a credential.
    * The settings, permissions among them, outlive this process if it is
-   * killed; the credentials do not (`writeUnnamed`).
+   * killed; the credentials do not (`writeUnnamed`). Where they cannot be
+   * kept that way, the lean start is refused.
    */
   write(settings: JsonObject, credentials: JsonObject): Promise<void>;
   close(): Promise<void>;
 }
 
-export async function createOpenCodeLeanProfile(): Promise<OpenCodeLeanProfile> {
+export async function createOpenCodeLeanProfile(procRoot = "/proc"): Promise<OpenCodeLeanProfile> {
   const owner = await captureProcessOwner("/proc", hostname());
   const directory = await mkdtemp(path.join(tmpdir(), LEAN_DIRECTORY_PREFIX));
   const configFile = path.join(directory, "opencode.json");
@@ -82,10 +85,8 @@ export async function createOpenCodeLeanProfile(): Promise<OpenCodeLeanProfile> 
     configFile,
     write: async (settings, credentials) => {
       await writeFile(configFile, resolvedConfigText(settings), { mode: 0o600 });
-      const file = path.join(directory, "opencode.jsonc");
-      const text = resolvedConfigText(credentials);
-      if (process.platform === "linux") unnamed = await writeUnnamed(file, text);
-      else await writeFile(file, text, { mode: 0o600 });
+      if (!Object.values(credentials).some((value) => isObject(value) && Object.keys(value).length > 0)) return;
+      unnamed = await writeUnnamed(path.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -95,14 +96,19 @@ export async function createOpenCodeLeanProfile(): Promise<OpenCodeLeanProfile> 
  * Leaves at `file` a link to text that is in no directory: a file whose name
  * is removed before anything is written to it, held open by this process.
  * Same-user processes can read it through the link while the handle is open.
- * The text goes with the process, however that ends.
+ * The text goes with the process, however that ends. A system that cannot
+ * link to it is refused: a named file would outlive a killed launcher.
  */
-async function writeUnnamed(file: string, text: string): Promise<FileHandle> {
+async function writeUnnamed(file: string, text: string, procRoot: string): Promise<FileHandle> {
   const handle = await open(file, "wx+", 0o600);
   try {
     await rm(file);
     await handle.writeFile(text);
-    await symlink(`/proc/${process.pid}/fd/${handle.fd}`, file);
+    await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
+    if (await readFile(file, "utf8").catch(() => null) !== text) {
+      throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no " +
+        "Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
+    }
     return handle;
   } catch (error) {
     await handle.close();

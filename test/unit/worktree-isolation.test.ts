@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import "../without-machine-git-config.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import { WorktreeCreationError } from "../../src/errors.js";
 import { GitWorktreeIsolationManager } from "../../src/worktree-isolation.js";

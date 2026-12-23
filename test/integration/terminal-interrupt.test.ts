@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import "../without-machine-git-config.js";
 import { assertSalvageEnvelope, executablePath, hermeticEstateEnvironment } from "./estate-process.js";
 
 const execFileAsync = promisify(execFile);

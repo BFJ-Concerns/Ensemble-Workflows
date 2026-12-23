@@ -36,6 +36,7 @@ import {
   MissingEngineError,
   RemovedAgentOptionError,
   TurnTimeoutError,
+  WorktreeCreationError,
   WorktreePlacementRejectedError
 } from "../../src/errors.js";
 
@@ -5646,6 +5647,51 @@ test("a held turn interrupted while placement opens has the run-ending record an
     await sent.catch(() => undefined);
   }
 });
+
+for (const held of [false, true]) {
+  test(`a ${held ? "held turn" : "worker"} whose worktree the run's end stopped is cut short, and names what was left behind`, async () => {
+    const left = { path: "/fake/half-made", branch: "ensemble-workflows/half-made", baseCommit: "base" };
+    let markOpening: (() => void) | undefined;
+    const opening = new Promise<void>((resolve) => { markOpening = resolve; });
+    const transport = new FakeTransport([]);
+    const runtime = new EnsembleRuntime({
+      transport,
+      defaultMaxAttempts: 1,
+      worktreeManager: {
+        create: (_cwd, { signal } = {}) => new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new WorktreeCreationError("git worktree add failed", { worktree: left, remains: "the directory /fake/half-made" })));
+          markOpening?.();
+        }),
+        finish: async () => { throw new Error("no worktree was created"); }
+      }
+    });
+    const events: RuntimeEvent[] = [];
+    runtime.onEvent((event) => events.push(event));
+    const working = held
+      ? runtime.createWorkerSession({ engine: "codex", isolation: "worktree" }).send("work")
+      : runtime.agent("work", { engine: "codex", isolation: "worktree" });
+    working.catch(() => undefined);
+    await opening;
+    await runtime.close("interrupted");
+    await assert.rejects(working, isRunEnding);
+    const record = runtime.lastAgentRecord()!;
+    assert.equal(record.status, "interrupted");
+    assert.deepEqual(record.terminationCause, {
+      kind: "run-interrupted",
+      message: "the run ended (interrupted) while this worker's worktree was being made, so its turn never started"
+    });
+    assert.deepEqual(runtime.shutdownTally(), { done: 0, failed: 0, cutShort: 1, unsettled: 0 });
+    assert.equal(record.resolvedCwd, left.path);
+    assert.deepEqual(record.worktree, {
+      branch: left.branch, baseCommit: "base", state: "unknown", tipCommit: null, changed: true, removed: false
+    });
+    assert.deepEqual(runtime.worktrees.map((worktree) => worktree.path), [left.path]);
+    assert.deepEqual(events.filter((event) => event.method === "worktree/leftBehind").map((event) => event.params), [
+      { agentId: record.id, path: left.path, branch: left.branch, remains: "the directory /fake/half-made" }
+    ]);
+  });
+}
 
 test("unawaited combinators registered after runtime close have handled run-ending rejections", async () => {
   const runtime = new EnsembleRuntime({ transport: new FakeTransport([]), defaultMaxAttempts: 1 });

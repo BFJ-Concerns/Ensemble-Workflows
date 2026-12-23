@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import { WorktreeCreationError } from "../../src/errors.js";
 import { GitWorktreeIsolationManager } from "../../src/worktree-isolation.js";
 
 const execFileAsync = promisify(execFile);
@@ -476,6 +477,98 @@ async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd });
   return stdout;
 }
+
+/** What a repository shows of worktrees besides its own checkout. */
+async function leftIn(repo: string): Promise<{ worktrees: number; branches: string; container: boolean }> {
+  return {
+    worktrees: (await git(repo, ["worktree", "list", "--porcelain"])).split("\n").filter((line) => line.startsWith("worktree ")).length - 1,
+    branches: (await git(repo, ["for-each-ref", "--format=%(refname)", "refs/heads/ensemble-workflows"])).trim(),
+    container: await access(`${repo}.ensemble-workflows-worktrees`).then(() => true, () => false)
+  };
+}
+
+const NOTHING_LEFT = { worktrees: 0, branches: "", container: false };
+
+async function postCheckoutHook(repo: string, lines: string[]): Promise<void> {
+  const hook = path.join(repo, ".git", "hooks", "post-checkout");
+  await writeFile(hook, `#!/bin/sh\n${lines.join("\n")}\n`);
+  await chmod(hook, 0o755);
+}
+
+async function until(condition: () => Promise<boolean>): Promise<void> {
+  while (!(await condition())) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+test("a creation its caller stops takes away the checkout, its registration, its branch and what its hook left running", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-stopped-"));
+  const repo = path.join(directory, "repo");
+  const pidFile = path.join(directory, "installer-pid");
+  try {
+    await initialiseRepo(repo);
+    // The hook's own child outlives git and the hook, and goes on writing.
+    await postCheckoutHook(repo, [
+      "mkdir node_modules",
+      `sh -c 'echo $$ > "${pidFile}.new"; mv "${pidFile}.new" "${pidFile}"; while :; do mkdir -p "$PWD/node_modules/a"; : > "$PWD/node_modules/a/$$"; sleep 0.01; done' &`,
+      "wait"
+    ]);
+    const ending = new AbortController();
+    const creating = new GitWorktreeIsolationManager().create(repo, { signal: ending.signal });
+    creating.catch(() => undefined);
+    await until(() => access(pidFile).then(() => true, () => false));
+    ending.abort();
+    await assert.rejects(creating, (error: unknown) => {
+      assert.ok(error instanceof WorktreeCreationError);
+      assert.equal(error.left, null, error.message);
+      return true;
+    });
+    assert.deepEqual(await leftIn(repo), NOTHING_LEFT);
+    const installer = Number(await readFile(pidFile, "utf8"));
+    assert.throws(() => process.kill(installer, 0), { code: "ESRCH" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failing post-checkout hook leaves nothing of the worktree it refused", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-hook-"));
+  const repo = path.join(directory, "repo");
+  try {
+    await initialiseRepo(repo);
+    await postCheckoutHook(repo, ["touch half-installed", "echo 'no registry' >&2", "exit 1"]);
+    await assert.rejects(new GitWorktreeIsolationManager().create(repo), (error: unknown) => {
+      assert.ok(error instanceof WorktreeCreationError);
+      assert.match(error.message, /git worktree add .* failed .*no registry/s);
+      assert.doesNotMatch(error.message, /left behind/);
+      return true;
+    });
+    assert.deepEqual(await leftIn(repo), NOTHING_LEFT);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a worktree that was not made and cannot all be removed is identified, with what remains", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-stuck-"));
+  const repo = path.join(directory, "repo");
+  try {
+    await initialiseRepo(repo);
+    const base = (await git(repo, ["rev-parse", "HEAD"])).trim();
+    // A commit the hook made is somebody's work, so its branch is kept.
+    await postCheckoutHook(repo, ["git commit -q --allow-empty -m hook", "exit 1"]);
+    await assert.rejects(new GitWorktreeIsolationManager().create(repo), (error: unknown) => {
+      assert.ok(error instanceof WorktreeCreationError);
+      assert.equal(error.left?.baseCommit, base);
+      assert.ok(error.remains?.startsWith(`the branch ${error.left?.branch} (`), error.remains ?? "nothing");
+      assert.match(error.message, /; left behind: the branch /);
+      return true;
+    });
+    const left = await leftIn(repo);
+    assert.equal(left.worktrees, 0);
+    assert.match(left.branches, /^refs\/heads\/ensemble-workflows\//);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 for (const detached of [false, true]) {
   test(`finalisation names the worker's ${detached ? "detached commit" : "own branch"}`, async () => {

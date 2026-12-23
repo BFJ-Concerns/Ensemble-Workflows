@@ -514,7 +514,7 @@ and a `state` saying where its work is:
 | `"uncommitted"` | The work is only in the worktree's files (staged, unstaged, or untracked); the branch still points at `baseCommit` |
 | `"committed"` | `tipCommit` holds all of the work |
 | `"committed-and-uncommitted"` | `tipCommit` holds commits, and the worktree also has uncommitted files |
-| `"unknown"` | Clean-up failed, so nothing is claimed about the worktree's contents; it is kept |
+| `"unknown"` | Clean-up failed, after the worker or after the worktree's making did, so nothing is claimed about the worktree's contents; what is there is kept |
 
 `tipCommit` is the commit the worktree ended on, or `null` when the state is
 `"unknown"`. `branch` names the branch checked out at finalisation, or is
@@ -1019,7 +1019,11 @@ worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
 since it was not proven unchanged. Git has two minutes for each step of
 opening or cleaning up a worktree, and an hour to write out the checkout; a
-step that takes longer is ended and counts as failed. A linked
+step that takes longer is ended and counts as failed. A worktree that could not
+be made, whether git or a `post-checkout` hook failed or the run ended first,
+is removed whatever a hook put in it, with its branch. Where part of it cannot
+be removed, or a hook committed to the branch, stderr says what was left
+behind, and the worktree is recorded with the state `"unknown"`. A linked
 worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 

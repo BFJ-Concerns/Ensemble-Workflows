@@ -147,7 +147,10 @@ Branches containing changed work are kept. A detached checkout reports
 `(detached at <commit>)` in place of the branch. Workflow runs report the same
 lines for changed worktrees, omitting unchanged ones. A finalisation failure
 reports `[worktree] finalisation failed for <path> (<branch>): <message>`;
-the retained result's state is `unknown`. Cleanup also retains a created
+the retained result's state is `unknown`. A worktree whose making failed or was
+interrupted is removed with its branch; where part of it could not be, stderr
+reports `[worktree] left behind <path> (<branch>): <what remains and why>`, and
+the worker's result state is `unknown`. Cleanup also retains a created
 branch holding commits absent from its base, even when the worker checked
 out the base again; the diagnostic names that branch and its commit.
 
@@ -397,6 +400,9 @@ code. Other stdout errors remain failures.
   sentinel, and of an opencode 2 worker's session that opencode may later
   resume (see
   [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
+  A worktree still being made for a worker is given up: what git and its hooks
+  had made of it is removed, processes still working in it are ended, and the
+  worker counts as cut short.
   A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.
 - **`process.exit` in a script.** The script runs in the launcher's own

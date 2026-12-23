@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import { assertSalvageEnvelope, executablePath, hermeticEstateEnvironment } from "./estate-process.js";
 
+const execFileAsync = promisify(execFile);
 const launcher = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
 for (const grouping of ["worker", "run"] as const) {
@@ -106,6 +108,65 @@ for (const grouping of ["worker", "run"] as const) {
       assert.equal(manifest.git.end.head, manifest.git.start.head);
       assert.notEqual(manifest.git.end.head, null);
       assert.notEqual(manifest.git.end.dirty, null);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
+  test(`a run ended by ${press} while a worker's worktree is being made leaves none of it and counts the worker cut short`, { timeout: 60_000 }, async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-interrupt-"));
+    const repo = path.join(directory, "repo");
+    const installing = path.join(directory, "installing");
+    const git = async (...args: string[]): Promise<string> => (await execFileAsync("git", ["-C", repo, ...args])).stdout;
+    try {
+      await mkdir(repo);
+      await git("init", "--quiet");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "initial");
+      await executable(path.join(repo, ".git", "hooks", "post-checkout"), [
+        "mkdir node_modules", "echo 'installing dependencies...'", `touch '${installing}'`, "sleep 60", "touch node_modules/done"
+      ]);
+      const script = path.join(directory, "workflow.js");
+      await writeFile(script, `export const meta = { name: "worktree-interrupt" };\nreturn await agent("repair", { engine: "codex", isolation: "worktree" });\n`);
+      const child = spawn(process.execPath, [launcher, script], {
+        cwd: repo,
+        env: hermeticEstateEnvironment({
+          ENSEMBLE_RUN_RECORD: "1",
+          ENSEMBLE_RUN_RECORD_DIR: path.join(directory, "records"),
+          ENSEMBLE_STATUS: "off"
+        }),
+        stdio: ["ignore", "ignore", "pipe"],
+        detached: true
+      });
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+      let running = true;
+      const exit = new Promise<number | null>((resolve) => child.once("close", (code) => { running = false; resolve(code); }));
+      while (running && !(await exists(installing))) await pause(20);
+      assert.ok(running, `the run ended before its worktree was being made\n${stderr}`);
+      if (press === "Ctrl-C") {
+        process.kill(-child.pid!, "SIGINT");
+        await pause(30);
+        if (running) process.kill(-child.pid!, "SIGINT");
+      } else {
+        child.kill("SIGTERM");
+      }
+      assert.equal(await exit, press === "Ctrl-C" ? 130 : 143, stderr);
+
+      assert.doesNotMatch(stderr, /\[worktree\]/);
+      assert.equal((await git("worktree", "list")).trim().split("\n").length, 1);
+      assert.equal(await git("for-each-ref", "refs/heads/ensemble-workflows"), "");
+      assert.equal(await exists(`${repo}.ensemble-workflows-worktrees`), false);
+      const announced = /^\[sentinel\] will write (.+) when the run ends$/m.exec(stderr)?.[1];
+      assert.ok(announced, stderr);
+      const sentinel = JSON.parse(await readFile(announced, "utf8")) as { workers: unknown };
+      assert.deepEqual(sentinel.workers, { cut_short: 1, done: 0, failed: 0, unsettled: 0 });
+      const record = JSON.parse(await readFile(path.join(path.dirname(announced), "agents", "000001", "agent.json"), "utf8")) as {
+        status: string; worktree: unknown; termination_cause: { kind: string; message: string };
+      };
+      assert.deepEqual([record.status, record.worktree, record.termination_cause.kind], ["interrupted", null, "run-interrupted"]);
+      assert.doesNotMatch(record.termination_cause.message, /git/);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

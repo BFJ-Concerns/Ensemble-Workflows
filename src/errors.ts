@@ -2,6 +2,7 @@ import type { EffortBounds } from "./effort-resolution.js";
 import type { EngineAttemptResult } from "./engines.js";
 import type { OpenCodeModelRegistry } from "./opencode-model-registry.js";
 import type { EngineTranscriptArtifact } from "./types.js";
+import type { IsolatedWorktree } from "./worktree-isolation.js";
 
 export class EnsembleError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -802,6 +803,23 @@ export class WorktreeGitUnavailableError extends AgentOptionRejectedError {
 export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
   constructor(cwd: string, options?: ErrorOptions) {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
+  }
+}
+
+/**
+ * A worktree that could not be made, or whose making the run's end stopped.
+ * What git had made of it was taken away again, and `left` is null; where any
+ * of it could not be, `left` identifies the worktree and `remains` says what
+ * is still in the repository and why.
+ */
+export class WorktreeCreationError extends EnsembleError {
+  readonly left: IsolatedWorktree | null;
+  readonly remains: string | null;
+
+  constructor(account: string, leftover: { worktree: IsolatedWorktree; remains: string } | null, options?: ErrorOptions) {
+    super(leftover === null ? account : `${account}; left behind: ${leftover.remains}`, options);
+    this.left = leftover?.worktree ?? null;
+    this.remains = leftover?.remains ?? null;
   }
 }
 

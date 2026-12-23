@@ -14,6 +14,8 @@ export interface LauncherCommandOptions {
    * short, never for a command whose answer the run's shutdown relies on.
    */
   endsWithTerminalInterrupt?: boolean;
+  /** Aborting ends the command as passing a bound does (see `STOP_GRACE_MS`), and the call fails. */
+  signal?: AbortSignal;
 }
 
 /** Why a launcher command gave no result: it could not start, exited non-zero, was ended by a signal, or passed a bound. */
@@ -22,8 +24,9 @@ export class LauncherCommandError extends Error {
   readonly code: string | undefined;
   readonly stderr: string;
   /**
-   * The command passed its time or output bound and was ended for it. It
-   * never gave its answer, so what it asked for may have been done.
+   * The command passed its time or output bound, or its caller's signal
+   * aborted, and it was ended for that. It never gave its answer, so what it
+   * asked for may have been done.
    */
   readonly cutShort: boolean;
   /**
@@ -53,10 +56,10 @@ export class LauncherCommandError extends Error {
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 /**
- * How a command that passed a bound is ended: SIGTERM, then SIGKILL
+ * How a command that passed a bound, or whose caller aborted, is ended: SIGTERM, then SIGKILL
  * `STOP_GRACE_MS` later, then `KILL_CONFIRM_MS` for its exit to be seen. The
  * call therefore settles within `timeoutMs + STOP_GRACE_MS + KILL_CONFIRM_MS`
- * of the command's start, whether or not the command dies: one in an
+ * of the command's start, and within the two graces of an abort, whether or not the command dies: one in an
  * uninterruptible wait outlives even SIGKILL.
  */
 const STOP_GRACE_MS = 2_000;
@@ -84,7 +87,7 @@ export function runLauncherCommand(
   args: readonly string[],
   options: LauncherCommandOptions
 ): Promise<{ stdout: string; stderr: string }> {
-  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(file, [...args], {
       ...(cwd !== undefined ? { cwd } : {}),
@@ -100,8 +103,13 @@ export function runLauncherCommand(
 
     // One timer at a time: the time limit, then each step of ending the command.
     let timer: NodeJS.Timeout;
-    const fail = (ending: string): void => {
+    const onAbort = (): void => cut("was stopped before it finished");
+    const settled = (): void => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (ending: string): void => {
+      settled();
       reject(new LauncherCommandError(`${command} ${ending}`, errorText(), {
         cutShort: cutShort !== null,
         summary: `${path.basename(file)} ${ending}`
@@ -125,6 +133,8 @@ export function runLauncherCommand(
       child.stderr.destroy();
     };
     timer = setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     const collect = (into: Buffer[]) => {
       let bytes = 0;
       return (chunk: Buffer): void => {
@@ -142,12 +152,12 @@ export function runLauncherCommand(
       // A signal that could not be sent is reported here too; the timers
       // above still settle that call.
       if (child.pid !== undefined) return;
-      clearTimeout(timer);
+      settled();
       reject(new LauncherCommandError(error.message, errorText(), { cause: error }));
     });
     child.once("close", (code, signal) => {
       if (cutShort === null && code === 0) {
-        clearTimeout(timer);
+        settled();
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
         return;
       }

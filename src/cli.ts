@@ -715,6 +715,13 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
+      if (event.method === "worktree/leftBehind") {
+        const { path: worktreePath, branch, remains } = event.params;
+        stderr.write(
+          `[worktree] left behind ${String(worktreePath)} (${String(branch)}): its making did not finish, and this could not be removed: ${String(remains)}\n`
+        );
+        return;
+      }
       if (event.method === "worktree/finalisationFailed") {
         const worktreePath = typeof event.params.path === "string" ? event.params.path : "<unknown>";
         const branch = typeof event.params.branch === "string" ? event.params.branch : "<unknown>";

@@ -14577,6 +14577,15 @@ var WorktreePlacementRejectedError = class extends AgentOptionRejectedError {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
   }
 };
+var WorktreeCreationError = class extends EnsembleError {
+  left;
+  remains;
+  constructor(account, leftover, options) {
+    super(leftover === null ? account : `${account}; left behind: ${leftover.remains}`, options);
+    this.left = leftover?.worktree ?? null;
+    this.remains = leftover?.remains ?? null;
+  }
+};
 var TurnTimeoutError = class extends EnsembleError {
   deadline;
   constructor(message, deadline) {
@@ -16643,8 +16652,9 @@ var LauncherCommandError = class extends Error {
   code;
   stderr;
   /**
-   * The command passed its time or output bound and was ended for it. It
-   * never gave its answer, so what it asked for may have been done.
+   * The command passed its time or output bound, or its caller's signal
+   * aborted, and it was ended for that. It never gave its answer, so what it
+   * asked for may have been done.
    */
   cutShort;
   /**
@@ -16669,7 +16679,7 @@ var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var STOP_GRACE_MS = 2e3;
 var KILL_CONFIRM_MS = 1e3;
 function runLauncherCommand(file, args, options) {
-  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(file, [...args], {
       ...cwd !== void 0 ? { cwd } : {},
@@ -16683,8 +16693,13 @@ function runLauncherCommand(file, args, options) {
     const errorText = () => Buffer.concat(stderr).toString("utf8");
     const command = [file, ...args].join(" ");
     let timer;
-    const fail = (ending) => {
+    const onAbort = () => cut("was stopped before it finished");
+    const settled = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (ending) => {
+      settled();
       reject(new LauncherCommandError(`${command} ${ending}`, errorText(), {
         cutShort: cutShort !== null,
         summary: `${path7.basename(file)} ${ending}`
@@ -16706,6 +16721,8 @@ function runLauncherCommand(file, args, options) {
       child.stderr.destroy();
     };
     timer = setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     const collect = (into) => {
       let bytes = 0;
       return (chunk) => {
@@ -16721,16 +16738,16 @@ function runLauncherCommand(file, args, options) {
     child.stderr.on("data", collect(stderr));
     child.on("error", (error) => {
       if (child.pid !== void 0) return;
-      clearTimeout(timer);
+      settled();
       reject(new LauncherCommandError(error.message, errorText(), { cause: error }));
     });
-    child.once("close", (code, signal) => {
+    child.once("close", (code, signal2) => {
       if (cutShort === null && code === 0) {
-        clearTimeout(timer);
+        settled();
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
         return;
       }
-      fail(cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`));
+      fail(cutShort ?? (signal2 !== null ? `was ended by ${signal2}` : `exited with status ${code}`));
     });
   });
 }
@@ -18590,7 +18607,7 @@ import path11 from "node:path";
 
 // src/worktree-isolation.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdir as mkdir5, rmdir, stat as stat3 } from "node:fs/promises";
+import { lstat, mkdir as mkdir5, readdir as readdir4, readlink, rm as rm4, rmdir, stat as stat3 } from "node:fs/promises";
 import path10 from "node:path";
 function unknownWorktreeRecord(worktree) {
   return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
@@ -18607,23 +18624,69 @@ var GitWorktreeIsolationManager = class {
   #git(cwd, args) {
     return git2(cwd, args, { timeoutMs: this.#limits.commandMs });
   }
-  async create(baseCwd) {
+  async create(baseCwd, options = {}) {
+    const { signal } = options;
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
     const worktreePath = path10.join(repoRoots.container, name);
-    await mkdir5(path10.dirname(worktreePath), { recursive: true });
-    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], {
-      timeoutMs: this.#limits.checkoutMs,
-      endsWithTerminalInterrupt: true
-    });
-    const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
-    this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
-    return {
-      path: worktreePath,
-      branch,
-      baseCommit
+    const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    if (signal?.aborted) {
+      throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
+    }
+    await mkdir5(repoRoots.container, { recursive: true });
+    try {
+      await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
+        timeoutMs: this.#limits.checkoutMs,
+        endsWithTerminalInterrupt: true,
+        ...signal === void 0 ? {} : { signal }
+      });
+      if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
+      const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
+      this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
+      return { path: worktreePath, branch, baseCommit };
+    } catch (error) {
+      if (error instanceof WorktreeGitUnavailableError) {
+        await removeEmptyContainer(repoRoots.container);
+        throw error;
+      }
+      const worktree = { path: worktreePath, branch, baseCommit: startCommit };
+      const remains = await this.#discard(repoRoots, worktree);
+      throw new WorktreeCreationError(
+        error instanceof Error ? error.message : String(error),
+        remains === null ? null : { worktree, remains },
+        { cause: error }
+      );
+    }
+  }
+  /**
+   * Take away a worktree no worker was given: its directory whatever it
+   * holds, its registration, and its branch unless something moved that.
+   * git keeps all three when it is stopped, or its `post-checkout` hook
+   * fails, after the files are written out. Resolves null once none is
+   * there, and otherwise with what remains and why.
+   */
+  async #discard({ checkout, container }, { path: directory, branch, baseCommit }) {
+    const ref2 = `refs/heads/${branch}`;
+    const failures = [];
+    const attempt = async (step) => {
+      await step.catch((error) => failures.push(error instanceof Error ? error.message : String(error)));
     };
+    await endProcessesWorkingIn(directory);
+    await attempt(rm4(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
+    await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
+    const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path10.basename(line) === path10.basename(directory)), () => true);
+    const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
+    await removeEmptyContainer(container);
+    const remains = [
+      ...directoryThere ? [`the directory ${directory}`] : [],
+      ...registered ? [`git's registration of the worktree ${directory}`] : [],
+      ...branchThere ? [`the branch ${branch}`] : []
+    ];
+    if (remains.length === 0) return null;
+    return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
   }
   async finish(worktree) {
     const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
@@ -18658,10 +18721,7 @@ var GitWorktreeIsolationManager = class {
     await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
     await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
-    try {
-      await rmdir(path10.dirname(worktree.path));
-    } catch {
-    }
+    await removeEmptyContainer(path10.dirname(worktree.path));
     return {
       ...worktree,
       state,
@@ -18703,6 +18763,41 @@ var GitWorktreeIsolationManager = class {
     return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID2().slice(0, 8)}`;
   }
 };
+async function removeEmptyContainer(container) {
+  try {
+    await rmdir(container);
+  } catch {
+  }
+}
+var LEFTOVER_STOP_GRACE_MS = 2e3;
+var LEFTOVER_KILL_CONFIRM_MS = 1e3;
+async function endProcessesWorkingIn(directory) {
+  const startedAt = Date.now();
+  const signalled = /* @__PURE__ */ new Set();
+  for (; ; ) {
+    const pids = await processesWorkingIn(directory);
+    const waited = Date.now() - startedAt;
+    if (pids.length === 0 || waited > LEFTOVER_STOP_GRACE_MS + LEFTOVER_KILL_CONFIRM_MS) return;
+    const signal = waited < LEFTOVER_STOP_GRACE_MS ? "SIGTERM" : "SIGKILL";
+    for (const pid of pids) {
+      if (signalled.has(`${signal} ${pid}`)) continue;
+      signalled.add(`${signal} ${pid}`);
+      try {
+        process.kill(pid, signal);
+      } catch {
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+async function processesWorkingIn(directory) {
+  const names = await readdir4("/proc").catch(() => []);
+  const found = await Promise.all(names.filter((name) => /^\d+$/.test(name)).map(async (name) => {
+    const cwd = await readlink(`/proc/${name}/cwd`).catch(() => null);
+    return cwd !== null && (cwd === directory || cwd.startsWith(`${directory}${path10.sep}`)) ? [Number(name)] : [];
+  }));
+  return found.flat();
+}
 function inspectedState(observed2) {
   if (observed2.committed) {
     return observed2.uncommitted ? "committed-and-uncommitted" : "committed";
@@ -18743,12 +18838,12 @@ var AgentPlacementManager = class {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     assertDirectory(requestedCwd, () => statSync3(requestedCwd));
   }
-  async open(options) {
+  async open(options, signal) {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     if (options.isolation !== "worktree") {
       return { cwd: requestedCwd };
     }
-    const worktree = await this.#worktreeManager.create(requestedCwd);
+    const worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
     return { cwd: worktree.path, worktree };
   }
   async close(placement) {
@@ -19040,17 +19135,17 @@ function resolveLeanStart(engine, support) {
 import { spawn as spawn3 } from "node:child_process";
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
-import { access, readFile as readFile7, readdir as readdir6, stat as stat5 } from "node:fs/promises";
+import { access, readFile as readFile7, readdir as readdir7, stat as stat5 } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path14 from "node:path";
 
 // src/scope-subgroup.ts
-import { mkdir as mkdir6, readFile as readFile6, readdir as readdir5, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
+import { mkdir as mkdir6, readFile as readFile6, readdir as readdir6, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
 import path13 from "node:path";
 
 // src/worker-scopes.ts
 import { spawn as spawn2 } from "node:child_process";
-import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
+import { readFile as readFile5, readdir as readdir5 } from "node:fs/promises";
 import path12 from "node:path";
 var PLACEMENT_ATTEMPTS = 3;
 var RUN_SCOPE_GROUP = "run";
@@ -19453,7 +19548,7 @@ async function processTree(pid, procDir = "/proc") {
   while (queue.length > 0) {
     const parent = queue.shift();
     const taskDir = path12.join(procDir, String(parent), "task");
-    const tasks = await readdir4(taskDir).catch(() => []);
+    const tasks = await readdir5(taskDir).catch(() => []);
     for (const task of tasks) {
       const children = await readFile5(path12.join(taskDir, task, "children"), "utf8").catch(() => "");
       for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
@@ -19573,7 +19668,7 @@ async function cgroupOf(pid, procDir) {
   return line === void 0 ? null : line.slice("0::".length);
 }
 async function members(directory) {
-  const entries = await readdir5(directory, { withFileTypes: true }).catch((error) => {
+  const entries = await readdir6(directory, { withFileTypes: true }).catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
@@ -19979,7 +20074,7 @@ function groupExists(pgid) {
 async function groupLive(pgid) {
   if (!groupExists(pgid)) return false;
   let sawMember = false;
-  for (const name of await readdir6("/proc")) {
+  for (const name of await readdir7("/proc")) {
     if (!/^\d+$/.test(name)) continue;
     const info = await readFile7(`/proc/${name}/stat`, "utf8").catch((error) => {
       if (error.code === "ENOENT" || error.code === "ESRCH") return null;
@@ -21003,7 +21098,7 @@ function rank(state) {
 
 // src/resource-preflight.ts
 import { randomBytes } from "node:crypto";
-import { mkdtemp as mkdtemp2, rm as rm4, stat as stat6 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, rm as rm5, stat as stat6 } from "node:fs/promises";
 import { createServer } from "node:net";
 import path16 from "node:path";
 
@@ -21119,7 +21214,7 @@ async function probeEntryCreation(requirement, dir) {
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
-  await rm4(scratch, { recursive: true, force: true });
+  await rm5(scratch, { recursive: true, force: true });
   return null;
 }
 async function probeSocketBinding(requirement, dir) {
@@ -21137,7 +21232,7 @@ async function probeSocketBinding(requirement, dir) {
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
-  await rm4(socketPath, { force: true });
+  await rm5(socketPath, { force: true });
   return null;
 }
 var MAX_SOCKET_PATH_BYTES = 107;
@@ -21909,7 +22004,7 @@ function laterTurnPrompt(parts) {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, readlink, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
+import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir8, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
 import path19 from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -22616,7 +22711,7 @@ var ClaudeCliControlPlane = class {
     return dir;
   }
   async #removeSettingsDir(dir) {
-    await rm5(dir, { recursive: true, force: true }).catch(() => void 0);
+    await rm6(dir, { recursive: true, force: true }).catch(() => void 0);
   }
   /**
    * Remove every per-dispatch settings directory whose recorded owner is
@@ -22638,7 +22733,7 @@ var ClaudeCliControlPlane = class {
    */
   async #sweepOrphanedSettingsDirs() {
     const root = temporaryDirectory(process.env, process.cwd()).path;
-    const entries = await readdir7(root, { withFileTypes: true }).catch(() => []);
+    const entries = await readdir8(root, { withFileTypes: true }).catch(() => []);
     const host = hostname3();
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
@@ -22685,7 +22780,7 @@ var ClaudeCliControlPlane = class {
     const filename = `${handle.sessionId}.jsonl`;
     let projectDirs;
     try {
-      const entries = await readdir7(this.#projectsDir, { withFileTypes: true });
+      const entries = await readdir8(this.#projectsDir, { withFileTypes: true });
       projectDirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
     } catch {
       return null;
@@ -22808,7 +22903,7 @@ var ClaudeCliControlPlane = class {
       };
     } finally {
       await this.#run(this.#tmuxBin, [...server, "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
-      await rm5(socketDir, { recursive: true, force: true }).catch(() => void 0);
+      await rm6(socketDir, { recursive: true, force: true }).catch(() => void 0);
     }
   }
   /**
@@ -22873,7 +22968,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink(path19.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink2(path19.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -23060,7 +23155,7 @@ var ClaudeCliControlPlane = class {
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
     await this.#run(this.#tmuxBin, ["-S", path19.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
-    await rm5(directory, { recursive: true, force: true });
+    await rm6(directory, { recursive: true, force: true });
   }
   #operationSignal() {
     const context = controlCommandContext.getStore();
@@ -23204,7 +23299,7 @@ var ClaudeCliControlPlane = class {
     const needle = `${WORKER_MARKER_VARIABLE}=${dispatchName}`;
     let entries;
     try {
-      entries = await readdir7(this.#procDir);
+      entries = await readdir8(this.#procDir);
     } catch {
       return [];
     }
@@ -26639,7 +26734,7 @@ function asObject(value) {
 // src/agy-strip-preparation.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
-import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
+import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir9, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path21 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
@@ -27189,7 +27284,7 @@ var AgyStripPreparer = class {
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
     const bundled = path21.join(agyHome(this.#options.env, cwd), "builtin", "skills");
-    const shipped = await readdir8(bundled).catch((error) => {
+    const shipped = await readdir9(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
@@ -27293,7 +27388,7 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 `;
 }
 async function seal(directory) {
-  for (const entry of await readdir8(directory, { withFileTypes: true })) {
+  for (const entry of await readdir9(directory, { withFileTypes: true })) {
     if (entry.isDirectory()) await seal(path21.join(directory, entry.name));
     else await chmod(path21.join(directory, entry.name), 256);
   }
@@ -27302,12 +27397,12 @@ async function seal(directory) {
 async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
-    for (const entry of await readdir8(at2, { withFileTypes: true })) {
+    for (const entry of await readdir9(at2, { withFileTypes: true })) {
       if (entry.isDirectory()) await unseal(path21.join(at2, entry.name));
     }
   };
   await unseal(directory);
-  await rm6(directory, { recursive: true, force: true });
+  await rm7(directory, { recursive: true, force: true });
 }
 
 // src/scheduler.ts
@@ -27372,7 +27467,7 @@ var Scheduler = class {
 
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
-import { mkdtemp as mkdtemp5, rm as rm7, writeFile as writeFile8 } from "node:fs/promises";
+import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
 import path22 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
@@ -27434,7 +27529,7 @@ var TaskFiles = class {
   async close() {
     this.#closed = true;
     const directory = await this.#directory?.catch(() => null);
-    if (directory !== null && directory !== void 0) await rm7(directory, { recursive: true, force: true });
+    if (directory !== null && directory !== void 0) await rm8(directory, { recursive: true, force: true });
   }
 };
 async function deliverableMessage(task, assemble, fits, files) {
@@ -28726,7 +28821,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir10, readFile as readFile11, rm as rm9, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path23 from "node:path";
 
@@ -28766,15 +28861,15 @@ async function sweepAbandonedOpenCodeProfiles() {
   const parent = await stat7(root).catch(() => null);
   if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
   const host = hostname4();
-  const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir10(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
     const directory = path23.join(root, entry.name);
     try {
-      const profile = await lstat(directory);
+      const profile = await lstat2(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
       const recordPath = path23.join(directory, OWNER_FILENAME2);
-      if (!(await lstat(recordPath)).isFile()) continue;
+      if (!(await lstat2(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
       try {
@@ -28784,7 +28879,7 @@ async function sweepAbandonedOpenCodeProfiles() {
         await record.close();
       }
       if (await judgeOwnerGone(owner, "/proc", host) === "owner-process-gone") {
-        await rm8(directory, { recursive: true, force: true });
+        await rm9(directory, { recursive: true, force: true });
       }
     } catch {
     }
@@ -28798,7 +28893,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const close = async () => {
     await unnamed?.close();
     unnamed = void 0;
-    await rm8(directory, { recursive: true, force: true });
+    await rm9(directory, { recursive: true, force: true });
   };
   try {
     await writeFile9(path23.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
@@ -28820,7 +28915,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
 async function writeUnnamed(file, text, procRoot) {
   const handle = await open(file, "wx+", 384);
   try {
-    await rm8(file);
+    await rm9(file);
     await handle.writeFile(text);
     await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
     if (await readFile11(file, "utf8").catch(() => null) !== text) {
@@ -32088,11 +32183,13 @@ function optionsForTarget(options, target) {
 }
 var RUN_ENDED_LEG = {
   "in-flight": "while this worker's turn was in flight",
+  placing: "while this worker's worktree was being made, so its turn never started",
   queued: "before this worker's queued turn was dispatched",
   dispatching: "before this worker's dispatch record landed, so no outcome was observed"
 };
 var BODY_RETURNED_LEG = {
   "in-flight": "its turn was cut short in flight",
+  placing: "its worktree was still being made, so its turn never started",
   queued: "its queued turn was never dispatched",
   dispatching: "its dispatch record was still landing, so no outcome was observed"
 };
@@ -32256,6 +32353,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** The first close() call's run, latched so later calls join it. */
   #closeRun = null;
   #closed = false;
+  /** Aborts as the run closes, for work of the harness's own that no engine's teardown reaches. */
+  #runEnded = new AbortController();
   #workerSessions = /* @__PURE__ */ new Set();
   #sessionCounter = 0;
   /** Injectable clock (tests): drives the staleness mark's idle reading. */
@@ -32986,14 +33085,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       state.stripRoutes = this.#recordStripRoutesFor(agentRecord, targetEngine, options.strip);
       state.leanRoute = this.#recordLeanRouteFor(agentRecord, targetEngine, options.lean);
     }
-    state.placement ??= await this.#placement.open({
-      ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
-      ...options.isolation !== void 0 ? { isolation: options.isolation } : {}
-    });
+    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
     if (state.closed || this.#closed) {
-      const placement = state.placement;
-      state.placement = null;
-      await this.#placement.close(placement).catch(() => void 0);
+      await this.#closeSessionPlacement(state);
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
     agentRecord.resolvedCwd = state.placement.cwd;
@@ -33143,6 +33237,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch {
     }
     await state.pendingTurn?.catch(() => void 0);
+    await this.#closeSessionPlacement(state);
+  }
+  /** Finalise the worktree a session holds, if any, and publish what became of it on every turn's record. */
+  async #closeSessionPlacement(state) {
     const placement = state.placement;
     state.placement = null;
     if (placement !== null) {
@@ -33725,6 +33823,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#shutdownAgentStatus = status;
     this.#closeOccasion = occasion;
     this.#closed = true;
+    this.#runEnded.abort();
     this.#engines.runEnding();
     for (const call of this.#openCalls) {
       void call.outward?.catch(() => void 0);
@@ -33834,6 +33933,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (this.#closed && (isRunEnding(error) || error instanceof EngineShutdownError || error instanceof TurnTimeoutError || substrate instanceof AppServerExitedError)) {
       return this.#closeCause(dispatch);
     }
+    if (this.#closed && error instanceof WorktreeCreationError) {
+      return this.#closeCause("placing");
+    }
     return null;
   }
   /**
@@ -33891,7 +33993,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * moves on, the refused target's placement already closed here).
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
-    const placement = await this.#placement.open(options);
+    const placement = await this.#openPlacement(options, agentId, agentRecord);
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -33986,6 +34088,30 @@ var EnsembleRuntime = class _EnsembleRuntime {
       };
     }
     return completion.execution;
+  }
+  /**
+   * Open a call's or session's placement. A worktree that could not be made
+   * and could not all be taken away again is published as one left behind.
+   */
+  async #openPlacement(options, agentId, agentRecord) {
+    try {
+      return await this.#placement.open({
+        ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
+        ...options.isolation !== void 0 ? { isolation: options.isolation } : {}
+      }, this.#runEnded.signal);
+    } catch (error) {
+      if (error instanceof WorktreeCreationError && error.left !== null) {
+        agentRecord.resolvedCwd = error.left.path;
+        const worktree = unknownWorktreeRecord(error.left);
+        this.#publishWorktree(agentRecord, worktree);
+        this.#emitEvent({
+          method: "worktree/leftBehind",
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains },
+          receivedAt: Date.now()
+        });
+      }
+      throw error;
+    }
   }
   async #publishSessionWorktree(state, worktree) {
     this.worktrees.push(worktree);
@@ -40653,7 +40779,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants4 } from "node:fs";
-import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
+import { access as access3, readdir as readdir11, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import path25 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
@@ -40734,7 +40860,7 @@ async function resolveWorkflowName(name, options) {
 async function listRegistryDir(dir, scope, readMeta) {
   let directoryEntries;
   try {
-    directoryEntries = await readdir10(dir, { withFileTypes: true });
+    directoryEntries = await readdir11(dir, { withFileTypes: true });
   } catch (error) {
     if (isMissingDirectory(error)) {
       return { entries: [], notes: [] };
@@ -42447,6 +42573,14 @@ async function runEnsembleCli(argv, options = {}) {
         });
         stderr.write(
           `[${engine}] agent ${agentId}${label} attempt ${attempt} stopped a command and could not establish that everything it started has ended: ${accounts.join("; ")}
+`
+        );
+        return;
+      }
+      if (event.method === "worktree/leftBehind") {
+        const { path: worktreePath2, branch: branch2, remains } = event.params;
+        stderr.write(
+          `[worktree] left behind ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and this could not be removed: ${String(remains)}
 `
         );
         return;

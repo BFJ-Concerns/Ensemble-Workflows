@@ -142,8 +142,11 @@ On the command line it is `agent --target <name>`.
 - Names are resolved before any worker spawns, from the bindings read when
   the run starts. A rebinding reaches the next run, never one in flight.
 - A binding with no model takes the script's `defaults` model for the bound
-  engine, or else the engine's own default. That engine's `defaults` block
-  also supplies `effort` and `fallback` where the call leaves them unset.
+  engine. Where `defaults` gives none, a call bound to `codex`, `claude` or
+  `agy` runs the engine's own default, and one bound to `opencode` or
+  `zcode` is refused before it spawns, since those engines require a model.
+  The bound engine's `defaults` block also supplies `effort` and `fallback`
+  where the call leaves them unset.
 - A name the machine does not bind is refused with
   `NamedTargetRejectedError`, which lists the names the file does bind.
 

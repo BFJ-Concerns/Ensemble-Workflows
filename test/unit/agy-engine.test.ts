@@ -559,6 +559,33 @@ test("agy's notice of a provider's server error, or of one out of reach, is avai
   }
 });
 
+test("agy's notice that leaves out the provider's status is judged by the one in agy's log", async (t) => {
+  const outage = { class: "availability", rule: "agy.provider-internal-error" };
+  const other = { class: "unclassified", rule: "agy.turn-error" };
+  // As agy 1.6.3 does with a model gateway's JSON error: the notice has the message alone, and the log its status.
+  const cases = [
+    ["Something odd happened", "UNIMPLEMENTED (code 501)", outage],
+    ["Something odd happened", "INVALID_ARGUMENT (code 400)", other],
+    ["Internal server error", "INVALID_ARGUMENT (code 400)", other],
+    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500)", other],
+    // With no log to read, only the standard wording of a server error stands for its status.
+    ["Internal server error", null, outage],
+    ["Bad Gateway", null, outage],
+    ["Something odd happened", null, other],
+    ["request failed with empty body (code 500)", null, outage]
+  ] as const;
+  const { runtime } = await scriptedRuntime(t, {
+    counter: await turnCounter(t),
+    turns: cases.map(([text, status]) => [
+      ...(status === null ? [] : [{ log: `agent executor error: generating and executing: ${status}: ${text}` }]), notice(text), UNMETERED
+    ])
+  }, 1);
+  for (const [text, status, expected] of cases) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected, `${text} (${status})`);
+  }
+});
+
 test("a worker's message in the form of agy's notice is its answer where agy reports or records the model's words", async (t) => {
   const usage = { update: { sessionUpdate: "usage_update", used: 109, size: 1000 } };
   const text = "The quota table is empty.";

@@ -60,6 +60,7 @@
 // `launches` is a file that gains one JSON line per start: its arguments, and whether a
 // gateway was set.
 //   { update: {...} }           send one session/update
+//   { log: text }               add a line to the server's log under $HOME, as agy 1.6.3 names it
 //   { permission: toolCallId }  ask approval, then report the answer received
 //   { turn: true }              start an automatic turn in the same conversation
 //   { turn: path }              start a subagent's turn, working in that directory too
@@ -274,6 +275,11 @@ async function playTurn(id, sessionId, prompt, steps) {
       if (gathered === null) return leave(steps.slice(index + 1), { usage: USAGE });
       record(conversation, "SYSTEM", "SYSTEM_MESSAGE", "The following is a <SYSTEM_MESSAGE> not actually sent by the user.");
       recordResponse(conversation);
+    }
+    if (step.log !== undefined) {
+      const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "log");
+      mkdirSync(logs, { recursive: true });
+      appendFileSync(path.join(logs, `acp-server-20261223_183151-${process.pid}.log`), `E1223 18:31:52.459176     339 errorreport.go:271] ${step.log}\n`);
     }
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
     if (step.listSkills === true) {

@@ -23,10 +23,12 @@ import {
 import {
   AGY_USER_REQUEST_BYTES,
   agyConversationRecordPath,
+  agyHome,
   readAgyConversationRecord,
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
+import { agyLoggedStatus, agyReportedStatus } from "./agy-server-log.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
@@ -170,6 +172,11 @@ const STRIP_LOAD_MS = 10_000;
  */
 const AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
 
+/** What a notice says, without its sign. */
+function noticeWords(notice: string): string {
+  return notice.trim().replace(/^⚠\s*/, "");
+}
+
 /**
  * What takes up a turn that was stopped before its model was called: agy
  * refuses an empty message, and the conversation already holds what the
@@ -301,6 +308,8 @@ class AgyWorker {
   #stop: Promise<CommandStop> | null = null;
   /** Where agy keeps its own record of a conversation. */
   #recordOf: (conversation: string) => string;
+  /** agy's own directory, where its server keeps a log. */
+  #home: string;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
   /**
@@ -314,13 +323,14 @@ class AgyWorker {
 
   private constructor(
     client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
-    guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
+    home: string, guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
   ) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
+    this.#home = home;
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -370,7 +380,7 @@ class AgyWorker {
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
+      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
@@ -424,6 +434,13 @@ class AgyWorker {
   async wroteLast(message: string): Promise<boolean> {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
+  }
+
+  /** The status of the provider's reply behind agy's notice, from its words or else agy's log; null where neither gives it. */
+  async statusBehind(notice: string): Promise<number | null> {
+    const words = noticeWords(notice);
+    const { pid } = this.client;
+    return agyReportedStatus(words) ?? (pid === null ? null : await agyLoggedStatus(this.#home, pid, words));
   }
 
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
@@ -636,6 +653,8 @@ interface AgyTurn {
   finalText: string;
   /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
   notice: string | null;
+  /** The status of the provider's reply behind that notice, or null where agy shows none. */
+  noticeStatus: number | null;
   /** Every message of the turn. */
   written: MessageTexts;
   startedAt: number;
@@ -719,7 +738,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, noticeStatus: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -931,6 +950,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
+  if (turn.notice !== null) turn.noticeStatus = await worker.statusBehind(turn.notice);
   return turn;
 }
 
@@ -1069,7 +1089,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice, modelless);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeStatus, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -1091,7 +1111,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice, modelless);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeStatus, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -1132,8 +1152,8 @@ const PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 
 const PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
 /** Its wording for a provider's 504. */
 const PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
-/** The status of the provider's reply, as agy opens a notice with it: `INTERNAL (code 500): …`, `request failed (code 502): …`. */
-const NOTICE_STATUS = /^\s*(?:⚠\s*)?(?:[A-Z_]+|request failed) \(code (\d{3})\)/;
+/** The whole of a server error's standard wording, which stands for its status where agy shows none. */
+const SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
 /** How a turn ends in a session that has no model to run on. */
 const NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 
@@ -1141,18 +1161,19 @@ const NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 const NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
 
 /**
- * What a turn that ended in agy's own notice failed with. `modelless` is a
+ * What a turn that ended in agy's own notice failed with. `status` is that of
+ * the provider's reply, or null where agy shows none. `modelless` is a
  * turn whose session has no model to run on, which agy opens where it could
  * not fetch its model list.
  */
-function noticeFailure(notice: string, modelless: boolean): EngineAttemptFailure {
+function noticeFailure(notice: string, status: number | null, modelless: boolean): EngineAttemptFailure {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
-  const status = Number(NOTICE_STATUS.exec(notice)?.[1]);
-  if (PROVIDER_TIMED_OUT.test(notice) || (isServerErrorStatus(status) && !blamesRequest(notice))) return { kind: "agy-provider-error", message };
+  const serverError = isServerErrorStatus(status) || (status === null && SERVER_ERROR_WORDS.test(noticeWords(notice)));
+  if (PROVIDER_TIMED_OUT.test(notice) || (serverError && !blamesRequest(notice))) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 

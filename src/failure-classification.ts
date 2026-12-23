@@ -341,6 +341,15 @@ const CLAUDE_AVAILABILITY_CODES = new Map<string, string>([
 ]);
 
 /**
+ * How a lost connection to the API reads once Claude Code's own retries are
+ * spent: the code `server_error` with no status, since nothing answered, and
+ * the system's name for the fault in the words, as in "API Error: Connection
+ * refused … (ECONNREFUSED)" (driven on 2.1.357).
+ */
+const CLAUDE_CONNECTION_FAULT =
+  /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
+
+/**
  * The availability class moves a call down its fallback chain, where the
  * same prompt is launched on another target. A kind the engine raises may
  * therefore sit in that class only when the failure shows the session never
@@ -445,6 +454,9 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // As on Codex, the broken promise is the failure, whatever condition
   // opencode was retrying on.
   ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
+  // opencode 1 stopped at a configuration file, or opencode 2 passed one over
+  // and has no route to the model: every retry meets the same file.
+  ["opencode-configuration-error", { class: "availability", rule: "opencode.configuration-error" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -452,8 +464,8 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
 /**
  * The provider conditions opencode 2 names in a run's error (read from
  * v2.6.7), which the engine records as `diagnostics.opencode.error_type`.
- * opencode has already spent its own request retries on a rate limit or an
- * internal error before the run fails on it.
+ * opencode has already spent its own request retries on a rate limit, an
+ * internal error or a lost connection before the run fails on it.
  */
 const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
   ["provider.quota", "opencode.usage-limit"],
@@ -465,7 +477,8 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
   ["provider.budget-limit", "opencode.usage-limit"],
   ["provider.model-budget-limit", "opencode.usage-limit"],
   ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"]
+  ["provider.internal", "opencode.provider-internal-error"],
+  ["provider.transport", "opencode.provider-unreachable"]
 ]);
 
 /**
@@ -559,7 +572,7 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "codex":
       return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(kind, evidence.diagnostics);
+      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
     case "opencode": {
       const rule = openCodeProviderRule(evidence);
       if (rule !== undefined) return { class: "availability", rule };
@@ -653,10 +666,36 @@ function classifyCodexFailure(
   if (knownFailure !== undefined) {
     return knownFailure;
   }
+  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
   if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
     return { class: "unclassified", rule: "codex.provider-request-rejected" };
   }
   return { class: "unclassified", rule: null };
+}
+
+/** The message of the error a Codex notification carries, or undefined where the payload holds none. */
+function codexNotifiedMessage(payload: string | null | undefined): string | undefined {
+  if (payload == null) return undefined;
+  try {
+    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
+    return typeof message === "string" ? message : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How Codex words a connection to its provider that failed or broke off, once
+ * its own retries are spent. It names the condition only `other` by then
+ * (driven on codex-cli 0.177.1). A reply the provider itself ended early
+ * opens with the same words and goes on in others.
+ */
+const CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
+
+function codexLostProvider(payload: string | null | undefined): boolean {
+  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
 }
 
 /**
@@ -665,15 +704,11 @@ function classifyCodexFailure(
  * not incidental words in the diagnostic or the catch-all `other` alone.
  */
 function codexProviderRejectedRequest(payload: string | null | undefined): boolean {
-  if (payload == null) {
+  const message = codexNotifiedMessage(payload);
+  if (message === undefined) {
     return false;
   }
   try {
-    const notification: unknown = JSON.parse(payload);
-    const message = objectField(objectField(notification, "error"), "message");
-    if (typeof message !== "string") {
-      return false;
-    }
     const provider: unknown = JSON.parse(message);
     return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
   } catch {
@@ -687,13 +722,15 @@ function objectField(value: unknown, key: string): unknown {
     ? (value as Record<string, unknown>)[key] : undefined;
 }
 
-function classifyClaudeFailure(kind: string, diagnostics: JsonObject | undefined): FailureClassification {
+function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
   if (kind === "claude-worker-diagnostic") {
     const apiError = claudeApiErrorOf(diagnostics);
     if (apiError !== null) {
       const byStatus = apiError.status === null ? undefined : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const rule = byStatus ?? byCode;
+      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
+        ? "claude.provider-unreachable" : undefined;
+      const rule = byStatus ?? byCode ?? unreachable;
       if (rule !== undefined) {
         return { class: "availability", rule };
       }
@@ -721,6 +758,11 @@ function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number
   };
 }
 
+/** Whether opencode 2's own account of a failure says the model lacks the variant asked for. */
+export function isOpenCodeVariantRefusal(account: string): boolean {
+  return account.startsWith("Variant unavailable for ");
+}
+
 /** A provider's explicit refusal of the selected reasoning level is permanent for this dispatch. */
 function isEffortRejection(message: string): boolean {
   return /(?:reasoning[._ -]?effort|model_reasoning_effort|reasoning level|effort level)/i.test(message) &&
@@ -737,7 +779,7 @@ function isProviderEffortRejection(evidence: AttemptFailureEvidence): boolean {
   }
   // opencode 2 refuses a variant the model does not offer in the same way.
   if (engine === "opencode") {
-    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
+    return failure.kind === "opencode-run-error" && isOpenCodeVariantRefusal(failure.message.replace(/^opencode run failed: /, ""));
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);

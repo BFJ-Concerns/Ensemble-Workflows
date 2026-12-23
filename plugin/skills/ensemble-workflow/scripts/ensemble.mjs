@@ -20821,6 +20821,7 @@ var CLAUDE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["rate_limit_error", "claude.rate-limit"],
   ["overloaded_error", "claude.overloaded"]
 ]);
+var CLAUDE_CONNECTION_FAULT = /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -20897,6 +20898,9 @@ var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // As on Codex, the broken promise is the failure, whatever condition
   // opencode was retrying on.
   ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
+  // opencode 1 stopped at a configuration file, or opencode 2 passed one over
+  // and has no route to the model: every retry meets the same file.
+  ["opencode-configuration-error", { class: "availability", rule: "opencode.configuration-error" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -20910,7 +20914,8 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
   ["provider.budget-limit", "opencode.usage-limit"],
   ["provider.model-budget-limit", "opencode.usage-limit"],
   ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"]
+  ["provider.internal", "opencode.provider-internal-error"],
+  ["provider.transport", "opencode.provider-unreachable"]
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -20971,7 +20976,7 @@ function classifyAttemptFailure(evidence) {
     case "codex":
       return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(kind, evidence.diagnostics);
+      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
     case "opencode": {
       const rule = openCodeProviderRule(evidence);
       if (rule !== void 0) return { class: "availability", rule };
@@ -21032,21 +21037,33 @@ function classifyCodexFailure(kind, diagnostic) {
   if (knownFailure !== void 0) {
     return knownFailure;
   }
+  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
   if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
     return { class: "unclassified", rule: "codex.provider-request-rejected" };
   }
   return { class: "unclassified", rule: null };
 }
+function codexNotifiedMessage(payload) {
+  if (payload == null) return void 0;
+  try {
+    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
+    return typeof message === "string" ? message : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
+function codexLostProvider(payload) {
+  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
+}
 function codexProviderRejectedRequest(payload) {
-  if (payload == null) {
+  const message = codexNotifiedMessage(payload);
+  if (message === void 0) {
     return false;
   }
   try {
-    const notification = JSON.parse(payload);
-    const message = objectField(objectField(notification, "error"), "message");
-    if (typeof message !== "string") {
-      return false;
-    }
     const provider = JSON.parse(message);
     return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
   } catch {
@@ -21056,13 +21073,14 @@ function codexProviderRejectedRequest(payload) {
 function objectField(value, key) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value[key] : void 0;
 }
-function classifyClaudeFailure(kind, diagnostics) {
+function classifyClaudeFailure({ kind, message }, diagnostics) {
   if (kind === "claude-worker-diagnostic") {
     const apiError = claudeApiErrorOf(diagnostics);
     if (apiError !== null) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const rule = byStatus ?? byCode;
+      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
+      const rule = byStatus ?? byCode ?? unreachable;
       if (rule !== void 0) {
         return { class: "availability", rule };
       }
@@ -21084,6 +21102,9 @@ function claudeApiErrorOf(diagnostics) {
     type: typeof record.type === "string" ? record.type : null
   };
 }
+function isOpenCodeVariantRefusal(account) {
+  return account.startsWith("Variant unavailable for ");
+}
 function isEffortRejection(message) {
   return /(?:reasoning[._ -]?effort|model_reasoning_effort|reasoning level|effort level)/i.test(message) && /(?:unsupported|not supported|does not support|not (?:a )?valid|invalid|not allowed|must be one of|supported values|supported (?:efforts|levels))/i.test(message);
 }
@@ -21093,7 +21114,7 @@ function isProviderEffortRejection(evidence) {
     return failure.kind === "zcode-run-error" && /^zcode run failed: Unsupported reasoning level "/.test(failure.message);
   }
   if (engine === "opencode") {
-    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
+    return failure.kind === "opencode-run-error" && isOpenCodeVariantRefusal(failure.message.replace(/^opencode run failed: /, ""));
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);
@@ -29144,6 +29165,11 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else if (turn.finalText.trim().length === 0 && turn.written.all.trim().length > 0) {
+        evidence.attemptFailure = {
+          kind: "empty-output",
+          message: "agy's turn ended with no text after its last tool call, so the worker gave no answer"
+        };
       } else {
         evidence.text = turn.finalText;
       }
@@ -30804,12 +30830,13 @@ var OpenCodeEngineInvocation = class {
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
       const passedOver = run.passedOver === void 0 ? null : passedOverAccount(run.passedOver);
+      const configurationFault = reportedFailure === null ? openCodeConfigurationFault(run.stderr) !== null : passedOver !== null && run.passedOver !== void 0 && "files" in run.passedOver && !isOpenCodeVariantRefusal(reportedFailure.message);
       const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          kind: loss !== null ? "opencode-worker-lost" : configurationFault ? "opencode-configuration-error" : "opencode-run-error",
           message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
@@ -31319,7 +31346,7 @@ var SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
 function privateServerLoss(events, exportData) {
   const printed = lastPrintedError(events);
   if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
-  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  const account = printed.message.replace(SERVER_LOST, "");
   if (SERVER_LOST.test(printed.message)) {
     return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
   }
@@ -31332,15 +31359,18 @@ function workerProcessLoss(run, events, messages) {
   const signal = endingSignal(run);
   if (signal === null) return null;
   const retried = outstandingRetryError(events, messages);
-  const stderr = run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
+function standardErrorAccount({ stderr }) {
+  return openCodeConfigurationFault(stderr) ?? stderr.trim();
 }
 function openCodeFailureMessage(run, events, messages) {
   const reported = streamedFailure(events) ?? outstandingRetryError(events, messages);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
@@ -31410,7 +31440,12 @@ function reportedRunFailure(run, events, messages, text) {
   const tool = lastTool.tool ?? lastTool.name;
   return { message: `tool ${typeof tool === "string" ? tool : "unknown"} failed: ${error?.message ?? "no diagnostic reported"}` };
 }
+var FETCH_ADVICE = / For more information, pass `verbose: true` in the second argument to fetch\(\)\.?/;
 function errorFromEvent(event) {
+  const failure = carriedError(event);
+  return failure === null ? null : { ...failure, message: failure.message.replace(FETCH_ADVICE, "") };
+}
+function carriedError(event) {
   if (!isRecord2(event)) {
     return null;
   }

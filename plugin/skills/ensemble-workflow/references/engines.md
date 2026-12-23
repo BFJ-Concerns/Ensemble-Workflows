@@ -428,7 +428,9 @@ Each worker is one session of Google's Antigravity CLI.
   writes after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the
-  answer.
+  answer. A turn that ends with nothing written after its last tool call
+  fails as `empty-output`, and the attempt's `raw_output` keeps what the
+  worker had written before.
 - **Prompt size:** `agy` shows a worker at most 192,000 bytes of one
   message, its own wrapper included, and silently cuts the rest. A task
   that would take a message past that (about 187,600 bytes with no

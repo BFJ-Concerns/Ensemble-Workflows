@@ -993,9 +993,9 @@ The fields present throughout a record's lifetime are:
 - `raw_output`: final raw model text, or the latest raw failed output, in which
   text kept from several messages has a line break between them. `null`
   means no output was produced; `""` means the worker answered with empty
-  text. Attempt records use the same convention. An opencode attempt that
+  text. Attempt records use the same convention. An opencode or agy attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
+  there can carry the worker's narration; a Codex or zcode attempt whose turn
   failed or was cut short holds all of it too. One whose answer failed its
   schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.
@@ -1173,8 +1173,9 @@ The fields present throughout a record's lifetime are:
     session); empty for engines without background tasks.
 - `classification` on a failed attempt holds `{ class, rule }`. The
   `"availability"` class includes missing or rejected credentials, an
-  exhausted allowance, provider overload past its own retry, and an engine
-  process that died or never started. Only this class advances a fallback
+  exhausted allowance, a provider overloaded or out of reach past the engine's
+  own retries, a configuration file that keeps opencode from the worker's
+  model, and an engine process that died or never started. Only this class advances a fallback
   chain, consuming no attempt when it does. The `"output"` class covers
   empty, unparseable or off-schema answers and streams stopped by the
   whitespace bound. Output failures retry in place except when the bound
@@ -1289,7 +1290,7 @@ on the same target.
 | `codex.usage-limit` | `availability` | Codex reported `usageLimitExceeded` |
 | `codex.rate-limit` | `availability` | Codex reported `rateLimitExceeded`, or `responseTooManyFailedAttempts` with a last status of 429 |
 | `codex.server-overloaded` | `availability` | Codex reported `serverOverloaded` |
-| `codex.provider-unreachable` | `availability` | Codex reported `httpConnectionFailed` or `responseStreamConnectionFailed` |
+| `codex.provider-unreachable` | `availability` | Codex reported `httpConnectionFailed` or `responseStreamConnectionFailed`, or, once its own retries were spent, a request it could not send or a reply whose connection broke off (`other`, worded `stream disconnected before completion: …`) |
 | `codex.provider-internal-error` | `availability` | Codex reported `internalServerError`, or `responseTooManyFailedAttempts` with a last status in the 5xx range |
 | `codex.substrate-dead` | `availability` | The app-server exited |
 | `codex.substrate-unstartable` | `availability` | The app-server did not start within its bound |
@@ -1303,6 +1304,7 @@ on the same target.
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |
 | `claude.service-unavailable` | `availability` | The API refused the turn with status 503 |
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
+| `claude.provider-unreachable` | `availability` | The connection to the API failed past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED` in the message |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
 | `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
@@ -1321,8 +1323,10 @@ on the same target.
 | `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
+| `opencode.provider-unreachable` | `availability` | opencode 2 lost its connection to the provider (`provider.transport`), after its own retries |
+| `opencode.configuration-error` | `availability` | A configuration file stopped opencode 1, or opencode 2 could not parse one and has no route to the worker's model (kind `opencode-configuration-error`). The message names the file |
 | `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |
-| `opencode.run-error` | `unclassified` | `opencode run` exited in error, a provider's lost connection (`provider.transport`) included |
+| `opencode.run-error` | `unclassified` | `opencode run` exited in error for any other reason |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |
 | `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries |

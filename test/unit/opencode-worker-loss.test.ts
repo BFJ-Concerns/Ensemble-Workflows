@@ -41,7 +41,9 @@ interface Ending {
   events: object[];
   /** The exported session's messages; absent, the export fails. */
   messages?: object[];
-  kind: "opencode-worker-lost" | "opencode-run-error";
+  kind: "opencode-worker-lost" | "opencode-run-error" | "opencode-configuration-error";
+  /** The rule that sends the call down its chain, where the kind alone does not say. */
+  rule?: string;
   message: RegExp;
   kept: string;
   partial: boolean;
@@ -129,18 +131,20 @@ const endings: Ending[] = [
     kind: "opencode-worker-lost", message: /private opencode server it was to run on ended as it started/, kept: "", partial: true },
   { how: "lost its provider's connection", run: failed, events: [text("so far"), event("error", { error: providerGone })],
     messages: [user, assistant("error", "so far", { error: providerGone }), { type: "idle", outcome: "failed", error: providerGone }],
-    kind: "opencode-run-error", message: /^opencode run failed: ECONNRESET/, kept: "so far", partial: true },
+    kind: "opencode-run-error", rule: "opencode.provider-unreachable", message: new RegExp(`^opencode run failed: ${reset}$`), kept: "so far", partial: true },
+  { how: "met a configuration file it could not parse", run: { ...failed, stderr: "Error: Config file at /a/opencode.json is not valid JSON(C): \n{ fixture-key" }, events: [],
+    kind: "opencode-configuration-error", rule: "opencode.configuration-error", message: /^opencode run failed: Config file at \/a\/opencode\.json is not valid JSON\(C\)$/, kept: "", partial: true },
   { how: "failed on an error its session records, worded as a lost server's", run: failed, events: [text("so far"), event("error", { error: serverGone })],
     messages: [user, assistant("stop", "so far"), { type: "idle", outcome: "failed", error: serverGone }],
-    kind: "opencode-run-error", message: /^opencode run failed: Transport: /, kept: "so far", partial: true },
+    kind: "opencode-run-error", message: new RegExp(`^opencode run failed: Transport: ${reset}$`), kept: "so far", partial: true },
   { how: "was killed once its turn was over", run: killed, events: step("stop", "the answer"),
     kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "the answer", partial: false },
   { how: "was killed once its answer was cut at the output limit", run: killed, events: step("length", "The ans"),
     kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "The ans", partial: true }
 ];
 
-for (const { how, run, events, messages, kind, message, kept, partial } of endings) {
-  test(`an opencode worker that ${how} is recorded as ${kind === "opencode-worker-lost" ? "lost, and the chain takes the call" : "a failed run"}`, async () => {
+for (const { how, run, events, messages, kind, message, kept, partial, rule = kind === "opencode-worker-lost" ? "opencode.worker-lost" : undefined } of endings) {
+  test(`an opencode worker that ${how} is recorded as ${kind === "opencode-worker-lost" ? "lost" : "a failed run"}${rule === undefined ? "" : ", and the chain takes the call"}`, async () => {
     const store = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-lost-"));
     const jsonl = (lines: object[]) => lines.map((line) => `${JSON.stringify(line)}\n`).join("");
     const runs: OpenCodeRunResult[] = [
@@ -171,10 +175,9 @@ for (const { how, run, events, messages, kind, message, kept, partial } of endin
     });
     runtime.setRunRecorder(writer);
     try {
-      const lost = kind === "opencode-worker-lost";
       assert.equal(await runtime.agent("work", {
         engine: "opencode", model: "glm-5.2", fallback: [{ engine: "opencode", model: "glm-5.2" }]
-      }), lost ? "from the fallback" : null);
+      }), rule === undefined ? null : "from the fallback");
       const agent = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000001/agent.json"), "utf8")) as {
         attempts: Array<{ raw_output: string | null; failure: { kind: string; message: string } | null; classification: unknown }>;
         transcripts: Array<{ attempt: number; partial: boolean }>;
@@ -182,11 +185,12 @@ for (const { how, run, events, messages, kind, message, kept, partial } of endin
       const [attempt] = agent.attempts;
       assert.equal(attempt?.failure?.kind, kind);
       assert.match(attempt.failure.message, message);
-      if (lost) assert.doesNotMatch(attempt.failure.message, /verbose/);
-      assert.deepEqual(attempt.classification, lost
-        ? { class: "availability", rule: "opencode.worker-lost" } : { class: "unclassified", rule: "opencode.run-error" });
+      assert.doesNotMatch(attempt.failure.message, /verbose/);
+      assert.deepEqual(attempt.classification, rule !== undefined
+        ? { class: "availability", rule } : { class: "unclassified", rule: "opencode.run-error" });
       assert.equal(attempt.raw_output ?? "", kept);
-      assert.deepEqual(agent.transcripts.map((transcript) => transcript.partial), lost ? [partial, false] : [partial]);
+      assert.deepEqual(agent.transcripts.map((transcript) => transcript.partial),
+        [...(events.length === 0 ? [] : [partial]), ...(rule === undefined ? [] : [false])]);
     } finally {
       await runtime.close();
       await rm(store, { recursive: true, force: true });

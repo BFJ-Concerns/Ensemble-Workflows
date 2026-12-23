@@ -251,6 +251,44 @@ test("a Claude worker that could not start or never showed life is availability;
   );
 });
 
+test("a connection lost past the engine's own retries is an unreachable provider on Codex and Claude", () => {
+  const codex = (message: string, codexErrorInfo = "other") => {
+    const error = appServerErrorFromPayload("turn notification", { code: codexErrorInfo, message: `${codexErrorInfo}: ${message}`, data: { error: { message, codexErrorInfo }, willRetry: false } });
+    return classifyAttemptFailure(evidence({
+      engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
+    }));
+  };
+  // As codex-cli 0.177.1 words a request that got no reply and a stream that broke off.
+  for (const words of ["error sending request", "Transport error: network error: error decoding response body"]) {
+    assert.deepEqual(codex(`stream disconnected before completion: ${words}`), { class: "availability", rule: "codex.provider-unreachable" });
+  }
+  // The provider answered here, and ended its reply for a reason of its own.
+  assert.deepEqual(codex("stream disconnected before completion: Incomplete response returned, reason: content_filter"), { class: "unclassified", rule: null });
+
+  const claude = (message: string, apiError: JsonObject | undefined) => classifyAttemptFailure(evidence({
+    engine: "claude", failure: { kind: "claude-worker-diagnostic", message }, diagnostics: apiError === undefined ? {} : { apiError }
+  }));
+  const unanswered = { status: null, code: "server_error" };
+  // As Claude Code 2.1.357 words them.
+  for (const words of [
+    "Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+    "Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.",
+    "Connection to the API was lost (ECONNRESET). This is usually temporary — try again."
+  ]) {
+    assert.deepEqual(claude(`API Error: ${words}`, unanswered), { class: "availability", rule: "claude.provider-unreachable" });
+    assert.equal(claude(`API Error: ${words}`, { status: 400, code: "invalid_request" }).rule, "claude.api-refusal", "the API answered");
+    assert.equal(claude(`API Error: ${words}`, undefined).rule, "claude.client-diagnostic");
+  }
+  assert.equal(claude("API Error: the reply could not be read", unanswered).rule, "claude.api-refusal");
+});
+
+test("an opencode configuration error is availability whatever its file is called, and is not put down to a lean start", () => {
+  const failure = { kind: "opencode-configuration-error", message: "opencode run failed: Config file at /home/invalid-api-key/opencode.json is not valid JSON(C)" };
+  const input = evidence({ engine: "opencode", failure, lean: true });
+  assert.deepEqual(diagnoseAttemptFailure(input), failure);
+  assert.deepEqual(classifyAttemptFailure(input), { class: "availability", rule: "opencode.configuration-error" });
+});
+
 test("run settlement and a local engine shutdown have distinct non-refusal rules", () => {
   for (const engine of ["codex", "claude", "opencode"] as const) {
     assert.deepEqual(
@@ -652,6 +690,7 @@ test("an opencode run error is classed by the condition opencode names, then by 
     [{ error_type: "provider.go-limit" }, [kept, "opencode.usage-limit"]],
     [{ error_type: "provider.rate-limit" }, [kept, "opencode.rate-limit"]],
     [{ error_type: "provider.internal" }, [kept, "opencode.provider-internal-error"]],
+    [{ error_type: "provider.transport" }, [kept, "opencode.provider-unreachable"]],
     [{ error_type: "provider.auth" }, ["authentication-failure", "opencode.authentication-failure"]],
     [{ error_type: "provider.auth", http_status: 401 }, ["authentication-failure", "opencode.authentication-failure"]],
     [{ error_type: "provider.auth", http_status: 403 }, [kept, "opencode.run-error"]],

@@ -4,7 +4,7 @@ import { constants } from "node:os";
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { providerErrorCodes } from "./credential-refusal.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
-import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
+import { isOpenCodeVariantRefusal, LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
   EngineShutdownError,
   SubstrateRefusedError,
@@ -722,6 +722,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, subagents, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
       const passedOver = run.passedOver === undefined ? null : passedOverAccount(run.passedOver);
+      const configurationFault = reportedFailure === null
+        ? openCodeConfigurationFault(run.stderr) !== null
+        : passedOver !== null && run.passedOver !== undefined && "files" in run.passedOver && !isOpenCodeVariantRefusal(reportedFailure.message);
       const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       // An operational failure consumes a bounded retry attempt, the
       // contract the usage brief documents for every engine — so it returns
@@ -737,7 +740,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          kind: loss !== null ? "opencode-worker-lost" : configurationFault ? "opencode-configuration-error" : "opencode-run-error",
           message: loss ?? (reportedFailure === null
             ? openCodeFailureMessage(run, parsedRun.events, messages)
             : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
@@ -1427,8 +1430,7 @@ const SERVER_NEVER_READY = /^Standalone server exited before reporting readiness
 function privateServerLoss(events: unknown[], exportData: OpenCodeExport | null): string | null {
   const printed = lastPrintedError(events);
   if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
-  // Bun ends a lost connection's account with advice on an option of its own `fetch()`.
-  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  const account = printed.message.replace(SERVER_LOST, "");
   if (SERVER_LOST.test(printed.message)) {
     return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
   }
@@ -1443,10 +1445,15 @@ function workerProcessLoss(run: OpenCodeRunResult, events: unknown[], messages: 
   const signal = endingSignal(run);
   if (signal === null) return null;
   const retried = outstandingRetryError(events, messages);
-  const stderr = run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` +
     (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) +
     (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
+
+/** What a run wrote on standard error, less a configuration file's text: opencode 1 prints one it cannot parse whole, keys included. */
+function standardErrorAccount({ stderr }: OpenCodeRunResult): string {
+  return openCodeConfigurationFault(stderr) ?? stderr.trim();
 }
 
 function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[], messages: AnswerCandidate[]): string {
@@ -1456,8 +1463,7 @@ function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[], messa
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  // opencode 1 prints a configuration file it cannot parse whole, keys included.
-  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
@@ -1567,8 +1573,17 @@ function reportedRunFailure(
   return { message: `tool ${typeof tool === "string" ? tool : "unknown"} failed: ${error?.message ?? "no diagnostic reported"}` };
 }
 
-/** The error an event, a message or a tool's state carries: opencode 1 nests its account under `data`. */
+/** Bun's advice at the end of a lost connection's account, on an option of its own `fetch()` that no reader here can set. */
+const FETCH_ADVICE = / For more information, pass `verbose: true` in the second argument to fetch\(\)\.?/;
+
+/** The error an event, a message or a tool's state carries, less `FETCH_ADVICE`. */
 function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
+  const failure = carriedError(event);
+  return failure === null ? null : { ...failure, message: failure.message.replace(FETCH_ADVICE, "") };
+}
+
+/** The error as opencode gives it: opencode 1 nests its account under `data`. */
+function carriedError(event: unknown): OpenCodeReportedFailure | null {
   if (!isRecord(event)) {
     return null;
   }

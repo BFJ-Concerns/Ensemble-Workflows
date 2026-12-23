@@ -953,7 +953,9 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   on without it, and without any provider in it, and says so only in its log.
   Ensemble reads that log where opencode 2 lacks a worker's model, so on both
   releases the refusal of a lean start, or the failed attempt of any other
-  worker, names the file. Correct the file: a change to the call does not help.
+  worker, names the file. Correct the file: no change to the call lets opencode
+  reach that model. A failed attempt moves the call to its next fallback entry
+  (`opencode.configuration-error`).
   Where the command that shows opencode 2's log fails, the refusal or failed
   attempt instead says that whether opencode passed over a file is not known,
   and names the command and how it ended.
@@ -1626,6 +1628,12 @@ engine's own diagnostic:
   before answering (`claude.worker-lost`), or an opencode worker whose process
   was ended by a signal before its turn completed, or whose private opencode 2
   server died under it, whatever text it had written (`opencode.worker-lost`).
+  So is a provider still out of reach once Codex, Claude Code, opencode 2 or
+  zcode has spent its own retries (`<engine>.provider-unreachable`), and a
+  configuration file that keeps opencode from the worker's model
+  (`opencode.configuration-error`). opencode 1 reports no such failure: it goes
+  on trying a provider it cannot reach, and only the call's `timeoutMs` ends
+  that wait.
   A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
@@ -1764,8 +1772,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   attempt's delta text includes the interim messages, and an attempt whose
   turn fails or is cut short keeps every message in its `raw_output`, each
   starting on a line of its own. A turn that completes with nothing written
-  after its last tool call fails as `empty-output` with an empty `raw_output`;
-  its transcript holds what came before. If agy sends no
+  after its last tool call fails as `empty-output`, and its `raw_output` keeps
+  what came before in the same way. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

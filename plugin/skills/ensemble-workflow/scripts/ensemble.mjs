@@ -25584,6 +25584,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
   }
   #applyToTurn(threadId, turn, frame) {
+    if (turn.start === "refused") return;
     const { method, params, receivedAt: now } = frame;
     const turnId = turnIdFromParams(params);
     if (turn.turnId === void 0 && turnId !== void 0 && recordsPromptOf(turn, params)) {
@@ -25781,7 +25782,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#stopGivenUpTurn(threadId, turnId);
     return true;
   }
-  /** Give the live turn its id, and judge the frames that were waiting for it. */
+  /** Give the live turn its id, where one is known, and judge the frames that were waiting for it. */
   #nameTurn(threadId, turn, turnId) {
     if (turnId !== void 0) turn.turnId = turnId;
     for (const frame of turn.undecided.splice(0)) {
@@ -25806,6 +25807,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     if (unnamed?.delete(turn) !== true) return;
     if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
     if (turnId !== void 0) this.#stopGivenUpTurn(threadId, turnId);
+    const live = this.#turns.get(threadId);
+    if (live !== void 0 && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, void 0);
   }
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
   #stopGivenUpTurn(threadId, turnId) {

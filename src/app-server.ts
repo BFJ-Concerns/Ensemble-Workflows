@@ -1039,6 +1039,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   #applyToTurn(threadId: string, turn: TurnState, frame: TurnFrame): void {
+    // Codex runs no turn for a request it refused, so what it says of one is
+    // an earlier turn's, however soon after the refusal it is read.
+    if (turn.start === "refused") return;
     const { method, params, receivedAt: now } = frame;
     const turnId = turnIdFromParams(params);
     if (turn.turnId === undefined && turnId !== undefined && recordsPromptOf(turn, params)) {
@@ -1275,7 +1278,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     return true;
   }
 
-  /** Give the live turn its id, and judge the frames that were waiting for it. */
+  /** Give the live turn its id, where one is known, and judge the frames that were waiting for it. */
   #nameTurn(threadId: string, turn: TurnState, turnId: string | undefined): void {
     if (turnId !== undefined) turn.turnId = turnId;
     for (const frame of turn.undecided.splice(0)) {
@@ -1301,6 +1304,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
     if (unnamed?.delete(turn) !== true) return;
     if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
     if (turnId !== undefined) this.#stopGivenUpTurn(threadId, turnId);
+    // With no unnamed turn left, the frames held for the live turn can be judged.
+    const live = this.#turns.get(threadId);
+    if (live !== undefined && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, undefined);
   }
 
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */

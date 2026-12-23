@@ -6,7 +6,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
-import { parseTranscriptText, type TranscriptEntry } from "../../src/claude-transcript.js";
+import { finalAssistantText, parseTranscriptText, type TranscriptEntry } from "../../src/claude-transcript.js";
+import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import { findOnlyFile, runNode } from "../integration/estate-process.js";
 import { suiteClaudeDaemon } from "./suite-claude-daemon.js";
 
@@ -14,11 +15,18 @@ const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mj
 const skip = process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false;
 const worker = { engine: "claude", model: "claude-haiku-5-5", effort: "low", timeoutMs: 120_000, maxAttempts: 1 };
 
-/**
- * A project whose only skill is one the test wrote: its answer carries a
- * word the model can produce only by reading the skill, around a ship name
- * the caller passes as the skill's arguments.
+/*
+ * These tests judge what the product did: what each session was sent, what
+ * Claude Code made of it, and that the reply came back as the call's answer
+ * in one attempt. They read that from the run record and the session's
+ * transcript. What a small model wrote in its reply is printed for a reader
+ * and never asserted: a worker given everything correctly can still drop
+ * part of an answer.
  */
+
+const skillRule = "The harbour signal for a ship is `SIGNAL-`, then the ship name given as the arguments in upper case, then `-KESTREL`.";
+
+/** A project whose only skill is one the test wrote, which places the caller's arguments in its body. */
 async function projectWithSkill(dir: string): Promise<string> {
   const project = path.join(dir, "project");
   const skill = path.join(project, ".claude", "skills", "harbour-signal");
@@ -29,7 +37,7 @@ async function projectWithSkill(dir: string): Promise<string> {
     "description: Give the harbour signal for a ship name.",
     "---",
     "",
-    "The harbour signal for a ship is `SIGNAL-`, then the ship name given as the arguments in upper case, then `-KESTREL`.",
+    skillRule,
     "For the ship `oak` it is `SIGNAL-OAK-KESTREL`. With no ship name given, it is `SIGNAL-HARBOUR-KESTREL`.",
     "Answer with the signal and nothing else.",
     "",
@@ -45,12 +53,15 @@ interface AgentRecord {
   transcripts: Array<{ path: string }>;
 }
 
-/**
- * Run the workflow and read back each agent's record and first transcript,
- * in dispatch order. `answered` (the default) requires every call to have
- * been delivered and answered in one attempt.
- */
-async function runWorkflow(dir: string, body: string, answered = true): Promise<{ output: unknown; transcripts: TranscriptEntry[][]; records: AgentRecord[] }> {
+/** One `agent()` or `send()` call as the archive holds it. */
+interface Call {
+  record: AgentRecord;
+  /** The call's first transcript; empty when it left none, as a command that opened a panel does. */
+  transcript: TranscriptEntry[];
+}
+
+/** Run the workflow and read back its result and each call, in dispatch order. */
+async function runWorkflow(dir: string, body: string): Promise<{ output: unknown; calls: Call[] }> {
   // The workers run under the suite's shared daemon; never let a launch
   // here start one on demand.
   const daemon = await suiteClaudeDaemon();
@@ -64,28 +75,68 @@ async function runWorkflow(dir: string, body: string, answered = true): Promise<
   assert.equal(result.code, 0, result.stderr);
   const archive = path.dirname(await findOnlyFile(store, "manifest.json"));
   const files = (await readdir(archive, { recursive: true })).filter(file => path.basename(file) === "agent.json").sort();
-  const transcripts: TranscriptEntry[][] = [];
-  const records: AgentRecord[] = [];
+  const calls: Call[] = [];
   for (const file of files) {
     const record = JSON.parse(await readFile(path.join(archive, file), "utf8")) as AgentRecord;
-    records.push(record);
-    if (answered) {
-      assert.equal(record.status, "complete");
-      assert.deepEqual(record.attempts.map(attempt => attempt.failure), [null], "the opening is delivered and answered in one attempt");
-    }
-    // A command that opened a panel leaves no transcript to archive.
     const reference = record.transcripts[0];
-    if (answered) assert.ok(reference);
-    transcripts.push(reference === undefined ? [] : parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8")));
+    calls.push({ record, transcript: reference === undefined ? [] : parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8")) });
   }
-  return { output: JSON.parse(result.stdout), transcripts, records };
+  return { output: JSON.parse(result.stdout), calls };
 }
 
-/** The first message the session recorded from its submitter. */
-function firstSubmission(entries: TranscriptEntry[]): string {
-  const first = entries.find(entry => entry.type === "user" && !entry.isMeta && typeof entry.message?.content === "string");
-  assert.ok(first, "the transcript records the opening message");
-  return first.message?.content as string;
+/** The call was delivered and answered in one attempt. */
+function assertAnsweredOnce(call: Call | undefined): asserts call is Call {
+  assert.ok(call, "the run recorded the call");
+  assert.deepEqual(call.record.attempts.map(attempt => attempt.failure), [null], "the message is delivered and answered in one attempt");
+  assert.equal(call.record.status, "complete");
+}
+
+/** Where the session recorded its latest message from its submitter, and that message. */
+function lastSubmission(entries: TranscriptEntry[]): { index: number; text: string } {
+  const index = entries.findLastIndex(entry => entry.type === "user" && !entry.isMeta && typeof entry.message?.content === "string");
+  assert.ok(index >= 0, "the transcript records the submitted message");
+  return { index, text: entries[index]?.message?.content as string };
+}
+
+/**
+ * The message reached the session as plain text, exactly, and `answer` is
+ * the reply that followed it. `afterPanel` is for a turn sent while a panel
+ * stood open: Ensemble closes the panel and says so ahead of the message.
+ */
+function assertPlainTurn(call: Call | undefined, message: string, answer: unknown, afterPanel = false): void {
+  assertAnsweredOnce(call);
+  const submission = lastSubmission(call.transcript);
+  const account = afterPanel ? /^Ensemble closed a prompt you were waiting on [^\n]*\n\n/.exec(submission.text)?.[0] ?? "" : "";
+  assert.equal(submission.text.slice(account.length), message);
+  assert.equal(answer, finalAssistantText(call.transcript, submission.index), "the call returns the reply to its own message");
+}
+
+/**
+ * Claude Code ran the skill natively for the call's message: the message is
+ * recorded as the command, and the skill's body follows it with the same
+ * arguments in place. Returns those arguments and the reply that followed.
+ */
+function assertSkillRan(call: Call | undefined): { args: string; reply: string } {
+  assertAnsweredOnce(call);
+  const { index, text } = lastSubmission(call.transcript);
+  const command = /^<command-message>[^]*?<\/command-message>\n<command-name>\/harbour-signal<\/command-name>\n<command-args>([^]*)<\/command-args>$/.exec(text);
+  assert.ok(command, `Claude Code did not expand the skill natively: ${text.slice(0, 400)}`);
+  const args = command[1] ?? "";
+  const body = call.transcript.slice(index + 1).flatMap(entry =>
+    entry.type === "user" && entry.isMeta && Array.isArray(entry.message?.content) ? entry.message.content as Array<{ text?: unknown }> : [])
+    .map(block => block.text).find((block): block is string => typeof block === "string" && block.includes(skillRule));
+  assert.ok(body, "the skill's body did not reach the worker");
+  assert.ok(body.includes(`\nArguments: ${args}`), `the skill's body does not hold its arguments: ${body}`);
+  const reply = finalAssistantText(call.transcript, index);
+  assert.ok(reply, "the transcript holds no reply to the skill");
+  return { args, reply };
+}
+
+/** The call returned the signal held in the worker's own JSON reply, whatever signal that is. */
+function assertSignalReturned(output: unknown, reply: string): void {
+  const signal = (output as { signal?: unknown } | null)?.signal;
+  assert.equal(typeof signal, "string", "the call returns the worker's JSON value");
+  assert.ok(reply.includes(JSON.stringify(signal)), `the reply does not hold the returned signal ${JSON.stringify(signal)}: ${reply}`);
 }
 
 function ship(): string {
@@ -100,20 +151,19 @@ test("a one-shot Claude worker runs a project skill named at the head of its tas
     const names = [ship(), ship()];
     // The second task ends in a newline, as a template literal's often does.
     const tasks = [`/harbour-signal ${names[0]}`, `/harbour-signal ${names[1]}\n`];
-    const { output, transcripts } = await runWorkflow(dir, `
+    const { output, calls } = await runWorkflow(dir, `
       const options = ${JSON.stringify({ ...worker, cwd: project })};
       const answers = [];
       for (const task of ${JSON.stringify(tasks)}) answers.push(await agent(task, options));
       return answers;
     `);
-    assert.deepEqual((output as unknown[]).map(answer => String(answer).trim()), names.map(name => `SIGNAL-${name.toUpperCase()}-KESTREL`));
-    assert.equal(transcripts.length, 2);
-    for (const transcript of transcripts) {
-      const opening = firstSubmission(transcript);
-      assert.match(opening, /^<command-message>[^]*<command-name>\/harbour-signal<\/command-name>/, "Claude Code expanded the skill natively");
-      assert.equal(opening.includes("automated worker dispatched"), false);
-    }
-    console.log(JSON.stringify({ case: "one-shot", answer: output, expanded: true }));
+    assert.equal(calls.length, 2);
+    const runs = calls.map(assertSkillRan);
+    assert.equal(runs[0]?.args, names[0]);
+    assert.ok(runs[1]?.args.startsWith(`${names[1]}\n`), "the task's trailing newline arrives with its argument");
+    for (const { args } of runs) assert.equal(args.includes("automated worker dispatched"), false);
+    assert.deepEqual(output, runs.map(run => run.reply), "each call returns its own worker's reply");
+    console.log(JSON.stringify({ case: "one-shot", asked: names.map(name => `SIGNAL-${name.toUpperCase()}-KESTREL`), answer: output }));
   } catch (error) {
     testFailed = true;
     throw error;
@@ -127,17 +177,17 @@ test("a held Claude session's first turn runs a skill named at its head, its sch
     const project = await projectWithSkill(dir);
     const name = ship();
     const schema = { type: "object", additionalProperties: false, required: ["signal"], properties: { signal: { type: "string" } } };
-    const { output, transcripts } = await runWorkflow(dir, `
+    const { output, calls } = await runWorkflow(dir, `
       const held = session(${JSON.stringify({ ...worker, cwd: project })});
       try {
         return await held.send(${JSON.stringify(`/harbour-signal ${name}`)}, { schema: ${JSON.stringify(schema)} });
       } finally { await held.close(); }
     `);
-    assert.deepEqual(output, { signal: `SIGNAL-${name.toUpperCase()}-KESTREL` });
-    const opening = firstSubmission(transcripts[0]!);
-    assert.match(opening, /<command-name>\/harbour-signal<\/command-name>/, "Claude Code expanded the skill natively");
-    assert.match(opening, /<command-args>[^]*JSON Schema[^]*<\/command-args>/, "the schema contract follows the task");
-    console.log(JSON.stringify({ case: "session-first-turn", answer: output, expanded: true }));
+    const { args, reply } = assertSkillRan(calls[0]);
+    assert.ok(args.startsWith(`${name}\n\nWhen finished`), `the schema contract follows the task: ${args}`);
+    assert.ok(args.includes(JSON.stringify(schema)), "the contract carries the schema");
+    assertSignalReturned(output, reply);
+    console.log(JSON.stringify({ case: "session-first-turn", asked: `SIGNAL-${name.toUpperCase()}-KESTREL`, answer: output }));
   } catch (error) {
     testFailed = true;
     throw error;
@@ -151,13 +201,15 @@ test("a one-shot Claude worker runs a skill named with no arguments, its schema 
     const project = await projectWithSkill(dir);
     const schema = { type: "object", additionalProperties: false, required: ["signal"], properties: { signal: { type: "string" } } };
     // Claude records no separator between a bare command and the contract
-    // after it; the attempt's exact receipt is what runWorkflow requires.
-    const { output, transcripts } = await runWorkflow(dir, `
+    // after it; the engine's exact receipt is what an answered attempt shows.
+    const { output, calls } = await runWorkflow(dir, `
       return await agent("/harbour-signal", ${JSON.stringify({ ...worker, cwd: project, schema })});
     `);
-    assert.deepEqual(output, { signal: "SIGNAL-HARBOUR-KESTREL" });
-    assert.match(firstSubmission(transcripts[0]!), /<command-name>\/harbour-signal<\/command-name>\n<command-args>When finished/);
-    console.log(JSON.stringify({ case: "bare-command-schema", answer: output, expanded: true }));
+    const { args, reply } = assertSkillRan(calls[0]);
+    assert.ok(args.startsWith("When finished"), `the schema contract follows the command: ${args}`);
+    assert.ok(args.includes(JSON.stringify(schema)), "the contract carries the schema");
+    assertSignalReturned(output, reply);
+    console.log(JSON.stringify({ case: "bare-command-schema", asked: "SIGNAL-HARBOUR-KESTREL", answer: output }));
   } catch (error) {
     testFailed = true;
     throw error;
@@ -168,13 +220,17 @@ test("a lean Claude worker holds the standing instructions in its system prompt,
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-opening-standing-"));
   let testFailed = false;
   try {
-    const task = "Your system prompt ends with instructions about how you were dispatched. " +
-      "Quote their first sentence exactly, and reply with nothing else.";
-    const { output, transcripts } = await runWorkflow(dir, `
+    const task = "Reply with exactly the word OK and nothing else.";
+    const { output, calls } = await runWorkflow(dir, `
       return await agent(${JSON.stringify(task)}, ${JSON.stringify({ ...worker, cwd: dir, lean: true })});
     `);
-    assert.match(String(output), /automated worker dispatched by the Ensemble orchestration harness/);
-    assert.equal(firstSubmission(transcripts[0]!), task, "the first message is the task alone");
+    assertPlainTurn(calls[0], task, output);
+    // Claude Code records the system prompt of the request it made.
+    const request = calls[0]?.transcript.find(entry => entry.type === "api-request-shape") as
+      { shape?: { system?: Array<{ text?: string }> } } | undefined;
+    const system = request?.shape?.system?.map(block => block.text ?? "").join("\n");
+    assert.ok(system, "the transcript records no system prompt for the worker's request");
+    assert.ok(system.trimEnd().endsWith(WORKER_STANDING_INSTRUCTIONS), `the system prompt ends otherwise: ${system.slice(-400)}`);
     console.log(JSON.stringify({ case: "lean-standing", answer: output }));
   } catch (error) {
     testFailed = true;
@@ -199,15 +255,16 @@ test("a Claude task opening with an unknown /word fails at once naming it, unret
   try {
     const project = await projectWithSkill(dir);
     const name = ship();
+    const pathTask = "/etc/hostname is a file on this machine. Reply with exactly the word OK and nothing else.";
     // maxAttempts above one: the record must still hold one attempt. The
     // lean worker loads no installed skills, the project's included.
-    const { output, records } = await runWorkflow(dir, `
+    const { output, calls } = await runWorkflow(dir, `
       const options = ${JSON.stringify({ ...worker, cwd: project, maxAttempts: 3 })};
       const started = Date.now();
       const unknown = await agent("/frobnicate-xyz is not a command. Reply with exactly the word OK.", options);
       const unknownMs = Date.now() - started;
       const lean = await agent(${JSON.stringify(`/harbour-signal ${name}`)}, { ...options, lean: true });
-      const path = await agent("/etc/hostname is a file on this machine. Reply with exactly the word OK and nothing else.", options);
+      const path = await agent(${JSON.stringify(pathTask)}, options);
       const panelStarted = Date.now();
       const panel = await agent("/help please. Reply with exactly the word OK.", options);
       const panelMs = Date.now() - panelStarted;
@@ -215,7 +272,7 @@ test("a Claude task opening with an unknown /word fails at once naming it, unret
       const clear = await agent("/clear", options);
       const clearMs = Date.now() - clearStarted;
       return { unknown, unknownMs, lean, path, panel, panelMs, clear, clearMs };
-    `, false);
+    `);
     const result = output as { unknown: unknown; unknownMs: number; lean: unknown; path: unknown; panel: unknown; panelMs: number; clear: unknown; clearMs: number };
     assert.equal(result.unknown, null);
     assert.equal(result.lean, null);
@@ -224,12 +281,12 @@ test("a Claude task opening with an unknown /word fails at once naming it, unret
     assert.equal(result.clear, null);
     assert.ok(result.clearMs < 30_000, `the session-replacing command took ${result.clearMs}ms, as long as a missing receipt`);
     assert.ok(result.unknownMs < 30_000, `the unknown command took ${result.unknownMs}ms, as long as a missing receipt`);
-    assert.match(String(result.path).trim(), /^OK\.?$/);
-    assert.equal(records.length, 5);
+    assert.equal(calls.length, 5);
+    const records = calls.map(call => call.record);
     assertCommandNotSkill(records[0], "the opening prompt", "/frobnicate-xyz");
     assert.match(records[0]!.attempts[0]!.failure!.message, /knows no skill or command named \/frobnicate-xyz where the worker runs/);
     assertCommandNotSkill(records[1], "the opening prompt", "/harbour-signal");
-    assert.deepEqual(records[2]?.attempts.map(attempt => attempt.failure), [null]);
+    assertPlainTurn(calls[2], pathTask, result.path);
     assertCommandNotSkill(records[3], "the opening prompt", "/help");
     assert.match(records[3]!.attempts[0]!.failure!.message, /opened an interactive panel/);
     assertCommandNotSkill(records[4], "the opening prompt", "/clear");
@@ -244,23 +301,26 @@ test("a held Claude session's follow-up opening with an unknown /word fails that
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-opening-unknown-session-"));
   let testFailed = false;
   try {
-    const { output, records } = await runWorkflow(dir, `
+    const first = "Reply with exactly the word FIRST and nothing else.";
+    const third = "Reply with exactly the word THIRD and nothing else.";
+    const { output, calls } = await runWorkflow(dir, `
       const held = session(${JSON.stringify({ ...worker, cwd: dir, maxAttempts: 3 })});
       try {
-        const first = await held.send("Reply with exactly the word FIRST and nothing else.");
+        const first = await held.send(${JSON.stringify(first)});
         const unknown = await held.send("/frobnicate-xyz now. Reply with exactly the word OK.");
         const panel = await held.send("/help now. Reply with exactly the word OK.");
-        const third = await held.send("Reply with exactly the word THIRD and nothing else.");
+        const third = await held.send(${JSON.stringify(third)});
         return { first, unknown, panel, third };
       } finally { await held.close(); }
-    `, false);
+    `);
     const result = output as { first: unknown; unknown: unknown; panel: unknown; third: unknown };
-    assert.equal(String(result.first).trim(), "FIRST");
+    assert.equal(calls.length, 4);
+    assertPlainTurn(calls[0], first, result.first);
     assert.equal(result.unknown, null);
     assert.equal(result.panel, null);
-    assert.equal(String(result.third).trim(), "THIRD");
-    assertCommandNotSkill(records[1], "the follow-up turn", "/frobnicate-xyz");
-    assertCommandNotSkill(records[2], "the follow-up turn", "/help");
+    assertPlainTurn(calls[3], third, result.third, true);
+    assertCommandNotSkill(calls[1]?.record, "the follow-up turn", "/frobnicate-xyz");
+    assertCommandNotSkill(calls[2]?.record, "the follow-up turn", "/help");
     console.log(JSON.stringify({ case: "unknown-command-session", answer: output }));
   } catch (error) {
     testFailed = true;

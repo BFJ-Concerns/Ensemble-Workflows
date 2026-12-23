@@ -883,8 +883,12 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   as `authentication-failure` with advice to drop `lean`.
   opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
   yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
-  behind a password made for that one read, and ends straight after. Any key
-  in it goes into the worker's private profile, which only your user can read.
+  behind a password made for that one read, and ends straight after.
+  On both releases the provider settings, keys included, reach the worker's
+  private profile through a file that has no name on disk: only your user can
+  read it, while Ensemble has it open, and it is gone once Ensemble ends,
+  even by SIGKILL. (That needs Linux. Elsewhere it is an ordinary file that
+  only your user can read, removed with the profile.)
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.

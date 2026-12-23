@@ -27701,7 +27701,7 @@ import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:cry
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, rm as rm8, stat as stat7, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path21 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
@@ -27741,7 +27741,12 @@ async function createOpenCodeLeanProfile() {
   const owner = await captureProcessOwner("/proc", hostname4());
   const directory = await mkdtemp6(path21.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
   const configFile = path21.join(directory, "opencode.json");
-  const close = () => rm8(directory, { recursive: true, force: true });
+  let unnamed;
+  const close = async () => {
+    await unnamed?.close();
+    unnamed = void 0;
+    await rm8(directory, { recursive: true, force: true });
+  };
   try {
     await writeFile9(path21.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
@@ -27751,9 +27756,27 @@ async function createOpenCodeLeanProfile() {
   return {
     directory,
     configFile,
-    write: (config) => writeFile9(configFile, resolvedConfigText(config), { mode: 384 }),
+    write: async (settings, credentials) => {
+      await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
+      const file = path21.join(directory, "opencode.jsonc");
+      const text = resolvedConfigText(credentials);
+      if (process.platform === "linux") unnamed = await writeUnnamed(file, text);
+      else await writeFile9(file, text, { mode: 384 });
+    },
     close
   };
+}
+async function writeUnnamed(file, text) {
+  const handle = await open(file, "wx+", 384);
+  try {
+    await rm8(file);
+    await handle.writeFile(text);
+    await symlink(`/proc/${process.pid}/fd/${handle.fd}`, file);
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 function resolvedConfigText(config) {
   return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
@@ -27834,11 +27857,13 @@ async function prepareOpenCode1Launch(options) {
   try {
     await write({
       $schema: "https://opencode.ai/config.json",
-      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
       ...withStrippedPermissions(original, strip, true)
+    }, {
+      $schema: "https://opencode.ai/config.json",
+      provider: operator.provider
     });
     const isolated = {
       ...env,
@@ -27996,8 +28021,6 @@ async function prepareOpenCode2Launch(options) {
   const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
-      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))),
       default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
       // Within a document the last matching policy decides, and between
       // documents the earliest one does.
@@ -28009,6 +28032,9 @@ async function prepareOpenCode2Launch(options) {
         ...disabledAgents(configs, agents),
         ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) => [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
       }
+    }, {
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities)))
     });
     const isolated = {
       ...env,

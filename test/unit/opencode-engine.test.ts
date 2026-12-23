@@ -1062,7 +1062,8 @@ test("opencode launches with verified strip or lean settings and refuses an unve
       const env = process.env;
       const original = ${JSON.stringify(original)};
       const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}");
-      const profile = () => JSON.parse(readFileSync(env.OPENCODE_CONFIG, "utf8"));
+      const profile = () => Object.assign({}, ...["opencode.json", "opencode.jsonc"]
+        .map((name) => JSON.parse(readFileSync(env.OPENCODE_CONFIG_DIR + "/" + name, "utf8"))));
       switch (process.argv[2]) {
         case "debug":
           console.log(JSON.stringify(env.OPENCODE_TEST_HOME ? profile() :

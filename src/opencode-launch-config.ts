@@ -91,11 +91,13 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   try {
     await write({
       $schema: "https://opencode.ai/config.json",
-      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
       ...withStrippedPermissions(original, strip, true)
+    }, {
+      $schema: "https://opencode.ai/config.json",
+      provider: operator.provider
     });
     const isolated = {
       ...env,

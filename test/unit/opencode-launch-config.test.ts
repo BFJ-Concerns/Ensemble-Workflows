@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,11 @@ import { prepareOpenCode1Launch } from "../../src/opencode-launch-config.js";
 
 const providerModel = "gateway/proof";
 const output = (config: unknown) => ({ exitCode: 0, stdout: JSON.stringify(config) });
+/** The configuration opencode merges from a lean profile's directory. */
+const leanConfig = async (directory: string) => ({
+  ...JSON.parse(await readFile(path.join(directory, "opencode.json"), "utf8")),
+  ...JSON.parse(await readFile(path.join(directory, "opencode.jsonc"), "utf8"))
+});
 const unserved = async () => assert.fail("only a lean worker asks an opencode server");
 
 test("an ordinary opencode worker reads no configuration through Ensemble", async () => {
@@ -83,7 +88,8 @@ test("opencode lean retains reach configuration and removes its private file on 
       if (probeEnv === env) return output({ ...original, provider: { gateway: { options: { baseURL: "https://checkout.invalid" } } } });
       if (args[0] === "models") return { exitCode: 0, stdout: "gateway/other\n" };
       profileFile = probeEnv.OPENCODE_CONFIG!;
-      const profile = JSON.parse(await readFile(profileFile, "utf8"));
+      assert.doesNotMatch(await readFile(profileFile, "utf8"), /operator-key/);
+      const profile = await leanConfig(probeEnv.OPENCODE_CONFIG_DIR!);
       assert.deepEqual(profile.provider, provider);
       assert.deepEqual(profile.agent, { build: { permission: { edit: "deny" } } });
       assert.deepEqual(profile.permission, original.permission);
@@ -92,7 +98,9 @@ test("opencode lean retains reach configuration and removes its private file on 
       assert.equal(profile.skills, undefined);
       assert.equal(probeEnv.XDG_DATA_HOME, env.XDG_DATA_HOME);
       assert.notEqual(probeEnv.XDG_CONFIG_HOME, env.XDG_CONFIG_HOME);
-      assert.equal((await stat(profileFile)).mode & 0o777, 0o600);
+      for (const file of await readdir(probeEnv.OPENCODE_CONFIG_DIR!)) {
+        assert.equal((await stat(path.join(probeEnv.OPENCODE_CONFIG_DIR!, file))).mode & 0o777, 0o600, file);
+      }
       return output(profile);
     }
   }), LeanStartUnsupportedError);
@@ -114,7 +122,8 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 const [command, ...rest] = process.argv.slice(2);
 appendFileSync(${JSON.stringify(path.join(directory, "log"))}, [command, ...rest].join(" ") + "\\n");
-const own = process.env.OPENCODE_CONFIG ? JSON.parse(readFileSync(process.env.OPENCODE_CONFIG, "utf8")) : null;
+const directory = process.env.OPENCODE_CONFIG_DIR;
+const own = directory ? Object.assign({}, ...["opencode.json", "opencode.jsonc"].map((name) => JSON.parse(readFileSync(directory + "/" + name, "utf8")))) : null;
 const config = (apiKey) => JSON.stringify(own ?? { provider: { gateway: { options: { apiKey } } } });
 if (command === "--version") console.log("1.19.6");
 else if (command === "debug") console.log(config("***"));
@@ -159,6 +168,57 @@ test("a lean opencode 1 worker is refused where opencode reports no key but the 
     /opencode serve did not return readable configuration/.test(error.message)), "server.close() && process.exit(1)");
 });
 
+for (const [ending, statement] of [
+  ["is killed", 'process.kill(process.pid, "SIGKILL");'],
+  ["exits without clearing up", "process.exit(1);"],
+  ["is refused by its own error", 'throw new Error("unhandled");']
+] as const) {
+  test(`a launcher that ${ending} leaves no credential in its lean profile`, { skip: process.platform !== "linux" }, async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-left-key-"));
+    try {
+      // Both releases' own readings, reduced to what a profile is made of.
+      const answers = {
+        serve: '{"provider":{"gateway":{"options":{"apiKey":"fixture-key"}}}}',
+        api: '[{"type":"document","path":"/o","info":{"providers":{"gateway":{"settings":{"apiKey":"fixture-key"}}},"identities":{"own":{"key":"fixture-key"}}}}]',
+        agents: '[{"id":"build","mode":"primary","hidden":false,"permissions":[]}]'
+      };
+      const launcher = promisify(execFile)(process.execPath, ["--input-type=module", "--eval", `
+        import { readFileSync, writeFileSync } from "node:fs";
+        const { prepareOpenCode1Launch } = await import(process.argv[1]);
+        const { prepareOpenCode2Launch } = await import(process.argv[2]);
+        const answers = ${JSON.stringify(answers)};
+        const request = {
+          env: {}, lean: true, strip: [], providerModel: "gateway/proof", cwd: "/work", serve: async () => answers.serve,
+          run: async (args, env) => ({ exitCode: 0, stdout: args.includes("models") ? "gateway/proof" : args.includes("agents") ? answers.agents
+            : args.includes("api") ? env.OPENCODE_CONFIG_DIR ? '[{"type":"document","info":{"policies":[{"action":"skill.use","resource":"*","effect":"deny"}]}}]' : answers.api : "{}" })
+        };
+        const read = [];
+        for (const prepare of [prepareOpenCode1Launch, prepareOpenCode2Launch]) {
+          const { env } = await prepare(request);
+          read.push(readFileSync(env.OPENCODE_CONFIG_DIR + "/opencode.jsonc", "utf8"));
+        }
+        writeFileSync(process.argv[3], JSON.stringify(read.map((text) => text.includes("fixture-key"))));
+        ${statement}
+      `, new URL("../../src/opencode-launch-config.js", import.meta.url).href,
+      new URL("../../src/opencode-2-launch-config.js", import.meta.url).href, path.join(root, "read")],
+      { timeout: 10_000, env: { ...process.env, TMPDIR: root } });
+      await assert.rejects(launcher);
+      assert.equal(await readFile(path.join(root, "read"), "utf8"), "[true,true]", "opencode reads the key while its launcher lives");
+      const profiles = (await readdir(root)).filter((name) => name.startsWith("ensemble-opencode-lean-"));
+      assert.equal(profiles.length, 2);
+      for (const profile of profiles) {
+        for (const file of await readdir(path.join(root, profile))) {
+          assert.doesNotMatch(await readFile(path.join(root, profile, file), "utf8").catch(() => ""), /fixture-key/, file);
+        }
+        await access(path.join(root, profile, "opencode.json"));
+        await assert.rejects(access(path.join(root, profile, "opencode.jsonc")), { code: "ENOENT" });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a later opencode dispatch reclaims a killed launcher's lean profile and keeps live profiles", async (t) => {
   if (await readProcessStartTicks("/proc", process.pid) === null) {
     t.skip("requires process ownership evidence from /proc");
@@ -183,7 +243,7 @@ test("a later opencode dispatch reclaims a killed launcher's lean profile and ke
     `, moduleUrl, savedProfilePath], { timeout: 10_000 }), { signal: "SIGKILL" });
 
     const abandonedConfig = await readFile(savedProfilePath, "utf8");
-    assert.match(await readFile(abandonedConfig, "utf8"), /fixture-key/);
+    await access(abandonedConfig);
     const live = await prepareOpenCode1Launch({
       env: {}, lean: true, strip: [], providerModel, cwd: "/work", serve: async () => "{}",
       run: async (args) => args[0] === "models" ? { exitCode: 0, stdout: providerModel } : output({})

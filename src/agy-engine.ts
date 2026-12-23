@@ -30,7 +30,7 @@ import {
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
-import { blamesRequest, isServerErrorStatus } from "./failure-classification.js";
+import { isServerErrorStatus } from "./failure-classification.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AcpExitedError,
@@ -52,6 +52,7 @@ import {
   type WorkerExitStatus
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
+import { blamesRequest } from "./request-fault.js";
 import { Scheduler } from "./scheduler.js";
 import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";

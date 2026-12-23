@@ -1,6 +1,7 @@
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
 import { refusesCredential } from "./credential-refusal.js";
+import { blamesRequest } from "./request-fault.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -327,34 +328,6 @@ const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
 
 export function isServerErrorStatus(status: number | null | undefined): boolean {
   return typeof status === "number" && status >= 500 && status <= 599;
-}
-
-/**
- * How a provider or a gateway says, under a 5xx, that the request itself is
- * at fault: by a name for the error, or in a sentence. The same request
- * would meet it again, so it is no outage. The words are ones an outage does
- * not use of itself: a gateway's timeout is a "context deadline exceeded",
- * and an "invalid response" is the upstream's.
- */
-const REQUEST_AT_FAULT = new RegExp(`\\b(?:${[
-  "(?:invalid|bad|malformed)[ _]request(?:_error)?(?! id\\b)",
-  "request (?:is |was )?(?:invalid|malformed)",
-  "INVALID_ARGUMENT|not_found_error|model_not_found",
-  "(?:invalid|unknown|unsupported|unrecognized|missing(?: required)?) (?:parameter|argument|field|model)",
-  "unknown provider for model",
-  "model:? (?:\\S+ )?(?:does not exist|(?:is |was )?not (?:found|supported))",
-  "(?:prompt|input|request|request body|payload|request entity|messages?)(?: (?:is|are|was))? too (?:long|large)",
-  "(?:request|string)_too_(?:large|long)|context_length_exceeded",
-  "(?:maximum|max) context (?:length|window|size)",
-  "exceeds?(?: \\S+){0,3} context (?:length|limit|window|size)",
-  "(?:image|document|file) exceeds",
-  "tool_(?:use|result)\\W+(?:ids?|blocks?)",
-  "must (?:not be empty|be non-empty)"
-].join("|")})\\b`, "i");
-
-/** Whether what a server error says, or any name given to it, puts the fault on the request. */
-export function blamesRequest(...said: (string | null)[]): boolean {
-  return said.some((words) => words !== null && REQUEST_AT_FAULT.test(words));
 }
 
 /**

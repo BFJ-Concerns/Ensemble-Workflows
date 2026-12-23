@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { credentialRefusal, explainMissingCredentials, runNodeWithMachineConfiguration } from "../live/worker-credentials.js";
 import { runNode } from "./estate-process.js";
+
+import type { RuntimeEventListener } from "../../src/runtime.js";
 
 test("the disabled live suite publishes a reason for every TAP skip", async () => {
   const result = await runNode([
@@ -56,3 +59,49 @@ for (const model of [undefined, "   "]) {
     assert.doesNotMatch(result.stdout, /UNPROVEN|not ok/);
   });
 }
+
+test("a live launcher reads the caller's machine configuration, which other estate launchers never see", async () => {
+  const printConfigHome = ["-e", "process.stdout.write(process.env.XDG_CONFIG_HOME ?? '<default>')"];
+  const live = await runNodeWithMachineConfiguration(printConfigHome, {}, 10_000);
+  assert.equal(live.stdout, process.env.XDG_CONFIG_HOME ?? "<default>");
+  const estate = await runNode(printConfigHome, {}, 10_000);
+  assert.equal(estate.stdout, "/definitely/absent");
+});
+
+test("a live test whose worker had no credential fails saying so, with the worker's own failure", async () => {
+  for (const refusal of [
+    "[claude] agent 1 failed after 1 attempt — authentication-failure: claude authentication failed. Not logged in",
+    "  attempt 1 (authentication-failure): claude authentication failed. Not logged in",
+    "[codex] agent 2 (held) failed after 1 attempt — AppServerRequestError: turn notification failed (other): Missing environment variable: `GATEWAY_KEY`.",
+    "[agy] agent 3 failed after 1 attempt — agy-sign-in-required: agy refused the prompt for want of a sign-in",
+    "AgyRefusedError: agy is not signed in: run `agy` once and sign in to the account its workers should use",
+    "SubstrateRefusedError: worker_environment.claude.ANTHROPIC_AUTH_TOKEN takes its value from ~/absent, which does not exist",
+    "[zcode] agent 4 failed after 1 attempt — model-not-found: Engine diagnostic: zcode run failed: Unknown provider \"gateway\"."
+  ]) {
+    await assert.rejects(
+      runNodeWithMachineConfiguration(["-e", `process.stderr.write(${JSON.stringify(`[phase] draft\n${refusal}\n`)})`], {}, 10_000),
+      (error: Error) => {
+        assert.match(error.message, /stopped for want of a credential.*worker_environment in \/.*config\.json/);
+        assert.ok(error.message.endsWith(refusal.trim()), error.message);
+        return true;
+      }
+    );
+  }
+  assert.equal(credentialRefusal("[zcode] agent 1 failed after 1 attempt — model-not-found: zcode run failed: Unknown model \"absent\""), null);
+  assert.equal(credentialRefusal("[claude] agent 1 failed after 1 attempt — claude-worker-lost: worker left the roster"), null);
+});
+
+test("a live test that holds its runtime names the worker that had no credential, whichever worker that was", () => {
+  let emit: RuntimeEventListener = () => assert.fail("the runtime's events are not watched");
+  const explain = explainMissingCredentials({ onEvent: (listener) => { emit = listener; return () => undefined; } });
+  const original = new Error("'object' !== 'string'");
+  const failed = (kind: string, message: string): void =>
+    emit({ method: "agy/agentFailed", params: { failure: { kind, message } }, receivedAt: 0 });
+  assert.equal(explain(original), original);
+  failed("agy-sign-in-required", "agy refused the prompt");
+  failed("empty-output", "no answer");
+  const explained = explain(original);
+  assert.ok(explained instanceof Error);
+  assert.match(explained.message, /stopped for want of a credential.*agy-sign-in-required: agy refused the prompt$/);
+  assert.equal(explained.cause, original);
+});

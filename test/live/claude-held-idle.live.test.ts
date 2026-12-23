@@ -17,6 +17,7 @@ import { EnsembleRuntime } from "../../src/runtime.js";
 import { waitForCondition } from "../wait-for-condition.js";
 import { TYPED_FOLLOW_UP_OPENING_PROMPT } from "./claude-follow-up-typed-prompts.js";
 import { suiteClaudeDaemon, suiteClaudeEnvironment } from "./suite-claude-daemon.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 import type { ClaudeDispatchOptions, ClaudeSessionHandle } from "../../src/claude-control-plane.js";
 
 const exec = promisify(execFile);
@@ -63,6 +64,7 @@ test("native held Claude retains its attachment and context through idle, then r
   runtime.setRunRecorder(writer);
   const attachments = async () => (await readFile(actions, "utf8")).trim().split("\n").filter(Boolean)
     .map(line => JSON.parse(line) as string[]).filter(args => args.includes("new-session") && args.some(arg => arg.startsWith("ensemble-held-")));
+  const explain = explainMissingCredentials(runtime);
   let testFailed = false;
   try {
     // Reuse the existing input-test instructions unchanged: its later plain
@@ -109,6 +111,6 @@ test("native held Claude retains its attachment and context through idle, then r
     console.log(JSON.stringify({ nativeSession: handle.sessionId, idleMs, contextContinued: true, userTurns: 2, lossEvents: 1, lostAttempts: 1, attachmentsRemoved: true }));
   } catch (error) {
     testFailed = true;
-    throw error;
+    throw explain(error);
   } finally { await runtime.close(); await plane.close(); await removeTestDirectory(dir, testFailed); }
 });

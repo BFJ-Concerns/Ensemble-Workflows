@@ -10,8 +10,9 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeRegistrationTimeoutError, failedTurnResultOf } from "../../src/errors.js";
 import { parseTranscriptText, type TranscriptEntry } from "../../src/claude-transcript.js";
-import { findOnlyFile, runNode } from "../integration/estate-process.js";
+import { findOnlyFile } from "../integration/estate-process.js";
 import { TYPED_FOLLOW_UP_OPENING_PROMPT } from "./claude-follow-up-typed-prompts.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
@@ -73,7 +74,7 @@ for (const [size, suffix, expectedAnswer, description] of [
         return await agent(await fs.readFile(${JSON.stringify(promptFile)}, "utf8"), ${JSON.stringify({ engine: "claude", model: "claude-haiku-5-5", effort: "low", cwd: dir, timeoutMs: 240_000, maxAttempts: 1 })});
       `);
       const store = path.join(dir, "records");
-      const result = await runNode([bundle, "--timeout", "300000", workflow], {
+      const result = await runNodeWithMachineConfiguration([bundle, "--timeout", "300000", workflow], {
         NODE_TEST_CONTEXT: undefined, ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0"
       }, 330_000);
       assert.equal(result.code, 0, result.stderr);

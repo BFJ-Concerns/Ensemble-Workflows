@@ -11,6 +11,7 @@ import { createRuntime, resolveAmbientSettings } from "../../src/index.js";
 import { validateJsonSchema } from "../../src/schema.js";
 import { archivedAgent, archivedAgents, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexOptions, liveCodexScriptOptions } from "./live-models.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 import type { RuntimeEvent } from "../../src/types.js";
 
@@ -107,6 +108,7 @@ test("live one-process runtime runs at least eight turns concurrently", liveOpti
     defaultTurnTimeoutMs: 180_000,
     defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   const events: RuntimeEvent[] = [];
   runtime.onEvent((event) => {
     if (event.method === "turn/started" || event.method === "turn/completed") {
@@ -131,6 +133,8 @@ test("live one-process runtime runs at least eight turns concurrently", liveOpti
       ]),
       ["at least eight Codex turns were in flight at once", () => assert.ok(peak >= 8, `peak in-flight ${peak}`)]
     ]);
+  } catch (error) {
+    throw explain(error);
   } finally {
     await runtime.close();
   }
@@ -273,6 +277,7 @@ test("live library runtime raises no server requests to an autonomous writable w
     defaultTurnTimeoutMs: 180_000,
     defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   const serverRequests: RuntimeEvent[] = [];
   runtime.onEvent((event) => {
     if (event.method === "server/request/denied") {
@@ -292,7 +297,7 @@ test("live library runtime raises no server requests to an autonomous writable w
     ]);
   } catch (error) {
     testFailed = true;
-    throw error;
+    throw explain(error);
   } finally {
     await runtime.close();
     await removeTestDirectory(directory, testFailed);

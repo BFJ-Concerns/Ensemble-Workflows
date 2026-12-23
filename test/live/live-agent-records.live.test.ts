@@ -10,6 +10,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
 
@@ -52,7 +53,7 @@ for (const engine of ["claude", "codex"] as const) {
       `);
       let settled = false;
       const observation = new AbortController();
-      const runProcess = runNode([bundle, workflow], {
+      const runProcess = runNodeWithMachineConfiguration([bundle, workflow], {
         ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0",
         ENSEMBLE_CONCURRENCY_CODEX: "1", ENSEMBLE_CONCURRENCY_CLAUDE: "1"
       }, 1_100_000).finally(() => { settled = true; });

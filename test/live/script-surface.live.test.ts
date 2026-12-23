@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { assertEach } from "./launcher.js";
 import { liveCodexModel, liveCodexScriptOptions, liveOpenCodeModel } from "./live-models.js";
+import { credentialRefusal } from "./worker-credentials.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const codexModelSkip = liveCodexModel === undefined ? "ENSEMBLE_LIVE_CODEX_MODEL is unset" : false;
@@ -749,7 +750,9 @@ async function runNode(
     });
     child.once("error", reject);
     child.once("close", (code) => {
-      resolve({ code, stdout, stderr });
+      const refusal = credentialRefusal(stderr);
+      if (refusal !== null) reject(refusal);
+      else resolve({ code, stdout, stderr });
     });
   });
 }

@@ -12,6 +12,7 @@ import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
 import type { HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const consumer = path.resolve("test/consumers/read-live-status.mjs");
@@ -75,7 +76,7 @@ for (const engine of ["claude", "codex"] as const) {
       }));
       // Keep the machine configuration that routes/authenticates the engines.
       // Do not relocate XDG_DATA_HOME: Claude's supervisor can outlive a run.
-      reader = runNode([consumer, spec], {
+      reader = runNodeWithMachineConfiguration([consumer, spec], {
         ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: path.join(directory, "records"),
         ENSEMBLE_STATUS: "1", ENSEMBLE_STATUS_DIR: statusDirectory,
         ENSEMBLE_CONCURRENCY_CODEX: "1", ENSEMBLE_CONCURRENCY_CLAUDE: "1"

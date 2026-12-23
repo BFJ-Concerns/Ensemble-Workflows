@@ -15,6 +15,7 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { containingSlice, parentSlice } from "../../src/worker-scopes.js";
 
 import { heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 const execFileAsync = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
@@ -64,7 +65,7 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     if (slice !== null) {
       assert.equal(containingSlice(`0::${workerCgroup}\n`), slice, "the worker is outside the launcher's containing slice");
     }
-    await waitForPath(first.paths.ready, 420_000);
+    await waitWhileRunning(first.paths.ready, run1);
     assert.equal(run1.settled, false, "the first worker settled before observation");
     observations.firstShellCgroup = await readFile(first.paths.evidence, "utf8");
     assert.equal(cgroupPath(String(observations.firstShellCgroup)), workerCgroup, "the first worker's shell escaped its placement");
@@ -103,7 +104,7 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     if (slice !== null) {
       assert.equal(containingSlice(`0::${siblingCgroup}\n`), slice);
     }
-    await waitForPath(sibling.paths.ready, 420_000);
+    await waitWhileRunning(sibling.paths.ready, run2);
     assert.equal(run2.settled, false, "the sibling settled before observation");
     observations.siblingShellCgroup = await readFile(sibling.paths.evidence, "utf8");
     assert.equal(cgroupPath(String(observations.siblingShellCgroup)), siblingCgroup);
@@ -149,7 +150,8 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     // Stop proof-owned boxes before their private supervisor. A failed
     // observation must not leave a launcher or polling probe behind.
     await Promise.all(boxes.map((box) => execFileAsync("systemctl", ["--user", "stop", box]).catch(() => undefined)));
-    observations.runResults = await Promise.all(runs.map((run) => run.result));
+    const runResults = await Promise.all(runs.map((run) => run.result));
+    observations.runResults = runResults;
     observations.ownedLifecycleBeforeStop = await supervisorLifecycle(env.CLAUDE_CONFIG_DIR!);
     observations.upgradeRestarts = (observations.ownedLifecycleBeforeStop as Record<string, string>[]).filter(row => row.event === "shutdown" && row.cause === "upgrade");
     if ((await daemonPid(claude.executable, env)) !== null) {
@@ -161,6 +163,7 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     t.diagnostic(JSON.stringify(observations));
     await removeTestDirectory(root, testFailed || observations.operatorTransition === "unexplained");
     assert.notEqual(observations.operatorTransition, "unexplained", "the operator's daemon changed without a recorded upgrade");
+    if (testFailed) for (const { stderr } of runResults) assertWorkersHadCredentials(stderr);
   }
 });
 
@@ -188,6 +191,8 @@ test("the built launcher re-places an idle held session after respawn without an
       const worker = session(${JSON.stringify({engine:"claude",model:claudeModel,cwd:root,maxAttempts:1,timeoutMs:420_000})});
       try {
         const reply = await worker.send(${JSON.stringify(heldProbePrompt(probe))});
+        // A failed turn leaves nothing to observe; ending here ends the test's wait.
+        if (reply === null) return reply;
         await writeFile(${JSON.stringify(idle)}, "idle");
         while (!(await access(${JSON.stringify(close)}).then(() => true, () => false))) await new Promise(resolve => setTimeout(resolve, 50));
         return reply;
@@ -197,7 +202,7 @@ test("the built launcher re-places an idle held session after respawn without an
     run = launchCliInBox(box, slice, env, [workflow]);
     const seen = await watchRoster(env, 120_000, undefined, () => run!.settled);
     assert.ok(seen.registered !== null && seen.pid !== null, run.settled ? JSON.stringify(await run.result) : "the owned session never registered a process");
-    await waitForPath(probe.paths.ready, 420_000);
+    await waitWhileRunning(probe.paths.ready, run);
     const initialGroup = cgroupPath(await readFile(probe.paths.evidence, "utf8"));
     assert.ok(initialGroup.endsWith(".scope") && /\/ensemble-\d+-/.test(initialGroup), "worker shell was not placed");
     const initialSupervisor = await supervisorSnapshot(claude.executable, env);
@@ -205,7 +210,7 @@ test("the built launcher re-places an idle held session after respawn without an
     assert.equal(initialSupervisor.selectedVersion, claude.version);
     assertFixedClaudeVersion(initialSupervisor, initialSupervisor, "held supervisor startup");
     await writeFile(probe.paths.release, "");
-    await waitForPath(idle, 420_000);
+    await waitWhileRunning(idle, run);
     const first = await waitForRow(env, seen.registered.sessionId, row => row.state === "idle" || row.status === "idle" || row.state === "done", 60_000);
     assert.ok(first && typeof first.pid === "number", "the completed turn did not leave an owned idle session");
     assert.equal(typeof first.id, "string", "the owned idle session has no native identifier");
@@ -251,7 +256,8 @@ test("the built launcher re-places an idle held session after respawn without an
   } finally {
     await writeFile(probe.paths.release, ""); await writeFile(close, "");
     await execFileAsync("systemctl", ["--user", "stop", box]).catch(() => undefined);
-    if (run) observations.result = await run.result;
+    const ended = await run?.result;
+    if (ended) observations.result = ended;
     observations.ownedLifecycleBeforeStop = await supervisorLifecycle(env.CLAUDE_CONFIG_DIR!);
     observations.upgradeRestarts = (observations.ownedLifecycleBeforeStop as Record<string, string>[]).filter(row => row.event === "shutdown" && row.cause === "upgrade");
     await execFileAsync(claude.executable, ["daemon", "stop", "--any"], { env }).catch((error: Error) => { observations.ownedDaemonStop = error.message.slice(0, 200); });
@@ -261,8 +267,16 @@ test("the built launcher re-places an idle held session after respawn without an
     t.diagnostic(JSON.stringify(observations));
     await removeTestDirectory(root, testFailed || observations.operatorTransition === "unexplained");
     assert.notEqual(observations.operatorTransition, "unexplained", "the operator's daemon changed without a recorded upgrade");
+    if (testFailed && ended) assertWorkersHadCredentials(ended.stderr);
   }
 });
+
+/** Waits for a file the run's worker or script writes, and no longer than the run lasts: a run that has ended writes nothing more. */
+async function waitWhileRunning(target: string, run: ReturnType<typeof launchCliInBox>): Promise<void> {
+  const ended = new AbortController();
+  void run.result.then((result) => ended.abort(new Error(`the launcher ended before ${target} appeared: ${JSON.stringify(result)}`)));
+  await waitForPath(target, 420_000, ended.signal);
+}
 
 async function ownedSupervisorEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
   const configDir = path.join(root, "claude-config");

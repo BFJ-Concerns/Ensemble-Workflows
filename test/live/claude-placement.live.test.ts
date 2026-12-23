@@ -11,6 +11,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
 import { RunRecordWriter } from "../../src/run-record.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 const exec = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
@@ -43,6 +44,7 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
     cwd: repo, workerEnvironment: ambient.workerEnvironment,
     defaultTurnTimeoutMs: 240_000, defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   let testFailed = false;
   try {
     const writer = await RunRecordWriter.start({
@@ -86,7 +88,7 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
     await writer.finish({ status: "complete", exitCode: 0, result: true });
   } catch (error) {
     testFailed = true;
-    throw error;
+    throw explain(error);
   } finally {
     await runtime.close();
     for (const tree of runtime.worktrees) {

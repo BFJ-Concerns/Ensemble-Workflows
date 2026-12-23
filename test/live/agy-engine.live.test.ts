@@ -7,6 +7,7 @@ import test from "node:test";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { createRuntime } from "../../src/index.js";
 import { liveAgyModel } from "./live-models.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const skip = !isLive ? "ENSEMBLE_LIVE must be 1" : liveAgyModel === undefined ? "ENSEMBLE_LIVE_AGY_MODEL is unset" : false;
@@ -20,24 +21,29 @@ test("a held agy worker answers on the named model and level, remembers its firs
   t.after(() => removeTestDirectory(dir, !passed));
   const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2 });
   t.after(() => runtime.close());
+  const explain = explainMissingCredentials(runtime);
   const session = runtime.createWorkerSession({ engine: "agy", model: liveAgyModel!, effort: "low" });
   t.after(() => session.close());
 
-  const first = await session.send("Remember the word 'cobalt'. Reply with the single word: ready. Use no tools.");
-  assert.equal(typeof first, "string");
-  const opening = runtime.lastAgentRecord();
-  assert.equal(opening?.resolvedModel, liveAgyModel);
-  assert.equal(opening?.resolvedEffort, "low");
+  try {
+    const first = await session.send("Remember the word 'cobalt'. Reply with the single word: ready. Use no tools.");
+    assert.equal(typeof first, "string");
+    const opening = runtime.lastAgentRecord();
+    assert.equal(opening?.resolvedModel, liveAgyModel);
+    assert.equal(opening?.resolvedEffort, "low");
 
-  const schema = {
-    type: "object", required: ["word"], additionalProperties: false,
-    properties: { word: { type: "string" } }
-  };
-  assert.deepEqual(await session.send("Which word did I ask you to remember? Use no tools.", { schema }), { word: "cobalt" });
-  assert.ok(runtime.budget.spent("agy") > 0, "agy's usage reaches the budget");
-  // agy's own counts beside the breakdown they were mapped to, for reconciling the usage rule.
-  for (const { event } of runtime.budget.events) t.diagnostic(JSON.stringify({ agy: event.raw.usage, last: event.last }));
-  passed = true;
+    const schema = {
+      type: "object", required: ["word"], additionalProperties: false,
+      properties: { word: { type: "string" } }
+    };
+    assert.deepEqual(await session.send("Which word did I ask you to remember? Use no tools.", { schema }), { word: "cobalt" });
+    assert.ok(runtime.budget.spent("agy") > 0, "agy's usage reaches the budget");
+    // agy's own counts beside the breakdown they were mapped to, for reconciling the usage rule.
+    for (const { event } of runtime.budget.events) t.diagnostic(JSON.stringify({ agy: event.raw.usage, last: event.last }));
+    passed = true;
+  } catch (error) {
+    throw explain(error);
+  }
 });
 
 // One turn, whose reply is not read: the preparation confirms the surface on
@@ -48,12 +54,17 @@ test("agy delivers a strip of skills and agents to a worker that answers", { ski
   t.after(() => removeTestDirectory(dir, !passed));
   const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2 });
   t.after(() => runtime.close());
-  const answer = await runtime.agent("Reply with the single word: ready.", {
-    engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills", "agents"]
-  });
-  assert.equal(typeof answer, "string");
-  const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
-  assert.equal(enforcement?.skills?.route, "config");
-  assert.equal(enforcement?.agents?.route, "config");
-  passed = true;
+  const explain = explainMissingCredentials(runtime);
+  try {
+    const answer = await runtime.agent("Reply with the single word: ready.", {
+      engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills", "agents"]
+    });
+    assert.equal(typeof answer, "string");
+    const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
+    assert.equal(enforcement?.skills?.route, "config");
+    assert.equal(enforcement?.agents?.route, "config");
+    passed = true;
+  } catch (error) {
+    throw explain(error);
+  }
 });

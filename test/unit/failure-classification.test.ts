@@ -277,13 +277,42 @@ test("a connection lost past the engine's own retries is an unreachable provider
   for (const words of [
     "Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
     "Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.",
-    "Connection to the API was lost (ECONNRESET). This is usually temporary — try again."
+    "Connection to the API was lost (ECONNRESET). This is usually temporary — try again.",
+    "Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 4000."
   ]) {
     assert.deepEqual(claude(`API Error: ${words}`, unanswered), { class: "availability", rule: "claude.provider-unreachable" });
     assert.equal(claude(`API Error: ${words}`, { status: 400, code: "invalid_request" }).rule, "claude.api-refusal", "the API answered");
     assert.equal(claude(`API Error: ${words}`, undefined).rule, "claude.client-diagnostic");
   }
   assert.equal(claude("API Error: the reply could not be read", unanswered).rule, "claude.api-refusal");
+});
+
+test("a server error past Claude Code's own retries is availability, unless a name puts the fault on the request", () => {
+  const claude = (status: number, words: string, type?: string, code = "server_error") => classifyAttemptFailure(evidence({
+    engine: "claude",
+    failure: {
+      kind: "claude-worker-diagnostic",
+      message: `API Error: ${status} ${words}. This is a server-side issue, usually temporary — try again in a moment.`
+    },
+    diagnostics: { apiError: { status, code, ...(type === undefined ? {} : { type }) } }
+  }));
+  // As Claude Code 2.1.357 records an API error, a proxy's page and a bare status.
+  const outage = { class: "availability", rule: "claude.provider-internal-error" };
+  assert.deepEqual(claude(500, "Internal server error", "api_error"), outage);
+  assert.deepEqual(claude(500, "upstream broke"), outage);
+  assert.deepEqual(claude(502, "Bad Gateway"), outage);
+  assert.deepEqual(claude(504, "Internal server error", "api_error"), outage);
+  assert.deepEqual(claude(520, ""), outage);
+  assert.equal(claude(503, "busy", "api_error").rule, "claude.service-unavailable");
+  assert.equal(claude(529, "Overloaded", "overloaded_error").rule, "claude.overloaded");
+
+  const refusal = { class: "unclassified", rule: "claude.api-refusal" };
+  assert.deepEqual(claude(500, "messages: text content blocks must be non-empty", "invalid_request_error"), refusal);
+  assert.deepEqual(claude(501, "model: x", "not_found_error"), refusal);
+  assert.deepEqual(claude(500, "no words for it", "api_error", "invalid_request"), refusal, "Claude Code's own code says so");
+  // Words alone name nothing.
+  assert.deepEqual(claude(500, "Invalid request: messages must be non-empty", "api_error"), outage);
+  assert.deepEqual(claude(502, "unknown provider for model claude-x", "api_error"), outage);
 });
 
 test("an opencode configuration error is availability whatever its file is called, and is not put down to a lean start", () => {

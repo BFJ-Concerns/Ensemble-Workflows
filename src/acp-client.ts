@@ -239,6 +239,11 @@ export class AcpClient {
   #drain: NodeJS.Timeout | undefined;
   #resolveExited!: (exit: AcpExit) => void;
 
+  /** The agent's process id, or null where it never started. */
+  get pid(): number | null {
+    return this.#command.child.pid ?? null;
+  }
+
   /**
    * Start the agent and complete `initialize`. Rejects with the spawn
    * failure when the command cannot start (nothing ran), and otherwise

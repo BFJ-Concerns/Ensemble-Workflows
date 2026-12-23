@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path30) {
-      let input = path30;
+    function removeDotSegments(path31) {
+      let input = path31;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path30) {
-      if (path30 === "" || path30[0] === "/") {
-        return removeDotSegments(path30);
+    function removeDotSegmentsRelative(path31) {
+      if (path31 === "" || path31[0] === "/") {
+        return removeDotSegments(path31);
       }
-      const segments = path30.split("/");
+      const segments = path31.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path30 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path30 && path30 !== "/" ? path30 : void 0;
+        const path31 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path31 && path31 !== "/" ? path31 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path29 from "node:path";
+import path30 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile15, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path28 from "node:path";
+import path29 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -14218,6 +14218,7 @@ __export(errors_exports, {
   AgentCwdRejectedError: () => AgentCwdRejectedError,
   AgentOptionRejectedError: () => AgentOptionRejectedError,
   AgentPromptRejectedError: () => AgentPromptRejectedError,
+  AgyProviderUnreachableError: () => AgyProviderUnreachableError,
   AgySubstrateRefusedError: () => AgySubstrateRefusedError,
   AppServerBackpressureError: () => AppServerBackpressureError,
   AppServerExitedError: () => AppServerExitedError,
@@ -14624,6 +14625,8 @@ var AgySubstrateRefusedError = class extends SubstrateRefusedError {
   constructor(message, cause) {
     super(message, cause === void 0 ? void 0 : { cause });
   }
+};
+var AgyProviderUnreachableError = class extends AgySubstrateRefusedError {
 };
 var CodexSubstrateRefusedError = class extends SubstrateRefusedError {
   /**
@@ -19423,7 +19426,8 @@ async function cgroupEmpty(directory) {
   try {
     return /^populated 0$/m.test(await readFile5(path10.join(directory, "cgroup.events"), "utf8"));
   } catch (error) {
-    return error.code === "ENOENT";
+    const { code } = error;
+    return code === "ENOENT" || code === "ENODEV";
   }
 }
 async function waitUntil(condition, boundMs) {
@@ -20030,9 +20034,9 @@ var CheckoutProcesses = class {
   }
   async #read(name) {
     const pid = Number(name);
-    const stat10 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
-    if (pid === process.pid || stat10 === null) return null;
-    const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
+    const stat11 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
+    if (pid === process.pid || stat11 === null) return null;
+    const fields = stat11.slice(stat11.lastIndexOf(")") + 2).split(" ");
     if (fields[0] === "Z" || fields[0] === "X") return null;
     const [environment, cwd, holdsSocket] = await Promise.all([
       readFile8(`/proc/${name}/environ`, "utf8").catch(() => ""),
@@ -20597,9 +20601,19 @@ function saysRefused(text) {
 function providerErrorCodes(responseBody) {
   const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
   if (response === null) return [];
+  return [...new Set([...namingFields(response), response.error].filter(isCode))];
+}
+function responseErrorNames(message) {
+  const response = errorResponse(jsonIn(message)?.value);
+  if (response === null) return [];
+  return [...namingFields(response).filter((name) => typeof name === "string"), ...[response.error].filter(isCode)];
+}
+function namingFields(response) {
   const error = isRecord(response.error) ? response.error : response;
-  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
-  return [...new Set(codes)];
+  return [error.code, error.type, error.status];
+}
+function isCode(value) {
+  return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
 var REFUSAL = (() => {
@@ -20665,6 +20679,40 @@ function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// src/request-fault.ts
+var REQUEST_FAULTS = new Set([
+  // Anthropic's error types, and Claude Code's own code.
+  "invalid_request_error",
+  "not_found_error",
+  "request_too_large",
+  "invalid_request",
+  // OpenAI's error codes, which gateways copy.
+  "model_not_found",
+  "context_length_exceeded",
+  "string_above_max_length",
+  "invalid_value",
+  "invalid_type",
+  "unknown_parameter",
+  "unsupported_parameter",
+  "unsupported_value",
+  "missing_required_parameter",
+  "bad_request",
+  "bad_request_error",
+  // Google's status names, as agy gives them too.
+  "invalid_argument",
+  "out_of_range",
+  "not_found"
+].map(letters));
+function isRequestFault(name) {
+  return name.split(":").some((part) => REQUEST_FAULTS.has(letters(part)));
+}
+function letters(name) {
+  return name.toLowerCase().replace(/[^a-z]/g, "");
+}
+function namesRequestFault(names, message) {
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && isRequestFault(name));
+}
+
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
 var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
@@ -20720,7 +20768,7 @@ function diagnosedCause(evidence) {
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
-  if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
@@ -20809,7 +20857,7 @@ function codexRuleForHttpStatus(status) {
   if (status === 429) {
     return "codex.rate-limit";
   }
-  if (typeof status === "number" && status >= 500 && status <= 599) {
+  if (isServerErrorStatus(status)) {
     return "codex.provider-internal-error";
   }
   return void 0;
@@ -20833,6 +20881,9 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
+function isServerErrorStatus(status) {
+  return typeof status === "number" && status >= 500 && status <= 599;
+}
 var CLAUDE_AVAILABILITY_STATUSES = /* @__PURE__ */ new Map([
   [429, "claude.rate-limit"],
   [503, "claude.service-unavailable"],
@@ -20843,7 +20894,7 @@ var CLAUDE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["rate_limit_error", "claude.rate-limit"],
   ["overloaded_error", "claude.overloaded"]
 ]);
-var CLAUDE_CONNECTION_FAULT = /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
+var CLAUDE_CONNECTION_FAULT = /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -20944,6 +20995,8 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
+  // agy could not fetch its model list, so nothing the call asked for could be set.
+  ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
   // The worker's process ended mid-turn: the substrate lost it before it answered.
@@ -20953,6 +21006,10 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
   // agy reported its provider overloaded, past its own retries.
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+  // agy reported its provider's server error, past its own retries.
+  ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
+  // agy lost its connection past its own retries, or had no model to run on because it could not fetch its list.
+  ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
@@ -21022,7 +21079,7 @@ function openCodeProviderRule(evidence) {
   if (status === 401 || status === void 0 && type === "provider.auth") return "opencode.authentication-failure";
   if (status === 402) return "opencode.usage-limit";
   if (status === 429) return "opencode.rate-limit";
-  if (status !== void 0 && status >= 500 && status <= 599) return "opencode.provider-internal-error";
+  if (isServerErrorStatus(status)) return "opencode.provider-internal-error";
   return void 0;
 }
 var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
@@ -21109,7 +21166,8 @@ function classifyClaudeFailure({ kind, message }, diagnostics) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
-      const rule = byStatus ?? byCode ?? unreachable;
+      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message) ? "claude.provider-internal-error" : void 0;
+      const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== void 0) {
         return { class: "availability", rule };
       }
@@ -21433,8 +21491,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path30) {
-    this.#archiveDir = path30;
+  setArchiveDir(path31) {
+    this.#archiveDir = path31;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -21444,16 +21502,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path30) {
+  noteAgentTranscript(id, path31) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path30;
+    record.transcript = path31;
     this.#touch();
   }
-  noteAgentWorktree(id, path30) {
+  noteAgentWorktree(id, path31) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path30;
+    record.worktree = path31;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -22135,14 +22193,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path30) {
+async function readTranscriptFile(path31) {
   let text;
   try {
-    text = await readFile9(path30, "utf8");
+    text = await readFile9(path31, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path30}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path31}`, { cause: error });
   }
-  return { path: path30, text, entries: parseTranscriptText(text) };
+  return { path: path31, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -25499,13 +25557,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path30 = await this.#controlPlane.transcriptPath(handle);
-    if (path30 === null) {
+    const path31 = await this.#controlPlane.transcriptPath(handle);
+    if (path31 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path30);
+    const transcript = await readTranscriptFile(path31);
     try {
-      observers?.onTranscriptPath?.(path30);
+      observers?.onTranscriptPath?.(path31);
     } catch {
     }
     return transcript;
@@ -27631,6 +27689,10 @@ var AcpClient = class _AcpClient {
   #stop = null;
   #drain;
   #resolveExited;
+  /** The agent's process id, or null where it never started. */
+  get pid() {
+    return this.#command.child.pid ?? null;
+  }
   /**
    * Start the agent and complete `initialize`. Rejects with the spawn
    * failure when the command cannot start (nothing ran), and otherwise
@@ -28720,6 +28782,62 @@ async function removeSealed(directory) {
   await rm7(directory, { recursive: true, force: true });
 }
 
+// src/agy-server-log.ts
+import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
+import path23 from "node:path";
+var REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
+function agyReportedError(words) {
+  return readError(REPORTED_ERROR, words);
+}
+function readError(form, words) {
+  const reported = form.exec(words);
+  if (reported === null) return null;
+  const [head, name = "", status] = reported;
+  return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
+}
+var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
+var AgyServerLog = class {
+  #directory;
+  #pid;
+  /** Where the turn's part of the log begins, in bytes. */
+  #turnStart = 0;
+  /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
+  constructor(home, pid) {
+    this.#directory = path23.join(home, "log");
+    this.#pid = pid;
+  }
+  /** Leaves what the log holds so far to the turns before this one. */
+  async startTurn() {
+    try {
+      const file = await this.#file();
+      this.#turnStart = file === null ? 0 : (await stat7(file)).size;
+    } catch {
+      this.#turnStart = 0;
+    }
+  }
+  /** The provider's error that last failed the turn, or null where the log shows none. */
+  async turnError() {
+    let log;
+    try {
+      const file = await this.#file();
+      if (file === null) return null;
+      log = (await readFile12(file)).subarray(this.#turnStart).toString("utf8");
+    } catch {
+      return null;
+    }
+    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trimStart());
+  }
+  /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
+  async #file() {
+    if (this.#pid === null) return null;
+    const name = (await readdir10(this.#directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
+    return name === void 0 ? null : path23.join(this.#directory, name);
+  }
+};
+
 // src/scheduler.ts
 var Scheduler = class {
   concurrency;
@@ -28783,7 +28901,7 @@ var Scheduler = class {
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
 import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
-import path23 from "node:path";
+import path24 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
 var NAME_DIGEST_CHARACTERS = 16;
@@ -28794,7 +28912,7 @@ function taskFileName(digest) {
   return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
 }
 function taskFilePathOfLength(root = defaultTaskFileRoot()) {
-  return path23.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+  return path24.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
 }
 var TaskFiles = class {
   #root;
@@ -28818,7 +28936,7 @@ var TaskFiles = class {
   }
   async #writeFile(digest, task) {
     const directory = await this.#ensureDirectory();
-    const file = path23.join(directory, taskFileName(digest));
+    const file = path24.join(directory, taskFileName(digest));
     try {
       await writeFile8(file, task, { encoding: "utf8", mode: 384 });
     } catch (error) {
@@ -28830,7 +28948,7 @@ var TaskFiles = class {
     this.#directory ??= (async () => {
       const root = this.#root();
       try {
-        return await mkdtemp5(path23.join(root, DIRECTORY_PREFIX));
+        return await mkdtemp5(path24.join(root, DIRECTORY_PREFIX));
       } catch (error) {
         throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
@@ -28865,6 +28983,9 @@ var STOPPED_TURN_RESTART_MS = 2e3;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
+function noticeWords(notice) {
+  return notice.trim().replace(/^⚠\s*/, "");
+}
 var BLANK_MESSAGE = " ";
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 var AGY_AUTHENTICATION_REQUIRED = -32e3;
@@ -28914,6 +29035,8 @@ var AgyWorker = class _AgyWorker {
   account;
   /** What keeps the worker's strip true while it runs, where that takes any keeping. */
   guard;
+  /** What agy's server logs of the turns that fail. */
+  log;
   #listener = null;
   #exitListener;
   #stop = null;
@@ -28929,12 +29052,13 @@ var AgyWorker = class _AgyWorker {
   #unjudged = null;
   /** How many times each text has been sent into the session. */
   #sends = /* @__PURE__ */ new Map();
-  constructor(client, session, effort, account, recordOf, guard, route) {
+  constructor(client, session, effort, account, recordOf, home, guard, route) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
+    this.log = new AgyServerLog(home, client.pid);
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -28942,7 +29066,8 @@ var AgyWorker = class _AgyWorker {
   /**
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
-   * no sign-in or opened no session, and with `InvalidAgentOptionValueError`
+   * no sign-in or opened no session, with its `AgyProviderUnreachableError`
+   * where a setting was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
@@ -28982,13 +29107,13 @@ var AgyWorker = class _AgyWorker {
       if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation) => agyConversationRecordPath(env, settings.cwd, conversation);
-      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
+      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
       settings.guard?.close();
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
+      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
@@ -29033,6 +29158,10 @@ var AgyWorker = class _AgyWorker {
   async wroteLast(message) {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
+  }
+  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
+  async errorBehind(notice) {
+    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
   }
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
   async unprovenStrip(turn) {
@@ -29112,6 +29241,9 @@ async function readPromptSurface(launch, { cwd, customisation, workspaces, env, 
   }
 }
 async function applySettings(session, settings) {
+  if (session.model === null && (settings.model !== void 0 || settings.effort !== void 0)) {
+    throw new AgyProviderUnreachableError(`${AGY_ACP} opened a session with no models to choose from: ${NO_MODEL_LIST}`);
+  }
   if (settings.model !== void 0) {
     const offered = session.model?.values ?? [];
     if (!offered.includes(settings.model)) {
@@ -29169,6 +29301,7 @@ function soleLevelOf(model) {
 async function readCatalogue(launch, cwd) {
   const worker = await AgyWorker.open(launch, { cwd });
   try {
+    if (worker.session.model === null) throw new AgyProviderUnreachableError(`${AGY_ACP} listed no models: ${NO_MODEL_LIST}`);
     const defaultModel = worker.model;
     const levels2 = /* @__PURE__ */ new Map();
     for (const model of worker.session.model?.values ?? []) {
@@ -29218,12 +29351,14 @@ var FollowUpWait = class {
 };
 async function runTurn(worker, sent, timeoutMs, context) {
   const { message, taskFile } = sent;
+  await worker.log.startTurn();
   const startedAt = Date.now();
   const turn = {
     ending: { kind: "lost", error: new Error("unsettled") },
     replies: [],
     finalText: "",
     notice: null,
+    noticeError: null,
     written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
@@ -29414,6 +29549,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
+  if (turn.notice !== null) turn.noticeError = await worker.errorBehind(turn.notice);
   return turn;
 }
 function safely(observe2) {
@@ -29521,10 +29657,11 @@ function turnEvidence(worker, turn, context) {
 }
 function settleTurn(evidence, turn, sessionId, timeoutMs) {
   const ending = turn.ending;
+  const modelless = evidence.resolvedModel === void 0;
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeError, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -29547,7 +29684,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeError, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -29576,10 +29713,23 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
 }
 var QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
 var PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
-function noticeFailure(notice) {
+var PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
+var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
+var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
+var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
+var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+function isProviderOutage(error, words) {
+  return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
+}
+function noticeFailure(notice, error, modelless) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  const words = noticeWords(notice);
+  if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
+  if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
+  if (PROVIDER_TIMED_OUT.test(notice) || SERVER_ERROR_WORDS.test(words)) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {
@@ -30180,26 +30330,26 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir10, readFile as readFile12, rm as rm9, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path24 from "node:path";
+import path25 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
   const uid = process.geteuid?.();
   if (uid === void 0) return;
   const root = tmpdir2();
-  const parent = await stat7(root).catch(() => null);
+  const parent = await stat8(root).catch(() => null);
   if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
   const host = hostname4();
-  const entries = await readdir10(root, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir11(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path24.join(root, entry.name);
+    const directory = path25.join(root, entry.name);
     try {
       const profile = await lstat2(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path24.join(directory, OWNER_FILENAME2);
+      const recordPath = path25.join(directory, OWNER_FILENAME2);
       if (!(await lstat2(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
@@ -30218,8 +30368,8 @@ async function sweepAbandonedOpenCodeProfiles() {
 }
 async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path24.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path24.join(directory, "opencode.json");
+  const directory = await mkdtemp6(path25.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path25.join(directory, "opencode.json");
   let unnamed;
   const close = async () => {
     await unnamed?.close();
@@ -30227,7 +30377,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     await rm9(directory, { recursive: true, force: true });
   };
   try {
-    await writeFile9(path24.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    await writeFile9(path25.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
     await close();
     throw error;
@@ -30238,7 +30388,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
       if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path24.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+      unnamed = await writeUnnamed(path25.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -30249,7 +30399,7 @@ async function writeUnnamed(file, text, procRoot) {
     await rm9(file);
     await handle.writeFile(text);
     await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
-    if (await readFile12(file, "utf8").catch(() => null) !== text) {
+    if (await readFile13(file, "utf8").catch(() => null) !== text) {
       throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
     }
     return handle;
@@ -30305,7 +30455,7 @@ function passedOverAccount(reading) {
 
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
-import path25 from "node:path";
+import path26 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
@@ -30409,14 +30559,14 @@ async function prepareOpenCode1Launch(options) {
   }
 }
 async function restoreCommandConfigHome(directory, configHome) {
-  const tools = path25.join(directory, "tools");
+  const tools = path26.join(directory, "tools");
   await mkdir8(tools, { mode: 448 });
-  await writeFile10(path25.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+  await writeFile10(path26.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
 `, { mode: 384 });
-  for (const configured of [directory, path25.join(directory, "opencode")]) {
-    await mkdir8(path25.join(configured, "node_modules"), { recursive: true, mode: 448 });
+  for (const configured of [directory, path26.join(directory, "opencode")]) {
+    await mkdir8(path26.join(configured, "node_modules"), { recursive: true, mode: 448 });
     await writeFile10(
-      path25.join(configured, "package-lock.json"),
+      path26.join(configured, "package-lock.json"),
       JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
       { mode: 384 }
     );
@@ -32834,14 +32984,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path30) => {
+  const visit = (value, path31) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path30]);
+      const seenRefs = /* @__PURE__ */ new Set([path31]);
       let current2 = object2;
-      let currentPath = path30;
+      let currentPath = path31;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -32853,7 +33003,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path30}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path31}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -32878,14 +33028,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path30) => {
+  const walk = (value, path31) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path30, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path31, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path30);
+    active.set(value, path31);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path30}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path31}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -35327,21 +35477,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path30 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path30 != null) this.progress.noteAgentTranscript(agentId, path30);
+            const path31 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path31 != null) this.progress.noteAgentTranscript(agentId, path31);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path30) => {
-            if (path30 === transcriptPath || !active) return;
-            transcriptPath = path30;
+          onTranscriptPath: (path31) => {
+            if (path31 === transcriptPath || !active) return;
+            transcriptPath = path31;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path30);
+              this.progress.noteAgentTranscript(agentId, path31);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path30);
-                this.progress.noteAgentTranscript(agentId, path30);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path31);
+                this.progress.noteAgentTranscript(agentId, path31);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -36755,9 +36905,9 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
-import { access as access4, readFile as readFile14, stat as stat8 } from "node:fs/promises";
+import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path27 from "node:path";
+import path28 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -42455,9 +42605,9 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants5 } from "node:fs";
-import { access as access3, readdir as readdir11, readFile as readFile13 } from "node:fs/promises";
+import { access as access3, readdir as readdir12, readFile as readFile14 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path26 from "node:path";
+import path27 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -42466,10 +42616,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path26.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path27.join(homedir6(), ".local", "share");
   return {
-    project: path26.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path26.join(dataHome2, "ensemble", "workflows")
+    project: path27.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path27.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -42479,7 +42629,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path26.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path27.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants5.R_OK);
   } catch (error) {
@@ -42536,7 +42686,7 @@ async function resolveWorkflowName(name, options) {
 async function listRegistryDir(dir, scope, readMeta) {
   let directoryEntries;
   try {
-    directoryEntries = await readdir11(dir, { withFileTypes: true });
+    directoryEntries = await readdir12(dir, { withFileTypes: true });
   } catch (error) {
     if (isMissingDirectory(error)) {
       return { entries: [], notes: [] };
@@ -42552,9 +42702,9 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path26.join(dir, entry.name);
+    const scriptPath = path27.join(dir, entry.name);
     try {
-      const source = await readFile13(scriptPath, "utf8");
+      const source = await readFile14(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
       if (meta === null) {
         notes.push({ scriptPath, message: "meta.name must be a string" });
@@ -42617,14 +42767,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path30, ancestors, honourToJson) {
+function findUnserialisable(value, path31, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path30} is a function`;
+      return `${path31} is a function`;
     case "symbol":
-      return `${path30} is a symbol`;
+      return `${path31} is a symbol`;
     case "bigint":
-      return `${path30} is a BigInt`;
+      return `${path31} is a BigInt`;
     case "object":
       break;
     default:
@@ -42635,16 +42785,16 @@ function findUnserialisable(value, path30, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path30, ancestors, false);
+    return findUnserialisable(toJson.call(value), path31, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path30} closes a cycle`;
+    return `${path31} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path30}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path31}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -42652,7 +42802,7 @@ function findUnserialisable(value, path30, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path30}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path31}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -42707,8 +42857,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path27.resolve(options.filename);
-  const cwd = options.cwd ?? path27.dirname(resolvedFilename);
+  const resolvedFilename = path28.resolve(options.filename);
+  const cwd = options.cwd ?? path28.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -43163,7 +43313,7 @@ function acornSyntaxErrorPosition(wrappedSource) {
 }
 async function readWorkflowScript(scriptPath) {
   try {
-    return await readFile14(scriptPath, "utf8");
+    return await readFile15(scriptPath, "utf8");
   } catch (error) {
     throw workflowScriptReadError(scriptPath, error);
   }
@@ -43171,7 +43321,7 @@ async function readWorkflowScript(scriptPath) {
 async function checkWorkflowScriptPath(scriptPath) {
   try {
     await access4(scriptPath, constants6.R_OK);
-    if ((await stat8(scriptPath)).isDirectory()) {
+    if ((await stat9(scriptPath)).isDirectory()) {
       throw Object.assign(new Error("script path is a directory"), { code: "EISDIR" });
     }
   } catch (error) {
@@ -43920,9 +44070,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path28.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path29.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path28.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path29.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -43930,9 +44080,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path28.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path29.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path28.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path29.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -44019,7 +44169,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path28.resolve(cwd, statusDir),
+        dir: path29.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -44486,10 +44636,10 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path28.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path29.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
-        isDirectory2 = (await stat9(requestedCwd)).isDirectory();
+        isDirectory2 = (await stat10(requestedCwd)).isDirectory();
       } catch {
         isDirectory2 = false;
       }
@@ -44498,7 +44648,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path28.join(cwd, "<ensemble-agent>"),
+      workflowPath: path29.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -44510,7 +44660,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path28.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path29.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -44526,7 +44676,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path28.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path29.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -44800,7 +44950,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path28.resolve(cwd, "run"));
+      await stat10(path29.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -44895,7 +45045,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path28.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path29.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -45184,10 +45334,10 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path28.resolve(cwd, filename);
+    const filePath = path29.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
-      source = await readFile15(filePath, "utf8");
+      source = await readFile16(filePath, "utf8");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
@@ -45446,7 +45596,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path28.resolve(scriptPath);
+  const absolutePath = path29.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -45578,7 +45728,7 @@ function isError(error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path29.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path30.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

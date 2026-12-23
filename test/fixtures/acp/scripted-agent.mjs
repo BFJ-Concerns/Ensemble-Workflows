@@ -5,7 +5,7 @@
 // value it does not offer and -32000 for a missing sign-in.
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
-//   { signedOut?: true, signInAfterFirstRefusal?: path,
+//   { signedOut?: true, modelListOnce?: path, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
@@ -16,6 +16,9 @@
 // custom `result` and at each session/cancel: a background command's end.
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
+// With modelListOnce, a session opened before that file exists offers neither
+// a model nor a level, as agy 1.6.3's does where it could not fetch its model
+// list.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
 // has no steps. With `counter`, the count is kept in that file, so an agent
 // started after another one exited plays on from where it stopped. A turn
@@ -57,6 +60,7 @@
 // `launches` is a file that gains one JSON line per start: its arguments, and whether a
 // gateway was set.
 //   { update: {...} }           send one session/update
+//   { log: text }               add a line to the server's log under $HOME, as agy 1.6.3 names it
 //   { permission: toolCallId }  ask approval, then report the answer received
 //   { turn: true }              start an automatic turn in the same conversation
 //   { turn: path }              start a subagent's turn, working in that directory too
@@ -197,6 +201,7 @@ function configOptions(session) {
   const select = (id, currentValue, values) => ({
     id, name: id, category: id, type: "select", currentValue, options: values.map((value) => ({ value, name: value }))
   });
+  if (script.modelListOnce !== undefined && !existsSync(script.modelListOnce)) return [select("mode", "default", ["default", "plan"])];
   const levels = LEVELS[session.model];
   return [
     select("model", session.model, Object.keys(LEVELS)),
@@ -270,6 +275,11 @@ async function playTurn(id, sessionId, prompt, steps) {
       if (gathered === null) return leave(steps.slice(index + 1), { usage: USAGE });
       record(conversation, "SYSTEM", "SYSTEM_MESSAGE", "The following is a <SYSTEM_MESSAGE> not actually sent by the user.");
       recordResponse(conversation);
+    }
+    if (step.log !== undefined) {
+      const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "log");
+      mkdirSync(logs, { recursive: true });
+      appendFileSync(path.join(logs, `acp-server-20261223_183151-${process.pid}.log`), `E1223 18:31:52.459176     339 errorreport.go:271] ${step.log}\n`);
     }
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
     if (step.listSkills === true) {

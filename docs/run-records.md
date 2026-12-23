@@ -1095,6 +1095,17 @@ The fields present throughout a record's lifetime are:
     growth since the previous attempt's session total, even if its transcript
     reference repeats earlier API calls. Summing attempts never charges that
     earlier work twice.
+    A Claude attempt that ended in an API error supplies
+    `diagnostics.apiError`: `status`, the HTTP status of the API's reply, or
+    `null` where Claude Code recorded none, as when no reply came; `code`,
+    Claude Code's own name for the error, or `null`; and `type`, the name
+    the provider's response gave it, absent where Claude Code recorded
+    none. The two names can differ. A provider's 5xx has the code
+    `server_error`, whatever its type, unless Claude Code recognises its
+    words: one saying that the prompt is too long has the code
+    `invalid_request`, with a type that may still be `api_error`. A
+    connection that failed has the code `server_error` with neither a status
+    nor a type.
     An opencode attempt whose command ended by itself supplies
     `diagnostics.opencode`: `session_export`, whose `status` is `available`,
     `no-session-id`, `command-failed` (with the `exit_code`, `signal` and
@@ -1186,10 +1197,10 @@ The fields present throughout a record's lifetime are:
     session); empty for engines without background tasks.
 - `classification` on a failed attempt holds `{ class, rule }`. The
   `"availability"` class includes missing or rejected credentials, an
-  exhausted allowance, a provider overloaded or out of reach past the engine's
-  own retries, a configuration file that keeps opencode from the worker's
-  model, and an engine process that died or never started. Only this class advances a fallback
-  chain, consuming no attempt when it does. The `"output"` class covers
+  exhausted allowance, a provider overloaded, answering with server errors or
+  out of reach past the engine's own retries, a configuration file that keeps
+  opencode from the worker's model, and an engine process that died or never
+  started. Only this class advances a fallback chain, consuming no attempt when it does. The `"output"` class covers
   empty, unparseable or off-schema answers and streams stopped by the
   whitespace bound. Output failures retry in place except when the bound
   stops a held Claude worker. The `"unclassified"` class includes a Codex
@@ -1321,7 +1332,8 @@ on the same target.
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |
 | `claude.service-unavailable` | `availability` | The API refused the turn with status 503 |
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
-| `claude.provider-unreachable` | `availability` | The connection to the API failed past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED` in the message |
+| `claude.provider-internal-error` | `availability` | The API answered with any other 5xx status past Claude Code's own retries, and the error has no name that puts the fault on the request. Claude Code's code (such as `invalid_request`), the provider's type (such as `invalid_request_error`) and the names in a response the message passes on whole are read; one that does is `claude.api-refusal`. A 5xx is read by its status and the name its error is given, and not by its words, so one whose message alone blames the request is this rule |
+| `claude.provider-unreachable` | `availability` | The connection to the API failed, or the API never replied, past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED`, or `Request timed out`, in the message |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
 | `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
@@ -1363,6 +1375,8 @@ on the same target.
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
+| `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx or 408, or of a provider that timed out, past its own retries (kind `agy-provider-error`). Ensemble reads the status, and the name of the error, from the log agy's server keeps, since the notice can leave them out, as it does for a model gateway's JSON error, and otherwise from the notice. Only where neither gives a status do the notice's words count: agy's own for a timeout, or the standard words of a 5xx (such as `Internal server error` or `Bad Gateway`). One whose error has a name that puts the fault on the request, such as `INVALID_ARGUMENT`, or `invalid_request_error` in a response agy passes on whole, is `agy.turn-error`; its words are not read for that. One whose words refuse a credential is `agy.authentication-failure` |
+| `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where the call names a model or an effort, which is *pre-spawn* |
 | `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |
@@ -1428,7 +1442,7 @@ the disjoint summary vocabulary above.
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
 | opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
-| zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result or the sum of its completed model requests, whichever tells more: more tokens, or as many with less that could not be read. A run that ended without a closing result has only the sum. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
+| zcode | At most one derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result or the sum of its completed model requests, whichever tells more: more tokens, or as many with less that could not be read. A run that ended without a closing result has only the sum. An attempt that ended before zcode reported any spend that could be read has no event. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 
 To reproduce an attempt's summary, sum its events' `last` breakdowns and
 apply the engine's inclusion rule. For Codex, never sum `total` across

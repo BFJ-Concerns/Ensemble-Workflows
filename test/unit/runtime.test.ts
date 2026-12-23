@@ -4926,6 +4926,16 @@ test("an unrecognised failure with a chain entry remaining records chain-not-con
   await runtime.close();
 });
 
+test("a Claude worker's provider answering with a server error moves the call to its next chain entry", async () => {
+  const claude = new ChainEngine("claude", [claudeRefusal(500, "server_error", "API Error: 500 Internal server error")]);
+  const { runtime, records } = chainRuntime([claude, new ChainEngine("codex", [answers("from codex")])], 3);
+  assert.equal(await runtime.agent("work", { engine: "claude", fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+  assert.deepEqual(records.at(-1)?.attempts.map(({ classification }) => classification), [
+    { class: "availability", rule: "claude.provider-internal-error" }, null
+  ]);
+  await runtime.close();
+});
+
 test("a recognised client refusal leaves untried fallback entries unconsulted, never exhausted", async () => {
   for (const maxAttempts of [1, 2]) {
     const claude = new ChainEngine("claude", Array.from({ length: maxAttempts }, () =>

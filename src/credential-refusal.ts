@@ -33,10 +33,29 @@ function saysRefused(text: string): boolean {
 export function providerErrorCodes(responseBody: unknown): string[] {
   const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
   if (response === null) return [];
+  return [...new Set([...namingFields(response), response.error].filter(isCode))];
+}
+
+/**
+ * The names a provider's response gives its error, spelled as the provider
+ * spells them (`Bad Request`), where the engine's `message` passes the
+ * response on whole. A bare `error` can be the provider's message instead,
+ * so it is a name only where it is written as a code.
+ */
+export function responseErrorNames(message: string): string[] {
+  const response = errorResponse(jsonIn(message)?.value);
+  if (response === null) return [];
+  return [...namingFields(response).filter((name) => typeof name === "string"), ...[response.error].filter(isCode)];
+}
+
+/** The fields in which a response names its error, wrapped in `error` or not. */
+function namingFields(response: Record<string, unknown>): unknown[] {
   const error = isRecord(response.error) ? response.error : response;
-  const codes = [error.code, error.type, error.status, response.error]
-    .filter((code): code is string => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
-  return [...new Set(codes)];
+  return [error.code, error.type, error.status];
+}
+
+function isCode(value: unknown): value is string {
+  return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 
 const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;

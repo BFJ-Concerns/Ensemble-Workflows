@@ -23,19 +23,23 @@ import {
 import {
   AGY_USER_REQUEST_BYTES,
   agyConversationRecordPath,
+  agyHome,
   readAgyConversationRecord,
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
+import { AgyServerLog, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
+import { isServerErrorStatus } from "./failure-classification.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AcpExitedError,
   AcpProtocolError,
   AcpRequestError,
   AgentPromptRejectedError,
+  AgyProviderUnreachableError,
   AgySubstrateRefusedError,
   CapabilityStripUnsupportedError,
   EngineShutdownError,
@@ -50,6 +54,7 @@ import {
   type WorkerExitStatus
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
+import { namesRequestFault } from "./request-fault.js";
 import { Scheduler } from "./scheduler.js";
 import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
@@ -166,6 +171,11 @@ const STRIP_LOAD_MS = 10_000;
  * message as the model's. It does neither for a notice of its own.
  */
 const AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
+
+/** What a notice says, without its sign. */
+function noticeWords(notice: string): string {
+  return notice.trim().replace(/^⚠\s*/, "");
+}
 
 /**
  * What takes up a turn that was stopped before its model was called: agy
@@ -293,6 +303,8 @@ class AgyWorker {
   readonly account: AgyAccount;
   /** What keeps the worker's strip true while it runs, where that takes any keeping. */
   readonly guard: AgyStripGuard | null;
+  /** What agy's server logs of the turns that fail. */
+  readonly log: AgyServerLog;
   #listener: ((update: AcpSessionUpdate) => void) | null = null;
   #exitListener: ((exit: AcpExit) => void) | undefined;
   #stop: Promise<CommandStop> | null = null;
@@ -311,13 +323,14 @@ class AgyWorker {
 
   private constructor(
     client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
-    guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
+    home: string, guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
   ) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
+    this.log = new AgyServerLog(home, client.pid);
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -326,7 +339,8 @@ class AgyWorker {
   /**
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
-   * no sign-in or opened no session, and with `InvalidAgentOptionValueError`
+   * no sign-in or opened no session, with its `AgyProviderUnreachableError`
+   * where a setting was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
@@ -366,13 +380,14 @@ class AgyWorker {
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
+      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
       settings.guard?.close();
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
+      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
+          error instanceof AgyProviderUnreachableError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
@@ -419,6 +434,11 @@ class AgyWorker {
   async wroteLast(message: string): Promise<boolean> {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
+  }
+
+  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
+  async errorBehind(notice: string): Promise<AgyReportedError | null> {
+    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
   }
 
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
@@ -516,8 +536,15 @@ async function readPromptSurface(
  * offers; a level is checked against the levels agy lists once the model is
  * set. A model with a single level offers no setting: a level asked of it
  * is accepted where it is that model's one level and refused otherwise.
+ *
+ * agy opens a session even where it could not fetch its model list, and
+ * that session offers no model setting. Nothing asked for can be judged
+ * then, so the dispatch is refused for the provider and not for the name.
  */
 async function applySettings(session: AcpSession, settings: AgyWorkerSettings): Promise<string | null> {
+  if (session.model === null && (settings.model !== undefined || settings.effort !== undefined)) {
+    throw new AgyProviderUnreachableError(`${AGY_ACP} opened a session with no models to choose from: ${NO_MODEL_LIST}`);
+  }
   if (settings.model !== undefined) {
     const offered = session.model?.values ?? [];
     if (!offered.includes(settings.model)) {
@@ -578,6 +605,8 @@ interface AgyModelCatalogue {
 async function readCatalogue(launch: AgyLaunch, cwd: string): Promise<AgyModelCatalogue> {
   const worker = await AgyWorker.open(launch, { cwd });
   try {
+    // Without a list there is nothing to keep: a later reading may find the provider back.
+    if (worker.session.model === null) throw new AgyProviderUnreachableError(`${AGY_ACP} listed no models: ${NO_MODEL_LIST}`);
     const defaultModel = worker.model;
     const levels = new Map<string, ServedEffortLevels | null>();
     for (const model of worker.session.model?.values ?? []) {
@@ -622,6 +651,8 @@ interface AgyTurn {
   finalText: string;
   /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
   notice: string | null;
+  /** The provider's error behind that notice, or null where agy shows none. */
+  noticeError: AgyReportedError | null;
   /** Every message of the turn. */
   written: MessageTexts;
   startedAt: number;
@@ -702,10 +733,11 @@ class FollowUpWait {
  */
 async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
   const { message, taskFile } = sent;
+  await worker.log.startTurn();
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, noticeError: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -917,6 +949,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
+  if (turn.notice !== null) turn.noticeError = await worker.errorBehind(turn.notice);
   return turn;
 }
 
@@ -1051,10 +1084,11 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
  */
 function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: string, timeoutMs: number | undefined): EngineAttemptResult {
   const ending = turn.ending;
+  const modelless = evidence.resolvedModel === undefined;
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeError, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -1076,7 +1110,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeError, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -1113,11 +1147,45 @@ const QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\
 /** Its wording for an overloaded provider, and that provider's status. */
 const PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
 
-/** What a turn that ended in agy's own notice failed with. */
-function noticeFailure(notice: string): EngineAttemptFailure {
+/** What it says, on 1.6.3, once its retries on a connection that breaks are spent. */
+const PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
+/** Its wording for a provider's 504 or 408. */
+const PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
+/** The whole of a server error's standard wording, which stands for its status where agy shows none. */
+const SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
+/** How a turn ends in a session that has no model to run on. */
+const NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
+
+/** Why a session has no models, for the operator. */
+const NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+
+/**
+ * Whether the provider's error is an outage: a 5xx, or the 408 agy words as
+ * it words a 504, that no name puts on the request. A name in the response
+ * counts too, read from the notice as well since agy's log cuts a long one.
+ */
+function isProviderOutage(error: AgyReportedError, words: string): boolean {
+  return (isServerErrorStatus(error.status) || error.status === 408) &&
+    ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
+}
+
+/**
+ * What a turn that ended in agy's own notice failed with. `error` is the
+ * provider's, or null where agy shows none; the notice's words stand for a
+ * server error or a lost connection only then, since a provider can write
+ * the same of a request it refuses. `modelless` is a turn whose session has
+ * no model to run on, which agy opens where it could not fetch its model
+ * list.
+ */
+function noticeFailure(notice: string, error: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  const words = noticeWords(notice);
+  if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
+  if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
+  if (PROVIDER_TIMED_OUT.test(notice) || SERVER_ERROR_WORDS.test(words)) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 

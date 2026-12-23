@@ -704,13 +704,16 @@ function commandRefusal(error: unknown): string {
 
 /**
  * Whether a cgroup holds no process, anywhere in its tree: `populated 0` in
- * its events file, or the cgroup gone.
+ * its events file, or the cgroup gone. The kernel says it is gone with
+ * `ENOENT` as the file is opened, and with `ENODEV` where the cgroup was
+ * removed between the open and the read.
  */
 export async function cgroupEmpty(directory: string): Promise<boolean> {
   try {
     return /^populated 0$/m.test(await readFile(path.join(directory, "cgroup.events"), "utf8"));
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENODEV";
   }
 }
 

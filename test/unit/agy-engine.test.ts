@@ -13,7 +13,7 @@ import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAdapter, type EngineAttemptResult, type PreviousAttemptFailure } from "../../src/engines.js";
-import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
+import { AgentPromptRejectedError, AgyProviderUnreachableError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { parallel } from "../../src/hooks.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -32,6 +32,7 @@ const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 /** What the scripted agent is told to do (`test/fixtures/acp/scripted-agent.mjs` lists the steps). */
 interface AgentScript {
   signedOut?: boolean;
+  modelListOnce?: string;
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
@@ -284,6 +285,37 @@ test("an agy session-opening refusal advances to the next fallback entry without
   assert.deepEqual(record?.answeredBy, { entry: 0, ...target });
 });
 
+/** What agy 1.6.3 says in a session that has no model to run on. */
+const NO_MODEL_NOTICE = "failed to construct executor: plan model not specified; you must specify a valid model";
+
+test("agy without its model list is a provider out of reach, whatever the call asks for, and the chain moves on", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { modelListOnce: "/nonexistent/listed", turns: [[notice(NO_MODEL_NOTICE), UNMETERED]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  for (const [asked, kind] of [
+    [{ model: "tiered-model" }, "AgyProviderUnreachableError"],
+    [{ effort: "low" }, "AgyProviderUnreachableError"],
+    [{}, "agy-provider-unreachable"]
+  ] as const) {
+    assert.equal(await runtime.agent("go", { engine: "agy", ...asked, fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+    const refused = runtime.lastAgentRecord()?.attempts[0];
+    assert.equal(refused?.failure?.kind, kind);
+    assert.match(refused?.failure?.message ?? "", /could not fetch its model list/);
+    assert.deepEqual(refused?.classification, { class: "availability", rule: "agy.provider-unreachable" });
+    assert.equal(runtime.lastAgentRecord()?.attempts.length, 2, "nothing is retried on agy");
+  }
+  await assert.rejects(runtime.agent("go", { engine: "agy", model: "tiered-model" }), AgyProviderUnreachableError, "with no chain, no worker ran");
+});
+
+test("agy's model list is read again after a reading that found none", async (t) => {
+  const listed = path.join((await scriptedAgy(t)).dir, "listed");
+  const { adapter } = await scriptedAdapter(t, { modelListOnce: listed });
+  const read = () => adapter.effortReport("tiered-model");
+  assert.equal(await read(), null);
+  await writeFile(listed, "");
+  assert.equal((await read())?.identity, "tiered-model");
+});
+
 test("a one-shot schema answer that fails the check is retried on a fresh worker told of the failure", async (t) => {
   const { dir } = await scriptedAgy(t);
   const { runtime } = await scriptedRuntime(t, { counter: path.join(dir, "turns"), turns: [[say("not json")], [ECHO, say('\n{"ok": true}')]] });
@@ -497,6 +529,108 @@ test("agy's other notices fail the turn under rules of their own, and a worker's
   }
   assert.equal(await runtime.agent("go", { engine: "agy" }), "⚠ The quota table is empty.");
   assert.equal(await runtime.agent("go", { engine: "agy" }), "Checked.\n⚠ The quota table is empty.\nNothing else.");
+});
+
+test("agy's notice of a provider's server error, or of one out of reach, is availability", async (t) => {
+  const outage = { class: "availability", rule: "agy.provider-internal-error" };
+  const unreachable = { class: "availability", rule: "agy.provider-unreachable" };
+  const other = { class: "unclassified", rule: "agy.turn-error" };
+  // As agy 1.6.3 words a failed model request once its retries are spent.
+  const cases = [
+    ["INTERNAL (code 500): Internal error encountered.", outage],
+    ["UNKNOWN (code 502): Bad gateway", outage],
+    ["request failed (code 502): <html>502 Bad Gateway</html>", outage],
+    ["The request timed out waiting for a response from the server. Please try again.", outage],
+    ["There was a network issue connecting to the server, please try again.", unreachable],
+    ["INTERNAL (code 500): {\"type\":\"invalid_request_error\"}", other],
+    ["INTERNAL (code 500): Invalid request: prompt is too long", outage],
+    ["INVALID_ARGUMENT (code 500): The supplied data is incorrect.", other],
+    ["request failed (code 500): {\"error\":{\"type\":\"server_error\",\"code\":\"context_length_exceeded\"}}", other],
+    // The words refuse a credential, which is read before the server error.
+    ["INTERNAL (code 500): authentication failed", { class: "availability", rule: "agy.authentication-failure" }],
+    ["INVALID_ARGUMENT (code 400): the tool answered INTERNAL (code 500)", other],
+    // The session has a model here, so the words are not a missing list's.
+    [NO_MODEL_NOTICE, other]
+  ] as const;
+  const { runtime } = await scriptedRuntime(t, { counter: await turnCounter(t), turns: cases.map(([text]) => [notice(text), UNMETERED]) }, 1);
+  for (const [text, expected] of cases) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    assert.deepEqual(attempt?.classification, expected, text);
+    assert.ok(attempt?.failure?.message.includes(text));
+  }
+});
+
+test("the provider's error in agy's log decides what a notice stands for, whatever either's words", async (t) => {
+  const outage = { class: "availability", rule: "agy.provider-internal-error" };
+  const unreachable = { class: "availability", rule: "agy.provider-unreachable" };
+  const other = { class: "unclassified", rule: "agy.turn-error" };
+  const timedOut = "The request timed out waiting for a response from the server. Please try again.";
+  const disconnected = "There was a network issue connecting to the server, please try again.";
+  const long = "word ".repeat(4_000);
+  // The notice's words, and the failure agy 1.6.3 logs beside them: a model gateway's JSON error gives the notice its message alone.
+  const cases = [
+    ["Something odd happened", "UNIMPLEMENTED (code 501): Something odd happened", outage],
+    ["Something odd happened", "INVALID_ARGUMENT (code 400): Something odd happened", other],
+    ["Internal server error", "INVALID_ARGUMENT (code 400): Internal server error", other],
+    ["The supplied data is incorrect.", "INVALID_ARGUMENT (code 501): The supplied data is incorrect.", other],
+    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500): max_tokens: 0 is less than the minimum of 1", outage],
+    ["{\"type\":\"invalid_request_error\"}", "request failed (code 501): {\"type\":\"invalid_request_error\"}", other],
+    // Whitespace the notice drops, a line agy's log cuts, and a response the notice gives only the message of.
+    ["Gateway failure\r\nDetails here", "INTERNAL (code 501): Gateway failure\r\nDetails here", outage],
+    ["Gateway failure", "INTERNAL (code 501): \n\u00a0Gateway failure \n", outage],
+    ["Internal server error", "INVALID_ARGUMENT (code 501):  Internal server error", other],
+    ["INTERNAL (code 501):", "INTERNAL (code 501):   ", outage],
+    [long.trim(), `INTERNAL (code 501): ${long}`.slice(0, 14_900), outage],
+    ["Gateway failure", "request failed (code 501): {\"error\":{\"code\":501,\"status\":501,\"message\":\"Gateway failure\"}}", outage],
+    // A name is the provider's own text.
+    ["Gateway failure", "error (code 501): Gateway failure", outage],
+    ["Internal server error", "invalid_argument (code 501): Internal server error", other],
+    ["Internal server error", "Bad Request (code 501): Internal server error", other],
+    ["Gateway failure", "Error: Internal Server Error (code 501): Gateway failure", outage],
+    ["Gateway failure", "Error: Bad Request (code 501): Gateway failure", other],
+    ["Gateway failure", "transport error (Unimplemented, HTTP 501): Gateway failure: Error: Bad Request (code 501): Gateway failure", other],
+    ["{\"error\":{\"code\":\"Bad Request\"}}", "request failed (code 501): {\"error\":{\"code\":\"Bad Request\"}}", other],
+    // A provider can write what agy does of a lost connection or a timeout.
+    [timedOut, `INVALID_ARGUMENT (code 501): ${timedOut}`, other],
+    [disconnected, `INVALID_ARGUMENT (code 501): ${disconnected}`, other],
+    [disconnected, `request failed (code 400): ${disconnected}`, other],
+    [disconnected, `INTERNAL (code 501): ${disconnected}`, outage],
+    [disconnected, "request failed: Post \"http://127.0.0.1:9/v1beta/models/x\": EOF", unreachable],
+    // On its own connection to Google agy logs the message twice, and words the notice of a 504 or 408 itself.
+    [timedOut, "transport error (DeadlineExceeded, HTTP 504): Deadline expired: DEADLINE_EXCEEDED (code 504): Deadline expired", outage],
+    [timedOut, "transport error (DeadlineExceeded, HTTP 408): too slow: ABORTED (code 408): too slow", outage],
+    [timedOut, "transport error (DeadlineExceeded, HTTP 504): Bad data: INVALID_ARGUMENT (code 504): Bad data", other],
+    // With no log to read, only the standard wording of a server error stands for its status.
+    ["Internal server error", null, outage],
+    ["Bad Gateway", null, outage],
+    ["Something odd happened", null, other],
+    ["The prompt is refused: it quotes INTERNAL (code 500)", null, other],
+    ["invalid_argument (code 501): Internal server error", null, other],
+    ["request failed with empty body (code 500)", null, outage]
+  ] as const;
+  const { runtime } = await scriptedRuntime(t, {
+    counter: await turnCounter(t),
+    turns: cases.map(([text, logged]) => [
+      ...(logged === null ? [] : [{ log: `generating and executing: ${logged}` }, { log: "conversation title generation failed" }]), notice(text), UNMETERED
+    ])
+  }, 1);
+  for (const [text, logged, expected] of cases) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected, `${text.slice(0, 80)} (${logged?.slice(0, 80)})`);
+  }
+});
+
+test("a held agy session's failed turn is not judged by an earlier turn's error", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [
+    [{ log: "generating and executing: INVALID_ARGUMENT (code 501): Bad data" }, notice("Bad data"), UNMETERED],
+    [notice("There was a network issue connecting to the server, please try again."), UNMETERED]
+  ] }, 1);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  for (const rule of ["agy.turn-error", "agy.provider-unreachable"]) {
+    assert.equal(await session.send("go"), null);
+    assert.equal(runtime.lastAgentRecord()?.attempts[0]?.classification?.rule, rule);
+  }
 });
 
 test("a worker's message in the form of agy's notice is its answer where agy reports or records the model's words", async (t) => {

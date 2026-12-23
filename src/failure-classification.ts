@@ -1,6 +1,7 @@
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
 import { refusesCredential } from "./credential-refusal.js";
+import { namesRequestFault } from "./request-fault.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -145,7 +146,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // Substrate failures may quote credential errors from recent stderr.
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
-  if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
+  // agy passes on a provider's own words with no status this reads, so a
+  // credential they refuse is read below, as in any other notice of agy's.
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
@@ -300,7 +303,7 @@ function codexRuleForHttpStatus(status: number | null | undefined): string | und
   if (status === 429) {
     return "codex.rate-limit";
   }
-  if (typeof status === "number" && status >= 500 && status <= 599) {
+  if (isServerErrorStatus(status)) {
     return "codex.provider-internal-error";
   }
   return undefined;
@@ -327,11 +330,21 @@ const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
 
+export function isServerErrorStatus(status: number | null | undefined): boolean {
+  return typeof status === "number" && status >= 500 && status <= 599;
+}
+
 /**
  * Claude Code writes a synthetic assistant entry when the API refused the
- * request, carrying the HTTP status and the API's own error code (observed
- * 2026-08-30: `apiErrorStatus: 429`, `error: "rate_limit"`). The engine
- * surfaces both as attempt diagnostics; this table reads them.
+ * request, carrying the HTTP status, a code of Claude Code's own and, where
+ * the response named one, the API's error type. A 5xx has the code
+ * `server_error` whatever the type (2.1.357: `apiErrorStatus: 500`,
+ * `error: "server_error"`, `apiErrorType: "api_error"`), unless Claude Code
+ * recognises its words: a prompt too long is `invalid_request`. The entry is
+ * written once Claude Code's own retries are spent. The engine surfaces all
+ * three as attempt diagnostics; `classifyClaudeFailure` reads them. A 5xx
+ * with no row here is `claude.provider-internal-error`, unless it is
+ * named as the request's own fault (`namesRequestFault`).
  */
 const CLAUDE_AVAILABILITY_STATUSES = new Map<number, string>([
   [429, "claude.rate-limit"],
@@ -348,10 +361,11 @@ const CLAUDE_AVAILABILITY_CODES = new Map<string, string>([
  * How a lost connection to the API reads once Claude Code's own retries are
  * spent: the code `server_error` with no status, since nothing answered, and
  * the system's name for the fault in the words, as in "API Error: Connection
- * refused … (ECONNREFUSED)" (driven on 2.1.357).
+ * refused … (ECONNREFUSED)", or "Request timed out" where the API took the
+ * request and never replied (driven on 2.1.357).
  */
 const CLAUDE_CONNECTION_FAULT =
-  /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
+  /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 
 /**
  * The availability class moves a call down its fallback chain, where the
@@ -501,12 +515,15 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
  * sends a notice of its own where the answer would be, such as
  * `⚠ Individual quota reached. … Resets in 3h12m5s.` or
  * `⚠ You have exhausted your quota on this model.` (agy 1.5.15 and 1.6.2);
- * an overloaded provider and any other failed model request end a turn the
- * same way. The engine tells those notices from an answer and from each
- * other (`noticeFailure`).
+ * an overloaded provider, one that answers with a server error or not at
+ * all, and any other failed model request end a turn the same way. The
+ * engine tells those notices from an answer and from each other
+ * (`noticeFailure`).
  */
 const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
+  // agy could not fetch its model list, so nothing the call asked for could be set.
+  ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
   // The worker's process ended mid-turn: the substrate lost it before it answered.
@@ -516,6 +533,10 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
   // agy reported its provider overloaded, past its own retries.
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+  // agy reported its provider's server error, past its own retries.
+  ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
+  // agy lost its connection past its own retries, or had no model to run on because it could not fetch its list.
+  ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
@@ -604,7 +625,7 @@ function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefi
   if (status === 401 || (status === undefined && type === "provider.auth")) return "opencode.authentication-failure";
   if (status === 402) return "opencode.usage-limit";
   if (status === 429) return "opencode.rate-limit";
-  if (status !== undefined && status >= 500 && status <= 599) return "opencode.provider-internal-error";
+  if (isServerErrorStatus(status)) return "opencode.provider-internal-error";
   return undefined;
 }
 
@@ -743,7 +764,9 @@ function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failur
       const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
         ? "claude.provider-unreachable" : undefined;
-      const rule = byStatus ?? byCode ?? unreachable;
+      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message)
+        ? "claude.provider-internal-error" : undefined;
+      const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== undefined) {
         return { class: "availability", rule };
       }

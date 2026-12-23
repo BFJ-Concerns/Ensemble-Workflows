@@ -51,7 +51,8 @@ neither can pass unnoticed:
 - a token budget that refuses the dispatch (`BudgetExceededError`);
 - an engine that refused the dispatch itself, when no fallback entry
   remained to take it (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
-  `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), or a directory
+  `AgySubstrateRefusedError`, `AgyProviderUnreachableError`,
+  `ZCodeSubstrateRefusedError`), or a directory
   the engine needs that the launching process cannot use
   (`ResourcePreflightRefusedError`).
 
@@ -76,13 +77,19 @@ Every failed attempt is classified from the engine's own diagnostic.
 
 | Class | Covers | What the runtime does |
 |---|---|---|
-| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit, overload or lost connection that outlasted the engine's own retries, a configuration file that keeps opencode from the worker's model, missing or rejected credentials, a process that died or never started, a directory the engine could not use, a Claude session whose opening prompt could not be submitted | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
+| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit, overload, server error or lost connection that outlasted the engine's own retries, a configuration file that keeps opencode from the worker's model, missing or rejected credentials, a process that died or never started, a directory the engine could not use, a Claude session whose opening prompt could not be submitted | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
 | output | An empty, unparseable or off-schema answer, or a turn that streamed only whitespace for two minutes | Retries on the same target, telling the worker what was wrong |
 | unclassified | Everything else: a deadline, a schema Codex rejected, a request the provider rejected, a bad model name, a diagnostic no rule recognised | Retries on the same target, and leaves any fallback chain unconsulted |
 
 Only an availability failure moves a call down its fallback chain. A bad
 answer is evidence about the prompt as much as about the model, so it is
 never passed down the chain.
+
+A provider's 5xx is read by its status and the name its error is given, and
+not by its words, so it is an availability failure even where the message
+blames the request. On `claude` and `agy`, a name that puts the fault on the
+request, such as `invalid_request_error` or `INVALID_ARGUMENT`, makes it
+unclassified instead, except under a 503 or 529 on `claude`.
 
 These settle a call at once, with no retry:
 
@@ -97,8 +104,10 @@ These settle a call at once, with no retry:
 ## Retries
 
 A call makes up to `maxAttempts` attempts, three by default. The bound
-counts answered attempts across the call's whole fallback chain; a refusal
-that moves the chain on costs none.
+counts, across the call's whole fallback chain, every attempt that did not
+move the chain on. One that timed out, or whose worker was lost on the last
+target, counts as an answered one does. An availability failure that moves
+the chain on costs none.
 
 A retried worker's side effects are not undone. A worker that edited files
 or ran a command on a failed attempt has still done so when the retry

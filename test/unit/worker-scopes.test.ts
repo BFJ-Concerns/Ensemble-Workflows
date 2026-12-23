@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -187,6 +187,37 @@ test("stop ends one group's scope, confirms it empty and releases the group, lea
     }
     await scopes.close();
   }
+});
+
+test("a scope whose control group is removed while its emptiness is read is empty, and one that cannot be read is not", async (t) => {
+  const scopes = new SystemdWorkerScopes({ slice: await ownSlice(), label: `test-${process.pid}-removed` });
+  const member = sleeper();
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-removed-cgroup-"));
+  t.after(async () => {
+    member.kill("SIGKILL");
+    await scopes.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const placed = await scopes.place("worker-1", [member.pid!]);
+  assert.ok(placed.kind === "placed", JSON.stringify(placed));
+  const scope = await cgroupDirectory(member.pid!);
+  // A link to the open file reaches it after the control group is gone, as a
+  // reader that had opened it before the removal does.
+  const events = await open(path.join(scope, "cgroup.events"));
+  try {
+    await symlink(`/proc/self/fd/${events.fd}`, path.join(directory, "cgroup.events"));
+    assert.equal(await cgroupEmpty(directory), false, "the worker is still in its scope");
+    await scopes.stop("worker-1");
+    await waitFor(() => !existsSync(scope), "systemd to remove the control group");
+    await assert.rejects(readFile(path.join(directory, "cgroup.events")), { code: "ENODEV" });
+    assert.equal(await cgroupEmpty(directory), true);
+  } finally {
+    await events.close();
+  }
+  // Any other failure to read says nothing about what the group holds: here, a directory in the file's place.
+  await rm(path.join(directory, "cgroup.events"));
+  await mkdir(path.join(directory, "cgroup.events"));
+  assert.equal(await cgroupEmpty(directory), false);
 });
 
 test("a scope whose emptiness cannot be observed is reported unconfirmed, stays owned, and fails close by name", async () => {

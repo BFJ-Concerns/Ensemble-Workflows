@@ -130,10 +130,10 @@ test("an opencode that cannot name its version is refused as the worker's substr
     const runner = new OpenCodeCliRunner(bin);
     const run = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" });
     await assert.rejects(run(), (error: unknown) => error instanceof SubstrateRefusedError &&
-      error.message === "`opencode --version` failed: no such interpreter");
+      error.message === "`opencode --version` failed with exit code 126: no such interpreter");
     // After a worker has run, the same trouble costs only its export.
     assert.deepEqual(await runner.exportSession("ses_a", directory), {
-      status: "command-failed", exitCode: null, signal: null, stderr: "`opencode --version` failed: no such interpreter"
+      status: "command-failed", exitCode: 126, signal: null, stderr: "`opencode --version` failed with exit code 126: no such interpreter"
     });
     await setVersion("opencode v2.6.7");
     assert.equal((await run()).exitCode, 0);
@@ -340,7 +340,7 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
     const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
     assert.deepEqual(killed.attemptFailure, {
-      kind: "opencode-worker-lost", message: "opencode run failed with exit code signal SIGKILL"
+      kind: "opencode-worker-lost", message: "opencode run was ended by signal SIGKILL"
     });
     const interrupted = await attempt({ stdout }, exported);
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");

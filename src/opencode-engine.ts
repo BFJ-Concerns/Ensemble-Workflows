@@ -12,14 +12,17 @@ import {
   attachPartialWorkerText,
   attachWorkerExitStatus,
   failedTurnResultOf,
-  partialWorkerTextOf
+  partialWorkerTextOf,
+  workerExitStatusOf
 } from "./errors.js";
+import { openCodeCommandFailure } from "./opencode-command-failure.js";
 import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
+import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
 import { subtractUsage } from "./usage-summary.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
-import { runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
+import { commandEnding, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { openingPrompt } from "./worker-instructions.js";
 import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 
@@ -144,6 +147,9 @@ export interface OpenCodeCliRunnerOptions {
  */
 const MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 
+/** Bounds each of opencode's short commands, and the server that answers one request. */
+const OPENCODE_COMMAND_TIMEOUT_MS = 30_000;
+
 /** What a caller of one opencode command can stop it with, and hears about its stop. */
 type CommandSupervision = Pick<OpenCodeRunOptions, "signal" | "onCommandStop">;
 
@@ -181,14 +187,16 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       await this.#profileSweep;
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
+      const env = this.#env;
       const launch = await release.prepareLaunch({
-        env: this.#env,
+        env,
         strip: options.strip ?? [],
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env),
-        serve: (request, env) => this.#served(request, cwd, options, env)
+        // Run by hand, only a command under the worker's own environment meets the same configuration.
+        run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined),
+        serve: (request, asked) => this.#served(request, cwd, options, asked)
       });
       try {
         const result = await runStreamedCommand({
@@ -241,7 +249,13 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       // The worker has already run, so an opencode that no longer starts
       // costs its export and never reads as a refusal of the worker.
       if (!(error instanceof SubstrateRefusedError)) throw error;
-      return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
+      const ending = workerExitStatusOf(error.cause);
+      return {
+        status: "command-failed",
+        exitCode: ending?.exitCode ?? null,
+        signal: (ending?.signal ?? null) as NodeJS.Signals | null,
+        stderr: error.message
+      };
     }
     if (result.exitCode !== 0) {
       return {
@@ -282,8 +296,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   async #openRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease> {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
-      const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
-      throw new SubstrateRefusedError(`\`opencode --version\` failed: ${cause}`);
+      const ending = `\`opencode --version\` ${commandEnding(result, OPENCODE_COMMAND_TIMEOUT_MS)}`;
+      const stderr = result.stderr.trim();
+      throw new SubstrateRefusedError(stderr.length === 0 ? ending : `${ending}: ${stderr}`, {
+        // On the cause, since it is the command's end and no worker's.
+        cause: attachWorkerExitStatus(new Error(ending), { exitCode: result.exitCode, signal: result.signal })
+      });
     }
     const release = openCodeReleaseOf(result.stdout);
     if (release.openingArguments !== undefined) {
@@ -298,7 +316,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   /** One short opencode command, whose output is read whole. */
   #command(
     args: string[], cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
-    label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = 30_000
+    label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS
   ): Promise<StreamedCommandResult> {
     return runStreamedCommand({
       label, file: this.#bin, args, cwd, env,
@@ -307,34 +325,50 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     });
   }
 
+  /** A short command's output, or how it failed. */
+  async #answer(
+    args: string[], cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv, rerunIn: string | undefined
+  ): Promise<OpenCodeAnswer> {
+    const result = await this.#command(args, cwd, supervision, env);
+    return result.exitCode === 0 && result.deadlineExpired !== true
+      ? { stdout: result.stdout }
+      : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
+  }
+
   /**
    * One answer from an opencode 1 server, started for it and ended after it.
    * The server listens on this machine alone, behind a password made for it
    * that only its environment and the request carry.
    */
-  async #served(request: string, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv): Promise<string | null> {
+  async #served(request: string, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv): Promise<OpenCodeAnswer> {
     const username = "ensemble";
     const password = randomBytes(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     let printed = "";
-    let answer: Promise<string | null> | undefined;
-    await runStreamedCommand({
-      label: "opencode serve", file: this.#bin, args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"], cwd,
+    let answer: Promise<OpenCodeAnswer> | undefined;
+    const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
+    const result = await runStreamedCommand({
+      label: "opencode serve", file: this.#bin, args, cwd,
       env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
-      commands: this.#commands, timeoutMs: 30_000, killGraceMs: this.#killGraceMs,
+      commands: this.#commands, timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS, killGraceMs: this.#killGraceMs,
       signal: supervision.signal, finished: finished.signal, onCommandStop: supervision.onCommandStop,
       onData: (chunk) => {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === undefined || answer !== undefined) return;
         answer = fetch(new URL(request, url), { headers })
-          .then((response) => response.ok ? response.text() : null, () => null)
-          .catch(() => null)
+          .then(async (response): Promise<OpenCodeAnswer> => response.ok
+            ? { stdout: await response.text() }
+            : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` })
+          .catch((): OpenCodeAnswer => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))
           .finally(() => finished.abort());
       }
     });
-    return await answer ?? null;
+    if (answer === undefined || result.deadlineExpired === true) {
+      return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
+    }
+    return answer;
   }
 }
 
@@ -1045,7 +1079,7 @@ function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[]): stri
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
-  return `opencode run failed with exit code ${run.exitCode ?? `signal ${run.signal ?? "unknown"}`}`;
+  return `opencode run ${commandEnding(run)}`;
 }
 
 interface OpenCodeReportedFailure {

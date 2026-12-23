@@ -1062,8 +1062,10 @@ The fields present throughout a record's lifetime are:
     earlier work twice.
     An opencode attempt whose command ended by itself supplies
     `diagnostics.opencode`: `session_export`, whose `status` is `available`,
-    `no-session-id`, `command-failed` (with the command's `exit_code`, `signal`
-    and `stderr`), `parse-failed` or `unusable` (each with an `error`), and on
+    `no-session-id`, `command-failed` (with the `exit_code`, `signal` and
+    `stderr` of the command that failed, which can be the version check
+    before the export; the first two are `null` where opencode could not be
+    started), `parse-failed` or `unusable` (each with an `error`), and on
     a failure the provider's `http_status` and opencode 2's `error_type` (such
     as `provider.quota`) where the error carried them. An attempt stopped by
     its deadline, for streaming only whitespace or by cancellation supplies

@@ -1,7 +1,10 @@
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError } from "./errors.js";
 import { isObject, list, object, parseList } from "./opencode-json.js";
-import { permissionPatternCovers, refuseOpenCodeLaunch, type OpenCodeLaunchConfig, type OpenCodeLaunchRequest } from "./opencode-launch-config.js";
+import {
+  openCodeAnswerText, permissionPatternCovers, refuseOpenCodeLaunch, requireListedModel,
+  type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
+} from "./opencode-launch-config.js";
 import { createOpenCodeLeanProfile, resolvedConfigText } from "./opencode-lean-profile.js";
 import type { JsonObject } from "./types.js";
 
@@ -34,13 +37,12 @@ interface ResolvedAgent {
  * it answers for the environment it is given and starts no shared service.
  */
 export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Promise<OpenCodeLaunchConfig> {
-  const { env, strip, lean, providerModel, cwd } = options;
+  const { env, strip, lean, cwd } = options;
   if (!lean && strip.length === 0) return { env };
   const refuse = (detail: string): never => refuseOpenCodeLaunch(options, detail);
   const read = async (args: string[], environment: NodeJS.ProcessEnv, what: string): Promise<unknown[]> => {
-    const result = await options.run(["--standalone", ...args], environment);
-    const values = result.exitCode === 0 ? parseList(result.stdout) : null;
-    return values ?? refuse(`opencode did not return its ${what}`);
+    const text = openCodeAnswerText(options, await options.run(["--standalone", ...args], environment));
+    return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   // `debug config` masks credentials, which a lean profile has to carry.
   const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
@@ -50,7 +52,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
   const readAgents = async (environment: NodeJS.ProcessEnv): Promise<ResolvedAgent[]> => {
     const agents = (await read(["debug", "agents"], environment, "agents")).filter(isObject)
       .flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
-    return agents.length > 0 ? agents : refuse("opencode did not return its agents");
+    return agents.length > 0 ? agents : refuse("opencode was asked for its agents and named none");
   };
   const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability])
     .map((action) => ({ action, resource: "*", effect: "deny" }));
@@ -128,9 +130,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(isolatedAgents, strip);
-    if (models.exitCode !== 0 || !models.stdout.split(/\r?\n/).some((line) => line.trim() === providerModel)) {
-      refuse(`the isolated configuration cannot reach the registered model ${JSON.stringify(providerModel)}`);
-    }
+    requireListedModel(options, models);
     return { env: isolated, close };
   } catch (error) {
     await close();

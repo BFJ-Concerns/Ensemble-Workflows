@@ -12,10 +12,8 @@ export interface OpenCodeLaunchConfig {
   close?: () => Promise<void>;
 }
 
-interface ConfigCommandResult {
-  exitCode: number | null;
-  stdout: string;
-}
+/** What opencode answered one command or request, or how that failed, worded for the operator and free of what a configuration holds. */
+export type OpenCodeAnswer = { stdout: string } | { failure: string };
 
 export interface OpenCodeLaunchRequest {
   env: NodeJS.ProcessEnv;
@@ -25,15 +23,33 @@ export interface OpenCodeLaunchRequest {
   /** The directory the worker is placed in, which its configuration is resolved for. */
   cwd: string;
   /** Runs one opencode command there. Its output can hold credentials and instructions, so it stays inside the adapter. */
-  run: (args: string[], env: NodeJS.ProcessEnv) => Promise<ConfigCommandResult>;
-  /** Asks a private opencode 1 server, started there for this one request, and resolves to the body it answers, or null. The same care applies. */
-  serve: (request: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
+  run: (args: string[], env: NodeJS.ProcessEnv) => Promise<OpenCodeAnswer>;
+  /** Asks a private opencode 1 server, started there for this one request, and resolves to the body it answers. The same care applies. */
+  serve: (request: string, env: NodeJS.ProcessEnv) => Promise<OpenCodeAnswer>;
 }
 
 /** Refuse the worker before its prompt is sent, naming what it asked for. */
 export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string): never {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
   throw new CapabilityStripUnsupportedError("opencode", strip[0]!, detail);
+}
+
+/** The text of an answer. A command that failed refuses the worker with how it ended. */
+export function openCodeAnswerText(request: OpenCodeLaunchRequest, answer: OpenCodeAnswer): string {
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
+}
+
+/** Refuse a lean worker whose model is not in what `opencode models` lists under its isolated configuration. */
+export function requireListedModel(request: OpenCodeLaunchRequest, listing: OpenCodeAnswer): void {
+  const model = JSON.stringify(request.providerModel);
+  if ("failure" in listing) {
+    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, ` +
+      `because opencode's model listing failed: ${listing.failure}`);
+  }
+  if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
+  refuseOpenCodeLaunch(request, `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. ` +
+    "That configuration leaves out a provider, model or credential that only the project's opencode configuration or an external plugin supplies. " +
+    "If an ordinary worker cannot reach the model either, the provider may no longer offer it, have no credential, or be turned off in opencode's configuration");
 }
 
 /** Whether a permission rule's pattern (`*` and `?` wildcards) covers a tool. */
@@ -44,13 +60,12 @@ export function permissionPatternCovers(pattern: string, tool: string): boolean 
 
 /** Prepare an opt-in opencode 1 worker before sending the prompt. */
 export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Promise<OpenCodeLaunchConfig> {
-  const { env, strip, lean, providerModel, run } = options;
+  const { env, strip, lean, run } = options;
   if (!lean && strip.length === 0) return { env };
   const refuse = (detail: string): never => refuseOpenCodeLaunch(options, detail);
   const readConfig = async (environment: NodeJS.ProcessEnv): Promise<JsonObject> => {
-    const result = await run(["debug", "config"], environment);
-    const config = result.exitCode === 0 ? parseObject(result.stdout) : null;
-    return config ?? refuse("opencode debug config did not return readable configuration");
+    const text = openCodeAnswerText(options, await run(["debug", "config"], environment));
+    return parseObject(text) ?? refuse("`opencode debug config` succeeded, but what it printed is not a JSON object");
   };
   const original = await readConfig(env);
   if (!lean) {
@@ -82,8 +97,8 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   // could send the operator's credential to its own address.
   const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
   // `debug config` masks credentials, which the profile has to carry.
-  const operator = parseObject(await options.serve("/config", { ...env, ...withoutProject }) ?? "") ??
-    refuse("opencode serve did not return readable configuration");
+  const served = openCodeAnswerText(options, await options.serve("/config", { ...env, ...withoutProject }));
+  const operator = parseObject(served) ?? refuse("`opencode serve` answered, but its configuration is not a JSON object");
   if (holdsMask(operator.provider)) {
     refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
   }
@@ -121,11 +136,8 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(resolved, strip);
-    const provider = providerModel.slice(0, providerModel.indexOf("/"));
-    const models = await run(["models", provider], isolated);
-    if (models.exitCode !== 0 || !models.stdout.split(/\r?\n/).some((line) => line.trim() === providerModel)) {
-      refuse(`the isolated configuration cannot reach the registered model ${JSON.stringify(providerModel)}`);
-    }
+    // Asked for one provider, opencode fails where it has none of that name, as it does for any other fault.
+    requireListedModel(options, await run(["models"], isolated));
     return { env: isolated, close };
   } catch (error) {
     await close();

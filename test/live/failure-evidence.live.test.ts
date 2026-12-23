@@ -25,7 +25,7 @@ for (const scenario of [
   { engine: "claude", model: null, error: /claude-worker-lost: worker left the roster/ },
   // An opencode run failure consumes its (single) attempt, so exhaustion
   // surfaces the engine diagnostic on the failure notice.
-  { engine: "opencode", model: liveOpenCodeModel, error: /opencode run failed/ }
+  { engine: "opencode", model: liveOpenCodeModel, error: /opencode run was ended by signal SIGKILL/ }
 ] as const) {
   test(
     `live built CLI archives observed partial ${scenario.engine} text and reports its termination cause`,

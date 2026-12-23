@@ -18534,7 +18534,7 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
@@ -24489,9 +24489,10 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // src/app-server.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
 import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -25053,6 +25054,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
     state.onPromptRecorded = options.onPromptRecorded;
+    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID6();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -25073,6 +25075,9 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }
       if (options.model !== void 0) {
         params.model = options.model;
+      }
+      if (state.promptId !== void 0) {
+        params.clientUserMessageId = state.promptId;
       }
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -25367,7 +25372,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
       }
-      if (itemType === "userMessage" && speaksForTurn) {
+      if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
         try {
           turn.onPromptRecorded?.();
         } catch {
@@ -25696,6 +25701,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       progress: {},
       onFirstOutput,
       onPromptRecorded: void 0,
+      promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
       deltaText: "",
@@ -26538,7 +26544,7 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26640,7 +26646,7 @@ async function readAgyModelCalls(record) {
 }
 
 // src/agy-turn-gate.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import net from "node:net";
 var PASS_VARIABLE = "AGY_TURN_GATE";
 var ANSWER_MS = 9e4;
@@ -26680,7 +26686,7 @@ var AgyTurnGate = class {
   #listening = null;
   async admit(judge) {
     const { port } = (await (this.#listening ??= this.#listen())).address();
-    const pass = randomUUID6();
+    const pass = randomUUID7();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
       this.#judges.delete(pass);
@@ -27082,7 +27088,7 @@ var AgyStripPreparer = class {
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path20.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID7().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID8().slice(0, 8)}`;
     const marker = `${name}-loaded`;
     const root = path20.join(directory, ".agents");
     const markerDirectory = withoutAgents ? path20.join(directory, marker) : path20.join(root, "skills", marker);
@@ -28319,7 +28325,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -29549,7 +29555,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID8()}`;
+    return `opencode-no-session-${randomUUID9()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -29909,7 +29915,7 @@ function openCodeRetrySign(line) {
 }
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -30446,7 +30452,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID9()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID10()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -31608,7 +31614,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID10()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID11()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -32006,7 +32012,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID11(),
+      runId: options.runId ?? randomUUID12(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}

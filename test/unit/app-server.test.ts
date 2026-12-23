@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 
 import { CodexAppServerTransport, LazyCodexAppServerTransport, appServerErrorFromPayload } from "../../src/app-server.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
-import { createDefaultEngineRegistry } from "../../src/engines.js";
+import { CodexEngineAdapter, createDefaultEngineRegistry, type PreviousAttemptFailure } from "../../src/engines.js";
 import { createRuntime, EnsembleRuntime } from "../../src/runtime.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
@@ -1312,7 +1312,7 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
   try {
     const threadId = await transport.openThread({});
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60 }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => undefined }),
       TurnTimeoutError
     );
 
@@ -1351,7 +1351,7 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   try {
     const threadId = await transport.openThread({});
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60 }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => undefined }),
       TurnTimeoutError
     );
     const observed: unknown[] = [];
@@ -1368,6 +1368,39 @@ test("a straggler arriving before the live turn learns its id is not learned as 
     assert.equal(promptsRecorded, 1, "the abandoned turn's prompt was taken for the live turn's");
   } finally {
     await transport.close();
+  }
+});
+
+test("a held turn is retried with its own prompt when an earlier turn's prompt is reported late", async () => {
+  const codexBin = await fakeCodexFailingTurnServer("unnamed-turn-reports-late");
+  const transport = await CodexAppServerTransport.start({ ...defaultTransportOptions(codexBin), requestTimeoutMs: 250 });
+  const adapter = new CodexEngineAdapter({ transport, concurrency: 1 });
+  try {
+    const session = adapter.createSession({}, { onLost: () => undefined });
+    const sent: string[] = [];
+    for (const prompt of ["first task", "second task"]) {
+      const turn = session.beginTurn(prompt, {});
+      let previousFailure: PreviousAttemptFailure | undefined;
+      for (const attempt of [1, 2]) {
+        await assert.rejects(turn.runAttempt({
+          attempt,
+          ...(previousFailure === undefined ? {} : { previousFailure }),
+          onTranscriptEvent: (event) => {
+            const row = event as { method?: string; params?: { input?: { text: string }[] } };
+            if (row.method === "turn/start") sent.push(row.params!.input![0]!.text);
+          }
+        }), (error: Error) => {
+          previousFailure = { kind: error.name, message: error.message };
+          return true;
+        });
+      }
+    }
+    assert.equal(sent.length, 4);
+    assert.match(sent[1]!, /^first task\n\nA previous attempt failed \(TurnTimeoutError\)/);
+    assert.equal(sent[2], "second task");
+    assert.match(sent[3]!, /^second task\n\nA previous attempt failed \(.*turn refused/);
+  } finally {
+    await adapter.close();
   }
 });
 
@@ -2247,6 +2280,7 @@ async function fakeCodexFailingTurnServer(
     | "delayed-first-delta"
     | "recycled-thread-stragglers"
     | "recycled-thread-straggler-before-ack"
+    | "unnamed-turn-reports-late"
 ): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-fake-codex-failing-"));
   const bin = path.join(directory, "codex");
@@ -2264,6 +2298,8 @@ if (process.argv[2] !== "app-server") {
 const mode = ${JSON.stringify(mode)};
 let threadCounter = 0;
 let turnCounter = 0;
+let firstPromptId;
+let firstRequestId;
 const reader = createInterface({ input: process.stdin });
 const send = (message, afterWrite) => process.stdout.write(JSON.stringify(message) + "\\n", afterWrite);
 
@@ -2285,6 +2321,22 @@ reader.on("line", (line) => {
   if (message.method === "turn/start") {
     const threadId = message.params.threadId;
     turnCounter += 1;
+    if (turnCounter === 1) firstPromptId = message.params.clientUserMessageId;
+    if (mode === "unnamed-turn-reports-late") {
+      // Turn one's start is never answered in time and the rest are refused.
+      // Its answer and its prompt's record arrive while turn three waits.
+      if (turnCounter === 1) {
+        firstRequestId = message.id;
+        return;
+      }
+      if (turnCounter === 3) {
+        send({ id: firstRequestId, result: { turn: { id: "turn-1" } } });
+        send({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", clientId: firstPromptId, content: [] } } });
+      }
+      send({ id: message.id, error: { code: -32602, message: "turn refused" } });
+      return;
+    }
     if (mode.startsWith("held-loss-")) {
       if (turnCounter === 1) {
         send({ id: message.id, result: {} });
@@ -2334,7 +2386,7 @@ reader.on("line", (line) => {
         return;
       }
       const stragglers = () => {
-        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", content: [] } } });
+        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", clientId: firstPromptId, content: [] } } });
         send({ method: "model/rerouted", params: { threadId, turnId: "turn-1", fromModel: "gpt-live", toModel: "gpt-straggler" } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1" } } });
         send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: false, error: { message: "abandoned turn fell over" } } });
@@ -2351,7 +2403,7 @@ reader.on("line", (line) => {
         setTimeout(stragglers, 50);
       }
       setTimeout(() => {
-        send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { type: "userMessage", id: "prompt-2", content: [] } } });
+        send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { type: "userMessage", id: "prompt-2", clientId: message.params.clientUserMessageId, content: [] } } });
         send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { itemType: "agentMessage", text: "the live turn's own answer" } } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-2" } } });
       }, 200);

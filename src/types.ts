@@ -566,7 +566,7 @@ export interface TurnStartOptions extends LiveTranscriptObserver {
    */
   onFirstOutput?: () => void;
   /**
-   * Called when Codex reports the turn's prompt recorded on the thread,
+   * Called when Codex reports this turn's own prompt recorded on the thread,
    * which is what lets a retry on that thread leave the prompt out; an
    * accepted `turn/start` does not show it. A transport that never calls it
    * has every retry carry the prompt.

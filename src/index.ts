@@ -175,6 +175,7 @@ export type {
   RuntimeEvent,
   RuntimeOptions,
   RuntimeTransport,
+  CodexThreadAgentSettings,
   SessionTurnOptions,
   ThreadStartOptions,
   TokenAccountingMode,

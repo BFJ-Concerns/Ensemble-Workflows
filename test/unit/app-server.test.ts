@@ -1979,6 +1979,106 @@ test("Codex app-server rejects an error-bearing skill discovery result", async (
   }
 });
 
+test("a settled skill set is listed once more for each later caller, and again only where it grew", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-codex-skills-added-"));
+  const capturePath = path.join(directory, "requests.jsonl");
+  const codexBin = await fakeCodexTurnServer({
+    capturePath,
+    skillResponses: [
+      ["repo-skill"],
+      ["plugin-skill", "repo-skill"],
+      ["plugin-skill", "repo-skill"], // the first call settles here
+      ["repo-skill"], // the second: a sample adding nothing
+      ["added-during-run", "repo-skill"],
+      ["added-during-run", "repo-skill"] // the third: a new name, listed again
+    ]
+  });
+  const transport = await CodexAppServerTransport.start({
+    cwd: process.cwd(),
+    codexBin,
+    requestTimeoutMs: 2_000,
+    startupHandshakeTimeoutMs: 2_000,
+    clientName: "ensemble-test",
+    clientVersion: "0.0.0",
+    skillDiscoveryStabilityIntervalMs: 0
+  });
+  const listings = async (): Promise<number> =>
+    (await readFile(capturePath, "utf8")).split("\n").filter((line) => line.includes('"skills/list"')).length;
+  try {
+    const [first, joined] = await Promise.all([transport.listSkills("/fake/worker-cwd"), transport.listSkills("/fake/worker-cwd")]);
+    assert.deepEqual(first, ["plugin-skill", "repo-skill"]);
+    assert.deepEqual(joined, first, "a sample that omits a settled name does not lift its denial");
+    assert.equal(await listings(), 4, "a caller joining the first discovery lists once for itself");
+    assert.deepEqual(await transport.listSkills("/fake/worker-cwd"), ["added-during-run", "plugin-skill", "repo-skill"]);
+    assert.equal(await listings(), 6);
+  } finally {
+    await transport.close();
+  }
+});
+
+test("a thread's agent settings are read from its own features and the configuration's origins", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-codex-agent-settings-"));
+  const capturePath = path.join(directory, "requests.jsonl");
+  const codexBin = await fakeCodexTurnServer({
+    capturePath,
+    featurePages: [[{ name: "multi_agent", enabled: true }], [{ name: "multi_agent_v2", enabled: false }]],
+    configuration: {
+      config: { agents: { enabled: true } },
+      origins: { "agents.enabled": { name: { type: "legacyManagedConfigTomlFromFile", file: "/etc/codex/managed_config.toml" }, version: "1" } }
+    }
+  });
+  const transport = await CodexAppServerTransport.start({
+    cwd: process.cwd(),
+    codexBin,
+    requestTimeoutMs: 2_000,
+    startupHandshakeTimeoutMs: 2_000,
+    clientName: "ensemble-test",
+    clientVersion: "0.0.0",
+    skillDiscoveryStabilityIntervalMs: 0
+  });
+  try {
+    assert.deepEqual(await transport.readThreadAgentSettings("thread-1", "/fake/worker-cwd"), {
+      multiAgentV2: false,
+      agentsEnabled: { value: true, layer: "legacyManagedConfigTomlFromFile" }
+    });
+    const requests = (await readFile(capturePath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method: string; params?: unknown })
+      .filter((request) => request.method === "experimentalFeature/list" || request.method === "config/read");
+    assert.deepEqual(requests, [
+      { method: "experimentalFeature/list", params: { threadId: "thread-1" } },
+      { method: "config/read", params: { cwd: "/fake/worker-cwd" } },
+      { method: "experimentalFeature/list", params: { threadId: "thread-1", cursor: "1" } }
+    ]);
+  } finally {
+    await transport.close();
+  }
+});
+
+test("agent settings Codex leaves out read as unreported, and a configuration it cannot give fails the read", async () => {
+  const silent = await fakeCodexTurnServer({ featurePages: [[]], configuration: { config: {}, origins: {} } });
+  const unreadable = await fakeCodexTurnServer({ featurePages: [[]], configuration: {} });
+  for (const codexBin of [silent, unreadable]) {
+    const transport = await CodexAppServerTransport.start({
+      cwd: process.cwd(),
+      codexBin,
+      requestTimeoutMs: 2_000,
+      startupHandshakeTimeoutMs: 2_000,
+      clientName: "ensemble-test",
+      clientVersion: "0.0.0",
+      skillDiscoveryStabilityIntervalMs: 0
+    });
+    try {
+      const read = transport.readThreadAgentSettings("thread-1");
+      if (codexBin === silent) assert.deepEqual(await read, { multiAgentV2: null, agentsEnabled: null });
+      else await assert.rejects(read, AppServerRequestError);
+    } finally {
+      await transport.close();
+    }
+  }
+});
+
 /** A fake app-server that answers the handshake, opens threads, and completes one text turn per thread. */
 async function fakeCodexTurnServer(
   options: {
@@ -1990,6 +2090,10 @@ async function fakeCodexTurnServer(
     emitUsage?: boolean;
     skillResponses?: string[][];
     skillErrors?: boolean;
+    /** What `experimentalFeature/list` answers, one entry per page. */
+    featurePages?: Array<Array<{ name: string; enabled: boolean }>>;
+    /** What `config/read` answers. */
+    configuration?: Record<string, unknown>;
   } = {}
 ): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-fake-codex-"));
@@ -2012,6 +2116,8 @@ const cgroupCapturePath = ${JSON.stringify(options.cgroupCapturePath ?? null)};
 const servedModel = ${JSON.stringify(options.servedModel === undefined ? "gpt-test-default" : options.servedModel)};
 const skillResponses = ${JSON.stringify(options.skillResponses ?? [[]])};
 const skillErrors = ${JSON.stringify(options.skillErrors ?? false)};
+const featurePages = ${JSON.stringify(options.featurePages ?? [[]])};
+const configuration = ${JSON.stringify(options.configuration ?? { config: {}, origins: {} })};
 const emitUsage = ${JSON.stringify(options.emitUsage ?? false)};
 let skillResponseIndex = 0;
 if (envCapturePath !== null) {
@@ -2042,6 +2148,15 @@ reader.on("line", (line) => {
         reasoningEffort: (message.params.config && message.params.config.model_reasoning_effort) || "medium"
       }
     });
+    return;
+  }
+  if (message.method === "experimentalFeature/list") {
+    const page = Number(message.params.cursor ?? 0);
+    send({ id: message.id, result: { data: featurePages[page], nextCursor: page + 1 < featurePages.length ? String(page + 1) : null } });
+    return;
+  }
+  if (message.method === "config/read") {
+    send({ id: message.id, result: configuration });
     return;
   }
   if (message.method === "skills/list") {

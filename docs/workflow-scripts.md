@@ -737,14 +737,21 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   that setting when the operator's configuration enables it. Codex then
   withholds the tools that spawn, message and manage agents, and
   `list_agent_models`, which only lists the models a spawned agent can use.
-  Every other tool stays. For `skills`, Ensemble first discovers the installed skills,
+  Every other tool stays. An administrator's managed Codex configuration
+  (`requirements.toml` or `managed_config.toml`) can outrank the overlay, so
+  before the thread is given the task Ensemble reads back from Codex whether
+  either setting still leaves it the agent tools, and refuses the call where
+  one does. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
-  then disables bundled skills and denies each discovered skill by name. The
-  result is cached per working directory for the run. If discovery errors or
-  never settles, the call fails before the worker spawns rather than run
-  unstripped. Codex has no skill tool: the strip removes the skill listing
-  from the worker's context and stops a `$name` mention loading a skill, and
-  the worker keeps every tool.
+  then disables bundled skills and denies each discovered skill by name. That
+  wait is paid once per working directory in a run. Each later stripped
+  worker there lists the skills again as it starts, so a skill added during
+  the run is denied too. If discovery errors or never settles, the attempt
+  fails before the worker is given its task rather than run unstripped. Codex
+  has no skill tool: the strip removes the skill listing from the worker's
+  context and stops a `$name` mention loading a skill, and the worker keeps
+  every tool. Codex does not report which skills a thread has, so a `skills`
+  strip is set and not read back.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble

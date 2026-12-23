@@ -573,10 +573,9 @@ export interface ThreadStartOptions {
    * for this one thread — sibling threads on the same process are
    * unaffected, and the overlay wins over process-level config in both
    * directions. The Codex capability-stripping route rides this
-   * (`{ agents: { enabled: false } }` removes the collaboration tool
-   * namespace; skills disable bundled skills and deny every name from the
-   * app-server's stabilised discovery result); it is sent only when a dispatch
-   * asks for it, so an unstripped worker's thread/start stays byte-identical
+   * (`agents` turns off Codex's agent tools; `skills` disables bundled
+   * skills and denies every name from the app-server's stabilised discovery
+   * result); it is sent only when a dispatch asks for it, so an unstripped worker's thread/start stays byte-identical
    * and keeps the machine's own default tool surface.
    */
   threadConfig?: Record<string, unknown>;

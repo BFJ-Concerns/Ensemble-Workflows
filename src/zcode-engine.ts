@@ -21,7 +21,7 @@ import {
 } from "./errors.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage } from "./usage-summary.js";
+import { subtractUsage, TokenCountReader } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -964,7 +964,11 @@ class ZCodeStream {
   /** Reports the run's spend so far, as the delta from what was reported before. */
   #report(total: TokenUsageBreakdown): void {
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) return;
+    if (last.totalTokens <= 0) {
+      // The same spend told again can still say whether all of it was read.
+      if (this.#reported !== null && total.totalTokens === this.#reported.totalTokens) this.#reported = total;
+      return;
+    }
     this.#reported = total;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
@@ -1046,19 +1050,22 @@ class ZCodeStream {
 
 /** zcode's usage fields as a breakdown: input includes its cached share, output its reasoning. */
 function usageBreakdown(usage: Record<string, unknown>): TokenUsageBreakdown | null {
-  const input = numberOr0(usage.inputTokens);
-  const output = numberOr0(usage.outputTokens);
-  const cacheRead = numberOr0(usage.cacheReadTokens);
-  const cacheWrite = typeof usage.cacheWriteTokens === "number" ? usage.cacheWriteTokens : undefined;
-  const total = typeof usage.totalTokens === "number" ? usage.totalTokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return null;
+  const counts = new TokenCountReader();
+  const input = counts.read(usage.inputTokens) ?? 0;
+  const output = counts.read(usage.outputTokens) ?? 0;
+  const cacheRead = counts.read(usage.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.read(usage.cacheWriteTokens);
+  const reasoning = counts.read(usage.reasoningTokens);
+  const total = counts.read(usage.totalTokens) ?? input + output;
+  if (total === 0 && input === 0 && output === 0 && counts.mark.partial === undefined) return null;
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...(cacheWrite !== undefined ? { cacheCreationInputTokens: cacheWrite } : {}),
     inputTokens: input,
     outputTokens: output,
-    ...(typeof usage.reasoningTokens === "number" ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
-    totalTokens: total
+    ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
+    totalTokens: total,
+    ...counts.mark
   };
 }
 
@@ -1073,7 +1080,8 @@ function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenU
     inputTokens: left.inputTokens + right.inputTokens,
     outputTokens: left.outputTokens + right.outputTokens,
     ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
-    totalTokens: left.totalTokens + right.totalTokens
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...(left.partial === true || right.partial === true ? { partial: true } : {})
   };
 }
 
@@ -1091,9 +1099,6 @@ function parseLine(line: string): unknown {
   }
 }
 
-function numberOr0(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;

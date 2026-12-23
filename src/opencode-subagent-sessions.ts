@@ -99,13 +99,19 @@ export async function openCode2SubagentSessions(sessionId: string, get: OpenCode
     }
     const listed = page.data.filter(isObject);
     sessions.push(...listed);
+    // One that does not say whose subagent it is may be this worker's.
+    if (listed.length < page.data.length || listed.some(({ parentID }) => parentID !== undefined && parentID !== null && typeof parentID !== "string")) {
+      failure ??= "opencode listed a session in a form that cannot be read";
+    }
     const worker = sessions.find(({ id }) => id === sessionId);
     const started = timeOf(worker, "created");
     const oldest = timeOf(listed.at(-1), "updated");
     if (started !== null && oldest !== null && oldest < started) break;
     const next = isObject(page.cursor) ? page.cursor.next : undefined;
-    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === undefined) failure = `opencode does not list the worker's session ${sessionId}`;
+    // A page with room to spare is the last, whatever its cursor says.
+    if (page.data.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === undefined) failure ??= `opencode does not list the worker's session ${sessionId}`;
+      else if (page.data.length >= SESSIONS_PER_PAGE) failure ??= "opencode's list of sessions stopped short of the worker's start";
       break;
     }
     query = { cursor: next };

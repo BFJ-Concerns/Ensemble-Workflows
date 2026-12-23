@@ -1748,6 +1748,16 @@ test("agy's usage summarises with the cached share beside the input and thought 
   });
 });
 
+test("an agy count that is no count of tokens is left out and marks the usage partial", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("done"), { result: {
+    stopReason: "end_turn", usage: { inputTokens: -100, outputTokens: 7, totalTokens: -93 }
+  } }]] });
+  const invocation = adapter.createInvocation("go", { cwd: dir });
+  const [event] = (await invocation.runAttempt({ attempt: 1 })).tokenUsageEvents;
+  await invocation.close?.();
+  assert.deepEqual(event?.last, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 7, totalTokens: 7, partial: true });
+});
+
 test("a held agy worker reads stale after five minutes idle", async (t) => {
   const { runtime } = await scriptedRuntime(t, {});
   const session = runtime.createWorkerSession({ engine: "agy" });

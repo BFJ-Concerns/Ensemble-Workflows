@@ -208,6 +208,15 @@ test("usageSince counts every figure once per API call and sums across the turn'
   assert.equal(usage.totalTokens, 320 + 15 + 40);
 });
 
+test("usageSince leaves out a count that is no count of tokens and marks the usage partial", () => {
+  const entries = parseTranscriptText([
+    assistant([textBlock("a")], { id: "msg_a", usage: { input_tokens: 10, output_tokens: 4 } }),
+    assistant([textBlock("b")], { id: "msg_b", usage: { input_tokens: -12, output_tokens: 2 } })
+  ].join("\n"));
+  const usage = usageSince(entries);
+  assert.deepEqual([usage.inputTokens, usage.totalTokens, usage.partial], [10, 16, true]);
+});
+
 test("usageSince counts one API call written across several transcript rows once", () => {
   // Claude Code writes a call's thinking, text, and tool_use blocks as
   // separate rows, each repeating the call's whole usage: three rows, one

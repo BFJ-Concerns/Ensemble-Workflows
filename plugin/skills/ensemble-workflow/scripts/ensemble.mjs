@@ -16970,13 +16970,17 @@ async function openCode2SubagentSessions(sessionId, get) {
     }
     const listed = page.data.filter(isObject2);
     sessions.push(...listed);
+    if (listed.length < page.data.length || listed.some(({ parentID }) => parentID !== void 0 && parentID !== null && typeof parentID !== "string")) {
+      failure ??= "opencode listed a session in a form that cannot be read";
+    }
     const worker = sessions.find(({ id }) => id === sessionId);
     const started = timeOf(worker, "created");
     const oldest = timeOf(listed.at(-1), "updated");
     if (started !== null && oldest !== null && oldest < started) break;
     const next = isObject2(page.cursor) ? page.cursor.next : void 0;
-    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === void 0) failure = `opencode does not list the worker's session ${sessionId}`;
+    if (page.data.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === void 0) failure ??= `opencode does not list the worker's session ${sessionId}`;
+      else if (page.data.length >= SESSIONS_PER_PAGE) failure ??= "opencode's list of sessions stopped short of the worker's start";
       break;
     }
     query = { cursor: next };
@@ -16997,6 +17001,22 @@ function timeOf(session, moment) {
 }
 
 // src/usage-summary.ts
+var TokenCountReader = class {
+  #unreadable = false;
+  read(value) {
+    if (value === void 0 || value === null) return void 0;
+    if (isTokenCount(value)) return value;
+    this.#unreadable = true;
+    return void 0;
+  }
+  /** The mark a breakdown made from these counts carries. */
+  get mark() {
+    return this.#unreadable ? { partial: true } : {};
+  }
+};
+function isTokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
 function addUsage(total, last) {
   if (total === null) return last;
   const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
@@ -17006,7 +17026,8 @@ function addUsage(total, last) {
     outputTokens: total.outputTokens + last.outputTokens,
     totalTokens: total.totalTokens + last.totalTokens,
     ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
+    ...optional("reasoningOutputTokens"),
+    ...total.partial === true || last.partial === true ? { partial: true } : {}
   };
 }
 function subtractUsage(total, previous) {
@@ -17025,7 +17046,8 @@ function subtractUsage(total, previous) {
     inputTokens: Math.max(0, total.inputTokens - before.inputTokens),
     outputTokens: Math.max(0, total.outputTokens - before.outputTokens),
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    totalTokens: Math.max(0, total.totalTokens - before.totalTokens)
+    totalTokens: Math.max(0, total.totalTokens - before.totalTokens),
+    ...total.partial === true ? { partial: true } : {}
   };
 }
 var ENGINE_INCLUSION_RULES = {
@@ -17109,6 +17131,7 @@ var TOKEN_ABSENCE_PRECEDENCE = [
   "worker-lost",
   "whitespace-stream-stopped",
   "subagents-unread",
+  "usage-unreadable",
   "engine-reported-no-usage"
 ];
 function leafTokenAbsence(unobserved) {
@@ -17198,12 +17221,14 @@ function buildCostRollup(agents) {
       const subagentBucket = (named) => named === null ? workerBucket : bucketFor(attempt.engine, named);
       const measured = /* @__PURE__ */ new Set();
       let workerReported = false;
+      let workerUsageUnreadable = false;
       let unnamedSubagentModel = false;
       for (const event of attempt.tokenUsageEvents) {
         const bucket = event.subagent === void 0 ? workerBucket : subagentBucket(event.subagent.model);
         bookUsage(bucket, event);
         measured.add(bucket);
         workerReported ||= event.subagent === void 0;
+        workerUsageUnreadable ||= event.subagent === void 0 && event.last.partial === true;
         unnamedSubagentModel ||= event.subagent?.model === null;
       }
       if (unnamedSubagentModel) {
@@ -17216,6 +17241,7 @@ function buildCostRollup(agents) {
       const gaps = /* @__PURE__ */ new Map();
       const unread = attempt.unreadSubagents.map(subagentBucket);
       if (ending === "settled") {
+        if (workerUsageUnreadable) gaps.set(workerBucket, "usage-unreadable");
         for (const bucket of unread) gaps.set(bucket, "subagents-unread");
         if (!workerReported) gaps.set(workerBucket, "engine-reported-no-usage");
       } else {
@@ -19262,11 +19288,12 @@ function breakdownFromUnknown(value) {
   if (!isJsonObject(value)) {
     return null;
   }
-  const cachedInputTokens = numericField(value, "cachedInputTokens");
-  const inputTokens = numericField(value, "inputTokens");
-  const outputTokens = numericField(value, "outputTokens");
-  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
-  const totalTokens = numericField(value, "totalTokens");
+  const counts = new TokenCountReader();
+  const cachedInputTokens = numericField(value, "cachedInputTokens", counts);
+  const inputTokens = numericField(value, "inputTokens", counts);
+  const outputTokens = numericField(value, "outputTokens", counts);
+  const reasoningOutputTokens = value.reasoningOutputTokens === void 0 ? void 0 : numericField(value, "reasoningOutputTokens", counts);
+  const totalTokens = numericField(value, "totalTokens", counts);
   if (cachedInputTokens === null || inputTokens === null || outputTokens === null || reasoningOutputTokens === null || totalTokens === null) {
     return null;
   }
@@ -19275,15 +19302,14 @@ function breakdownFromUnknown(value) {
     inputTokens,
     outputTokens,
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    totalTokens
+    // A total that is no count leaves the classes, which here hold their cached and reasoning shares.
+    totalTokens: isTokenCount(value.totalTokens) ? totalTokens : inputTokens + outputTokens,
+    ...counts.mark
   };
 }
-function numericField(source, key) {
+function numericField(source, key, counts) {
   const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-function optionalNumericField(source, key) {
-  return source[key] === void 0 ? void 0 : numericField(source, key);
+  return typeof value === "number" && Number.isFinite(value) ? counts.read(value) ?? 0 : null;
 }
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -21674,6 +21700,7 @@ function usageSince(entries, fromIndex = 0) {
   let cacheRead = 0;
   let cacheCreation = 0;
   let sawUsage = false;
+  const counts = new TokenCountReader();
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === void 0 || entry.type !== "assistant") {
@@ -21691,10 +21718,10 @@ function usageSince(entries, fromIndex = 0) {
       counted.add(id);
     }
     sawUsage = true;
-    inputTokens += numeric(usage2.input_tokens);
-    outputTokens += numeric(usage2.output_tokens);
-    cacheRead += numeric(usage2.cache_read_input_tokens);
-    cacheCreation += numeric(usage2.cache_creation_input_tokens);
+    inputTokens += counts.read(usage2.input_tokens) ?? 0;
+    outputTokens += counts.read(usage2.output_tokens) ?? 0;
+    cacheRead += counts.read(usage2.cache_read_input_tokens) ?? 0;
+    cacheCreation += counts.read(usage2.cache_creation_input_tokens) ?? 0;
   }
   if (!sawUsage) {
     return zeroUsage();
@@ -21705,7 +21732,8 @@ function usageSince(entries, fromIndex = 0) {
     cacheCreationInputTokens: cacheCreation,
     inputTokens,
     outputTokens,
-    totalTokens: inputTokens + cachedInputTokens + outputTokens
+    totalTokens: inputTokens + cachedInputTokens + outputTokens,
+    ...counts.mark
   };
 }
 var BACKGROUND_TASK_STARTS = [
@@ -21886,9 +21914,6 @@ function textFromContent(content) {
 }
 function asRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
-}
-function numeric(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 function zeroUsage() {
   return {
@@ -28269,18 +28294,20 @@ function safely(observe2) {
   }
 }
 function breakdownOf(usage2) {
-  const cachedRead = usage2.cachedReadTokens ?? 0;
-  const cachedWrite = usage2.cachedWriteTokens;
-  const input = usage2.inputTokens ?? 0;
-  const output = usage2.outputTokens ?? 0;
-  const thought = usage2.thoughtTokens;
+  const counts = new TokenCountReader();
+  const cachedRead = counts.read(usage2.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.read(usage2.cachedWriteTokens);
+  const input = counts.read(usage2.inputTokens) ?? 0;
+  const output = counts.read(usage2.outputTokens) ?? 0;
+  const thought = counts.read(usage2.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
-    ...cachedWrite !== null ? { cacheCreationInputTokens: cachedWrite } : {},
+    ...cachedWrite !== void 0 ? { cacheCreationInputTokens: cachedWrite } : {},
     outputTokens: output,
-    ...thought !== null ? { reasoningOutputTokens: thought } : {},
-    totalTokens: usage2.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
+    ...thought !== void 0 ? { reasoningOutputTokens: thought } : {},
+    totalTokens: counts.read(usage2.totalTokens) ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    ...counts.mark
   };
 }
 var AgyAccount = class {
@@ -29584,21 +29611,21 @@ var OpenCodeCliRunner = class {
   }
   async subagentSessions(sessionId, cwd, signal, onCommandStop) {
     const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
+    let read = { sessions: [] };
     try {
       const release = await this.#installedRelease(cwd, supervision);
       const { apiArguments } = release;
       if (apiArguments !== void 0) {
-        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0));
+        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0).catch((error) => ({ failure: messageOf3(error) })));
       }
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      let read = { sessions: [] };
       const answered = await this.#withServer(cwd, supervision, env, async (get) => {
         read = await release.subagentSessions(sessionId, get);
         return read;
       });
       return "sessions" in answered ? answered : { ...read, failure: answered.failure };
     } catch (error) {
-      return { sessions: [], failure: error instanceof Error ? error.message : String(error) };
+      return { ...read, failure: messageOf3(error) };
     }
   }
   async deleteSession(sessionId, cwd, onCommandStop) {
@@ -29609,7 +29636,7 @@ var OpenCodeCliRunner = class {
       const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
       return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return messageOf3(error);
     }
   }
   /**
@@ -29693,9 +29720,10 @@ var OpenCodeCliRunner = class {
         if (url === void 0 || learnt !== void 0) return;
         learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
+    }).finally(async () => {
+      ended.abort();
+      await learnt?.catch(() => void 0);
     });
-    ended.abort();
-    if (result.deadlineExpired === true) await learnt?.catch(() => void 0);
     if (learnt === void 0 || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
@@ -29932,7 +29960,7 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
+    const usage2 = exportData === null ? streamUsage : usageFromExport(exportData, streamUsage);
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents);
@@ -30177,7 +30205,7 @@ function parseExport(output) {
     const value = JSON.parse(output.slice(start));
     return isRecord(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return { ok: false, error: messageOf3(error) };
   }
 }
 function assistantMessages(exportData) {
@@ -30241,10 +30269,13 @@ function streamedAnswer(events) {
   }
   return "";
 }
-function usageFromExport(exportData) {
-  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
-  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
-  return (session?.totalTokens ?? 0) >= (messages?.totalTokens ?? 0) ? session ?? messages : messages;
+function usageFromExport(exportData, streamed) {
+  const cost = exportData.info?.cost ?? null;
+  const [session, messages] = [[exportData.info?.tokens], assistantMessages(exportData).map(({ fields }) => fields.tokens)].map((tokens) => ({ breakdown: aggregateOpenCodeUsage(tokens), cost }));
+  return [session, messages, { ...streamed, cost: streamed.cost ?? cost }].reduce((best, next) => {
+    const more = (next.breakdown?.totalTokens ?? 0) - (best.breakdown?.totalTokens ?? 0);
+    return more > 0 || more === 0 && best.breakdown?.partial === true && next.breakdown?.partial === void 0 ? next : best;
+  });
 }
 function usageFromStream(events) {
   const stepTokens = [];
@@ -30266,7 +30297,7 @@ function sessionModel({ model }) {
 }
 function isWholeTokenAccount(tokens) {
   if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
-  return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every((count) => numberValue(count) !== null);
+  return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every(isTokenCount);
 }
 var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
 function startedSubagent(events, exportData) {
@@ -30275,18 +30306,19 @@ function startedSubagent(events, exportData) {
     ...assistantMessages(exportData).flatMap(({ parts }) => parts)
   ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
-function openCodeTokenSnapshot(tokens) {
+function openCodeTokenSnapshot(tokens, counts) {
   if (!isRecord(tokens)) {
     return null;
   }
-  const inputTokens = numberField(tokens, "input");
-  const outputTokens = numberField(tokens, "output");
-  const reasoningOutputTokens = numberField(tokens, "reasoning");
+  const count = (source, key) => counts.read(source[key]) ?? null;
+  const inputTokens = count(tokens, "input");
+  const outputTokens = count(tokens, "output");
+  const reasoningOutputTokens = count(tokens, "reasoning");
   const cache = tokens.cache;
-  const cacheReadTokens = isRecord(cache) ? numberField(cache, "read") : null;
-  const cacheCreationInputTokens = isRecord(cache) ? numberField(cache, "write") : null;
+  const cacheReadTokens = isRecord(cache) ? count(cache, "read") : null;
+  const cacheCreationInputTokens = isRecord(cache) ? count(cache, "write") : null;
   const cachedInputTokens = cacheReadTokens === null && cacheCreationInputTokens === null ? null : (cacheReadTokens ?? 0) + (cacheCreationInputTokens ?? 0);
-  const reportedTotal = numberField(tokens, "total");
+  const reportedTotal = count(tokens, "total");
   if (inputTokens === null && outputTokens === null && reasoningOutputTokens === null && cachedInputTokens === null && reportedTotal === null) {
     return null;
   }
@@ -30301,6 +30333,7 @@ function openCodeTokenSnapshot(tokens) {
   };
 }
 function aggregateOpenCodeUsage(tokenSnapshots) {
+  const counts = new TokenCountReader();
   let sawUsage = false;
   let cachedInputTokens = 0;
   let cacheCreationInputTokens;
@@ -30309,7 +30342,7 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
   let reasoningOutputTokens = 0;
   let uncategorisedTokens = 0;
   for (const tokens of tokenSnapshots) {
-    const snapshot = openCodeTokenSnapshot(tokens);
+    const snapshot = openCodeTokenSnapshot(tokens, counts);
     if (snapshot === null) {
       continue;
     }
@@ -30335,7 +30368,8 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     inputTokens,
     outputTokens,
     reasoningOutputTokens,
-    totalTokens
+    totalTokens,
+    ...counts.mark
   };
 }
 function openCodeFailureMessage(run, events) {
@@ -30432,8 +30466,8 @@ function errorFromEvent(event) {
   }
   return null;
 }
-function numberField(record, key) {
-  return numberValue(record[key]);
+function messageOf3(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 function numberValue(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -31130,7 +31164,10 @@ var ZCodeStream = class {
   /** Reports the run's spend so far, as the delta from what was reported before. */
   #report(total) {
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) return;
+    if (last.totalTokens <= 0) {
+      if (this.#reported !== null && total.totalTokens === this.#reported.totalTokens) this.#reported = total;
+      return;
+    }
     this.#reported = total;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
@@ -31211,19 +31248,22 @@ var ZCodeStream = class {
   }
 };
 function usageBreakdown(usage2) {
-  const input = numberOr0(usage2.inputTokens);
-  const output = numberOr0(usage2.outputTokens);
-  const cacheRead = numberOr0(usage2.cacheReadTokens);
-  const cacheWrite = typeof usage2.cacheWriteTokens === "number" ? usage2.cacheWriteTokens : void 0;
-  const total = typeof usage2.totalTokens === "number" ? usage2.totalTokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return null;
+  const counts = new TokenCountReader();
+  const input = counts.read(usage2.inputTokens) ?? 0;
+  const output = counts.read(usage2.outputTokens) ?? 0;
+  const cacheRead = counts.read(usage2.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.read(usage2.cacheWriteTokens);
+  const reasoning = counts.read(usage2.reasoningTokens);
+  const total = counts.read(usage2.totalTokens) ?? input + output;
+  if (total === 0 && input === 0 && output === 0 && counts.mark.partial === void 0) return null;
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...cacheWrite !== void 0 ? { cacheCreationInputTokens: cacheWrite } : {},
     inputTokens: input,
     outputTokens: output,
-    ...typeof usage2.reasoningTokens === "number" ? { reasoningOutputTokens: usage2.reasoningTokens } : {},
-    totalTokens: total
+    ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
+    totalTokens: total,
+    ...counts.mark
   };
 }
 function addUsage2(left, right) {
@@ -31235,7 +31275,8 @@ function addUsage2(left, right) {
     inputTokens: left.inputTokens + right.inputTokens,
     outputTokens: left.outputTokens + right.outputTokens,
     ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
-    totalTokens: left.totalTokens + right.totalTokens
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...left.partial === true || right.partial === true ? { partial: true } : {}
   };
 }
 function observe(callback) {
@@ -31252,9 +31293,6 @@ function parseLine2(line) {
   } catch {
     return { type: "raw", text: line };
   }
-}
-function numberOr0(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 function stringOrNull(value) {
   return typeof value === "string" ? value : null;

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import { ClaudeTranscriptError } from "./errors.js";
+import { TokenCountReader } from "./usage-summary.js";
 
 import type { TokenUsageBreakdown } from "./types.js";
 
@@ -460,6 +461,7 @@ export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsag
   let cacheRead = 0;
   let cacheCreation = 0;
   let sawUsage = false;
+  const counts = new TokenCountReader();
 
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
@@ -478,10 +480,10 @@ export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsag
       counted.add(id);
     }
     sawUsage = true;
-    inputTokens += numeric(usage.input_tokens);
-    outputTokens += numeric(usage.output_tokens);
-    cacheRead += numeric(usage.cache_read_input_tokens);
-    cacheCreation += numeric(usage.cache_creation_input_tokens);
+    inputTokens += counts.read(usage.input_tokens) ?? 0;
+    outputTokens += counts.read(usage.output_tokens) ?? 0;
+    cacheRead += counts.read(usage.cache_read_input_tokens) ?? 0;
+    cacheCreation += counts.read(usage.cache_creation_input_tokens) ?? 0;
   }
 
   if (!sawUsage) {
@@ -499,7 +501,8 @@ export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsag
     cacheCreationInputTokens: cacheCreation,
     inputTokens,
     outputTokens,
-    totalTokens: inputTokens + cachedInputTokens + outputTokens
+    totalTokens: inputTokens + cachedInputTokens + outputTokens,
+    ...counts.mark
   };
 }
 
@@ -819,10 +822,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function numeric(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function zeroUsage(): TokenUsageBreakdown {

@@ -1085,7 +1085,8 @@ The fields present throughout a record's lifetime are:
     `{ status: "incomplete", sessions, unread }` where the spend of some could
     not be read whole, with the `session_id` and `model` of each of those,
     `null` where opencode gave none, and an `error` where opencode stopped
-    answering part-way, so that there may have been more than `sessions`; or `{ status: "unavailable", error }` where
+    answering part-way or listed a session in a form that cannot be read, so
+    that there may have been more than `sessions`; or `{ status: "unavailable", error }` where
     opencode could not be asked, or never named the worker's session, and the
     usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace
@@ -1349,6 +1350,9 @@ engine payload, or the adapter's derived payload). A breakdown has numeric
 `inputTokens`, `cachedInputTokens`, `outputTokens` and `totalTokens`, plus
 optional numeric `reasoningOutputTokens` and `cacheCreationInputTokens`.
 An absent optional field means the engine did not separate that class.
+`partial: true` marks a breakdown whose engine gave something that is no token
+count, such as a negative number: that figure is left out, the rest is
+counted, and the breakdown is a lower bound.
 These native breakdowns retain each engine's inclusion rules; they are not
 the disjoint summary vocabulary above.
 
@@ -1372,9 +1376,9 @@ as the baseline. For example, consecutive turns with cumulative totals of
 The Claude adapter deduplicates transcript rows by assistant message id
 before aggregating API calls. When a session export is available, the
 opencode adapter uses opencode's own total for the session, `info.tokens`,
-or the sum of its assistant messages' `tokens` where that is more. Only when
-no export is available does it sum the streamed `step_finish` events'
-`part.tokens`. Each step is one call to the provider and is charged for its
+the sum of its assistant messages' `tokens`, or the sum of the streamed
+`step_finish` events' `part.tokens`, whichever is most. Without an export the
+stream's sum stands. Each step is one call to the provider and is charged for its
 own input, so input, cached input, output and reasoning are each summed over
 every step. A step carrying only `total` contributes that figure as
 unclassified spend. opencode keeps a subagent's calls on the subagent's own
@@ -1404,7 +1408,7 @@ Each leaf has four fields, and a fifth where it applies:
   is taken from the leaf's
   `unobserved` entries: the first of `record-unsettled`, `worker-interrupted`,
   `worker-timed-out`, `worker-lost`, `whitespace-stream-stopped`,
-  `subagents-unread` and `engine-reported-no-usage` that any entry names, so spend that may exist
+  `subagents-unread`, `usage-unreadable` and `engine-reported-no-usage` that any entry names, so spend that may exist
   outranks an engine's account of none. A leaf with no
   `unobserved` entries holds only refused attempts and reads
   `substrate-never-started`. Read `unobserved` for each attempt's own reason.
@@ -1432,8 +1436,8 @@ Each leaf has four fields, and a fifth where it applies:
   below). `measured`
   is `"partial"` when the figures include usage the attempt reported, and
   `"none"` when they include nothing of it. `reason` uses the
-  words of the agent record's `usage.unavailable`, and one of its own,
-  `subagents-unread`:
+  words of the agent record's `usage.unavailable`, and two of its own,
+  `subagents-unread` and `usage-unreadable`:
 
   | `reason` | The attempt |
   |---|---|
@@ -1443,6 +1447,7 @@ Each leaf has four fields, and a fifth where it applies:
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
   | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
+  | `usage-unreadable` | settled with usage reported for its worker in which a figure was no token count, so only the rest is in the figures. The usage event's breakdown is marked `partial` |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
 
   An attempt that was cut short has an entry on every leaf it booked under,

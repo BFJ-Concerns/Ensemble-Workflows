@@ -39,6 +39,32 @@ export interface UsageSummary {
   totalTokens: number;
 }
 
+/**
+ * Reads the token counts of one usage account as its engine gave them. A
+ * count the engine left out is undefined. So is one that is no count of
+ * tokens (negative, fractional or not a number), which also makes the
+ * account `partial`: such a figure would lower the spend it is added to.
+ */
+export class TokenCountReader {
+  #unreadable = false;
+
+  read(value: unknown): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (isTokenCount(value)) return value;
+    this.#unreadable = true;
+    return undefined;
+  }
+
+  /** The mark a breakdown made from these counts carries. */
+  get mark(): { partial?: true } {
+    return this.#unreadable ? { partial: true } : {};
+  }
+}
+
+export function isTokenCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
 /** Sum two usages reported apart. A class neither reported stays absent. */
 export function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBreakdown): TokenUsageBreakdown {
   if (total === null) return last;
@@ -50,7 +76,8 @@ export function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBrea
     outputTokens: total.outputTokens + last.outputTokens,
     totalTokens: total.totalTokens + last.totalTokens,
     ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
+    ...optional("reasoningOutputTokens"),
+    ...(total.partial === true || last.partial === true ? { partial: true } : {})
   };
 }
 
@@ -81,7 +108,8 @@ export function subtractUsage(total: TokenUsageBreakdown, previous: TokenUsageBr
     inputTokens: Math.max(0, total.inputTokens - before.inputTokens),
     outputTokens: Math.max(0, total.outputTokens - before.outputTokens),
     ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
-    totalTokens: Math.max(0, total.totalTokens - before.totalTokens)
+    totalTokens: Math.max(0, total.totalTokens - before.totalTokens),
+    ...(total.partial === true ? { partial: true } : {})
   };
 }
 

@@ -80,8 +80,8 @@ export interface UnobservedSpend {
 /**
  * Why an attempt's spend is not fully observed. The words are the agent
  * record's own `usage.unavailable` vocabulary, so one cause reads the same
- * on the agent and on the roll-up, with one of the roll-up's own,
- * `subagents-unread`:
+ * on the agent and on the roll-up, with two of the roll-up's own,
+ * `subagents-unread` and `usage-unreadable`:
  *
  * - `record-unsettled`: no outcome was observed. In a live manifest the
  *   attempt is still running; in an abandoned run the writer died with it
@@ -99,6 +99,8 @@ export interface UnobservedSpend {
  * - `subagents-unread`: the attempt settled and its worker's own usage was
  *   reported, but the spend of a subagent, or whether it had any, could not
  *   be read.
+ * - `usage-unreadable`: the attempt settled and its engine reported usage in
+ *   which a figure was no token count, so only the rest is counted.
  * - `engine-reported-no-usage`: the attempt settled on its engine's own
  *   account and that account carried no usage.
  */
@@ -109,6 +111,7 @@ export type UnobservedSpendReason =
   | "worker-lost"
   | "whitespace-stream-stopped"
   | "subagents-unread"
+  | "usage-unreadable"
   | "engine-reported-no-usage";
 
 /**
@@ -139,6 +142,7 @@ const TOKEN_ABSENCE_PRECEDENCE: readonly UnobservedSpendReason[] = [
   "worker-lost",
   "whitespace-stream-stopped",
   "subagents-unread",
+  "usage-unreadable",
   "engine-reported-no-usage"
 ];
 
@@ -416,12 +420,14 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
       const subagentBucket = (named: string | null): Bucket => named === null ? workerBucket : bucketFor(attempt.engine, named);
       const measured = new Set<Bucket>();
       let workerReported = false;
+      let workerUsageUnreadable = false;
       let unnamedSubagentModel = false;
       for (const event of attempt.tokenUsageEvents) {
         const bucket = event.subagent === undefined ? workerBucket : subagentBucket(event.subagent.model);
         bookUsage(bucket, event);
         measured.add(bucket);
         workerReported ||= event.subagent === undefined;
+        workerUsageUnreadable ||= event.subagent === undefined && event.last.partial === true;
         unnamedSubagentModel ||= event.subagent?.model === null;
       }
       if (unnamedSubagentModel) {
@@ -434,6 +440,7 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
       const gaps = new Map<Bucket, UnobservedSpendReason>();
       const unread = attempt.unreadSubagents.map(subagentBucket);
       if (ending === "settled") {
+        if (workerUsageUnreadable) gaps.set(workerBucket, "usage-unreadable");
         for (const bucket of unread) gaps.set(bucket, "subagents-unread");
         if (!workerReported) gaps.set(workerBucket, "engine-reported-no-usage");
       } else {

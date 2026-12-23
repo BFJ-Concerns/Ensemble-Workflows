@@ -51,7 +51,7 @@ import {
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { Scheduler } from "./scheduler.js";
-import { addUsage } from "./usage-summary.js";
+import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
@@ -912,18 +912,20 @@ function safely(observe: () => void): void {
 
 /** Turns a reply's counts into the shared breakdown: agy's input excludes the cached share, and its output includes the thought tokens. */
 function breakdownOf(usage: AcpUsage): TokenUsageBreakdown {
-  const cachedRead = usage.cachedReadTokens ?? 0;
-  const cachedWrite = usage.cachedWriteTokens;
-  const input = usage.inputTokens ?? 0;
-  const output = usage.outputTokens ?? 0;
-  const thought = usage.thoughtTokens;
+  const counts = new TokenCountReader();
+  const cachedRead = counts.read(usage.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.read(usage.cachedWriteTokens);
+  const input = counts.read(usage.inputTokens) ?? 0;
+  const output = counts.read(usage.outputTokens) ?? 0;
+  const thought = counts.read(usage.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
-    ...(cachedWrite !== null ? { cacheCreationInputTokens: cachedWrite } : {}),
+    ...(cachedWrite !== undefined ? { cacheCreationInputTokens: cachedWrite } : {}),
     outputTokens: output,
-    ...(thought !== null ? { reasoningOutputTokens: thought } : {}),
-    totalTokens: usage.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
+    ...(thought !== undefined ? { reasoningOutputTokens: thought } : {}),
+    totalTokens: counts.read(usage.totalTokens) ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    ...counts.mark
   };
 }
 

@@ -244,6 +244,23 @@ test("a zcode worker answers through one run, recording the served model, its sp
   }
 });
 
+test("a zcode count that is no count of tokens is left out and marks the spend partial", async () => {
+  const bad = { ...USAGE, inputTokens: -1200, totalTokens: -1170 };
+  const run = finishedRun("sess_a", "pong");
+  const events = (run.events as JsonObject[]).map((event) => event.type === "result" ? { ...event, usage: bad }
+    : event.type === "session.updated" && (event.payload as JsonObject).usage !== undefined
+      ? { ...event, payload: { ...(event.payload as JsonObject), usage: bad } } : event);
+  const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ ...run, events }]));
+  try {
+    await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol" });
+    const [event] = records.at(-1)!.attempts[0]!.tokenUsageEvents;
+    assert.deepEqual([event?.last.inputTokens, event?.last.totalTokens, event?.last.partial], [0, 30, true]);
+    assert.equal(runtime.budget.spent("zcode"), 30);
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("a zcode call with no effort runs at zcode's own highest canonical level for the model", async () => {
   const runner = new FakeZCodeRunner([finishedRun("sess_a", "ok"), finishedRun("sess_b", "ok", "z-ai/glm-5.3-flash")]);
   const { runtime } = runtimeWith(runner);

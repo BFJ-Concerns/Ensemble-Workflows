@@ -423,6 +423,12 @@ export interface TokenUsageBreakdown {
    */
   reasoningOutputTokens?: number;
   totalTokens: number;
+  /**
+   * Set where the engine gave something that is no token count, such as a
+   * negative number. What could be read is counted, so the figures are a
+   * lower bound.
+   */
+  partial?: true;
 }
 
 export interface TokenUsageEvent {

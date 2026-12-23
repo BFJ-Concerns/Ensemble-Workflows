@@ -1,4 +1,5 @@
 import { BudgetExceededError } from "./errors.js";
+import { isTokenCount, TokenCountReader } from "./usage-summary.js";
 
 import type {
   Budget,
@@ -77,11 +78,13 @@ function breakdownFromUnknown(value: unknown): TokenUsageEvent["last"] | null {
     return null;
   }
 
-  const cachedInputTokens = numericField(value, "cachedInputTokens");
-  const inputTokens = numericField(value, "inputTokens");
-  const outputTokens = numericField(value, "outputTokens");
-  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
-  const totalTokens = numericField(value, "totalTokens");
+  const counts = new TokenCountReader();
+  const cachedInputTokens = numericField(value, "cachedInputTokens", counts);
+  const inputTokens = numericField(value, "inputTokens", counts);
+  const outputTokens = numericField(value, "outputTokens", counts);
+  const reasoningOutputTokens = value.reasoningOutputTokens === undefined
+    ? undefined : numericField(value, "reasoningOutputTokens", counts);
+  const totalTokens = numericField(value, "totalTokens", counts);
 
   if (
     cachedInputTokens === null ||
@@ -98,17 +101,16 @@ function breakdownFromUnknown(value: unknown): TokenUsageEvent["last"] | null {
     inputTokens,
     outputTokens,
     ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
-    totalTokens
+    // A total that is no count leaves the classes, which here hold their cached and reasoning shares.
+    totalTokens: isTokenCount(value.totalTokens) ? totalTokens : inputTokens + outputTokens,
+    ...counts.mark
   };
 }
 
-function numericField(source: JsonObject, key: string): number | null {
+/** A field that must be a number: null where it is not, and 0 where the number is no count of tokens. */
+function numericField(source: JsonObject, key: string, counts: TokenCountReader): number | null {
   const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function optionalNumericField(source: JsonObject, key: string): number | null | undefined {
-  return source[key] === undefined ? undefined : numericField(source, key);
+  return typeof value === "number" && Number.isFinite(value) ? counts.read(value) ?? 0 : null;
 }
 
 function isJsonObject(value: unknown): value is JsonObject {

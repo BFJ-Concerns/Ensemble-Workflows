@@ -80,6 +80,24 @@ test("opencode 2's session list is read back to the worker's start, and only its
   assert.match(String(ids(await openCode2SubagentSessions("ses_a", async () => stdout({ error: "moved" })))), /no list of sessions/);
 });
 
+test("an entry opencode 2 lists unreadably is disclosed, and hides neither its page's subagents nor the next page", async () => {
+  const worker = { id: "ses_a", time: { created: 100, updated: 200 } };
+  const child = { id: "ses_b", parentID: "ses_a", time: { created: 110, updated: 180 } };
+  const others = Array.from({ length: 998 }, (_, index) => ({ id: `ses_other_${index}`, time: { created: 1, updated: 190 } }));
+  for (const unreadable of [null, "ses_c", { id: "ses_c", parentID: 7, time: { created: 110, updated: 190 } }]) {
+    for (const first of [[worker, ...others, unreadable], [unreadable, worker, ...others]]) {
+      let page = 0;
+      const read = await openCode2SubagentSessions("ses_a", async () => page++ === 0
+        ? stdout({ data: first, cursor: { next: "two" } }) : stdout({ data: [child] }));
+      assert.deepEqual(read, { sessions: [child], failure: "opencode listed a session in a form that cannot be read" });
+    }
+  }
+  // A full page that offers no way on is not the end of the list.
+  const cut = await openCode2SubagentSessions("ses_a", async () => stdout({ data: [worker, child, ...others] }));
+  assert.deepEqual(cut.sessions, [child]);
+  assert.match(cut.failure ?? "", /stopped short/);
+});
+
 test("a runner asks an opencode 1 server or an opencode 2 command for a worker's subagents", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-subagents-"));
   const bin = path.join(directory, "opencode");
@@ -103,6 +121,24 @@ else createServer((request, response) => {
     ]);
     const missing = await new OpenCodeCliRunner(path.join(directory, "absent"), { release: OPENCODE_2 }).subagentSessions("ses_a", directory);
     assert.ok("failure" in missing, "an opencode that no longer starts costs the reading alone");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a runner keeps an opencode 2 subagent it was told of when the next request cannot be started", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-removed-"));
+  const bin = path.join(directory, "opencode");
+  try {
+    await writeFile(bin, `#!/usr/bin/env node
+import { unlinkSync } from "node:fs";
+const others = Array.from({ length: 998 }, (_, index) => ({ id: "ses_other_" + index }));
+console.log(JSON.stringify({ data: [{ id: "ses_a" }, { id: "ses_b", parentID: "ses_a" }, ...others], cursor: { next: "two" } }));
+unlinkSync(process.argv[1]);
+`, { mode: 0o700 });
+    const read = await new OpenCodeCliRunner(bin, { release: OPENCODE_2 }).subagentSessions("ses_a", directory);
+    assert.deepEqual(read.sessions, [{ id: "ses_b", parentID: "ses_a" }]);
+    assert.match(read.failure ?? "", /could not be started \(ENOENT\)/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -141,7 +177,7 @@ const answered = line("text", { text: "answer" }) + line("step_finish", { reason
 
 /** One opencode call against a scripted worker, with what its runner was asked after the run. */
 async function call(worker: {
-  tool?: string; exported?: boolean; run?: Partial<OpenCodeRunResult>; subagents?: SubagentSessions; options?: Partial<AgentOptions>;
+  tool?: string; exported?: boolean; exportTokens?: { session?: unknown; message?: unknown }; run?: Partial<OpenCodeRunResult>; subagents?: SubagentSessions; options?: Partial<AgentOptions>;
 }) {
   const asked: string[] = [];
   const runner: OpenCodeRunner = {
@@ -152,8 +188,8 @@ async function call(worker: {
       return {
         status: "ok",
         ...stdout({
-          info: { tokens: tokens(10, 5), cost: 0.5 },
-          messages: [{ info: { role: "assistant", finish: "stop" }, parts: [
+          info: { tokens: worker.exportTokens === undefined ? tokens(10, 5) : worker.exportTokens.session, cost: 0.5 },
+          messages: [{ info: { role: "assistant", finish: "stop", tokens: worker.exportTokens?.message }, parts: [
             ...(worker.tool === undefined ? [] : [{ type: "tool", tool: worker.tool }]), { type: "text", text: "answer" }
           ] }]
         })
@@ -266,4 +302,35 @@ test("a subagent already read keeps its spend and model where opencode then stop
   } });
   assert.deepEqual(usage.map(({ last, subagent }) => [last.totalTokens, subagent?.model]), [[15, undefined], [14, "gateway/haiku"]]);
   assert.deepEqual(diagnostic, { status: "incomplete", sessions: 1, unread: [], error: "HTTP 503" });
+});
+
+test("a subagent's count that is no count of tokens is left out and named as unread", async () => {
+  const model = { providerID: "gateway", id: "haiku" };
+  for (const count of [-12, 1.5, "12"]) {
+    const { usage, spent, diagnostic } = await call({ tool: "task", subagents: { sessions: [
+      { id: "ses_b", model, tokens: { ...tokens(0, 2), input: count } }
+    ] } });
+    assert.deepEqual(usage.map(({ last }) => last.totalTokens), [15, 2]);
+    assert.equal(spent, 17);
+    assert.deepEqual(diagnostic, { status: "incomplete", sessions: 1, unread: [{ session_id: "ses_b", model: "gateway/haiku" }] });
+  }
+});
+
+test("a worker's streamed usage stands where its export shows none or less, whatever its subagents report", async () => {
+  for (const exportTokens of [{}, { session: tokens(0, 0) }, { session: null, message: tokens(3, 1) }, { session: { ...tokens(0, 5), input: -10 } }]) {
+    for (const tool of ["task", "bash"]) {
+      const { usage, spent } = await call({ tool, exportTokens });
+      assert.deepEqual(usage.map(({ threadId, last }) => [threadId, last.totalTokens]),
+        [["ses_a", 15], ...(tool === "task" ? [["ses_b", 420], ["ses_c", 2]] : [])], JSON.stringify(exportTokens));
+      assert.equal(usage[0]?.last.partial, undefined);
+      assert.equal(spent, tool === "task" ? 437 : 15);
+    }
+  }
+});
+
+test("a worker's own count that is no count of tokens marks its usage partial", async () => {
+  const stdout = line("text", { text: "answer" }) + line("step_finish", { reason: "stop", tokens: { ...tokens(0, 5), input: -10 } });
+  const { usage, spent } = await call({ exported: false, run: { stdout }, options: { strip: ["agents"] } });
+  assert.deepEqual(usage.map(({ last }) => [last.totalTokens, last.partial]), [[5, true]]);
+  assert.equal(spent, 5);
 });

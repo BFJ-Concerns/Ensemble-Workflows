@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { tokenUsageEventFromParams } from "../../src/budget.js";
 import { attemptEnding, buildCostRollup, type RollupAgentView, type RollupAttemptView } from "../../src/cost-rollup.js";
 import * as errors from "../../src/errors.js";
 import * as resourcePreflight from "../../src/resource-preflight.js";
@@ -516,4 +517,21 @@ test("an attempt recorded as sending nothing spent nothing, whatever its failure
     { ...archivedAttempt("failed"), failure: { kind: "Error" }, dispatched: false }
   ]));
   assert.equal(buildCostRollup([archived!]).codex?.unresolved?.complete, true);
+});
+
+test("usage that could not be read whole is a lower bound on its worker's leaf", () => {
+  const partial = { ...usage, last: { ...usage.last, partial: true as const } };
+  const leaf = (overrides: Partial<RollupAttemptView>) =>
+    buildCostRollup([agent(1, [attempt(1, { tokenUsageEvents: [usage, partial], ...overrides })])]).codex?.["gpt-6-luna"];
+  assert.deepEqual(leaf({})?.unobserved, [{ agent: 1, attempt: 1, reason: "usage-unreadable", measured: "partial" }]);
+  assert.equal(leaf({})?.complete, false);
+  assert.equal(leaf({ unreadSubagents: [null] })?.unobserved[0]?.reason, "subagents-unread");
+  assert.equal(leaf({ failureKind: "TurnTimeoutError" })?.unobserved[0]?.reason, "worker-timed-out");
+});
+
+test("a negative count never lowers codex's spend, and marks the usage partial", () => {
+  const counts = { cachedInputTokens: 0, inputTokens: 10, outputTokens: 4, totalTokens: 14 };
+  const read = (last: object) => tokenUsageEventFromParams({ threadId: "t", turnId: "u", tokenUsage: { last, total: counts } })?.last;
+  assert.deepEqual(read(counts), counts);
+  assert.deepEqual(read({ ...counts, inputTokens: -10, totalTokens: -6 }), { ...counts, inputTokens: 0, totalTokens: 4, partial: true });
 });

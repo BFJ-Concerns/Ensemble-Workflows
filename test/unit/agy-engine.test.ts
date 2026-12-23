@@ -57,6 +57,8 @@ interface AgentScript {
 const notice = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", messageId: `notice-${text}`, content: { type: "text", text: `\n⚠ ${text}\n` } } });
 const UNMETERED = { result: { stopReason: "end_turn" } };
 const say = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
+/** Text of the message `messageId` names, as agy sends every chunk. */
+const write = (messageId: string, text: string) => ({ update: { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } } });
 const tool = (toolCallId: string): Record<string, unknown> => ({ update: { sessionUpdate: "tool_call", toolCallId, title: "run", kind: "execute", status: "pending" } });
 const ECHO = { echo: true };
 
@@ -111,7 +113,7 @@ test("a one-shot agy worker answers with the message after its last tool call, a
   await invocation.close?.();
 
   assert.equal(result.text, "The answer is 42.");
-  assert.equal(result.deltaText, "Let me look.The answer is 42.");
+  assert.equal(result.deltaText, "Let me look.\nThe answer is 42.");
   assert.equal(result.attemptFailure, undefined);
   assert.equal(result.resolvedModel, "tiered-model", "the agent's default model is reported when the call names none");
   assert.equal(result.resolvedEffort, "high");
@@ -131,6 +133,64 @@ test("a one-shot agy worker answers with the message after its last tool call, a
   assert.equal(lines[0]?.text, openingPrompt({ task: "What is the answer?" }));
   assert.equal(lines.at(-1)?.type, "reply");
   assert.deepEqual((result.diagnostics?.agy as { stop_reason: string }).stop_reason, "end_turn");
+});
+
+test("an agy worker's answer is its last message alone, for a text and a schema call", async (t) => {
+  const report = '{"harbour": 7}';
+  const messages = [tool("t1"), write("m1", "Both subagents are at work."), write("m2", "\n\nOne has reported"), write("m2", " back."), write("m3", report.slice(0, 5)), write("m3", report.slice(5))];
+  const { runtime } = await scriptedRuntime(t, { turns: [messages] }, 1);
+  assert.equal(await runtime.agent("count", { engine: "agy" }), report);
+  const schema = { type: "object", required: ["harbour"], properties: { harbour: { type: "number" } } };
+  assert.deepEqual(await runtime.agent("count", { engine: "agy", schema }), { harbour: 7 });
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.rawOutput, report, "the schema is checked against that message only");
+});
+
+test("agy text without a message id continues the message before it", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "The answer"), say(" is 42.")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "The answer is 42.");
+});
+
+test("an agy turn that completes with nothing written after its last tool call gives no answer", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "Looking."), tool("t1")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "empty-output");
+  assert.equal(attempt.rawOutput, "");
+});
+
+test("agy's notice is not the answer where a blank message follows it", async (t) => {
+  for (const blanks of [[write("m2", "\n")], [write("m2", "\n"), write("m2", "\n")], [say("\n")]]) {
+    const { runtime } = await scriptedRuntime(t, { turns: [[notice("Individual quota reached. Resets in 1h."), ...blanks, UNMETERED]] }, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-quota-reached");
+  }
+});
+
+test("a worker's line in the form of agy's notice is its answer where blank text continues that message", async (t) => {
+  const line = "⚠ Individual quota reached. Resets in 1h.";
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", `\n${line}\n`), write("m1", "\n"), UNMETERED]] }, 1);
+  assert.equal((await runtime.agent("go", { engine: "agy" }))?.trim(), line);
+});
+
+test("an agy message with nothing in it leaves the answer before it standing", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "The answer."), write("m2", "\n")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "The answer.");
+});
+
+test("an agy answer is whole where news of a tool call arrives part-way through its message", async (t) => {
+  const news = { update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" } };
+  const { runtime } = await scriptedRuntime(t, { turns: [[tool("t1"), write("m1", "The answer"), news, write("m1", " is 42.")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "The answer is 42.");
+});
+
+test("an agy turn that ends without an answer keeps every message it wrote, each on its own line", async (t) => {
+  const { runtime } = await scriptedRuntime(t, {
+    turns: [[write("m1", "Looking."), tool("t1"), write("m2", "Found it."), write("m3", "Writing up."), { stop: "max_tokens" }]]
+  }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "agy-stop-reason");
+  assert.equal(attempt.rawOutput, "Looking.\nFound it.\nWriting up.");
 });
 
 test("an agy worker runs on the model and level the call names", async (t) => {
@@ -523,7 +583,7 @@ test("a turn agy leaves stopped is taken up by a blank message, and the attempt 
   const invocation = adapter.createInvocation("go", { cwd: dir, strip, preparedStrip: await adapter.prepareStrip(strip, { cwd: dir }) });
   const result = await invocation.runAttempt({ attempt: 1 });
   assert.equal(result.text, "the answer");
-  assert.equal(result.deltaText, "so farthe answer");
+  assert.equal(result.deltaText, "so far\nthe answer");
   assert.deepEqual(result.tokenUsageEvents.map(({ total }) => total.totalTokens), [110, 220]);
   const prompts = result.transcripts![0]!.content!.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
   assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
@@ -922,7 +982,7 @@ test("an unchecked worker's words are all kept where its turn failed for another
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), null);
   const attempt = runtime.lastAgentRecord()?.attempts[0];
   assert.equal(attempt?.failure?.kind, "agy-stop-reason");
-  assert.equal(attempt.rawOutput, "Looking.Stopped.");
+  assert.equal(attempt.rawOutput, "Looking.\nStopped.");
 });
 
 test("an agy that does not stop a turn at the hook a skills strip needs is refused, before a worker starts where it can be seen then", async (t) => {
@@ -1360,7 +1420,7 @@ test("an agy attempt waits for every background command and uses the automatic f
   t.mock.timers.tick(1_000);
   const result = await pending;
   assert.equal(result.text, "Final answer.");
-  assert.equal(result.deltaText, "Command still running. Short command done. Checking results. Final answer.");
+  assert.equal(result.deltaText, "Command still running. \nShort command done. \nChecking results. \nFinal answer.");
   assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
   const transcript = result.transcripts?.[0]?.content ?? "";
   assert.ok(transcript.indexOf('"type":"reply"') < transcript.indexOf("Short command done."));

@@ -149,6 +149,7 @@ export async function establishSuiteClaudeDaemon(options: {
     release: () => Promise.resolve({ outcome: "not-owned" })
   });
 
+  const startTimeoutMs = options.startTimeoutMs ?? defaultStartTimeoutMilliseconds;
   let executable: string;
   try {
     const selected = await selectClaudeExecutable("claude", options.scratch, env);
@@ -171,7 +172,7 @@ export async function establishSuiteClaudeDaemon(options: {
       child.once("exit", (code, signal) => resolve({ code, signal, error: null }));
     });
     spawned = { child, exited };
-    const deadline = Date.now() + (options.startTimeoutMs ?? defaultStartTimeoutMilliseconds);
+    const deadline = Date.now() + startTimeoutMs;
     while (servingPid(status) === null && exit === null && Date.now() < deadline) {
       exit = await within(exited, startPollMilliseconds);
       // Read after the wait, so a child that has ended is judged on a
@@ -189,7 +190,7 @@ export async function establishSuiteClaudeDaemon(options: {
   }
   if (serving === null) {
     return unavailable({
-      reason: exit === null ? "claude daemon run was not serving within the start timeout" : "claude daemon run ended without serving",
+      reason: exit === null ? `claude daemon run was not serving within ${startTimeoutMs}ms` : "claude daemon run ended without serving",
       status,
       exit
     });

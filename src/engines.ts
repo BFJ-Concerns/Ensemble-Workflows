@@ -152,6 +152,7 @@ export interface EngineAttemptFailure {
     | "agy-strip-unread"
     | "agy-strip-unchecked"
     | "zcode-run-error"
+    | "zcode-no-model-request"
     | "zcode-worker-lost";
   message: string;
 }

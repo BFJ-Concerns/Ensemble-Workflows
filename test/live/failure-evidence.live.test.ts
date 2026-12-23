@@ -20,6 +20,8 @@ const liveSkip = process.env.ENSEMBLE_LIVE !== "1"
   : process.env.ENSEMBLE_LIVE_FAILURE_EVIDENCE !== "1"
     ? "ENSEMBLE_LIVE_FAILURE_EVIDENCE must be 1; these tests terminate their own real workers"
     : false;
+/** How long each observation of a live worker may take. */
+const OBSERVATION_MS = 150_000;
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
 for (const scenario of [
@@ -63,7 +65,7 @@ for (const scenario of [
           await setupOpenCodeObserver(wrapperDirectory, observer);
           env = { ...env, PATH: `${wrapperDirectory}:${env.PATH ?? ""}` };
           terminateWorker = async (signal) => {
-            await waitForPath(partialProbe.paths.ready, 150_000, signal);
+            await waitForPath(partialProbe.paths.ready, OBSERVATION_MS, signal);
             observedWorkerText = await stopOpenCodeWorkerAfterText(observer, directory, signal);
           };
         }
@@ -328,7 +330,7 @@ async function claudeRoster(): Promise<ClaudeRosterEntry[]> {
 }
 
 async function waitForNewClaudeWorker(existingSessions: ReadonlySet<string>, cwd: string, signal: AbortSignal): Promise<ClaudeRosterEntry> {
-  const deadline = Date.now() + 150_000;
+  const deadline = Date.now() + OBSERVATION_MS;
   while (Date.now() < deadline) {
     const worker = (await claudeRoster()).find(
       (entry) =>
@@ -339,12 +341,12 @@ async function waitForNewClaudeWorker(existingSessions: ReadonlySet<string>, cwd
     }
     await observationPoll(500, signal);
   }
-  throw new Error("No new live Claude worker registered");
+  throw new Error(`No new live Claude worker registered within ${OBSERVATION_MS}ms`);
 }
 
 async function waitForClaudeTranscript(sessionId: string, signal: AbortSignal): Promise<string> {
   const projectsRoot = path.join(homedir(), ".claude", "projects");
-  const deadline = Date.now() + 150_000;
+  const deadline = Date.now() + OBSERVATION_MS;
   while (Date.now() < deadline) {
     const transcript = await findClaudeTranscript(projectsRoot, sessionId);
     if (transcript !== null) {
@@ -352,7 +354,7 @@ async function waitForClaudeTranscript(sessionId: string, signal: AbortSignal): 
     }
     await observationPoll(250, signal);
   }
-  throw new Error(`No transcript appeared for live Claude worker ${sessionId}`);
+  throw new Error(`No transcript appeared for live Claude worker ${sessionId} within ${OBSERVATION_MS}ms`);
 }
 
 function isClaudeAssistantTextContaining(entry: unknown, token: string): boolean {
@@ -461,7 +463,8 @@ async function stopOpenCodeWorkerAfterText(observer: string, directory: string, 
 }
 
 async function waitForFile(file: string, signal: AbortSignal): Promise<void> {
-  const deadline = Date.now() + 5_000;
+  const limitMs = 5_000;
+  const deadline = Date.now() + limitMs;
   while (Date.now() < deadline) {
     try {
       await readFile(file, "utf8");
@@ -470,11 +473,11 @@ async function waitForFile(file: string, signal: AbortSignal): Promise<void> {
       await observationPoll(25, signal);
     }
   }
-  throw new Error(`Expected live-worker signal file ${file} did not appear`);
+  throw new Error(`Expected live-worker signal file ${file} did not appear within ${limitMs}ms`);
 }
 
 async function waitForFileContaining(file: string, matches: (events: unknown[]) => boolean, signal: AbortSignal): Promise<void> {
-  const deadline = Date.now() + 150_000;
+  const deadline = Date.now() + OBSERVATION_MS;
   while (Date.now() < deadline) {
     try {
       if (matches(parsedJsonLines(await readFile(file, "utf8")))) {
@@ -485,7 +488,7 @@ async function waitForFileContaining(file: string, matches: (events: unknown[]) 
     }
     await observationPoll(100, signal);
   }
-  throw new Error(`Live worker output in ${file} did not reach the required pre-completion state`);
+  throw new Error(`Live worker output in ${file} did not reach the required pre-completion state within ${OBSERVATION_MS}ms`);
 }
 
 function openCodeTextOf(event: unknown): string | null {

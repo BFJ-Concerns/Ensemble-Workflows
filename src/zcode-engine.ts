@@ -58,6 +58,7 @@ import type {
   PreviousAttemptFailure
 } from "./engines.js";
 import type { LeanStartSupport } from "./lean-start.js";
+import { MessageTexts } from "./message-texts.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
 import type { EngineName, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
@@ -789,7 +790,8 @@ async function runZCodeTurn(
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
-  const text = evidence.response ?? evidence.streamedText;
+  // An attempt that gives no answer keeps all the worker wrote.
+  const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,
     deltaText: evidence.streamedText,
@@ -821,7 +823,7 @@ async function runZCodeTurn(
   }
   const failure = evidence.failure(run);
   return {
-    result: failure === null ? base : { ...base, attemptFailure: failure, workerExit },
+    result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,
     sessionMissing: failure?.kind === "zcode-run-error" && /^zcode run failed: Session not found\b/.test(failure.message)
   };
@@ -861,8 +863,11 @@ class ZCodeStream {
   #events: unknown[] = [];
   #result: Record<string, unknown> | null = null;
   #sessionId: string | null = null;
-  #messageText = new Map<string, string>();
-  #lastTextMessage: string | null = null;
+  #messages = new MessageTexts();
+  /** Whether the run asked a model for anything. */
+  #modelAsked = false;
+  /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
+  #blockReason: string | null = null;
   #firstTextAt: number | null = null;
   /** Each completed request's usage, by its id. */
   #requests = new Map<string, TokenUsageBreakdown>();
@@ -923,14 +928,15 @@ class ZCodeStream {
     const payload = isRecord(event.payload) ? event.payload : null;
     if (payload === null) return;
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
-      const message = typeof payload.assistantMessageId === "string" ? payload.assistantMessageId : "";
-      this.#messageText.set(message, (this.#messageText.get(message) ?? "") + payload.delta);
-      this.#lastTextMessage = message;
+      this.#messages.add(payload.assistantMessageId, payload.delta);
+      this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord(payload.error)) {
       this.#turnError = payload.error;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
+    } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
+      this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
   }
 
@@ -943,6 +949,7 @@ class ZCodeStream {
    */
   #request(payload: Record<string, unknown>): void {
     this.#onPromptDelivered?.();
+    this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId as string}/${payload.modelId}` : null;
     const reasoning = isRecord(payload.modelCall) && isRecord(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown"
@@ -991,12 +998,14 @@ class ZCodeStream {
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
-    const streamedText = this.#lastTextMessage === null ? "" : this.#messageText.get(this.#lastTextMessage) ?? "";
     const turnError = this.#turnError;
     const content = transcriptContent(this.#allEvents());
     return {
-      response,
-      streamedText,
+      /** The last message's text, as zcode's closing result gives it. */
+      answer: response ?? this.#messages.latest,
+      /** zcode's closing response where a model can have written it, else empty. */
+      modelResponse: this.#modelAsked ? response ?? "" : "",
+      streamedText: this.#messages.all,
       firstTextAt: this.#firstTextAt,
       sessionId: this.#sessionId,
       resolvedModel: this.#resolvedModel,
@@ -1028,9 +1037,11 @@ class ZCodeStream {
        * Why the run failed; null for a run that finished. zcode closes every
        * run it handles, a refused or failed one included, with its `result`
        * line, so a process that ended without one died under the worker:
-       * killed, or crashed past zcode's own handling.
+       * killed, or crashed past zcode's own handling. A run that finished
+       * without asking a model for anything answered nothing: its response is
+       * a prompt hook's reason for blocking the prompt, or zcode's own words.
        */
-      failure: (run: StreamedCommandResult): { kind: "zcode-run-error" | "zcode-worker-lost"; message: string } | null => {
+      failure: (run: StreamedCommandResult): { kind: "zcode-run-error" | "zcode-no-model-request" | "zcode-worker-lost"; message: string } | null => {
         const stderr = run.stderr.trim().replace(/^Error: /, "").split("\n")[0] ?? "";
         if (result === null) {
           const ending = run.signal !== null ? `was killed by ${run.signal}` : `exited with code ${run.exitCode ?? "unknown"}`;
@@ -1040,7 +1051,15 @@ class ZCodeStream {
           };
         }
         const outcome = result.outcome;
-        if (outcome === "finished" && run.exitCode === 0) return null;
+        if (outcome === "finished" && run.exitCode === 0) {
+          if (this.#modelAsked) return null;
+          return {
+            kind: "zcode-no-model-request",
+            message: this.#blockReason !== null
+              ? `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${this.#blockReason}`
+              : `zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: ${response || "nothing"}`
+          };
+        }
         const runError = (message: string) => ({ kind: "zcode-run-error" as const, message: `zcode run failed: ${message}` });
         if (outcome === "cancelled") return runError("the run was cancelled");
         if (typeof result.error === "string") return runError(result.error);

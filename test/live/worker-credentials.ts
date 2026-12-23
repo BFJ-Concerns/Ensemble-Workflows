@@ -81,13 +81,18 @@ export function explainMissingCredentials(runtime: Pick<EnsembleRuntime, "onEven
  * the machine configuration, but live workers may take their credentials
  * from its `worker_environment`, so here the launcher reads the file the
  * operator's own runs do. Every other ambient setting stays stripped.
+ * Rejects where the process outlasts `timeout`.
  */
 export async function runNodeWithMachineConfiguration(
   args: string[],
   envOverrides: NodeJS.ProcessEnv,
   timeout: number
 ): Promise<ProcessResult> {
+  const startedAt = Date.now();
   const result = await runNode(args, { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, ...envOverrides }, timeout);
   assertWorkersHadCredentials(result.stderr);
+  if (result.code === null && Date.now() - startedAt >= timeout) {
+    throw new Error(`the test stopped ${args[0]} after ${timeout}ms\n${result.stderr}`);
+  }
   return result;
 }

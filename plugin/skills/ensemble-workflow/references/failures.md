@@ -104,10 +104,19 @@ handle the `null`.
 
 ## Deadlines
 
-No call and no run has a deadline unless one is set; only git's work on an
-isolated worktree is limited by itself, to an hour for writing out the
-checkout and two minutes for each other step, and a step that passes its
-limit counts as a git failure.
+No call and no run has a deadline unless one is set. Some waits are limited
+by themselves:
+
+- A turn that streams nothing but whitespace is ended after two minutes.
+- A turn is ended after fifteen minutes of silence where Codex or opencode 2
+  had promised to retry a failed request, where a Codex turn has sent nothing
+  since it started, and where `agy` is waiting on its background commands.
+- Each step of git's work on an isolated worktree has two minutes, and
+  writing out the checkout an hour. A step that passes its limit counts as a
+  git failure.
+- A command that places a worker in its systemd scope has five seconds.
+
+Limits you can set:
 
 - `timeoutMs` on a call bounds each attempt. An expired attempt is a failed
   attempt like any other, and is retried. A call whose deadline should end

@@ -283,8 +283,12 @@ export function finalAssistantText(entries: TranscriptEntry[], fromIndex = 0): s
   return null;
 }
 
-/** Text and tool or reasoning activity recorded since the previous transcript read. */
-export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<string | null> {
+/**
+ * Text, with what tells its message from another, and tool or reasoning
+ * activity (null), recorded since the previous transcript read. Claude Code
+ * writes one message across several entries that share its id.
+ */
+export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<{ message: unknown; text: string } | null> {
   for (const entry of entries.slice(fromIndex)) {
     const content = entry.message?.content;
     if (entry.type === "user" && Array.isArray(content) &&
@@ -292,13 +296,14 @@ export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number
       yield null;
     }
     if (entry.type !== "assistant" || entry.message?.model === SYNTHETIC_MODEL_PLACEHOLDER) continue;
+    const message = entry.message?.id ?? entry;
     if (typeof content === "string") {
-      yield content;
+      yield { message, text: content };
     } else if (Array.isArray(content)) {
       for (const block of content) {
         const part = asRecord(block);
         if (part?.type === "text" && typeof part.text === "string") {
-          yield part.text;
+          yield { message, text: part.text };
         } else if (part?.type === "thinking" || part?.type === "redacted_thinking" ||
                    part?.type === "tool_use" || part?.type === "server_tool_use") {
           yield null;

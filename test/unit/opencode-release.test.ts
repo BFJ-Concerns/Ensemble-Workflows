@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { CapabilityStripUnsupportedError } from "../../src/errors.js";
+import { CapabilityStripUnsupportedError, SubstrateRefusedError } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
 import { createRuntime, type EnsembleRuntime } from "../../src/runtime.js";
@@ -122,20 +122,19 @@ echo "$1 $2" >> commands
   });
 });
 
-test("an opencode that cannot name its version fails the run with its own account and is asked again", async () => {
+test("an opencode that cannot name its version is refused as the worker's substrate and is asked again", async () => {
   await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
     const runner = new OpenCodeCliRunner(bin);
-    const invocation = new OpenCodeEngineInvocation({
-      prompt: "answer", cwd: directory, providerModel: "fixture/model", modelKey: "fixture", options: {}, runner
-    });
-    const { attemptFailure } = await invocation.runAttempt({ attempt: 1 });
-    assert.deepEqual(attemptFailure, {
-      kind: "opencode-run-error", message: "opencode run failed: `opencode --version` failed: no such interpreter"
+    const run = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" });
+    await assert.rejects(run(), (error: unknown) => error instanceof SubstrateRefusedError &&
+      error.message === "`opencode --version` failed: no such interpreter");
+    // After a worker has run, the same trouble costs only its export.
+    assert.deepEqual(await runner.exportSession("ses_a", directory), {
+      status: "command-failed", exitCode: null, signal: null, stderr: "`opencode --version` failed: no such interpreter"
     });
     await setVersion("opencode v2.6.7");
-    assert.equal((await runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" })).exitCode, 0);
-    assert.deepEqual(await commands(), ["--version ", "--version ", "--standalone session", "run --standalone"]);
-    await invocation.close();
+    assert.equal((await run()).exitCode, 0);
+    assert.deepEqual(await commands(), ["--version ", "--version ", "--version ", "--standalone session", "run --standalone"]);
   });
 });
 
@@ -179,6 +178,9 @@ test("an error opencode 2 retried past is not the run's failure, and names what 
 
   await assert.rejects(attempt({ stdout: lines(retrying), exitCode: null, signal: "SIGTERM", deadlineExpired: true }, null, 50),
     /opencode turn timed out after 50ms: opencode run failed: slow down/);
+
+  const later = await attempt({ stdout: recovered, stderr: "disk full", exitCode: 1 }, null);
+  assert.equal(later.attemptFailure?.message, "opencode run failed: disk full");
 });
 
 test("an opencode 2 error keeps its type and status, and one raised before a session exists is not exported", async () => {
@@ -259,7 +261,7 @@ ${run}
 }
 
 test("an opencode 2 worker that promises a retry and goes silent is stopped, and its next attempt runs", async () => {
-  const run = "if [ -e tried ]; then say; exit 0; fi; touch tried; say; retry; exec sleep 60";
+  const run = "if [ -e tried ]; then say; exit 0; fi; touch tried; say; finish; retry; exec sleep 60";
   await withRetryingOpenCode(run, { retryPromiseSilenceTimeoutMs: 200, maxAttempts: 2 }, (answer, attempts) => {
     assert.equal(answer, "WORDS");
     assert.equal(attempts.length, 2);

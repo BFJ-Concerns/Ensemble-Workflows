@@ -435,7 +435,7 @@ test("an opencode run error is classed by the condition opencode names, then by 
     // OpenAI reports an exhausted balance as a 429.
     [{ error_type: "provider.quota", http_status: 429 }, [kept, "opencode.usage-limit"]],
     [{ error_type: "provider.go-limit" }, [kept, "opencode.usage-limit"]],
-    [{ error_type: "provider.rate-limit", http_status: 429 }, [kept, "opencode.rate-limit"]],
+    [{ error_type: "provider.rate-limit" }, [kept, "opencode.rate-limit"]],
     [{ error_type: "provider.internal" }, [kept, "opencode.provider-internal-error"]],
     [{ error_type: "provider.auth" }, ["authentication-failure", "opencode.authentication-failure"]],
     [{ error_type: "provider.auth", http_status: 401 }, ["authentication-failure", "opencode.authentication-failure"]],

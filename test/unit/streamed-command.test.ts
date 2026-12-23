@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
-import { CommandContainment } from "../../src/contained-command.js";
+import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { AgentPromptRejectedError, SubstrateRefusedError } from "../../src/errors.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2 } from "../../src/opencode-release.js";
 import { MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandOptions } from "../../src/streamed-command.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
+import { waitForRunListeners } from "../fixtures/opencode/runner.js";
 
 function options(commands: CommandContainment, overrides: Partial<StreamedCommandOptions>): StreamedCommandOptions {
   return {
@@ -99,4 +102,33 @@ test("an opencode prompt reaches opencode on its stdin, whatever its length or f
     await commands.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a command waiting on its promised retry is not silent while either of its streams carries anything", async (t) => {
+  const child = new ChildProcess();
+  const started = waitForRunListeners(child);
+  Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough() });
+  const commands = new CommandContainment(new NoWorkerScopes());
+  const stop = t.mock.fn(async (): Promise<CommandStop> => ({ outcome: { kind: "stopped" }, attemptAccount: null }));
+  t.mock.method(commands, "contain", async () => ({ child, reach: { kind: "scope", unit: "fixture.scope" }, stop }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = runStreamedCommand(options(commands, {
+    timeoutMs: undefined,
+    retryPromises: { silenceTimeoutMs: 1_000, maxConsecutive: 5, readLine: (line) => line === "retry" ? "promise" : null }
+  }));
+  await started;
+  child.stdout!.emit("data", "retry\n");
+  for (const stream of [child.stderr!, child.stdout!]) {
+    t.mock.timers.tick(900);
+    stream.emit("data", "part of a line");
+  }
+  t.mock.timers.tick(999);
+  assert.equal(stop.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(stop.mock.callCount(), 1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(1_000);
+  assert.equal((await pending).brokenRetryPromise, "was silent for 1000ms after a promised retry");
+  t.mock.timers.reset();
+  await commands.close();
 });

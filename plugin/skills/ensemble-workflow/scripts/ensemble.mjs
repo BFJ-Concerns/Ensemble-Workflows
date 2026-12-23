@@ -27718,7 +27718,6 @@ var OpenCodeCliRunner = class {
       await this.#profileSweep;
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
-      if ("failed" in release) return release.failed;
       const launch = await release.prepareLaunch({
         env: this.#env,
         strip: options.strip ?? [],
@@ -27771,8 +27770,14 @@ var OpenCodeCliRunner = class {
   }
   async exportSession(sessionId, cwd, signal, onCommandStop) {
     const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
-    const release = await this.#installedRelease(cwd, supervision);
-    const result = "failed" in release ? release.failed : await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+    let result;
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+    } catch (error) {
+      if (!(error instanceof SubstrateRefusedError)) throw error;
+      return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
+    }
     if (result.exitCode !== 0) {
       return {
         status: "command-failed",
@@ -27784,9 +27789,10 @@ var OpenCodeCliRunner = class {
     return { status: "ok", stdout: result.stdout };
   }
   /**
-   * The installed release, or the failed command that should have named it.
-   * Callers take turns, so that one asks for the version and opens the data
-   * store, each under its own signal, while the others wait for it.
+   * The installed release. An opencode that cannot name its version is
+   * refused as the worker's substrate, before the worker exists. Callers take
+   * turns, so that one asks for the version and opens the data store, each
+   * under its own signal, while the others wait for it.
    */
   #installedRelease(cwd, supervision) {
     const lookup = this.#releaseLookup.then(() => this.#release ?? this.#openRelease(cwd, supervision));
@@ -27797,7 +27803,7 @@ var OpenCodeCliRunner = class {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
       const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
-      return { failed: { ...result, stdout: "", stderr: `\`opencode --version\` failed: ${cause}`, deadlineExpired: false } };
+      throw new SubstrateRefusedError(`\`opencode --version\` failed: ${cause}`);
     }
     const release = openCodeReleaseOf(result.stdout);
     if (release.openingArguments !== void 0) {
@@ -27929,7 +27935,7 @@ var OpenCodeEngineInvocation = class {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const fallback = run.whitespaceLimitReached ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
         attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
@@ -28347,7 +28353,7 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
   };
 }
 function openCodeFailureMessage(run, events) {
-  const reported = streamedFailure(events) ?? lastRetriedError(events);
+  const reported = streamedFailure(events) ?? outstandingRetryError(events);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
@@ -28371,6 +28377,9 @@ function streamedFailure(events) {
 }
 function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
+}
+function outstandingRetryError(events) {
+  return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
 }
 function reportedRunFailure(run, events, exportData, text) {
   const eventError = streamedFailure(events);
@@ -28447,10 +28456,13 @@ function watchOpenCodeLine(line, whitespace) {
   }
 }
 var OPENCODE_PROGRESS_EVENTS = /* @__PURE__ */ new Set(["text", "reasoning", "tool_use", "step_finish"]);
+function isProgressEvent(event) {
+  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
+}
 function openCodeRetrySign(line) {
   const event = parseRunEvent(line);
   if (isRetryEvent(event)) return "promise";
-  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type) ? "progress" : null;
+  return isProgressEvent(event) ? "progress" : null;
 }
 
 // src/zcode-engine.ts

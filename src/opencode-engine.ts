@@ -4,6 +4,7 @@ import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop
 import { launchEnvironment } from "./engine-environment.js";
 import {
   EngineShutdownError,
+  SubstrateRefusedError,
   TurnTimeoutError,
   WhitespaceStreamError,
   attachFailedTurnResult,
@@ -169,7 +170,6 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       await this.#profileSweep;
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
-      if ("failed" in release) return release.failed;
       const launch = await release.prepareLaunch({
         env: this.#env,
         strip: options.strip ?? [],
@@ -216,10 +216,16 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
 
   async exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult> {
     const supervision = { ...(signal === undefined ? {} : { signal }), ...(onCommandStop === undefined ? {} : { onCommandStop }) };
-    const release = await this.#installedRelease(cwd, supervision);
-    const result = "failed" in release
-      ? release.failed
-      : await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+    let result: OpenCodeRunResult;
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+    } catch (error) {
+      // The worker has already run, so an opencode that no longer starts
+      // costs its export and never reads as a refusal of the worker.
+      if (!(error instanceof SubstrateRefusedError)) throw error;
+      return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
+    }
     if (result.exitCode !== 0) {
       return {
         status: "command-failed",
@@ -232,21 +238,22 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   }
 
   /**
-   * The installed release, or the failed command that should have named it.
-   * Callers take turns, so that one asks for the version and opens the data
-   * store, each under its own signal, while the others wait for it.
+   * The installed release. An opencode that cannot name its version is
+   * refused as the worker's substrate, before the worker exists. Callers take
+   * turns, so that one asks for the version and opens the data store, each
+   * under its own signal, while the others wait for it.
    */
-  #installedRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease | { failed: OpenCodeRunResult }> {
+  #installedRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease> {
     const lookup = this.#releaseLookup.then(() => this.#release ?? this.#openRelease(cwd, supervision));
     this.#releaseLookup = lookup.catch(() => undefined);
     return lookup;
   }
 
-  async #openRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease | { failed: OpenCodeRunResult }> {
+  async #openRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease> {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
       const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
-      return { failed: { ...result, stdout: "", stderr: `\`opencode --version\` failed: ${cause}`, deadlineExpired: false } };
+      throw new SubstrateRefusedError(`\`opencode --version\` failed: ${cause}`);
     }
     const release = openCodeReleaseOf(result.stdout);
     if (release.openingArguments !== undefined) {
@@ -383,7 +390,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const fallback = run.whitespaceLimitReached
+    // A run a bound stopped gave no answer to pick out, so all its text is kept.
+    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== undefined
       ? parsedRun.events.map(runTextPart).join("")
       : fallbackText(parsedRun.events);
     if (this.#abortController.signal.aborted) {
@@ -421,7 +429,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     if (run.brokenRetryPromise !== undefined) {
       // Stopped like the runs above, but returned: the condition opencode was
-      // retrying on belongs in the attempt's diagnostics.
+      // retrying on belongs in the attempt's diagnostics. The last promise is
+      // the broken one, whatever opencode wrote while it was being stopped.
       const retried = lastRetriedError(parsedRun.events);
       return {
         text: fallback,
@@ -909,7 +918,7 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
 function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[]): string {
   // A run cut off between tries reported no failure of its own: the error
   // it was retrying on is what held it up.
-  const reported = streamedFailure(events) ?? lastRetriedError(events);
+  const reported = streamedFailure(events) ?? outstandingRetryError(events);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
@@ -947,6 +956,11 @@ function streamedFailure(events: unknown[]): OpenCodeReportedFailure | null {
 
 function lastRetriedError(events: unknown[]): OpenCodeReportedFailure | null {
   return errorFromEvent(events.findLast(isRetryEvent));
+}
+
+/** The error behind the last promised retry, unless the run has moved on since. */
+function outstandingRetryError(events: unknown[]): OpenCodeReportedFailure | null {
+  return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
 }
 
 function reportedRunFailure(
@@ -1038,11 +1052,15 @@ function watchOpenCodeLine(line: string, whitespace: WhitespaceStream): void {
   }
 }
 
+/** A step's opening is no progress: opencode emits it before the first request goes out. */
 const OPENCODE_PROGRESS_EVENTS = new Set<unknown>(["text", "reasoning", "tool_use", "step_finish"]);
 
-/** A step's opening is no progress: opencode emits it before the first request goes out. */
+function isProgressEvent(event: unknown): boolean {
+  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
+}
+
 function openCodeRetrySign(line: string): RetryPromiseSign {
   const event = parseRunEvent(line);
   if (isRetryEvent(event)) return "promise";
-  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type) ? "progress" : null;
+  return isProgressEvent(event) ? "progress" : null;
 }

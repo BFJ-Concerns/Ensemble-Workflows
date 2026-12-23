@@ -663,9 +663,10 @@ is an availability failure, so a remaining fallback entry runs instead.
   the rest of the run: Ensemble reads the listing once per run, so a provider
   that did not answer costs that wait once.
 - A `zcode` or `opencode` command that cannot be started (its executable
-  gone or not executable, or the system refusing the spawn) is refused as
-  its substrate (`SubstrateRefusedError`): an availability failure that
-  spends no attempt and advances a remaining fallback entry.
+  gone or not executable, or the system refusing the spawn), or an `opencode`
+  whose `--version` fails, is refused as its substrate
+  (`SubstrateRefusedError`): an availability failure that spends no attempt
+  and advances a remaining fallback entry.
 - zcode finds its settings, providers and sessions under `.zcode` in
   `ZCODE_DATA_BASE_DIR`, else the home directory; declare either in the
   [worker environment](configuration.md#worker_environment) to move them.
@@ -716,9 +717,9 @@ own `yolo` permission mode, which approves every tool call.
 
 Ensemble starts opencode with `--auto`, approving permissions that opencode
 would otherwise ask about, including shell access outside the worker's cwd.
-On opencode 2 every command Ensemble gives also carries `--standalone`: the
-worker gets a private server in its own environment, and neither uses the
-background service you may have running nor starts one.
+On opencode 2 every command but `opencode --version` also carries
+`--standalone`: the worker gets a private server in its own environment, and
+neither uses the background service you may have running nor starts one.
 Explicit denies in the operator's opencode configuration still apply.
 
 agy asks its client to approve every tool call, and Ensemble grants each one,

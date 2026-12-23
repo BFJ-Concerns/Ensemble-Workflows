@@ -165,6 +165,12 @@ export interface EngineAttemptFailure {
 export interface PreviousAttemptFailure {
   kind: string;
   message: string;
+  /**
+   * The call's own time limit, where that is what ended the attempt. Absent
+   * for every other deadline, such as a request Codex left unanswered. The
+   * next attempt runs under the same limit.
+   */
+  turnLimitMs?: number;
 }
 
 export interface EngineAttemptContext extends LiveTranscriptObserver, TurnProgressObserver {

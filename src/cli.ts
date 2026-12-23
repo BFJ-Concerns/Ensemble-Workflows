@@ -900,7 +900,8 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
     } finally {
       // The sentinel ends the run for whoever is watching it, so the finished
       // snapshot is published first: asking for it does not wait for the
-      // write, and with recording off nothing else here would. A status write
+      // write, and with recording off nothing else here would. The wait is
+      // for that snapshot and not for later heartbeats, and a status write
       // that fails never rejects.
       await statusWriter?.ready();
       // Last, so a supervisor woken by the sentinel finds the archive already

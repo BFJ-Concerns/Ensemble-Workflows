@@ -184,9 +184,18 @@ export class StatusFileWriter {
     this.#request();
   }
 
-  /** Wait until all pending changes have been published before continuing. */
+  /**
+   * Waits until every change made before this call has been published, or
+   * its write has failed. Changes made while it waits are not waited for:
+   * the heartbeat makes them for as long as the run lives, so on a directory
+   * slower than its interval an empty queue never comes.
+   */
   async ready(): Promise<boolean> {
-    while (this.#writing !== null) {
+    // A write takes its snapshot as it starts, so the one in flight carries
+    // everything up to then, and the one behind it everything up to now.
+    const queued = this.#dirty;
+    await this.#writing;
+    if (queued) {
       await this.#writing;
     }
     return this.#published;

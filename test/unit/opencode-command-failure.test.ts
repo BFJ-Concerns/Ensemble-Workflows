@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { openCodeCommandFailure, safeOpenCodeAccount } from "../../src/opencode-command-failure.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation } from "../../src/opencode-engine.js";
-import { passedOverConfigurations } from "../../src/opencode-passed-over-configuration.js";
+import { passedOverAccount, passedOverConfigurations, readPassedOver } from "../../src/opencode-passed-over-configuration.js";
 
 import type { StrippableCapability } from "../../src/capability-stripping.js";
 
@@ -117,6 +117,38 @@ test("a lean opencode refusal tells a model that is not listed from a listing th
   }
 });
 
+/** Ways opencode 2's configuration-log command fails, what each is told as, and whether that withholds what it wrote. */
+const failedLogs = [
+  ["echo 'Error: Standalone server exited before reporting readiness' >&2; exit 1",
+    "failed with exit code 1: Standalone server exited before reporting readiness", false],
+  [`echo 'level=WARN message="{ \\"apiKey\\": \\"${key}\\" }"' >&2; exit 3`,
+    "failed with exit code 3. What it wrote on standard error is withheld, because it can quote the configuration, keys included", true],
+  ["exit 1", "failed with exit code 1", false],
+  ["kill -KILL $$", "was ended by signal SIGKILL", false]
+] as const;
+const unknownPassedOver = (cwd: string, ending: string, withheld: boolean) =>
+  "Whether opencode passed over a configuration file it could not parse is not known, because the command that shows it failed: " +
+  `\`opencode --standalone --print-logs api get '/api/config?${new URLSearchParams({ "location[directory]": cwd })}'\` ${ending}` +
+  (withheld ? `; run the command in ${cwd} to read it` : "");
+
+test("a lean opencode 2 refusal over an unlisted model says where opencode's log of passed-over files could not be read", async () => {
+  for (const [behaviour, ending, withheld] of failedLogs) {
+    for (const strip of [[], ["skills"]] satisfies StrippableCapability[][]) {
+      await withOpenCode("v2.6.7", `"debug agents") echo '[{"id":"build","permissions":[]}]';;
+"own-debug agents") echo '[{"id":"build","permissions":[{"action":"skill","resource":"*","effect":"deny"}]}]';;
+"api get"*) echo '[]';;
+"--print-logs api get"*) ${behaviour};;
+"own-api get"*) echo '[{"type":"document","info":{"policies":[{"action":"skill.use","resource":"*","effect":"deny"}]}}]';;
+own-models) echo gateway/other;;`, async (runner, cwd) => {
+        const message = await refusal(runner, cwd, { lean: true, strip });
+        assert.match(message, /opencode does not list it there\. Either only the project's/);
+        assert.ok(message.endsWith("or is defined in a configuration file opencode could not read. " +
+          `${unknownPassedOver(cwd, ending, withheld)}. The worker was not dispatched. Removing the lean request helps only in the first case.`), message);
+      });
+    }
+  }
+});
+
 test("a lean opencode 1 refusal says how the server it asked failed", async () => {
   const refusing = `exec "${process.execPath}" --input-type=module --eval 'import { createServer } from "node:http";
     const server = createServer((request, response) => response.writeHead(500).end("${key}"));
@@ -144,13 +176,21 @@ test("the files opencode 2 carried on without are read from its log, each once",
   ].join("\n")), ["/home/a/opencode.json", '/work/a "b" c/opencode.jsonc', "OPENCODE_CONFIG_CONTENT"]);
 });
 
+test("a configuration-log command that cannot be run leaves the passed-over files unknown", async () => {
+  const reading = await readPassedOver("/work", async () => { throw new Error("opencode could not be started (ENOENT)"); });
+  assert.match(passedOverAccount(reading) ?? "",
+    /is not known, because .+: `opencode --standalone --print-logs api get '[^']+'` could not be run: opencode could not be started \(ENOENT\)$/);
+});
+
 test("an opencode worker failed by a configuration file that cannot be parsed is told of the file, and of nothing in it", async () => {
-  const attempt = async (version: string, cases: string): Promise<string> => {
+  let worker = "";
+  const attempt = async (version: string, cases: string, strip: StrippableCapability[] = []): Promise<string> => {
     let message = "";
     await withOpenCode(version, cases, async (runner, cwd) => {
       const { attemptFailure } = await new OpenCodeEngineInvocation({
-        prompt: "fixture", cwd, providerModel, modelKey: "proof", options: {}, runner
+        prompt: "fixture", cwd, providerModel, modelKey: "proof", options: { strip }, runner
       }).runAttempt({ attempt: 1 });
+      worker = cwd;
       assert.equal(attemptFailure?.kind, "opencode-run-error");
       message = attemptFailure.message;
     });
@@ -166,8 +206,18 @@ test("an opencode worker failed by a configuration file that cannot be parsed is
     /^opencode run failed: Model unavailable: gateway\/proof\. opencode could not parse \/home\/a\/opencode\.json and carried on without/);
   const plain = `opencode run failed: Model unavailable: ${providerModel}`;
   assert.equal(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(skipped)}`), plain, "every file was parsed");
-  assert.equal(await attempt("v2.6.7", `${failing("provider.no-route")}\n"--print-logs api get"*) exit 1;;`), plain, "opencode did not say");
   assert.equal(await attempt("v2.6.7", `${failing("provider.internal")}\n${log(rejected("/home/a/opencode.json"))}`), plain, "the model was reached");
+  for (const [behaviour, ending, withheld] of failedLogs) {
+    const cases = `${failing("provider.no-route")}
+"debug agents") echo '[{"id":"build","permissions":[{"action":"skill","resource":"*","effect":"deny"}]}]';;
+"api get"*) echo '[]';;
+"--print-logs api get"*) ${behaviour};;`;
+    const ordinary = await attempt("v2.6.7", cases);
+    assert.equal(ordinary, `${plain}. ${unknownPassedOver(worker, ending, withheld)}`);
+    // By hand the command would not read a stripped worker's configuration.
+    const stripped = await attempt("v2.6.7", cases, ["skills"]);
+    assert.equal(stripped, `${plain}. ${unknownPassedOver(worker, ending, withheld).replace(/; run the command in .*/, "")}`);
+  }
 });
 
 test("an export that failed on the version check carries how that command ended", async () => {

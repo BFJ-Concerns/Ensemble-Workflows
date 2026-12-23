@@ -1,3 +1,6 @@
+import { openCodeCommandLine } from "./opencode-command-failure.js";
+import type { OpenCodeAnswer } from "./opencode-launch-config.js";
+
 /**
  * opencode 2 carries on without a configuration file it cannot parse. No
  * command's output or exit code shows it: what the file defines is only
@@ -36,8 +39,31 @@ function unquoted(value: string): string {
   }
 }
 
-/** What a missing model is put down to where opencode passed files over. */
-export function passedOverAccount(files: readonly string[]): string {
+/** The files opencode passed over, or how the command that shows them failed, which leaves that unknown. */
+export type PassedOverReading = { files: string[] } | { failure: string };
+
+/** What `configurationLogArguments(cwd)` answered through `run`. */
+export async function readPassedOver(
+  cwd: string, run: (args: string[]) => Promise<OpenCodeAnswer>
+): Promise<PassedOverReading> {
+  const args = configurationLogArguments(cwd);
+  try {
+    const answer = await run(args);
+    return "failure" in answer ? answer : { files: passedOverConfigurations(answer.stderr ?? "") };
+  } catch (error) {
+    // The worker has failed for want of its model already, and that failure stands.
+    return { failure: `\`${openCodeCommandLine(args)}\` could not be run: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** What a reading adds to the failure of a worker that lacks its model, or null where opencode passed nothing over. */
+export function passedOverAccount(reading: PassedOverReading): string | null {
+  if ("failure" in reading) {
+    return "Whether opencode passed over a configuration file it could not parse is not known, " +
+      `because the command that shows it failed: ${reading.failure}`;
+  }
+  const { files } = reading;
+  if (files.length === 0) return null;
   return `opencode could not parse ${files.join(" or ")} and carried on without what is defined there, ` +
     "which can include the model's provider; correct that configuration first";
 }

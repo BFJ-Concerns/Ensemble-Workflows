@@ -45,6 +45,11 @@ function openingOf(stderr: string, openings: readonly RegExp[]): string | null {
   return null;
 }
 
+/** An opencode command as the operator would type it. */
+export function openCodeCommandLine(args: readonly string[]): string {
+  return ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
+}
+
 /**
  * How one of opencode's own commands failed, for a refusal the operator
  * reads. `rerunIn` is the directory where the command, run by hand, would
@@ -53,8 +58,7 @@ function openingOf(stderr: string, openings: readonly RegExp[]): string | null {
 export function openCodeCommandFailure(
   args: readonly string[], result: StreamedCommandResult, timeoutMs: number, rerunIn?: string
 ): string {
-  const command = ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
-  const ending = `\`${command}\` ${commandEnding(result, timeoutMs)}`;
+  const ending = `\`${openCodeCommandLine(args)}\` ${commandEnding(result, timeoutMs)}`;
   const account = safeOpenCodeAccount(result.stderr);
   if (account !== null) return `${ending}: ${account}`;
   if (result.stderr.trim().length === 0) return ending;

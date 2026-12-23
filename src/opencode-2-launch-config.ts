@@ -6,7 +6,7 @@ import {
   type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
 import { createOpenCodeLeanProfile, resolvedConfigText } from "./opencode-lean-profile.js";
-import { configurationLogArguments, configurationRequest, passedOverConfigurations } from "./opencode-passed-over-configuration.js";
+import { configurationRequest, readPassedOver } from "./opencode-passed-over-configuration.js";
 import type { JsonObject } from "./types.js";
 
 /**
@@ -131,10 +131,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(isolatedAgents, strip);
-    await requireListedModel(options, models, async () => {
-      const read = await options.run(configurationLogArguments(cwd), env);
-      return "failure" in read ? [] : passedOverConfigurations(read.stderr ?? "");
-    });
+    await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
     return { env: isolated, close };
   } catch (error) {
     await close();

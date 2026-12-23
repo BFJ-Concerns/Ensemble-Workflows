@@ -251,8 +251,11 @@ Each attempt is one run of the opencode CLI.
     is refused before the worker spawns, as a `LeanStartUnsupportedError`
     saying that the isolated configuration cannot reach the registered
     model, because opencode does not list it there. Where opencode could
-    not parse a configuration file, the refusal names the file. Otherwise
-    it cannot tell which of two things it met:
+    not parse a configuration file, the refusal names the file. opencode 2
+    names such a file only in its log. Where the command that shows the log
+    failed, the refusal says that whether opencode passed over a file is
+    not known, and names the command and how it ended. Unless it names a
+    file, the refusal cannot tell which of two things it met:
 
     - The lean start left the model out. Only the project's opencode
       configuration or an external plugin supplies the provider, the
@@ -264,7 +267,7 @@ Each attempt is one run of the opencode CLI.
       configuration file opencode cannot read. opencode 2 passes over
       such a file, so what the file defines is missing. The same call
       without `lean` fails too, and its failure names a file opencode
-      could not parse.
+      could not parse, or says that whether there is one is not known.
 
     A short call to the same model without `lean` tells the two apart:
     it answers in the first case and fails in the second. The second is
@@ -346,7 +349,9 @@ Each attempt is one run of the opencode CLI.
   fault in the call. A refusal over a command that failed does not say to
   remove the request; one over an answer the runtime could not use still
   does. Removing the request may not help in either case, because an
-  ordinary opencode worker can fail on the same thing. The repair is the operator's: give
+  ordinary opencode worker can fail on the same thing. A refusal over a
+  model opencode does not list can name a failed command as well, and says
+  when removing `lean` helps. The repair is the operator's: give
   the user the refusal as it reads. To carry on meanwhile, put the leg
   on another engine.
 

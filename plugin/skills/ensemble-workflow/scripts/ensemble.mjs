@@ -28743,9 +28743,11 @@ function openingOf(stderr, openings) {
   }
   return null;
 }
+function openCodeCommandLine(args) {
+  return ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
+}
 function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
-  const command = ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
-  const ending = `\`${command}\` ${commandEnding(result, timeoutMs)}`;
+  const ending = `\`${openCodeCommandLine(args)}\` ${commandEnding(result, timeoutMs)}`;
   const account = safeOpenCodeAccount(result.stderr);
   if (account !== null) return `${ending}: ${account}`;
   if (result.stderr.trim().length === 0) return ending;
@@ -28887,7 +28889,21 @@ function unquoted(value) {
     return value;
   }
 }
-function passedOverAccount(files) {
+async function readPassedOver(cwd, run) {
+  const args = configurationLogArguments(cwd);
+  try {
+    const answer = await run(args);
+    return "failure" in answer ? answer : { files: passedOverConfigurations(answer.stderr ?? "") };
+  } catch (error) {
+    return { failure: `\`${openCodeCommandLine(args)}\` could not be run: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+function passedOverAccount(reading) {
+  if ("failure" in reading) {
+    return `Whether opencode passed over a configuration file it could not parse is not known, because the command that shows it failed: ${reading.failure}`;
+  }
+  const { files } = reading;
+  if (files.length === 0) return null;
   return `opencode could not parse ${files.join(" or ")} and carried on without what is defined there, which can include the model's provider; correct that configuration first`;
 }
 
@@ -28903,16 +28919,21 @@ var NO_CALL_CHANGE_HELPS = "";
 function openCodeAnswerText(request, answer) {
   return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
 }
-async function requireListedModel(request, listing, passedOver = async () => []) {
+async function requireListedModel(request, listing, readPassedOver2 = async () => ({ files: [] })) {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
     refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
   const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
-  const files = await passedOver();
-  if (files.length > 0) refuseOpenCodeLaunch(request, unreached + passedOverAccount(files), NO_CALL_CHANGE_HELPS);
-  refuseOpenCodeLaunch(request, unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read", "Removing the lean request helps only in the first case.");
+  const passedOver = await readPassedOver2();
+  const account = passedOverAccount(passedOver);
+  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account, NO_CALL_CHANGE_HELPS);
+  refuseOpenCodeLaunch(
+    request,
+    unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`),
+    "Removing the lean request helps only in the first case."
+  );
 }
 function permissionPatternCovers(pattern, tool) {
   const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
@@ -29163,10 +29184,7 @@ async function prepareOpenCode2Launch(options) {
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips2(isolatedAgents, strip);
-    await requireListedModel(options, models, async () => {
-      const read2 = await options.run(configurationLogArguments(cwd), env);
-      return "failure" in read2 ? [] : passedOverConfigurations(read2.stderr ?? "");
-    });
+    await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -29317,7 +29335,7 @@ var OPENCODE_2 = {
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],
-  configurationLogArguments,
+  readPassedOver,
   subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell
@@ -29415,8 +29433,12 @@ var OpenCodeCliRunner = class {
         const { openTurns } = release;
         if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
         if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
-        const passedOver = modelUnavailable(result.stdout) ? await this.#passedOverConfigurations(release, cwd, options, launch.env) : [];
-        return { ...result, turnMayBeOpen: true, ...passedOver.length === 0 ? {} : { passedOverConfigurations: passedOver } };
+        if (release.readPassedOver === void 0 || !modelUnavailable(result.stdout)) return { ...result, turnMayBeOpen: true };
+        const passedOver = await release.readPassedOver(
+          cwd,
+          (args) => this.#answer(args, cwd, options, launch.env, launch.env === env ? cwd : void 0)
+        );
+        return { ...result, turnMayBeOpen: true, passedOver };
       } finally {
         await launch.close?.().catch(() => void 0);
       }
@@ -29424,16 +29446,6 @@ var OpenCodeCliRunner = class {
       if (signal?.aborted) return stoppedBeforeLaunch();
       this.#forgetRelease();
       throw error;
-    }
-  }
-  /** The files opencode carried on without under a worker's environment; none where it does not say. */
-  async #passedOverConfigurations(release, cwd, supervision, env) {
-    if (release.configurationLogArguments === void 0) return [];
-    try {
-      const read = await this.#answer(release.configurationLogArguments(cwd), cwd, supervision, env, void 0);
-      return "failure" in read ? [] : passedOverConfigurations(read.stderr ?? "");
-    } catch {
-      return [];
     }
   }
   /**
@@ -29829,13 +29841,14 @@ var OpenCodeEngineInvocation = class {
     const turnOver = cutOff ? workerTurnOver(parsedRun.events, messages, record) : reportedFailure === null && modelEndedTurn(messages) !== false;
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
+      const passedOver = run.passedOver === void 0 ? null : passedOverAccount(run.passedOver);
       const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
-          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
+          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,

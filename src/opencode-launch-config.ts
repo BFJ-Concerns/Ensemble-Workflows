@@ -4,7 +4,7 @@ import path from "node:path";
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError, LeanStartUnsupportedError } from "./errors.js";
 import { list, object, parseObject } from "./opencode-json.js";
-import { passedOverAccount } from "./opencode-passed-over-configuration.js";
+import { passedOverAccount, type PassedOverReading } from "./opencode-passed-over-configuration.js";
 import { createOpenCodeLeanProfile } from "./opencode-lean-profile.js";
 import type { JsonObject } from "./types.js";
 
@@ -51,11 +51,11 @@ export function openCodeAnswerText(request: OpenCodeLaunchRequest, answer: OpenC
 
 /**
  * Refuse a lean worker whose model is not in what `opencode models` lists
- * under its isolated configuration. `passedOver` names the configuration
+ * under its isolated configuration. `readPassedOver` asks which configuration
  * files opencode could not parse, on a release that carries on without them.
  */
 export async function requireListedModel(
-  request: OpenCodeLaunchRequest, listing: OpenCodeAnswer, passedOver: () => Promise<readonly string[]> = async () => []
+  request: OpenCodeLaunchRequest, listing: OpenCodeAnswer, readPassedOver: () => Promise<PassedOverReading> = async () => ({ files: [] })
 ): Promise<void> {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
@@ -64,12 +64,14 @@ export async function requireListedModel(
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
   const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
-  const files = await passedOver();
-  if (files.length > 0) refuseOpenCodeLaunch(request, unreached + passedOverAccount(files), NO_CALL_CHANGE_HELPS);
+  const passedOver = await readPassedOver();
+  const account = passedOverAccount(passedOver);
+  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account, NO_CALL_CHANGE_HELPS);
   refuseOpenCodeLaunch(request, unreached +
     "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; " +
     "or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, " +
-    "or is defined in a configuration file opencode could not read", "Removing the lean request helps only in the first case.");
+    "or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`),
+  "Removing the lean request helps only in the first case.");
 }
 
 /** Whether a permission rule's pattern (`*` and `?` wildcards) covers a tool. */

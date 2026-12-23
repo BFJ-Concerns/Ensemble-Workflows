@@ -21,7 +21,7 @@ import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { object } from "./opencode-json.js";
-import { passedOverAccount, passedOverConfigurations } from "./opencode-passed-over-configuration.js";
+import { passedOverAccount, type PassedOverReading } from "./opencode-passed-over-configuration.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
 import type { SubagentSessions } from "./opencode-subagent-sessions.js";
 import { addUsage, subtractUsage } from "./usage-summary.js";
@@ -90,8 +90,8 @@ export interface OpenCodeRunResult extends StreamedCommandResult {
    * turn, and when its private server died, which leaves the turn open.
    */
   turnMayBeOpen?: boolean;
-  /** The configuration files opencode could not parse and carried on without, asked for where the run failed for want of its model. */
-  passedOverConfigurations?: string[];
+  /** Which configuration files opencode carried on without, asked where the run failed for want of its model. */
+  passedOver?: PassedOverReading;
 }
 
 export interface OpenCodeEngineInvocationOptions {
@@ -239,8 +239,10 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         const { openTurns } = release;
         if (openTurns === undefined || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
         if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
-        const passedOver = modelUnavailable(result.stdout) ? await this.#passedOverConfigurations(release, cwd, options, launch.env) : [];
-        return { ...result, turnMayBeOpen: true, ...(passedOver.length === 0 ? {} : { passedOverConfigurations: passedOver }) };
+        if (release.readPassedOver === undefined || !modelUnavailable(result.stdout)) return { ...result, turnMayBeOpen: true };
+        const passedOver = await release.readPassedOver(cwd,
+          (args) => this.#answer(args, cwd, options, launch.env, launch.env === env ? cwd : undefined));
+        return { ...result, turnMayBeOpen: true, passedOver };
       } finally {
         // The run's result names a session that may need deleting, so it is
         // not lost to a profile that stays. A later launcher sweeps that up.
@@ -250,20 +252,6 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       if (signal?.aborted) return stoppedBeforeLaunch();
       this.#forgetRelease();
       throw error;
-    }
-  }
-
-  /** The files opencode carried on without under a worker's environment; none where it does not say. */
-  async #passedOverConfigurations(
-    release: OpenCodeRelease, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv
-  ): Promise<string[]> {
-    if (release.configurationLogArguments === undefined) return [];
-    try {
-      const read = await this.#answer(release.configurationLogArguments(cwd), cwd, supervision, env, undefined);
-      return "failure" in read ? [] : passedOverConfigurations(read.stderr ?? "");
-    } catch {
-      // The worker has already failed, and its failure stands without this.
-      return [];
     }
   }
 
@@ -712,6 +700,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     const { tokenUsageEvents, transcripts } =
       this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
+      const passedOver = run.passedOver === undefined ? null : passedOverAccount(run.passedOver);
       const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       // An operational failure consumes a bounded retry attempt, the
       // contract the usage brief documents for every engine — so it returns
@@ -730,8 +719,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
           message: loss ?? (reportedFailure === null
             ? openCodeFailureMessage(run, parsedRun.events, messages)
-            : `opencode run failed: ${reportedFailure.message}` +
-              (run.passedOverConfigurations === undefined ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
+            : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,

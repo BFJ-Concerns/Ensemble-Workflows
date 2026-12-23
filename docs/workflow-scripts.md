@@ -941,10 +941,16 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   Ensemble reads that log where opencode 2 lacks a worker's model, so on both
   releases the refusal of a lean start, or the failed attempt of any other
   worker, names the file. Correct the file: a change to the call does not help.
+  Where the command that shows opencode 2's log fails, the refusal or failed
+  attempt instead says that whether opencode passed over a file is not known,
+  and names the command and how it ended.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
   deadline, and does not advise dropping `lean` or the strip, since an ordinary
-  worker can meet the same fault. Where the command's standard error begins with an opening known to
+  worker can meet the same fault. The one exception is that log: the refusal is
+  then over the model opencode does not list, and says that dropping `lean` helps
+  only where the lean start left the model out.
+  Where the command's standard error begins with an opening known to
   hold nothing from your configuration, such as the file that is not valid
   JSON, the refusal shows that opening and does not mention any text after it.
   Any other text there is withheld whole, since opencode can print a

@@ -1161,7 +1161,9 @@ The fields present throughout a record's lifetime are:
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
   first. A declared key the diagnostic quotes is replaced there, and in the
   attempt's other evidence, by its entry's name. An explicit
-  provider HTTP 401 remains `authentication-failure` when the
+  provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
+  422 is one where the provider's words or error type say that the credential
+  itself is refused, as in `Invalid API key`. Both hold when the
   retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407
   is one too, and so is any other refusal that speaks of a credential, save an

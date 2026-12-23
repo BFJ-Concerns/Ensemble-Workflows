@@ -126,6 +126,10 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
+      CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload].join("\n"))) {
+    return authenticationFailure(evidence);
+  }
   // Substrate failures may quote credential errors from recent stderr.
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
@@ -138,7 +142,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // An explicit status outranks incidental error words in a gateway message.
   const authentication = status != null ? status === 401 :
     apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-    /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
+    /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|(?:invalid|incorrect)[_ -]api[_ -]key|\bAPI key not valid\b|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -156,6 +160,27 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   }
   return failure;
 }
+
+/**
+ * The statuses a provider gives a refused credential other than 401, and
+ * gives other refusals too: a bad request, a model the account may not use.
+ */
+const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 422]);
+
+/**
+ * A provider's words, or its error's type, for a credential that is itself
+ * refused. That a good one lacks a permission is a different refusal.
+ */
+const CREDENTIAL_REFUSAL = (() => {
+  const credential = "(?:api[ _-]?key|(?:access|auth|oauth|bearer|security)[ _-]?token|credentials?)";
+  const refused = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
+  return new RegExp([
+    `\\b(?:invalid|incorrect|expired|revoked|missing|malformed|wrong)[ _-](?:\\S+ )?${credential}`,
+    `\\b${credential}(?: provided)?[ _-](?:(?:is|are|was|were|has|have)(?: been)? )?${refused}\\b`,
+    "\\bauthentication[ _-](?:error|failed|required)\\b",
+    "\\bunauthenticated\\b"
+  ].join("|"), "i");
+})();
 
 /**
  * An authentication failure with the step that mends it. A credential the

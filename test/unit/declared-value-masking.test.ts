@@ -18,7 +18,7 @@ test("no engine's failure, returned or thrown, repeats a declared key the provid
   await writeFile(file, "kept123\n");
   for (const engine of ["codex", "claude", "opencode", "agy", "zcode"] as const) {
     for (const [inline, name] of [
-      ["the value written inline", "GATEWAY_AUTH"], ["abc1234", "DEMO_KEY"], ["/esHmltKP1KFX37nQa4nZg==", "DEMO_KEY"], ["local-demo-12", "GATEWAY"], ["error", "GATEWAY"],
+      ["the value written inline", "GATEWAY_AUTH"], ["abc1234", "DEMO_KEY"], ["/esHmltKP1KFX37nQa4nZg==", "DEMO_KEY"], ["local-demo-12", "GATEWAY"], ["dev", "DEMO_KEY"], ["17329", "GATEWAY"], ["error", "GATEWAY"],
       [null, "DEMO_KEY"]
     ] as const) {
       if (engine === "claude" && name === "GATEWAY") continue;
@@ -49,7 +49,7 @@ test("no engine's failure, returned or thrown, repeats a declared key the provid
           assert.ok(failure?.message.endsWith(`Invalid API key: <worker_environment.${engine}.${entry}>`), failure?.message);
         }
         // An ordinary word stays where it is no quotation, as in the name of a class.
-        if (key !== "error") assert.ok(!JSON.stringify([attempts, events, adapter.dispatches]).includes(key), `${engine} ${key}`);
+        if (key !== "error" && key !== "dev") assert.ok(!JSON.stringify([attempts, events, adapter.dispatches]).includes(key), `${engine} ${key}`);
       } finally {
         await runtime.close();
       }
@@ -86,10 +86,10 @@ test("a key is masked inside a header, inside JSON and after its file is replace
 });
 
 test("a credential inside a header or an address is masked by itself", () => {
-  readWorkerVariables("claude", { ANTHROPIC_CUSTOM_HEADERS: "X-Trace-Id: test\nX-Api-Key:demo-long-key-123456789\nAuthorization: Bearer brief77" });
+  readWorkerVariables("claude", { ANTHROPIC_CUSTOM_HEADERS: "X-Trace-Id: test\nX-Gateway: staging-demo\nX-Api-Key:demo-long-key-123456789\nAuthorization: Bearer brief77" });
   readWorkerVariables("opencode", { BASE_URL: "https://user:pass-word9@gateway.example/v1?api_key=in-the-query" });
   const headers = "<worker_environment.claude.ANTHROPIC_CUSTOM_HEADERS>";
-  assert.equal(maskDeclaredValues("claude", "demo-long-key-123456789 brief77 test", "failed"), `${headers} ${headers} test`);
+  assert.equal(maskDeclaredValues("claude", "demo-long-key-123456789 brief77 staging-demo test", "failed"), `${headers} ${headers} ${headers} test`);
   assert.doesNotMatch(maskDeclaredValues("opencode", "pass-word9 in-the-query", "transcript"), /pass-word9|in-the-query/);
 });
 

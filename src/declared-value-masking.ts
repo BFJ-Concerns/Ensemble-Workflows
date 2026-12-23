@@ -28,8 +28,8 @@ interface Masking {
   markers: ReadonlyMap<string, string>;
 }
 
-/** The shortest value replaced. No provider issues a key so short, and one would be found in ordinary text. */
-const SHORTEST_MASKED = 4;
+/** The length below which a value is replaced only in a failed attempt's evidence, being a common word anywhere else. */
+const SHORTEST_IN_TRANSCRIPTS = 4;
 
 /** The length from which a likely credential is replaced inside a longer word, and not only standing by itself. */
 const DISTINCTIVE_LENGTH = 8;
@@ -53,7 +53,7 @@ function maskingFor(engine: EngineName, evidence: "failed" | "transcript"): Mask
     for (const reading of readings.values()) {
       if ((reading.engine === engine) !== own || (evidence === "transcript" && !reading.likely)) continue;
       for (const plain of reading.values) {
-        if (plain.length < SHORTEST_MASKED) continue;
+        if (evidence === "transcript" && plain.length < SHORTEST_IN_TRANSCRIPTS) continue;
         // A diagnostic can carry JSON inside a JSON string.
         const once = JSON.stringify(plain).slice(1, -1);
         for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {

@@ -101,7 +101,8 @@ test("Claude's custom headers count where one could be a credential, inline and 
   for (const [headers, counts] of [
     ["X-Trace-Id: test", false], ["X-Team: core\nX-Trace-Id: test", false],
     ["X-Trace-Id: test\nAuthorization: Bearer abc", true], ["x-api-key:abc", true], ["X-Auth: demo", true], ["X-Access-Token: abc", true],
-    ["X-Gateway: demo-long-key-123456789", true]
+    ["X-Gateway: staging-demo", true], ["X-Trace-Id: test\nGateway-Pass: dev", true],
+    ["User-Agent: ensemble/1.0", false], ["X-Request-ID: 0123456789abcdef0123456789abcdef", false], ["X-Verbose: true", false]
   ] as const) {
     await writeFile(key, `${headers}\n`);
     for (const declaration of [headers, { file: key }]) {
@@ -116,13 +117,13 @@ test("any entry could be the credential but one that is plainly another setting"
   const named = (name: string, value: WorkerVariable) => declaredCredentials("codex", { [name]: value }).length === 1;
   for (const [name, value] of [
     ["GATEWAY_AUTH", "short"], ["OPENAI_KEY_2", "short"], ["AWS_ACCESS_KEY_ID", "short"], ["PROXY_AUTHORIZATION", "true"], ["GATEWAY", { file: "~/keys/gateway" }],
-    ["GATEWAY", "local-demo-12"], ["GATEWAY", "abc1234"], ["GATEWAY", "/esHmltKP1KFX37nQa4nZg=="], ["GATEWAY", "12345678"],
+    ["GATEWAY", "local-demo-12"], ["GATEWAY", "abc1234"], ["GATEWAY", "/esHmltKP1KFX37nQa4nZg=="], ["GATEWAY", "12345678"], ["GATEWAY", "17329"], ["GATEWAY", "dev"],
     ["GATEWAY", "https://user:pass@gateway.example"], ["GATEWAY", "https://gateway.example?api_key=abc"]
   ] as const) {
     assert.ok(named(name, value), JSON.stringify(value));
   }
   for (const [name, value] of [
-    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", tmpdir()], ["CONFIG", "~/somewhere/else"], ["DEADLINE", "10000"], ["VERBOSE", "true"]
+    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", tmpdir()], ["CONFIG", "~/somewhere/else"], ["VERBOSE", "true"]
   ] as const) {
     assert.ok(!named(name, value), name);
   }

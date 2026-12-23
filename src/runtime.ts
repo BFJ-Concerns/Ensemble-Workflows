@@ -131,7 +131,7 @@ import { unknownWorktreeRecord } from "./worktree-isolation.js";
 import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
 import { maskDeclaredValues } from "./declared-value-masking.js";
-import { declaredCredentials } from "./worker-variables.js";
+import { declaredCredentials, ValueFileRefusedError } from "./worker-variables.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
 
@@ -3199,8 +3199,8 @@ export class EnsembleRuntime {
     const settlement = this.#runSettlementCause(error);
     const classification = this.#classify(
       attempts.target.engine, settlement ?? diagnosed, appServerDiagnosticOf(error), failedTurnResultOf(error)?.diagnostics);
-    // A denied directory is Ensemble's own finding: it quotes the setting to mend, and no provider.
-    const quotesProvider = !(error instanceof ResourcePreflightRefusedError);
+    // A denied directory or an unusable value file is Ensemble's own finding: it names what to mend, and quotes no provider.
+    const quotesProvider = !(error instanceof ResourcePreflightRefusedError || error instanceof ValueFileRefusedError);
     const observed = quotesProvider ? maskQuotedDiagnostic(attempts.target.engine, diagnosed, raw.message) : diagnosed;
     if (quotesProvider) maskDeclaredValues(attempts.target.engine, error, "failed");
     const failedResult = failedTurnResultOf(error);

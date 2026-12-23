@@ -221,20 +221,18 @@ For Claude these variables count as its credential: `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
 `ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. Claude Code sends
 the headers in `ANTHROPIC_CUSTOM_HEADERS` beside whatever it signs with. The
-failure names that entry too, inline or in a file, where one of its headers has
-a credential's word in its name, such as `Authorization`, `X-Api-Key` or
-`X-Auth`, or has a value without spaces that is at least 16 characters long, or
-at least 8 with a digit in it. Where it is the only entry named, the sign-in step
-follows.
+failure names that entry too, inline or in a file, unless every header in it
+plainly describes the request or its sender, as `X-Trace-Id`, `User-Agent` and
+`X-Team` do, or holds only a switch, a path or a URL with no credential in it.
+Where it is the only entry named, the sign-in step follows.
 
 On the other engines the model provider's configuration chooses the variable and
 can call it anything. The failure names every entry that could be a credential,
 those named like one or kept in a file first, and the engine's sign-in step
 follows in case the provider reads none of them. Left out are an entry declared
 as an empty string and, unless its name has a credential's word in it or its
-value is kept in a file, one whose value is `true`, `false`, a number of up to
-five digits, a path that exists or starts with `~/`, `./` or `../`, or a URL
-with no credential in it.
+value is kept in a file, one whose value is `true`, `false`, a path that exists
+or starts with `~/`, `./` or `../`, or a URL with no credential in it.
 
 A provider can quote the key it refuses. In a failed attempt's error, evidence
 and retry, Ensemble replaces the value of any entry that could be a credential
@@ -242,8 +240,8 @@ with the entry's name, as in
 `Invalid API key: <worker_environment.codex.GATEWAY_AUTH>`. A credential inside a
 header, a URL or JSON is replaced by itself too. The transcripts Ensemble archives
 from other attempts lose the values of entries that are named like a credential,
-kept in a file or at least 16 characters long. A value shorter than 4 characters
-is left. A worker's answer is never altered, and an engine's own files, such as
+kept in a file or at least 16 characters long, save values shorter than 4
+characters. A worker's answer is never altered, and an engine's own files, such as
 the session transcripts Claude Code keeps, are outside this.
 
 #### How the values reach a worker

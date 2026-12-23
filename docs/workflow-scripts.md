@@ -1262,7 +1262,8 @@ ahead of any other step.
 Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
-chain entry. An explicit provider HTTP 401 identifies an authentication
+chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
+the credential itself is refused, identifies an authentication
 failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its

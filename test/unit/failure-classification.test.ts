@@ -281,6 +281,35 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
   assert.equal(diagnoseAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-worker-diagnostic", message: "denied" }, diagnostics: { apiError: { status: 401, code: "authentication_error" } } })).kind, "authentication-failure");
 });
 
+test("a provider that names the credential it refuses is believed on 400, 403, 407 and 422, and on no other words", () => {
+  const diagnosed = (engine: "codex" | "claude" | "opencode", status: number, message: string, code: string | null = null) => {
+    const input = evidence({
+      engine,
+      failure: { kind: engine === "codex" ? "AppServerRequestError" : engine === "claude" ? "claude-worker-diagnostic" : "opencode-run-error", message },
+      appServerDiagnostic: engine === "codex" ? { code: "httpConnectionFailed", httpStatusCode: status, payload: JSON.stringify({ code }) } : null,
+      diagnostics: engine === "claude" ? { apiError: { status, code } } : engine === "opencode" ? { opencode: { http_status: status } } : undefined,
+      credentials: [{ entry: `worker_environment.${engine}.DEMO_KEY`, file: "/keys/demo", certain: false }]
+    });
+    return { failure: diagnoseAttemptFailure(input), input };
+  };
+  for (const engine of ["codex", "claude", "opencode"] as const) {
+    for (const status of [400, 403, 407, 422]) {
+      for (const said of ["Invalid API key", "API key not valid. Please pass a valid API key.", "Incorrect API key provided: x", "Your access token has expired",
+        "OAuth token has been revoked", "The API key is disabled", "Missing API key", "authentication_error: no"]) {
+        const { failure, input } = diagnosed(engine, status, said);
+        assert.equal(failure.kind, "authentication-failure", `${engine} ${status} ${said}`);
+        assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
+        assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
+      }
+      for (const said of ["Your API key does not have access to this model", "missing required parameter: api_key", "blocked", "maximum context length is 8192 tokens"]) {
+        assert.notEqual(diagnosed(engine, status, said).failure.kind, "authentication-failure", `${engine} ${status} ${said}`);
+      }
+    }
+    for (const status of [429, 503]) assert.notEqual(diagnosed(engine, status, "Invalid API key").failure.kind, "authentication-failure");
+  }
+  for (const engine of ["codex", "claude"] as const) assert.equal(diagnosed(engine, 403, "denied", "invalid_api_key").failure.kind, "authentication-failure");
+});
+
 test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {
   const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, { lean = false, certain = engine === "claude" } = {}) => diagnoseAttemptFailure(evidence({
     engine, lean, failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" },

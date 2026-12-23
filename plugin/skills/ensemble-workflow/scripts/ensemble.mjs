@@ -15953,7 +15953,7 @@ function isLikelyCredential(name, declaration) {
   return typeof declaration !== "string" || CREDENTIAL_NAME.test(name);
 }
 function isPlainSetting(value) {
-  return /^(true|false|\d{1,5})$/i.test(value) || isPath(value) || isUrl(value) && urlCredentials(value).length === 0;
+  return /^(true|false)$/i.test(value) || isPath(value) || isUrl(value) && urlCredentials(value).length === 0;
 }
 function isPath(value) {
   return /^(~|\.{1,2})\//.test(value) || value.startsWith("/") && existsSync(value);
@@ -15966,10 +15966,11 @@ function urlCredentials(value) {
   const url = new URL(value);
   return [url.password, ...[...url.searchParams].filter(([name]) => CREDENTIAL_NAME.test(name)).map(([, parameter]) => parameter)].filter((part) => part !== "");
 }
+var DESCRIPTIVE_HEADER = new RegExp("^(?:accept(?:-.+)?|content-.+|user-agent|referer|origin|cache-control|traceparent|tracestate|baggage|anthropic-(?:beta|version)|(?:.+-)?(?:(?:trace|span|request|correlation|session|user|team|org|organi[sz]ation|project|tenant|client|app)(?:-(?:id|name))?|version|environment|env|region|source|title|tags?|metadata))$", "i");
 function headerCredentials(value) {
   return value.split(/\r?\n/).flatMap((line) => {
     const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
-    return name !== void 0 && sent !== void 0 && (CREDENTIAL_NAME.test(name) || /^\S{8,}$/.test(sent) && /\d/.test(sent) || /^\S{16,}$/.test(sent)) ? [sent] : [];
+    return name !== void 0 && sent !== void 0 && (CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent))) ? [sent] : [];
   });
 }
 function jsonCredentials(value) {
@@ -16019,8 +16020,14 @@ function rememberCredential(engine, name, declaration, value) {
 function inlineCredentialEntries(environment) {
   return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
 }
+var ValueFileRefusedError = class extends SubstrateRefusedError {
+  constructor(message, options) {
+    super(message, options);
+    this.name = SubstrateRefusedError.name;
+  }
+};
 function readValueFile(entry, file) {
-  const refuse = (reason, cause) => new SubstrateRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
+  const refuse = (reason, cause) => new ValueFileRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
   const resolved = valueFilePath(file);
   if (resolved === null) throw refuse("which is neither an absolute path nor one starting with ~/");
   let content;
@@ -20080,13 +20087,16 @@ function diagnosedCause(evidence) {
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload].join("\n"))) {
+    return authenticationFailure(evidence);
+  }
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  const authentication = status != null ? status === 401 : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
+  const authentication = status != null ? status === 401 : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|(?:invalid|incorrect)[_ -]api[_ -]key|\bAPI key not valid\b|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -20101,6 +20111,17 @@ function diagnosedCause(evidence) {
   }
   return failure;
 }
+var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
+var CREDENTIAL_REFUSAL = (() => {
+  const credential = "(?:api[ _-]?key|(?:access|auth|oauth|bearer|security)[ _-]?token|credentials?)";
+  const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
+  return new RegExp([
+    `\\b(?:invalid|incorrect|expired|revoked|missing|malformed|wrong)[ _-](?:\\S+ )?${credential}`,
+    `\\b${credential}(?: provided)?[ _-](?:(?:is|are|was|were|has|have)(?: been)? )?${refused2}\\b`,
+    "\\bauthentication[ _-](?:error|failed|required)\\b",
+    "\\bunauthenticated\\b"
+  ].join("|"), "i");
+})();
 function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
   if (credentials.length > 0) {
     const declared = credentials.map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
@@ -31807,7 +31828,7 @@ function maskDeclaredValues(engine, value, evidence) {
   const masking = maskingFor(engine, evidence);
   return masking === null ? value : mask(value, masking, /* @__PURE__ */ new Map());
 }
-var SHORTEST_MASKED = 4;
+var SHORTEST_IN_TRANSCRIPTS = 4;
 var DISTINCTIVE_LENGTH = 8;
 var STRUCTURAL_FIELDS = /* @__PURE__ */ new Set([
   "type",
@@ -31840,7 +31861,7 @@ function maskingFor(engine, evidence) {
     for (const reading of readings2.values()) {
       if (reading.engine === engine !== own || evidence === "transcript" && !reading.likely) continue;
       for (const plain of reading.values) {
-        if (plain.length < SHORTEST_MASKED) continue;
+        if (evidence === "transcript" && plain.length < SHORTEST_IN_TRANSCRIPTS) continue;
         const once = JSON.stringify(plain).slice(1, -1);
         for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {
           markers.set(form, `<${reading.entry}>`);
@@ -34171,7 +34192,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       appServerDiagnosticOf(error),
       failedTurnResultOf(error)?.diagnostics
     );
-    const quotesProvider = !(error instanceof ResourcePreflightRefusedError);
+    const quotesProvider = !(error instanceof ResourcePreflightRefusedError || error instanceof ValueFileRefusedError);
     const observed2 = quotesProvider ? maskQuotedDiagnostic(attempts.target.engine, diagnosed, raw.message) : diagnosed;
     if (quotesProvider) maskDeclaredValues(attempts.target.engine, error, "failed");
     const failedResult = failedTurnResultOf(error);

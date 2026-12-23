@@ -97,9 +97,9 @@ function isLikelyCredential(name: string, declaration: WorkerVariable): boolean 
   return typeof declaration !== "string" || CREDENTIAL_NAME.test(name);
 }
 
-/** Whether a value is plainly a switch, a small number, a path or an address with no credential in it. */
+/** Whether a value is plainly a switch, a path or an address with no credential in it. */
 function isPlainSetting(value: string): boolean {
-  return /^(true|false|\d{1,5})$/i.test(value) || isPath(value) || (isUrl(value) && urlCredentials(value).length === 0);
+  return /^(true|false)$/i.test(value) || isPath(value) || (isUrl(value) && urlCredentials(value).length === 0);
 }
 
 /** A key can start with a slash too, as base64 does, so an absolute path is one that is there. */
@@ -119,13 +119,17 @@ function urlCredentials(value: string): string[] {
     .filter((part) => part !== "");
 }
 
+/** The headers that describe a request or its sender. Any other can be the one a gateway reads a credential from. */
+const DESCRIPTIVE_HEADER = new RegExp("^(?:accept(?:-.+)?|content-.+|user-agent|referer|origin|cache-control|traceparent|tracestate|baggage|anthropic-(?:beta|version)|" +
+  "(?:.+-)?(?:(?:trace|span|request|correlation|session|user|team|org|organi[sz]ation|project|tenant|client|app)(?:-(?:id|name))?|" +
+  "version|environment|env|region|source|title|tags?|metadata))$", "i");
+
 /** The credentials among the headers in a value; none where the value is not a list of headers. */
 function headerCredentials(value: string): string[] {
   return value.split(/\r?\n/).flatMap((line) => {
     const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
-    // A header under a gateway's own name is told by a value with the make of a key.
     return name !== undefined && sent !== undefined &&
-      (CREDENTIAL_NAME.test(name) || (/^\S{8,}$/.test(sent) && /\d/.test(sent)) || /^\S{16,}$/.test(sent)) ? [sent] : [];
+      (CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent))) ? [sent] : [];
   });
 }
 
@@ -218,9 +222,17 @@ export function inlineCredentialEntries(environment: EngineWorkerEnvironment): s
       .map(([name]) => `worker_environment.${engine}.${name}`));
 }
 
+/** A declared value file that gives no usable value. Ensemble's own finding, recorded as any refused substrate is. */
+export class ValueFileRefusedError extends SubstrateRefusedError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = SubstrateRefusedError.name;
+  }
+}
+
 function readValueFile(entry: string, file: string): string {
-  const refuse = (reason: string, cause?: unknown): SubstrateRefusedError =>
-    new SubstrateRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === undefined ? undefined : { cause });
+  const refuse = (reason: string, cause?: unknown): ValueFileRefusedError =>
+    new ValueFileRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === undefined ? undefined : { cause });
   const resolved = valueFilePath(file);
   if (resolved === null) throw refuse("which is neither an absolute path nor one starting with ~/");
   let content: string;

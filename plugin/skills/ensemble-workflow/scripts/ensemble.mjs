@@ -30410,7 +30410,7 @@ var OpenCodeEngineInvocation = class {
   #reportedUsage = null;
   #budgetEventCounter = 0;
   #abortController = new AbortController();
-  /** How much of `STOP_HOLD_MS` reading a cancelled worker's subagents has used. */
+  /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
   #closePromise = null;
   #settlement = null;
@@ -30511,7 +30511,7 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
+    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop, true) : { events: [] };
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
@@ -30710,12 +30710,12 @@ var OpenCodeEngineInvocation = class {
     return attachWorkerExitStatus(attachPartialWorkerText(error, text), { exitCode: run.exitCode, signal: run.signal });
   }
   /**
-   * What `read` learns from opencode, under a signal that cancelling the
-   * worker does not raise at once: the reading then has
-   * `STOPPED_SUBAGENT_READ_MS` left, from the cancellation or from its own
-   * start where that is later. `cutShort` says it used them up.
+   * What `read` learns from opencode. Where the worker was `stopped`, by
+   * cancellation or by a bound of its own, the reading has
+   * `STOPPED_SUBAGENT_READ_MS`; a cancellation that lands while it runs gives
+   * it that long from then. `cutShort` says it used them up.
    */
-  async #readWithinStop(read) {
+  async #readWithinStop(stopped, read) {
     const cancelled = this.#abortController.signal;
     const limit = new AbortController();
     let heldFrom;
@@ -30724,7 +30724,7 @@ var OpenCodeEngineInvocation = class {
       heldFrom = Date.now();
       timer = setTimeout(() => limit.abort(), STOPPED_SUBAGENT_READ_MS);
     };
-    if (cancelled.aborted) hold();
+    if (stopped || cancelled.aborted) hold();
     else cancelled.addEventListener("abort", hold, { once: true });
     try {
       return { value: await read(limit.signal), cutShort: limit.signal.aborted };
@@ -30739,7 +30739,7 @@ var OpenCodeEngineInvocation = class {
    * runs each subagent in a session of its own, whose calls the worker's
    * stream and export leave out and which can be on another model.
    */
-  async #subagentSpend({ events, sessionId }, context, onCommandStop) {
+  async #subagentSpend({ events, sessionId }, context, onCommandStop, stopped = false) {
     if (this.#options.strip?.includes("agents") === true) return { events: [] };
     if (sessionId === null) {
       if (!events.some(isProgressEvent)) return { events: [] };
@@ -30748,7 +30748,7 @@ var OpenCodeEngineInvocation = class {
         error: "opencode did not name the worker's session, so its subagents could not be looked for"
       } };
     }
-    const { value: read, cutShort } = await this.#readWithinStop((signal) => this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
+    const { value: read, cutShort } = await this.#readWithinStop(stopped, (signal) => this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
     const failure = read.failure !== void 0 && cutShort ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1e3} seconds` : read.failure;
     if (read.sessions.length === 0) {
       return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };

@@ -175,7 +175,7 @@ const OPENCODE_COMMAND_TIMEOUT_MS = 30_000;
 
 /**
  * How long opencode may hold up a stop once the worker's own process has
- * ended. Reading what a cancelled worker's subagents spent gets the first
+ * ended. Reading what a stopped worker's subagents spent gets the first
  * part at most, and deleting a turn left open gets whatever the reading left.
  */
 const STOP_HOLD_MS = 10_000;
@@ -458,7 +458,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   #reportedUsage: TokenUsageBreakdown | null = null;
   #budgetEventCounter = 0;
   #abortController = new AbortController();
-  /** How much of `STOP_HOLD_MS` reading a cancelled worker's subagents has used. */
+  /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
   #closePromise: Promise<void> | null = null;
   #settlement: Promise<EngineAttemptResult> | null = null;
@@ -566,7 +566,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     // A stopped worker's stream may not show a subagent that was still at
     // work, and deleting its session deletes its subagents' too.
-    let subagents: SubagentSpend = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
+    let subagents: SubagentSpend = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop, true) : { events: [] };
     // Cancellation can also land once the run has failed by itself. Nothing
     // is exported then to show that its turn ended.
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
@@ -807,12 +807,12 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   }
 
   /**
-   * What `read` learns from opencode, under a signal that cancelling the
-   * worker does not raise at once: the reading then has
-   * `STOPPED_SUBAGENT_READ_MS` left, from the cancellation or from its own
-   * start where that is later. `cutShort` says it used them up.
+   * What `read` learns from opencode. Where the worker was `stopped`, by
+   * cancellation or by a bound of its own, the reading has
+   * `STOPPED_SUBAGENT_READ_MS`; a cancellation that lands while it runs gives
+   * it that long from then. `cutShort` says it used them up.
    */
-  async #readWithinStop<T>(read: (signal: AbortSignal) => Promise<T>): Promise<{ value: T; cutShort: boolean }> {
+  async #readWithinStop<T>(stopped: boolean, read: (signal: AbortSignal) => Promise<T>): Promise<{ value: T; cutShort: boolean }> {
     const cancelled = this.#abortController.signal;
     const limit = new AbortController();
     let heldFrom: number | undefined;
@@ -821,7 +821,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       heldFrom = Date.now();
       timer = setTimeout(() => limit.abort(), STOPPED_SUBAGENT_READ_MS);
     };
-    if (cancelled.aborted) hold();
+    if (stopped || cancelled.aborted) hold();
     else cancelled.addEventListener("abort", hold, { once: true });
     try {
       return { value: await read(limit.signal), cutShort: limit.signal.aborted };
@@ -838,7 +838,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
    * stream and export leave out and which can be on another model.
    */
   async #subagentSpend(
-    { events, sessionId }: ParsedRunEvents, context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void
+    { events, sessionId }: ParsedRunEvents, context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void, stopped = false
   ): Promise<SubagentSpend> {
     if (this.#options.strip?.includes("agents") === true) return { events: [] };
     if (sessionId === null) {
@@ -848,7 +848,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         status: "unavailable", error: "opencode did not name the worker's session, so its subagents could not be looked for"
       } };
     }
-    const { value: read, cutShort } = await this.#readWithinStop((signal) =>
+    const { value: read, cutShort } = await this.#readWithinStop(stopped, (signal) =>
       this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
     const failure = read.failure !== undefined && cutShort
       ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1_000} seconds`

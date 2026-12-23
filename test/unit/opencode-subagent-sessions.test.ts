@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
-import { OpenCodeCliRunner, type OpenCodeRunner, type OpenCodeRunResult } from "../../src/opencode-engine.js";
+import { failedTurnResultOf } from "../../src/errors.js";
+import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunner, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2 } from "../../src/opencode-release.js";
 import { openCode1SubagentSessions, openCode2SubagentSessions, type SubagentSessions } from "../../src/opencode-subagent-sessions.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -332,6 +333,28 @@ test("reading a cancelled worker's subagents ends after five seconds, disclosed,
     const { status, error } = diagnostic as { status: string; error: string };
     assert.equal(status, sessions.length === 0 ? "unavailable" : "incomplete");
     assert.match(error, /being stopped.*within 5 seconds/);
+  }
+});
+
+test("a worker stopped by a bound of its own has its subagents read within the same five seconds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const bound of [{ deadlineExpired: true }, { whitespaceLimitReached: true }, { brokenRetryPromise: "went silent" }] as Partial<OpenCodeRunResult>[]) {
+    const deletions: (number | undefined)[] = [];
+    const settled = await new OpenCodeEngineInvocation({
+      prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 500 },
+      runner: {
+        run: async () => ({ exitCode: null, signal: "SIGKILL", stdout: answered, stderr: "", durationMs: 1, turnLeftOpen: true, ...bound }),
+        exportSession: async () => assert.fail("a stopped run must not export"),
+        subagentSessions: (_sessionId, _cwd, signal) => new Promise((resolve) => {
+          signal!.addEventListener("abort", () => resolve({ sessions: [haiku], failure: "ended by SIGTERM" }), { once: true });
+          context.mock.timers.tick(5_000);
+        }),
+        deleteSession: async (_sessionId, _cwd, _onCommandStop, timeoutMs) => { deletions.push(timeoutMs); return null; }
+      }
+    }).runAttempt({ attempt: 1 }).catch((error: unknown) => failedTurnResultOf(error));
+    assert.deepEqual(deletions, [5_000], JSON.stringify(bound));
+    assert.deepEqual(settled?.tokenUsageEvents.map(({ last }) => last.totalTokens), [15, 120]);
+    assert.match(JSON.stringify(settled?.diagnostics), /"incomplete".*within 5 seconds/);
   }
 });
 

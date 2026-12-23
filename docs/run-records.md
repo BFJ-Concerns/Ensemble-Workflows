@@ -1104,8 +1104,9 @@ The fields present throughout a record's lifetime are:
     usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace
     supplies `subagent_sessions` alone, and so does one the run's ending cut
-    short. opencode is then given five seconds to tell of the subagents;
-    what it had not told by then is disclosed as above. One stopped for a broken
+    short. opencode is given five seconds to tell of the subagents of an
+    attempt stopped in any of these ways, or for a broken retry promise; what
+    it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
     `session_export`; its `http_status` and `error_type` are those of the
     error opencode was retrying on.

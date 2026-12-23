@@ -63,10 +63,14 @@ export function holdsUnseenCharacter(text: string): boolean {
  * The characters whose removal accounts for the whole difference between
  * `sent` and `received`, or null when the texts are equal or differ in any
  * other way. Claude Code trims the ends of what it has cleaned, so space
- * that a removed character kept off an end may be missing too.
+ * that a removed character kept off an end may be missing too. It also
+ * turns every CRLF of a text it cleans into a line feed, and leaves them
+ * alone in a text with nothing to clean (2.1.308 and 2.1.357), so their
+ * carriage returns are listed only where nothing else is missing.
  */
 export function cleanedCharacters(sent: string, received: string): CleanedCharacter[] | null {
   const cleaned: CleanedCharacter[] = [];
+  const lineEnds: CleanedCharacter[] = [];
   let arrived = 0;
   for (let at = 0; at < sent.length;) {
     const character = String.fromCodePoint(sent.codePointAt(at) ?? 0);
@@ -76,13 +80,15 @@ export function cleanedCharacters(sent: string, received: string): CleanedCharac
       const endsLine = character === "\r" && sent[at + 1] === "\n";
       const becameLineFeed = LINE_BREAKS.has(character) && !endsLine && received[arrived] === "\n";
       if (becameLineFeed) arrived += 1;
-      cleaned.push({ at, character, becameLineFeed });
+      (endsLine ? lineEnds : cleaned).push({ at, character, becameLineFeed });
     } else if (character.trim() !== "" || (arrived !== 0 && arrived !== received.length)) {
       return null;
     }
     at += character.length;
   }
-  return arrived === received.length && cleaned.length > 0 ? cleaned : null;
+  if (arrived !== received.length) return null;
+  const missing = cleaned.length > 0 ? cleaned : lineEnds;
+  return missing.length > 0 ? missing : null;
 }
 
 /**

@@ -95,6 +95,8 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
     const filler = "Repository text, line by line.\n".repeat(11_000);
     for (const { label, prompt, place } of [
       { label: "zero-width space", prompt: `${SLOW}.\n\nzero\u200bwidth.`, place: /holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt/ },
+      { label: "zero-width space after CRLF", prompt: `${SLOW}.\r\n\r\nzero\u200bwidth.\r\nend`, place: /holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt, and Claude Code removed it instead of giving it to the worker\. / },
+      { label: "direction mark after CRLF", prompt: `${SLOW}.\r\nright\u202eleft`, place: /holds U\+202E \(right-to-left override\) at line 2, column 6 of the prompt/ },
       { label: "direction mark", prompt: `${SLOW}.\nright\u202eleft and zero\u200bwidth.`, place: /holds U\+202E \(right-to-left override\) at line 2, column 6 of the prompt.*the first of 2 characters/ },
       { label: "340 KB", prompt: `${SLOW}.\n${filler}zero\u200bwidth.`, place: /holds U\+200B \(zero-width space\) at line 11002, column 5 of the prompt/ },
       { label: "form feed", prompt: `${SLOW}.\nabove\fbelow`, place: /holds U\+000C \(form feed\) at line 2, column 6 of the prompt, and Claude Code (?:turned it into a line feed|removed it)/ }
@@ -113,7 +115,7 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
     }
 
     check("characters Claude Code keeps reach the worker", async () => {
-      const prompt = "Answer heron. \u26a0\ufe0f \u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u1780\u200b\u1781 \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";
+      const prompt = "Answer heron.\r\n\u26a0\ufe0f \u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u1780\u200b\u1781 \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";
       assert.equal(await ensemble.agent(prompt, { ...options, label: "kept" }), "heron", JSON.stringify(recordOf("kept")?.attempts));
       const transcript = recordOf("kept")?.attempts[0]?.transcripts?.[0]?.content;
       assert.ok(transcript);
@@ -122,6 +124,7 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
 
     for (const { label, text, name } of [
       { label: "session, zero-width space", text: "zero\u200bwidth", name: /^the follow-up turn holds U\+200B/ },
+      { label: "session, CRLF before a zero-width space", text: "above\r\nzero\u200bwidth", name: /^the follow-up turn holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt/ },
       { label: "session, direction mark", text: "right\u202eleft", name: /^the follow-up turn holds U\+202E/ }
     ]) {
       check(`${label}: the turn fails at once and the session goes on`, async () => {

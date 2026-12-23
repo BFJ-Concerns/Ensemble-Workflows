@@ -21988,6 +21988,7 @@ function holdsUnseenCharacter(text) {
 }
 function cleanedCharacters(sent, received) {
   const cleaned = [];
+  const lineEnds = [];
   let arrived = 0;
   for (let at2 = 0; at2 < sent.length; ) {
     const character = String.fromCodePoint(sent.codePointAt(at2) ?? 0);
@@ -21997,13 +21998,15 @@ function cleanedCharacters(sent, received) {
       const endsLine = character === "\r" && sent[at2 + 1] === "\n";
       const becameLineFeed = LINE_BREAKS.has(character) && !endsLine && received[arrived] === "\n";
       if (becameLineFeed) arrived += 1;
-      cleaned.push({ at: at2, character, becameLineFeed });
+      (endsLine ? lineEnds : cleaned).push({ at: at2, character, becameLineFeed });
     } else if (character.trim() !== "" || arrived !== 0 && arrived !== received.length) {
       return null;
     }
     at2 += character.length;
   }
-  return arrived === received.length && cleaned.length > 0 ? cleaned : null;
+  if (arrived !== received.length) return null;
+  const missing = cleaned.length > 0 ? cleaned : lineEnds;
+  return missing.length > 0 ? missing : null;
 }
 function cleanedPromptAccount(message) {
   const cleaned = cleanedCharacters(message.sent, message.received);

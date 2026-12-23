@@ -1582,7 +1582,9 @@ loses a character this way fails at once as `claude-prompt-altered` (rule
 `claude.prompt-altered`). It is not retried and does not move down its
 fallback chain, because every copy would be cleaned alike. The failure names
 the first character taken, its line and column in the prompt, and how many
-were taken. Lines and columns count from 1, and a column is one character.
+were taken. Claude Code also turns every CRLF line ending of a prompt it
+cleans into a line feed; it leaves them alone otherwise, so the failure
+neither names nor counts them. Lines and columns count from 1, and a column is one character.
 Where the character sits in text Ensemble added, such as the output schema,
 the place given is in the whole message, and the failure says so.
 

@@ -14,6 +14,10 @@ test("the characters Claude Code took out are read from what arrived", () => {
   // Turned into a line feed, beside line ends that arrived as they were.
   assert.deepEqual(read("a\fb\r\nc\rd", "a\nb\r\nc\nd"), [[1, "\f", true], [6, "\r", true]]);
   assert.deepEqual(read("a\r\nb", "a\nb"), [[1, "\r", false]]);
+  // Cleaning turns CRLF into a line feed throughout, which is not what set it off.
+  assert.deepEqual(read("a\r\nzero\u200bwidth\r\nend", "a\nzerowidth\nend"), [[7, "\u200b", false]]);
+  assert.deepEqual(read("a\r\nb\r\r\nc\fd", "a\nb\n\nc\nd"), [[4, "\r", true], [8, "\f", true]]);
+  assert.deepEqual(read("\r\n\u200bword\u200b\r\n", "word"), [[2, "\u200b", false], [7, "\u200b", false]]);
   // Space a removed character kept off an end is trimmed with it.
   assert.deepEqual(read("\u200b word \u200b", "word"), [[0, "\u200b", false], [7, "\u200b", false]]);
 });
@@ -38,6 +42,13 @@ test("the account names the first character taken and its place in the caller's 
   const sent = `Carry out the task.\n<task>${prompt}</task>`;
   assert.match(cleanedPromptAccount({ what: "the opening prompt", sent, received: clean(sent), prompt }) ?? "",
     /^the opening prompt holds U\+200B \(zero-width space\) at line 2, column 8 of the prompt, and Claude Code removed it .*\(the first of 2 characters it took out\)/);
+
+  const windows = "Answer heron.\r\n\r\nzero\u200bwidth\r\nend";
+  const account = cleanedPromptAccount({
+    what: "the opening prompt", sent: windows, received: windows.replace("\u200b", "").replaceAll("\r\n", "\n"), prompt: windows
+  }) ?? "";
+  assert.match(account, /^the opening prompt holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt/);
+  assert.doesNotMatch(account, /the first of/);
 
   const added = `${prompt.replaceAll(/[\u200b\u{e0041}]/gu, "")}\n\nschema: "a\u{e0041}b"`;
   assert.match(cleanedPromptAccount({ what: "the correction", sent: added, received: clean(added), prompt: "first line" }) ?? "",

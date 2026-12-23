@@ -20001,6 +20001,9 @@ function classifyZCodeFailure(kind, diagnostics) {
 }
 var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["opencode-worker-lost", { class: "availability", rule: "opencode.worker-lost" }],
+  // As on Codex, the broken promise is the failure, whatever condition
+  // opencode was retrying on.
+  ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -20087,8 +20090,9 @@ function openCodeProviderRule(evidence) {
   if (status !== void 0 && status >= 500 && status <= 599) return "opencode.provider-internal-error";
   return void 0;
 }
+var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
 function openCodeHttpStatus(evidence) {
-  if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return void 0;
+  if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return void 0;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : void 0;
 }
@@ -24165,6 +24169,49 @@ import { randomUUID as randomUUID8 } from "node:crypto";
 import { spawn as spawn3 } from "node:child_process";
 import { createInterface } from "node:readline";
 
+// src/retry-promises.ts
+var DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS = 15 * 60 * 1e3;
+var RetryPromiseWatch = class {
+  #bounds;
+  #onBroken;
+  #consecutive = 0;
+  #silence;
+  /** `onBroken` hears how the bounds were broken, worded to follow the command's name. */
+  constructor(bounds, onBroken) {
+    this.#bounds = bounds;
+    this.#onBroken = onBroken;
+  }
+  /** Any output at all: the clock measures silence, so it starts again. */
+  observeOutput() {
+    if (this.#silence !== void 0) this.#startSilence();
+  }
+  observeLine(line) {
+    const sign = this.#bounds.readLine(line);
+    if (sign === null) return;
+    if (sign === "progress") {
+      this.clear();
+      this.#consecutive = 0;
+      return;
+    }
+    this.#consecutive += 1;
+    if (this.#consecutive > this.#bounds.maxConsecutive) {
+      this.clear();
+      this.#onBroken(`promised ${this.#consecutive} retries in a row without progress`);
+      return;
+    }
+    this.#startSilence();
+  }
+  #startSilence() {
+    clearTimeout(this.#silence);
+    const { silenceTimeoutMs } = this.#bounds;
+    this.#silence = setTimeout(() => this.#onBroken(`was silent for ${silenceTimeoutMs}ms after a promised retry`), silenceTimeoutMs);
+  }
+  clear() {
+    clearTimeout(this.#silence);
+    this.#silence = void 0;
+  }
+};
+
 // src/bounded-line-reader.ts
 function readBoundedLines(stream, options) {
   const { maxLineBytes, oversizedPrefixBytes, onLine, onOversizedLine } = options;
@@ -24240,7 +24287,6 @@ function readBoundedLines(stream, options) {
 
 // src/app-server.ts
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
-var DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS = 15 * 60 * 1e3;
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
 var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
 var STDIN_CLOSE_EXIT_GRACE_MS = 500;
@@ -27503,7 +27549,7 @@ function unstartable(label, error) {
   return new SubstrateRefusedError(`${label} could not be started (${code}): ${error.message}`, { cause: error });
 }
 function collectProcess(command, startedAt, options) {
-  const { timeoutMs, killGraceMs, watchLine, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout = [];
@@ -27514,6 +27560,7 @@ function collectProcess(command, startedAt, options) {
     let stopped = false;
     let deadlineExpired = false;
     let whitespaceLimitReached = false;
+    let brokenRetryPromise;
     let stopping;
     let drainTimer;
     let processError;
@@ -27522,6 +27569,10 @@ function collectProcess(command, startedAt, options) {
     let streamBuffer = "";
     const whitespace = watchLine !== void 0 ? new WhitespaceStream(startedAt, () => {
       whitespaceLimitReached = true;
+      stop();
+    }) : null;
+    const retries = retryPromises !== void 0 ? new RetryPromiseWatch(retryPromises, (broken) => {
+      brokenRetryPromise = broken;
       stop();
     }) : null;
     const settle = () => {
@@ -27542,12 +27593,14 @@ function collectProcess(command, startedAt, options) {
           stderr: stderr.join(""),
           durationMs: Date.now() - startedAt,
           deadlineExpired,
-          whitespaceLimitReached
+          whitespaceLimitReached,
+          brokenRetryPromise
         });
       }
     };
     const stop = () => {
       whitespace?.clear();
+      retries?.clear();
       clearTimeout(timeout);
       stopping ??= command.stop({ stopGraceMs: killGraceMs, confirmMs: DEFAULT_STOP_BOUNDS.confirmMs }).then((observation) => {
         onCommandStop?.(observation);
@@ -27585,17 +27638,23 @@ function collectProcess(command, startedAt, options) {
       } catch {
       }
       stdout.push(chunk);
-      if (whitespace !== null && stopping === void 0) {
+      if ((whitespace !== null || retries !== null) && stopping === void 0) {
+        retries?.observeOutput();
         streamBuffer += chunk;
         const lines = streamBuffer.split(/\r?\n/);
         streamBuffer = lines.pop() ?? "";
         for (const line of lines) {
-          watchLine?.(line, whitespace);
+          if (whitespace !== null) watchLine?.(line, whitespace);
+          retries?.observeLine(line);
+          if (brokenRetryPromise !== void 0) break;
         }
       }
     });
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk) => stderr.push(chunk));
+    child.stderr?.on("data", (chunk) => {
+      retries?.observeOutput();
+      stderr.push(chunk);
+    });
     child.on("error", (error) => {
       processError = error;
       stop();
@@ -27620,6 +27679,7 @@ function collectProcess(command, startedAt, options) {
 }
 
 // src/opencode-engine.ts
+var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OpenCodeCliRunner = class {
   #bin;
   #killGraceMs;
@@ -27629,6 +27689,7 @@ var OpenCodeCliRunner = class {
   #release;
   #releaseLookup = Promise.resolve();
   #profileSweep;
+  #retryPromiseSilenceTimeoutMs;
   constructor(bin = "opencode", options = {}) {
     this.#bin = bin;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_STOP_BOUNDS.stopGraceMs;
@@ -27636,6 +27697,7 @@ var OpenCodeCliRunner = class {
     this.#commands = options.commands;
     this.#declaredRelease = options.release;
     this.#release = options.release;
+    this.#retryPromiseSilenceTimeoutMs = options.retryPromiseSilenceTimeoutMs ?? DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS;
   }
   async run(options) {
     const { cwd, providerModel, variant, signal } = options;
@@ -27670,7 +27732,12 @@ var OpenCodeCliRunner = class {
           onFirstData: options.onFirstData,
           onData: options.onData,
           onCommandStop: options.onCommandStop,
-          watchLine: watchOpenCodeLine
+          watchLine: watchOpenCodeLine,
+          retryPromises: {
+            silenceTimeoutMs: this.#retryPromiseSilenceTimeoutMs,
+            maxConsecutive: MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES,
+            readLine: openCodeRetrySign
+          }
         });
         if (result.exitCode !== 0) this.#forgetRelease();
         return result;
@@ -27882,6 +27949,24 @@ var OpenCodeEngineInvocation = class {
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
     }
+    if (run.brokenRetryPromise !== void 0) {
+      const retried = lastRetriedError(parsedRun.events);
+      return {
+        text: fallback,
+        resolvedModel: this.#providerModel,
+        attemptFailure: {
+          kind: "opencode-retry-promise-broken",
+          message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
+        },
+        workerExit: { exitCode: run.exitCode, signal: run.signal },
+        deltaText: fallback,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
+        ...retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } }
+      };
+    }
     let exportData = null;
     let exportDiagnostic;
     if (parsedRun.sessionId === null) {
@@ -27953,8 +28038,7 @@ var OpenCodeEngineInvocation = class {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
-            ...reportedFailure?.status === void 0 ? {} : { http_status: reportedFailure.status },
-            ...reportedFailure?.type === void 0 ? {} : { error_type: reportedFailure.type }
+            ...reportedFailure === null ? {} : conditionDiagnostics(reportedFailure)
           }
         }
       };
@@ -28262,6 +28346,12 @@ function openCodeFailureMessage(run, events) {
   }
   return `opencode run failed with exit code ${run.exitCode ?? `signal ${run.signal ?? "unknown"}`}`;
 }
+function conditionDiagnostics({ status, type }) {
+  return {
+    ...status === void 0 ? {} : { http_status: status },
+    ...type === void 0 ? {} : { error_type: type }
+  };
+}
 function isRetryEvent(event) {
   return isRecord(event) && event.type === "retry";
 }
@@ -28344,6 +28434,12 @@ function watchOpenCodeLine(line, whitespace) {
   } else if (isRecord(event) && (event.type === "tool_use" || event.type === "reasoning")) {
     whitespace.observeActivity();
   }
+}
+var OPENCODE_PROGRESS_EVENTS = /* @__PURE__ */ new Set(["text", "reasoning", "tool_use", "step_finish"]);
+function openCodeRetrySign(line) {
+  const event = parseRunEvent(line);
+  if (isRetryEvent(event)) return "promise";
+  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type) ? "progress" : null;
 }
 
 // src/zcode-engine.ts
@@ -30116,7 +30212,8 @@ async function createDefaultEngineRegistry(options) {
         ...options.openCodeBin !== void 0 ? { bin: options.openCodeBin } : {},
         runner: new OpenCodeCliRunner(options.openCodeBin, {
           commands: workerCommands,
-          ...options.workerEnvironment?.opencode !== void 0 ? { workerEnv: options.workerEnvironment.opencode } : {}
+          ...options.workerEnvironment?.opencode !== void 0 ? { workerEnv: options.workerEnvironment.opencode } : {},
+          ...options.retryPromiseSilenceTimeoutMs !== void 0 ? { retryPromiseSilenceTimeoutMs: options.retryPromiseSilenceTimeoutMs } : {}
         }),
         ...options.concurrencyCaps?.opencode !== void 0 ? { concurrency: options.concurrencyCaps.opencode } : {},
         ...options.openCodeModels !== void 0 || options.openCodeModelSource !== void 0 ? { modelRegistry: createOpenCodeModelRegistry(options.openCodeModels ?? [], options.openCodeModelSource) } : {},

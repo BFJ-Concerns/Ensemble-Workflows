@@ -1,5 +1,6 @@
 import { CommandContainment, type CommandStop, type ContainedCommand } from "./contained-command.js";
 import { AgentPromptRejectedError, SubstrateRefusedError } from "./errors.js";
+import { RetryPromiseWatch, type RetryPromiseBounds } from "./retry-promises.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { createWorkerScopes, DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 
@@ -38,6 +39,8 @@ export interface StreamedCommandOptions {
    * stopped; absent, no bound applies.
    */
   watchLine?: ((line: string, whitespace: WhitespaceStream) => void) | undefined;
+  /** For a command that announces its own retries: one that breaks these bounds is stopped. */
+  retryPromises?: RetryPromiseBounds | undefined;
 }
 
 export interface StreamedCommandResult {
@@ -50,6 +53,8 @@ export interface StreamedCommandResult {
   deadlineExpired?: boolean;
   /** The command was stopped after streaming only whitespace past the bound. */
   whitespaceLimitReached?: boolean;
+  /** How the command broke its retry promises, worded to follow its name, where it was stopped for that. */
+  brokenRetryPromise?: string | undefined;
 }
 
 /**
@@ -127,11 +132,11 @@ function unstartable(label: string, error: unknown): unknown {
 function collectProcess(
   command: ContainedCommand,
   startedAt: number,
-  options: Pick<StreamedCommandOptions, "timeoutMs" | "killGraceMs" | "watchLine" | "onFirstData" | "onData" | "onCommandStop"> & {
+  options: Pick<StreamedCommandOptions, "timeoutMs" | "killGraceMs" | "watchLine" | "retryPromises" | "onFirstData" | "onData" | "onCommandStop"> & {
     abortSignal: AbortSignal | undefined;
   }
 ): Promise<StreamedCommandResult> {
-  const { timeoutMs, killGraceMs, watchLine, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout: string[] = [];
@@ -145,6 +150,7 @@ function collectProcess(
     let stopped = false;
     let deadlineExpired = false;
     let whitespaceLimitReached = false;
+    let brokenRetryPromise: string | undefined;
     let stopping: Promise<void> | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
     let processError: Error | undefined;
@@ -154,6 +160,10 @@ function collectProcess(
     let streamBuffer = "";
     const whitespace = watchLine !== undefined ? new WhitespaceStream(startedAt, () => {
       whitespaceLimitReached = true;
+      stop();
+    }) : null;
+    const retries = retryPromises !== undefined ? new RetryPromiseWatch(retryPromises, (broken) => {
+      brokenRetryPromise = broken;
       stop();
     }) : null;
 
@@ -171,11 +181,12 @@ function collectProcess(
         reject(processError);
       } else {
         resolve({ exitCode, signal: exitSignal, stdout: stdout.join(""), stderr: stderr.join(""),
-          durationMs: Date.now() - startedAt, deadlineExpired, whitespaceLimitReached });
+          durationMs: Date.now() - startedAt, deadlineExpired, whitespaceLimitReached, brokenRetryPromise });
       }
     };
     const stop = (): void => {
       whitespace?.clear();
+      retries?.clear();
       clearTimeout(timeout);
       stopping ??= command.stop({ stopGraceMs: killGraceMs, confirmMs: DEFAULT_STOP_BOUNDS.confirmMs }).then((observation) => {
         // Delivery precedes settlement, so errors and ordinary results alike
@@ -210,17 +221,24 @@ function collectProcess(
       }
       try { onData?.(chunk); } catch { /* Live accounting cannot fail a worker. */ }
       stdout.push(chunk);
-      if (whitespace !== null && stopping === undefined) {
+      if ((whitespace !== null || retries !== null) && stopping === undefined) {
+        retries?.observeOutput();
         streamBuffer += chunk;
         const lines = streamBuffer.split(/\r?\n/);
         streamBuffer = lines.pop() ?? "";
         for (const line of lines) {
-          watchLine?.(line, whitespace);
+          if (whitespace !== null) watchLine?.(line, whitespace);
+          retries?.observeLine(line);
+          // The rest of the chunk came from a command already being stopped.
+          if (brokenRetryPromise !== undefined) break;
         }
       }
     });
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => stderr.push(chunk));
+    child.stderr?.on("data", (chunk: string) => {
+      retries?.observeOutput();
+      stderr.push(chunk);
+    });
     child.on("error", (error) => {
       processError = error;
       stop();

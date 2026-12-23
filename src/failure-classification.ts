@@ -312,9 +312,12 @@ function classifyZCodeFailure(kind: string, diagnostics: JsonObject | undefined)
 }
 
 // The opencode runner's failure kinds: a run that exited in error, and the
-// harness's own per-turn deadline ending the subprocess.
+// harness's own bounds ending the subprocess.
 const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["opencode-worker-lost", { class: "availability", rule: "opencode.worker-lost" }],
+  // As on Codex, the broken promise is the failure, whatever condition
+  // opencode was retrying on.
+  ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -437,8 +440,11 @@ function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefi
   return undefined;
 }
 
+/** The failures whose diagnostics carry the condition the provider reported. */
+const OPENCODE_CONDITION_KINDS = new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
+
 function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefined {
-  if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return undefined;
+  if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return undefined;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : undefined;
 }

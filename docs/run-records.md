@@ -1057,7 +1057,10 @@ The fields present throughout a record's lifetime are:
     An opencode attempt whose command ended supplies `diagnostics.opencode`:
     `session_export`, whose `status` says whether the session's export was
     read, and on a failure the provider's `http_status` and opencode 2's
-    `error_type` (such as `provider.quota`) where the error carried them.
+    `error_type` (such as `provider.quota`) where the error carried them. One
+    stopped for a broken [retry promise](workflow-scripts.md#retry-promises)
+    has no `session_export`; its `http_status` and `error_type` are those of
+    the error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
@@ -1135,8 +1138,8 @@ The fields present throughout a record's lifetime are:
   provider` diagnostics use kind `model-not-found` and rule
   `<engine>.model-not-found`. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`. An explicit
-  provider HTTP 401 remains `authentication-failure` when Codex's
-  retry-promise bound wraps that diagnostic. `rule` names
+  provider HTTP 401 remains `authentication-failure` when the
+  retry-promise bound of Codex or opencode wraps that diagnostic. `rule` names
   the classifier rule that matched (see
   [Failure classification rules](#failure-classification-rules)) and is `null`
   only when no rule recognised the diagnostic — a sign that an engine's error wording is not
@@ -1234,6 +1237,7 @@ on the same target.
 | `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget (`provider.quota`, `provider.go-active` or a `provider.*-limit` type other than `provider.rate-limit`) |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
+| `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |
 | `opencode.run-error` | `unclassified` | `opencode run` exited in error |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |

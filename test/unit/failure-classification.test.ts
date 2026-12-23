@@ -447,6 +447,20 @@ test("an opencode run error is classed by the condition opencode names, then by 
   }
 });
 
+test("a retry promise opencode broke is an availability failure whatever it was retrying on, save refused credentials", () => {
+  const failure = { kind: "opencode-retry-promise-broken", message: "opencode was silent for 900000ms after a promised retry: refused" };
+  for (const [opencode, kind, rule] of [
+    [{ error_type: "provider.quota", http_status: 429 }, failure.kind, "opencode.retry-promise-broken"],
+    [{ error_type: "provider.transport" }, failure.kind, "opencode.retry-promise-broken"],
+    [{ error_type: "provider.auth", http_status: 401 }, "authentication-failure", "opencode.authentication-failure"]
+  ] as const) {
+    const input = evidence({ engine: "opencode", failure, diagnostics: { opencode } });
+    const diagnosed = diagnoseAttemptFailure(input);
+    assert.equal(diagnosed.kind, kind);
+    assert.deepEqual(classifyAttemptFailure({ ...input, failure: diagnosed }), { class: "availability", rule });
+  }
+});
+
 test("a variant opencode 2 does not offer settles as an effort rejection", () => {
   const failure = { kind: "opencode-run-error", message: "opencode run failed: Variant unavailable for gateway/gpt-6-luna: bogus" };
   const diagnosed = diagnoseAttemptFailure(evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.no-route" } } }));

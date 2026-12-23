@@ -7,6 +7,8 @@ import test from "node:test";
 import { CapabilityStripUnsupportedError } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
+import { createRuntime, type EnsembleRuntime } from "../../src/runtime.js";
+import { testOpenCodeModels } from "../fixtures/opencode/models.js";
 
 const fixture = (name: string) => readFile(path.join("test/fixtures/opencode", name), "utf8");
 
@@ -222,4 +224,64 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");
     assert.match(interrupted.attemptFailure?.message ?? "", /Step interrupted/);
   }
+});
+
+/** Runs one worker, on the runtime's own engine, over an opencode 2 whose run is the shell commands given. */
+async function withRetryingOpenCode(
+  run: string, options: { retryPromiseSilenceTimeoutMs?: number; maxAttempts?: number },
+  body: (answer: unknown, attempts: NonNullable<ReturnType<EnsembleRuntime["lastAgentRecord"]>>["attempts"]) => void
+): Promise<void> {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-retry-"));
+  const bin = path.join(directory, "opencode");
+  const line = (event: object) => `echo '${JSON.stringify({ sessionID: "ses_a", ...event })}'`;
+  await writeFile(bin, `#!/bin/sh
+[ "$1" = --version ] && { echo 'opencode v2.6.7'; exit 0; }
+[ "$1" = --standalone ] && exit 0
+retry() { ${line({ type: "retry", error: retrying.error })}; }
+finish() { ${line({ type: "step_finish", part: { type: "step-finish", reason: "tool-calls" } })}; }
+say() { ${line({ type: "text", part: { type: "text", text: "WORDS" } })}; }
+${line({ type: "step_start", part: { type: "step-start" } })}
+${run}
+`, { mode: 0o700 });
+  const { retryPromiseSilenceTimeoutMs, maxAttempts = 1 } = options;
+  const runtime = await createRuntime({
+    cwd: directory, openCodeModels: testOpenCodeModels,
+    workerEnvironment: { opencode: { PATH: `${directory}:${process.env.PATH ?? ""}` } },
+    ...(retryPromiseSilenceTimeoutMs === undefined ? {} : { retryPromiseSilenceTimeoutMs })
+  });
+  try {
+    const answer = await runtime.agent("answer", { engine: "opencode", model: testOpenCodeModels[0]!.key, maxAttempts });
+    body(answer, runtime.lastAgentRecord()?.attempts ?? []);
+  } finally {
+    await runtime.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("an opencode 2 worker that promises a retry and goes silent is stopped, and its next attempt runs", async () => {
+  const run = "if [ -e tried ]; then say; exit 0; fi; touch tried; say; retry; exec sleep 60";
+  await withRetryingOpenCode(run, { retryPromiseSilenceTimeoutMs: 200, maxAttempts: 2 }, (answer, attempts) => {
+    assert.equal(answer, "WORDS");
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[0]?.failure, {
+      kind: "opencode-retry-promise-broken", message: "opencode was silent for 200ms after a promised retry: slow down"
+    });
+    assert.equal(attempts[0]?.classification?.rule, "opencode.retry-promise-broken");
+    assert.equal(attempts[0]?.rawOutput, "WORDS");
+    assert.deepEqual(attempts[0]?.diagnostics?.opencode, { http_status: 429, error_type: "provider.rate-limit" });
+  });
+});
+
+test("an opencode 2 worker is stopped at its eleventh promise in a row, and not for retries it recovers from", async () => {
+  await withRetryingOpenCode("for i in $(seq 20); do retry; done; say; exec sleep 60", {}, (answer, attempts) => {
+    assert.equal(answer, null);
+    assert.deepEqual(attempts.map(({ failure }) => failure), [{
+      kind: "opencode-retry-promise-broken", message: "opencode promised 11 retries in a row without progress: slow down"
+    }]);
+  });
+  const ten = "for i in $(seq 10); do retry; done";
+  await withRetryingOpenCode(`${ten}; finish; ${ten}; say`, {}, (answer, attempts) => {
+    assert.equal(answer, "WORDS");
+    assert.equal(attempts.length, 1);
+  });
 });

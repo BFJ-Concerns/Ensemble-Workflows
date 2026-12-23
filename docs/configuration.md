@@ -524,7 +524,7 @@ These options have no flag or environment variable:
 
 | Option | Default | Description |
 |---|---|---|
-| `retryPromiseSilenceTimeoutMs` | 15 minutes | Codex only. How long a turn may stay silent after the app-server promises to retry before the turn is ended |
+| `retryPromiseSilenceTimeoutMs` | 15 minutes | Codex and opencode 2. How long a turn may stay silent after the engine promises to retry before the turn is ended (see [Retry promises](workflow-scripts.md#retry-promises)) |
 | `firstOutputTimeoutMs` | 15 minutes | Codex only. How long a started turn may wait for its first output-bearing frame |
 | `requestTimeoutMs` | 30 seconds | Codex app-server transport request timeout, and the bound on every agy request but a prompt |
 | `claudeSessionStaleAfterMs` | 60 minutes | When a held Claude session is marked stale (see [Sessions](workflow-scripts.md#multi-turn-sessions)) |

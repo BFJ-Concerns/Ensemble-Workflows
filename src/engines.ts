@@ -134,6 +134,7 @@ export interface EngineAttemptFailure {
     | "claude-worker-diagnostic"
     | "opencode-run-error"
     | "opencode-worker-lost"
+    | "opencode-retry-promise-broken"
     | "agy-stop-reason"
     | "agy-background-silence"
     | "agy-sign-in-required"
@@ -1143,7 +1144,10 @@ export async function createDefaultEngineRegistry(
         ...(options.openCodeBin !== undefined ? { bin: options.openCodeBin } : {}),
         runner: new OpenCodeCliRunner(options.openCodeBin, {
           commands: workerCommands,
-          ...(options.workerEnvironment?.opencode !== undefined ? { workerEnv: options.workerEnvironment.opencode } : {})
+          ...(options.workerEnvironment?.opencode !== undefined ? { workerEnv: options.workerEnvironment.opencode } : {}),
+          ...(options.retryPromiseSilenceTimeoutMs !== undefined
+            ? { retryPromiseSilenceTimeoutMs: options.retryPromiseSilenceTimeoutMs }
+            : {})
         }),
         ...(options.concurrencyCaps?.opencode !== undefined ? { concurrency: options.concurrencyCaps.opencode } : {}),
         ...(options.openCodeModels !== undefined || options.openCodeModelSource !== undefined

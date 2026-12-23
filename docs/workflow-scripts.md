@@ -1125,7 +1125,7 @@ the provider's credentials in ZCode). Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401 identifies an authentication
-failure even when Codex's retry-promise bound ends the turn. A dead or unstartable substrate retains its
+failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
 listing lacks, record `model-not-found` with a hint to choose an available
@@ -1365,18 +1365,30 @@ attempt records the wait in `background_waits`. The call's `timeoutMs` bounds
 the wait, so a task that never wakes the session times the attempt out;
 without a `timeoutMs`, the wait lasts until the session itself ends.
 
-### Codex retry promises
+### Retry promises
+
+An engine can say that it will retry a failed request itself. Ensemble then
+leaves the turn open, within two bounds: how long the engine may go silent
+after a promise, and how many promises it may make in a row without progress.
+A turn that breaks either is a retryable availability failure, keeping the
+last error's diagnostic. The silence bound is `retryPromiseSilenceTimeoutMs`
+(15 minutes by default; see
+[Library runtime options](configuration.md#library-runtime-options)).
+
+opencode 2 emits a `retry` event for each retry it is about to make, and any
+output from it starts the silence clock again. It makes at most 10 retries of
+one step and then fails the run itself, so Ensemble allows 10 in a row and
+stops the worker at the eleventh. Text, reasoning, tool use or a finished step
+resets the count. opencode 1 says nothing while it retries, so neither bound
+applies to it: set `timeoutMs` where such a wait must end.
 
 The Codex app-server can report an error with `willRetry: true`, promising to
-retry the turn itself; Ensemble then leaves the turn open. Turn progress
+retry the turn itself. Turn progress
 (`turn/started`, a turn diff or plan update, or an `item/*` notification other
 than `item/mcpToolCall/progress`) resets the count of such promises. A sixth
 consecutive promise without progress ends the turn as a retryable failure,
-keeping the last error's diagnostic. A server that promises a retry and then goes silent is ended after
-`retryPromiseSilenceTimeoutMs` (15 minutes by default; see
-[Library runtime options](configuration.md#library-runtime-options)).
-Backpressure while starting a turn, and a terminal `serverOverloaded` error,
-are retried within the attempt bound. A `thread/status/changed` notification
+keeping the last error's diagnostic. Backpressure while starting a turn, and a
+terminal `serverOverloaded` error, are retried within the attempt bound. A `thread/status/changed` notification
 with `status.type: "systemError"` ends the turn as an app-server failure,
 retried within the attempt bound like other failures. That notification
 carries no diagnostic; Ensemble uses an error notification that follows it

@@ -16,6 +16,7 @@ import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
 import { subtractUsage } from "./usage-summary.js";
+import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
 import { runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { openingPrompt } from "./worker-instructions.js";
 import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
@@ -125,7 +126,16 @@ export interface OpenCodeCliRunnerOptions {
   commands?: CommandContainment;
   /** The release `bin` is known to be; omitted, the runner asks the command. */
   release?: OpenCodeRelease;
+  /** Bounds a run's silence after opencode says it will retry. Defaults to 15 minutes. */
+  retryPromiseSilenceTimeoutMs?: number;
 }
+
+/**
+ * opencode 2 tries a step's request again at most 10 times and then fails the
+ * run itself (measured on v2.6.7), so this stops only a run that would
+ * otherwise go on promising.
+ */
+const MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 
 /** What a caller of one opencode command can stop it with, and hears about its stop. */
 type CommandSupervision = Pick<OpenCodeRunOptions, "signal" | "onCommandStop">;
@@ -139,6 +149,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   #release: OpenCodeRelease | undefined;
   #releaseLookup: Promise<unknown> = Promise.resolve();
   #profileSweep: Promise<void> | undefined;
+  readonly #retryPromiseSilenceTimeoutMs: number;
 
   constructor(bin = "opencode", options: OpenCodeCliRunnerOptions = {}) {
     this.#bin = bin;
@@ -147,6 +158,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     this.#commands = options.commands;
     this.#declaredRelease = options.release;
     this.#release = options.release;
+    this.#retryPromiseSilenceTimeoutMs = options.retryPromiseSilenceTimeoutMs ?? DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS;
   }
 
   async run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult> {
@@ -174,7 +186,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
           cwd, env: launch.env,
           commands: this.#commands, timeoutMs: options.timeoutMs, killGraceMs: this.#killGraceMs,
           signal, onFirstData: options.onFirstData, onData: options.onData,
-          onCommandStop: options.onCommandStop, watchLine: watchOpenCodeLine
+          onCommandStop: options.onCommandStop, watchLine: watchOpenCodeLine,
+          retryPromises: {
+            silenceTimeoutMs: this.#retryPromiseSilenceTimeoutMs,
+            maxConsecutive: MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES,
+            readLine: openCodeRetrySign
+          }
         });
         if (result.exitCode !== 0) this.#forgetRelease();
         return result;
@@ -402,6 +419,26 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
     }
+    if (run.brokenRetryPromise !== undefined) {
+      // Stopped like the runs above, but returned: the condition opencode was
+      // retrying on belongs in the attempt's diagnostics.
+      const retried = lastRetriedError(parsedRun.events);
+      return {
+        text: fallback,
+        resolvedModel: this.#providerModel,
+        attemptFailure: {
+          kind: "opencode-retry-promise-broken",
+          message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
+        },
+        workerExit: { exitCode: run.exitCode, signal: run.signal },
+        deltaText: fallback,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
+        ...(retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } })
+      };
+    }
     let exportData: OpenCodeExport | null = null;
     let exportDiagnostic: OpenCodeExportDiagnostic;
     if (parsedRun.sessionId === null) {
@@ -492,8 +529,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
-            ...(reportedFailure?.status === undefined ? {} : { http_status: reportedFailure.status }),
-            ...(reportedFailure?.type === undefined ? {} : { error_type: reportedFailure.type })
+            ...(reportedFailure === null ? {} : conditionDiagnostics(reportedFailure))
           }
         }
       };
@@ -892,6 +928,14 @@ interface OpenCodeReportedFailure {
   type?: string;
 }
 
+/** What an attempt records of the condition a failure names, which decides how it is classed. */
+function conditionDiagnostics({ status, type }: OpenCodeReportedFailure): { http_status?: number; error_type?: string } {
+  return {
+    ...(status === undefined ? {} : { http_status: status }),
+    ...(type === undefined ? {} : { error_type: type })
+  };
+}
+
 /** A `retry` event carries the error opencode is about to try again after, which the run may recover from. */
 function isRetryEvent(event: unknown): boolean {
   return isRecord(event) && event.type === "retry";
@@ -992,4 +1036,13 @@ function watchOpenCodeLine(line: string, whitespace: WhitespaceStream): void {
   } else if (isRecord(event) && (event.type === "tool_use" || event.type === "reasoning")) {
     whitespace.observeActivity();
   }
+}
+
+const OPENCODE_PROGRESS_EVENTS = new Set<unknown>(["text", "reasoning", "tool_use", "step_finish"]);
+
+/** A step's opening is no progress: opencode emits it before the first request goes out. */
+function openCodeRetrySign(line: string): RetryPromiseSign {
+  const event = parseRunEvent(line);
+  if (isRetryEvent(event)) return "promise";
+  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type) ? "progress" : null;
 }

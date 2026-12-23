@@ -107,6 +107,7 @@ test("a dead or unstartable Codex substrate is availability, a deadline is recog
   );
   for (const [kind, expected] of [
     ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+    ["agy-rate-limited", { class: "availability", rule: "agy.rate-limit" }],
     ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
     ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }]
   ] as const) {

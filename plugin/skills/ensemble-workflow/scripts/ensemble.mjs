@@ -20764,7 +20764,7 @@ function diagnosedCause(evidence) {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? agyLoggedError(evidence)?.status ?? codexBadRequestStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
@@ -20781,7 +20781,7 @@ function diagnosedCause(evidence) {
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  const authentication = status != null ? status === 401 : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
+  const authentication = status != null && engine !== "agy" ? status === 401 : status === 401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -20805,10 +20805,17 @@ function codexBadRequestStatus(evidence) {
 }
 function saysCredentialRefused(evidence) {
   const { engine, failure, diagnostics } = evidence;
+  const logged = agyLoggedError(evidence);
+  if (logged !== null) return refusesCredential([logged.message], [logged.name]);
   return refusesCredential(
     engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+function agyLoggedError({ engine, diagnostics }) {
+  const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : void 0;
+  const [status, name, message] = ["status", "name", "message"].map((key) => objectField(logged, key));
+  return typeof status === "number" && typeof name === "string" && typeof message === "string" ? { status, name, message } : null;
 }
 function codexTurnErrorOf({ appServerDiagnostic }) {
   if (appServerDiagnostic?.payload == null) return [];
@@ -20835,7 +20842,7 @@ function authenticationFailure({ engine, failure: { message: diagnostic }, lean,
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${signInStep(engine)} Engine diagnostic: ${diagnostic}` };
 }
 function signInStep(engine) {
-  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
+  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in, or, where agy uses a model gateway, correct the key in `AGY_LLM_GATEWAY_API_KEY`." : "Run `opencode auth login` for the provider you selected.";
 }
 var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "empty-output",
@@ -21004,6 +21011,8 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-invalid-prompt-reply", { class: "output", rule: "agy.invalid-prompt-reply" }],
   // agy reported its account's quota used up in place of an answer.
   ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+  // agy's log gives the provider's 429 behind its notice, past agy's own retries.
+  ["agy-rate-limited", { class: "availability", rule: "agy.rate-limit" }],
   // agy reported its provider overloaded, past its own retries.
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
   // agy reported its provider's server error, past its own retries.
@@ -24576,7 +24585,7 @@ var ClaudeEngineInvocation = class {
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
-  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure = null;
@@ -28862,7 +28871,7 @@ var AgyServerLog = class {
       return null;
     }
     const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trimStart());
+    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
   async #file() {
@@ -29193,10 +29202,6 @@ var AgyWorker = class _AgyWorker {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
   }
-  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
-  async errorBehind(notice) {
-    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
-  }
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
   async unprovenStrip(turn) {
     return await this.guard?.unproven(this.#recordOf, turn) ?? null;
@@ -29392,7 +29397,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     replies: [],
     finalText: "",
     notice: null,
-    noticeError: null,
+    loggedError: null,
     written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
@@ -29583,7 +29588,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
-  if (turn.notice !== null) turn.noticeError = await worker.errorBehind(turn.notice);
+  if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
   return turn;
 }
 function safely(observe2) {
@@ -29682,6 +29687,7 @@ function turnEvidence(worker, turn, context) {
         session_id: worker.session.id,
         stop_reason: turn.replies.at(-1)?.stopReason ?? null,
         ...requestError !== void 0 ? { error: { code: requestError.code ?? null, message: requestError.message } } : {},
+        ...turn.loggedError !== null ? { logged_error: { ...turn.loggedError } } : {},
         ...turn.promptCut !== null ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } } : {},
         ...taskFileDiagnostics(turn.taskFile)
       },
@@ -29695,7 +29701,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeError, modelless);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.loggedError, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -29718,7 +29724,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeError, modelless);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.loggedError, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -29755,11 +29761,17 @@ var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out 
 function isProviderOutage(error, words) {
   return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
 }
-function noticeFailure(notice, error, modelless) {
+function noticeMessage(notice, logged) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
+  return logged === null || notice.includes(`${logged.name} (code ${logged.status})`) ? message : `${message} (in agy's log: ${logged.name} (code ${logged.status}))`;
+}
+function noticeFailure(notice, logged, modelless) {
+  const message = noticeMessage(notice, logged);
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (logged?.status === 429) return { kind: "agy-rate-limited", message };
   const words = noticeWords(notice);
+  const error = logged ?? agyReportedError(words);
   if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };

@@ -1146,7 +1146,11 @@ The fields present throughout a record's lifetime are:
     An agy attempt that sent its message supplies `diagnostics.agy`: the
     `session_id`, the turn's `stop_reason` (`null` without a prompt
     reply), the JSON-RPC `error` (`code` and `message`) where agy answered
-    the prompt with one, and `prompt_cut` (`kept_bytes`, `cut_bytes` and
+    the prompt with one, `logged_error` where the turn ended in agy's own
+    notice of a failure and the log agy's server keeps gives the provider's
+    error behind it (its HTTP `status`, its `name`, such as
+    `RESOURCE_EXHAUSTED` or agy's own `request failed` where the provider
+    gives none, and its `message`), and `prompt_cut` (`kept_bytes`, `cut_bytes` and
     the `record` that shows the cut) where the turn replied and agy's own
     record shows it cut the turn's message, and `task_file` (its `path`
     and the task's `bytes`) where the task was too long to send whole and
@@ -1374,10 +1378,11 @@ on the same target.
 | `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
+| `agy.rate-limit` | `availability` | agy ended the turn in its own notice, and its log gives the provider's status as 429, past agy's own retries (kind `agy-rate-limited`). A notice that says a quota is used up is `agy.quota-reached` |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
 | `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx or 408, or of a provider that timed out, past its own retries (kind `agy-provider-error`). Ensemble reads the status, and the name of the error, from the log agy's server keeps, since the notice can leave them out, as it does for a model gateway's JSON error, and otherwise from the notice. Only where neither gives a status do the notice's words count: agy's own for a timeout, or the standard words of a 5xx (such as `Internal server error` or `Bad Gateway`). One whose error has a name that puts the fault on the request, such as `INVALID_ARGUMENT`, or `invalid_request_error` in a response agy passes on whole, is `agy.turn-error`; its words are not read for that. One whose words refuse a credential is `agy.authentication-failure` |
 | `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where the call names a model or an effort, which is *pre-spawn* |
-| `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in |
+| `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in. The failure's message ends with the status and name agy's log gives the provider's error, where the notice leaves them out, as it does under every rule read from a notice. A logged 401, or a logged 400, 403, 407 or 422 whose words or name refuse the credential itself, is `agy.authentication-failure` |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |
 | `agy.stop-reason` | `unclassified` | agy ended the turn other than normally: a refusal, a token or request limit, or a cancel it made itself |

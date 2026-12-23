@@ -316,7 +316,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending: PendingSubmission | null = null;
-  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused: Submission | null = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure: ClaudeDeliveryError | ClaudePromptAlteredError | null = null;

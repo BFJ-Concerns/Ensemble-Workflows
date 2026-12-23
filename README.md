@@ -31,9 +31,10 @@ family can check another's work within a single run.
 ## Requirements
 
 - Node.js 24.14.0 or later.
-- The CLI for each engine you use, installed and signed in: `codex` for
-  Codex, `claude` (Claude Code) for Claude, `opencode` (1.19 or 2) for
-  opencode, and `agy` for agy.
+- The CLI for each engine you use, installed and able to reach its models
+  however it is configured (signed in, with an API key, or through its own
+  model provider): `codex` for Codex, `claude` (Claude Code) for Claude,
+  `opencode` (1.19 or 2) for opencode, and `agy` for agy.
   opencode models must also be declared in the
   [machine configuration](docs/configuration.md#opencode_models). The
   `zcode` engine needs a ZCode that takes a run's provider, model and

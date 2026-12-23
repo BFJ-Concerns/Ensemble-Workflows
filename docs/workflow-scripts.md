@@ -726,10 +726,12 @@ agy asks its client to approve every tool call, and Ensemble grants each one,
 once where agy offers that, so no turn waits on an approval nobody will give.
 
 `strip` is the one opt-in restriction. It removes a named tool-surface
-capability — `"skills"` (the skill tool) or `"agents"` (subagent and
-agent-messaging tools) — and nothing else: stripping `agents` does not stop a
-worker running processes from a shell. A run-wide `--strip` and a call's own
-`strip` combine; a call can add strips but never lift a run-wide one.
+capability — `"skills"` (skill loading: the skill tool on engines that have
+one, or the skill listing and `$name` loading on Codex) or `"agents"`
+(subagent and agent-messaging tools) — and nothing else: stripping `agents`
+does not stop a worker running processes from a shell. A run-wide `--strip`
+and a call's own `strip` combine; a call can add strips but never lift a
+run-wide one.
 
 - **Codex** applies both through a per-thread configuration overlay when the
   thread starts. For `agents`, the overlay sets `agents.enabled` to `false`
@@ -1784,9 +1786,11 @@ Feedback appears only once the raiser has polled and judged the answer. Until
 then the listing is as it was before the answer: `open` with no rejection
 fields for a first answer, and still `bounced` with the earlier rejection for
 one that corrects a rejected answer. Neither says that the new answer was
-accepted or rejected. In `ensemble holds --json`, a rejection belongs to the
-new answer only if its `answer_rejection.rejected_at` is later than the moment
-that answer was put in place. An accepted answer removes the hold. A hold can
+accepted or rejected. In `ensemble holds --json`, `answer_rejection.rejected_at` has millisecond
+precision, so a rejection made in the same millisecond as the answer can carry
+the same timestamp: the time is a clue, and a changed `answer_rejection` record
+(a different timestamp, reason, or verdict) is what shows the new answer was
+judged. An accepted answer removes the hold. A hold can
 also go because its `timeoutMs` ran out, because the run ended, or because its
 raiser was found dead and the hold retired. Where the difference matters, read
 `hold_events` in the run's archive: an accepted answer has an `answered` entry

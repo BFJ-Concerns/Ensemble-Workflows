@@ -36,7 +36,7 @@ admitted in the order they asked.
 | `lean` | Refused | Yes | Yes | Refused | Refused |
 | `session()` | Yes | Yes | Refused | Yes | Yes |
 | Fallback chain entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
-| Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input when too long for one command-line argument (128 KiB on Linux) | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
+| Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input; the runtime sets no limit | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
 
 "Refused" means the call throws before its worker spawns. A task sent as a
 file is one the worker is told to read, and nothing checks that it read all
@@ -113,22 +113,48 @@ Workers are Claude Code background sessions.
 
 Each attempt is one run of the opencode CLI.
 
-- **Needs:** the `opencode` CLI, able to reach the provider of each model
-  it is asked for, however that provider is configured
-  (`opencode auth login` signs one in), and the model declared in the
-  machine configuration's `opencode_models` section. The runtime ships no
-  models:
-  without a declaration every opencode call is refused before it spawns,
-  and the refusal names the section, the file, and the models that are
-  declared. See [machine-configuration.md](machine-configuration.md).
+- **Needs:** the `opencode` CLI, release 1.19 or 2, able to reach the
+  provider of each model it is asked for, however that provider is
+  configured (`opencode auth login` signs one in), and the model declared
+  in the machine configuration's `opencode_models` section. The runtime
+  ships no models: without a declaration every opencode call is refused
+  before it spawns, and the refusal names the section, the file, and the
+  models that are declared. See
+  [machine-configuration.md](machine-configuration.md).
+- **Two releases, one script:** the runtime asks the installed CLI which
+  release it is and drives that one. A script is written the same for
+  both, and the entries below say where the two differ.
 - **Model:** required. Give a declared key or its `provider/model` route.
 - **Effort:** a canonical level, or one of the raw variant names the
   model's declaration lists.
 - **No sessions.** `session()` on `opencode` is refused. An opencode entry
   can sit in a one-shot call's fallback chain, never in a session's.
+- **Prompt size:** every prompt reaches opencode on its standard input, so
+  it may be any length and begin with any character, a `-` included. The
+  runtime sets no limit.
 - **Permissions:** the runtime starts opencode with its permission prompts
   approved automatically. Explicit denies in the operator's opencode
   configuration still apply.
+- **A server of its own:** on opencode 2 each worker gets a private
+  opencode server, run in the worker's own environment. It does not join
+  the opencode background service the user may have running, and starts
+  none.
+- **`strip`:** the call is refused before the worker spawns where a
+  permission rule in the operator's opencode configuration overrides the
+  denial. On opencode 1 it is refused as well where an external plugin is
+  active, because a plugin there can change the permissions after the
+  runtime has checked them; a worker that is also `lean` loads no plugins
+  and is not refused for one. The refusal says what it found. That
+  configuration is the operator's: ask the user, or put the leg on another
+  engine. On opencode 2 an `agents` strip also withholds the tools that
+  drive other opencode sessions and the tools that schedule prompts.
+- **`lean`:** on opencode 1.19.6 a lean worker fails as
+  `authentication-failure` when its provider's API key is kept in
+  opencode's configuration. opencode masks the key in the configuration it
+  reports, which is what a lean worker's configuration is built from, and
+  the provider refuses the mask. The key itself is good, and the same call
+  without `lean` answers: drop `lean` from that call before asking the user
+  to sign in. Lean works on opencode 2.6.7.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`
@@ -198,7 +224,7 @@ Each turn is one headless run of the ZCode CLI.
 
 | What the failure says | What to do |
 |---|---|
-| `authentication-failure`, or a sign-in is required | Give the user the sign-in step the message names. Signing in is the user's to do |
+| `authentication-failure`, or a sign-in is required | Give the user the sign-in step the message names. Signing in is the user's to do. For a `lean` worker on opencode 1, read *`lean`* under `opencode` first |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |

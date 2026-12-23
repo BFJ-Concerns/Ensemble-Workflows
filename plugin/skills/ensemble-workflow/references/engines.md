@@ -32,7 +32,7 @@ admitted in the order they asked.
 | `model` | Optional | Optional | Required: a model the machine configuration declares | Optional: a base name `agy` lists | Required: `provider/model` |
 | `effort` with none given | Engine default | Engine default | Engine default | Engine default | The model's highest listed level |
 | `schema` | Enforced by the backend, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked |
-| `strip` | Yes | Yes | Yes | Refused | Yes |
+| `strip` | Yes | Yes | Yes | Yes | Yes |
 | `lean` | Refused | Yes | Yes | Refused | Refused |
 | `session()` | Yes | Yes | Refused | Yes | Yes |
 | Fallback chain entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
@@ -142,7 +142,22 @@ Each worker is one session of Google's Antigravity CLI.
   level is not part of the name, it is the call's `effort`. A model `agy`
   does not list throws before any prompt is sent, and the error names what
   `agy` offers.
-- **No `strip` and no `lean`:** both are refused before the worker spawns.
+- **No `lean`:** it is refused before the worker spawns.
+- **`strip`:** a `skills` strip is refused where `agy` still lists a skill
+  its exclusions do not reach: one in `~/.gemini/antigravity-cli/skills`,
+  `~/.gemini/skills` or a plugin. The error names the skill. The strip is
+  confirmed again as each turn starts, `agy`'s automatic follow-ups and
+  subagents included, which adds about a second. A skill added during the
+  run is hidden, or the call is refused if `agy` cannot hide it. An `agents`
+  strip also takes away the skills `agy` itself ships.
+- **A reached quota:** `agy` ends the turn normally and sends a notice of
+  its own in place of an answer, such as `⚠ Individual quota reached. …
+  Resets in 3h12m5s.` The runtime fails the attempt for availability as
+  `agy-quota-reached`, with the notice in the message, so the call moves to
+  its next fallback entry. The notice is never returned as the answer. An
+  overloaded provider does the same as `agy-overloaded`. Any other such
+  notice fails as `agy-turn-error` and is retried on `agy`, unless its words
+  show a failure known on every engine, such as a refused sign-in.
 - **The answer** is the message text after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the
@@ -224,7 +239,7 @@ message other agents). Use it when a leg should do its work itself, with no
 delegating and no skill of the operator's steering it.
 
 - It is enforced through the engine's own configuration, never through the
-  prompt, on `codex`, `claude`, `opencode` and `zcode`. `agy` refuses it.
+  prompt, on every engine.
 - It removes the tool, not the ability: a worker stripped of `agents` can
   still start processes from its shell.
 - Where the runtime cannot confirm the capability is gone, the call is

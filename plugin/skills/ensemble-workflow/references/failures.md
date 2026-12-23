@@ -34,8 +34,7 @@ the script was written or in the machine it runs on, and they throw so that
 neither can pass unnoticed:
 
 - an unrecognised option, an invalid option value, or an option the named
-  engine cannot honour (`strip` on `agy`, `lean` on `codex`, `session()` on
-  `opencode`);
+  engine cannot honour (`lean` on `codex`, `session()` on `opencode`);
 - no `engine` and no `target`, an unknown engine, a `target` the machine
   does not bind, or a `target` beside an `engine` or `model`;
 - an `opencode` or `zcode` call with no model, or an `opencode` model the

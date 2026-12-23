@@ -7,7 +7,12 @@
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
-//     record?: { bound: number | number[] } }
+//     record?: { bound: number | number[], modelMessage?: string },
+//     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
+//     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
+//     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
+// `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
+// custom `result` and at each session/cancel: a background command's end.
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
@@ -20,8 +25,35 @@
 // sections and cut past `bound` bytes with agy's `<truncated N bytes>` mark.
 // A list of bounds gives the nth turn (counted as `turns` are) the nth, the
 // last serving the rest.
+// It loads `--agent` and `--add-dir` as agy 1.6.2 does. A session started
+// with `--add-dir` lists its commands just after it opens, a loaded agent's
+// or added directory's skills among them. A named agent that cannot load is
+// silently the default one: `agentsFail` makes every one fail, or only those
+// of a session without a stand-in gateway; `stillOffers` are tools a loaded
+// one has beyond those it names. Started with AGY_LLM_GATEWAY_URL,
+// a prompt posts a title request and then one carrying its tools and the
+// skills it lists, and the refusal ends the turn in a notice. `skills` are
+// the skill directories the session finds, `signedInSkills` those that only
+// one without a stand-in gateway finds, and `skillsFrom` a directory whose
+// entries are more, as are those of `.agents/skills` in every further
+// `--add-dir`; a skills.json that excludes their names hides them.
+// `unhideable` ones, and the entries of `unhideableFrom`, are listed regardless.
+// Skills and skills.json are read as each turn starts: at a prompt, and at a
+// `turn` step. The `PreInvocation` hook of the added directory's hooks.json
+// then runs, and stops the turn before any step by answering `terminate`.
+// As agy 1.6.2 does, the agent starts a stopped `turn` again at once, except
+// under a named agent; there, as where a prompt began the turn, it replies
+// `end_turn` with no more, and the steps left are played at the next prompt.
+// `hooks` makes it run none, heed none, or run none without a gateway. `addsFirst` is a skill directory a session without a
+// gateway creates just before its first prompt.
+// `launches` is a file that gains one JSON line per start: its arguments, and whether a
+// gateway was set.
 //   { update: {...} }           send one session/update
 //   { permission: toolCallId }  ask approval, then report the answer received
+//   { turn: true }              start an automatic turn in the same conversation
+//   { turn: path }              start a subagent's turn, working in that directory too
+//   { add: path }               create a skill directory
+//   { listSkills: true }        send the names of the skills listed this turn
 //   { echo: true }              send the prompt's text back as a message chunk
 //   { raw: "..." }              write a line as it stands
 //   { stderr: "..." }           write to stderr
@@ -31,7 +63,8 @@
 //   { error: { code, message } } end the turn with a JSON-RPC error
 //   { result: {...} }           send a custom prompt result
 //   { exit: code }              exit at once, the turn unanswered
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Buffer } from "node:buffer";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -47,6 +80,82 @@ const LEVELS = {
   "gpt-oss-120b-medium": []
 };
 const USAGE = { inputTokens: 100, outputTokens: 7, cachedReadTokens: 40, cachedWriteTokens: 0, thoughtTokens: 3, totalTokens: 110 };
+
+const DEFAULT_TOOLS = [
+  "read_file", "run_command", "manage_task", "update_steps", "send_message", "schedule", "invoke_subagent", "define_subagent",
+  "manage_subagents", "write_file", "edit_file", "search_web", "run_workflow", "swarm", "ask_question"
+];
+const gateway = process.env.AGY_LLM_GATEWAY_URL;
+const argument = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
+const loadedSurface = (workspaces) => loadSurface(argument("--agent"), argument("--add-dir"), workspaces);
+if (script.launches !== undefined) {
+  appendFileSync(script.launches, `${JSON.stringify({ args: process.argv.slice(2), gateway: gateway !== undefined })}\n`);
+}
+
+const entriesOf = (directory) => (directory !== undefined && existsSync(directory) ? readdirSync(directory).map((name) => path.join(directory, name)) : []);
+/** The workspaces the session was started with beyond its own directory and the first it was given. */
+const furtherDirectories = process.argv.filter((_, index) => process.argv[index - 1] === "--add-dir").slice(1);
+
+/** The commands, tools and skills a session has under the agent and directory it was started with. */
+function loadSurface(agent, directory, workspaces = furtherDirectories) {
+  const loaded = { commands: ["goal", "swarm"], tools: DEFAULT_TOOLS, skills: [
+    ...(script.skills ?? []),
+    ...(gateway === undefined ? script.signedInSkills ?? [] : []),
+    ...entriesOf(script.skillsFrom),
+    ...workspaces.flatMap((workspace) => entriesOf(path.join(workspace, ".agents", "skills")))
+  ] };
+  if (directory !== undefined) {
+    const root = path.join(directory, ".agents");
+    if (existsSync(path.join(root, "skills"))) loaded.commands.push(...readdirSync(path.join(root, "skills")));
+    if (existsSync(path.join(root, "skills.json"))) {
+      const { exclude } = JSON.parse(readFileSync(path.join(root, "skills.json"), "utf8"));
+      loaded.skills = loaded.skills.filter((skill) => !exclude.includes(path.basename(skill)));
+    }
+    const fails = script.agentsFail === true || (script.agentsFail === "signed-in" && gateway === undefined);
+    if (agent !== undefined && !fails) {
+      const definition = readFileSync(path.join(root, "agents", `${agent}.md`), "utf8");
+      const field = (name) => JSON.parse(new RegExp(`^${name}: (.*)$`, "m").exec(definition)[1]);
+      loaded.tools = [...field("tools"), ...(script.stillOffers ?? [])];
+      loaded.commands = ["schedule", ...field("skills").map((skill) => path.basename(skill))];
+    }
+  }
+  loaded.skills = [...loaded.skills, ...(script.unhideable ?? []), ...entriesOf(script.unhideableFrom)];
+  return loaded;
+}
+const surface = loadedSurface();
+
+/** Starts a turn: gathers its skills, then runs its hook. Returns what it gathered, or null where the hook stopped it. */
+async function startTurn(conversationId, workspaces = furtherDirectories) {
+  const gathered = loadedSurface(workspaces);
+  const manifest = path.join(argument("--add-dir") ?? "", ".agents", "hooks.json");
+  const runs = script.hooks !== "never" && !(script.hooks === "signed-out" && gateway === undefined);
+  if (argument("--add-dir") === undefined || !existsSync(manifest) || !runs) return gathered;
+  const [{ command }] = Object.values(JSON.parse(readFileSync(manifest, "utf8")))[0].PreInvocation;
+  const child = spawn("sh", ["-c", command], { stdio: ["pipe", "pipe", "ignore"] });
+  child.stdin.end(JSON.stringify({
+    hookEventName: "PreInvocation", invocationNum: 0, conversationId, cwd: process.cwd(), workspacePaths: [process.cwd(), ...workspaces]
+  }));
+  let output = "";
+  for await (const chunk of child.stdout) output += chunk;
+  return JSON.parse(output).terminationBehavior === "terminate" && script.hooks !== "unheeded" ? null : gathered;
+}
+
+/** Sends a turn's model requests to the stand-in gateway and ends the turn as its refusal does. */
+async function playGatewayTurn(id, sessionId) {
+  const post = (body) => globalThis.fetch(`${gateway}/v1beta/models/m:streamGenerateContent`, { method: "POST", body: JSON.stringify(body) });
+  const gathered = await startTurn(sessionId);
+  if (gathered === null) return send({ id, result: { stopReason: "end_turn" } });
+  const { skills, tools } = gathered;
+  const listing = skills.map((skill) => `- ${path.basename(skill)} (${skill}/SKILL.md): Does something.\n`).join("");
+  await post({ contents: [], systemInstruction: { parts: [{ text: "Name this conversation." }] } });
+  await post({
+    contents: [],
+    systemInstruction: { parts: [{ text: `<identity>\n</identity>\n${listing === "" ? "" : `<skills>\nAvailable skills:\n${listing}</skills>\n`}` }] },
+    tools: [{ functionDeclarations: tools.map((name) => ({ name })) }]
+  });
+  process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: "notice", content: { type: "text", text: "\n⚠ refused\n" } }));
+  send({ id, result: { stopReason: "end_turn" } });
+}
 
 const sessions = new Map();
 const awaitingClient = new Map();
@@ -111,15 +220,33 @@ function recordUserInput(sessionId, prompt, bound) {
   const at = new Date().toISOString();
   appendFileSync(record, [
     { step_index: steps, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content },
-    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "Planned." }
+    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: script.record.modelMessage ?? "Planned." }
   ].map((step) => `${JSON.stringify(step)}\n`).join(""));
 }
+
+const sendUpdates = (sessionId, steps) => steps.forEach((step) => process.stdout.write(update(sessionId, step.update)));
 
 async function playTurn(id, sessionId, prompt, steps) {
   const session = sessions.get(sessionId);
   let stopReason = "end_turn";
-  for (const step of steps) {
+  const leave = (left, usage) => {
+    session.left = left;
+    send({ id, result: { stopReason: session.cancelRequested ? "cancelled" : "end_turn", ...usage } });
+  };
+  let gathered = await startTurn(sessionId);
+  if (gathered === null) return leave(steps);
+  for (const [index, step] of steps.entries()) {
+    if (step.add !== undefined) mkdirSync(step.add, { recursive: true });
+    if (step.turn !== undefined) {
+      const start = () => (step.turn === true ? startTurn(sessionId) : startTurn(`${sessionId}-subagent`, [step.turn]));
+      do gathered = await start(); while (gathered === null && argument("--agent") === undefined && !session.cancelRequested);
+      if (gathered === null) return leave(steps.slice(index + 1), { usage: USAGE });
+    }
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
+    if (step.listSkills === true) {
+      const text = `skills: ${gathered.skills.map((skill) => path.basename(skill)).join(" ")}`;
+      process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }));
+    }
     if (step.echo === true) {
       const text = (prompt ?? []).map((block) => block.text ?? "").join("");
       process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }));
@@ -129,7 +256,11 @@ async function playTurn(id, sessionId, prompt, steps) {
     if (step.exit !== undefined) process.exit(step.exit);
     if (step.stop !== undefined) stopReason = step.stop;
     if (step.error !== undefined) return send({ id, error: step.error });
-    if (step.result !== undefined) return send({ id, result: step.result });
+    if (step.result !== undefined) {
+      send({ id, result: step.result });
+      if (script.afterReply !== undefined) setTimeout(() => sendUpdates(sessionId, script.afterReply), 50);
+      return;
+    }
     if (step.permission !== undefined) {
       const requestId = String(++nextRequestId);
       const answered = new Promise((resolve) => awaitingClient.set(requestId, resolve));
@@ -177,19 +308,29 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     // One write, so the update can reach the client in the same read as the reply.
     return process.stdout.write(
       frame({ id, result: { sessionId, configOptions: configOptions(session), _meta: { scripted: { cwd: params.cwd } } } }) +
-      update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 })
+      update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 }) +
+      (argument("--add-dir") === undefined ? "" :
+        update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: surface.commands.map((name) => ({ name, description: name })) }))
     );
   }
   const session = sessions.get(params?.sessionId);
   if (method === "session/set_config_option") return setConfigOption(id, session, params);
+  if (method === "session/prompt" && gateway !== undefined) return void playGatewayTurn(id, params.sessionId);
   if (method === "session/prompt") {
-    const steps = nextTurn();
+    if (script.addsFirst !== undefined && turnsPlayed === 0) mkdirSync(script.addsFirst, { recursive: true });
+    if (session !== undefined) session.cancelRequested = false;
+    const steps = session?.left ?? nextTurn();
+    if (session !== undefined) session.left = undefined;
     if (script.record !== undefined) {
       const bounds = [script.record.bound].flat();
       recordUserInput(params.sessionId, params.prompt, bounds[Math.min(turnIndex, bounds.length - 1)]);
     }
     return void playTurn(id, params.sessionId, params.prompt, steps);
   }
-  if (method === "session/cancel") return session?.cancelled?.();
+  if (method === "session/cancel") {
+    if (session !== undefined) session.cancelRequested = true;
+    sendUpdates(params.sessionId, script.onCancel ?? []);
+    return session?.cancelled?.();
+  }
   send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
 });

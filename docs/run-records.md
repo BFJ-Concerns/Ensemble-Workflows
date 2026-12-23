@@ -965,6 +965,8 @@ The fields present throughout a record's lifetime are:
   succeeds; a refused preparation claims no enforcement or live inventory.
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
+  agy's `agents` detail names the built-in tools the worker kept, and its
+  `skills` detail every skill excluded when the call was prepared.
 - `lean`: `{ requested: true, route, detail }` for a lean worker, recording
   the dispatching engine's route, or `null` when no lean start was requested.
   A missing `lean` field means the context mode is unrecorded.
@@ -1171,8 +1173,8 @@ transcripts are copied from the background session's JSONL before the session
 is removed. opencode
 transcripts keep the `opencode run --format json` event stream plus the
 session export when available. agy transcripts (`transcript.agy.jsonl`) hold,
-for each attempt, the prompt sent, every `session/update` the turn produced
-and the `session/prompt` reply, one JSON value per line; a turn that did not
+for each attempt, each message sent, every `session/update` the turn produced
+and each `session/prompt` reply, one JSON value per line; a turn that did not
 end on its own reply is marked `partial: true`. zcode transcripts keep the
 run's `--output-format stream-json` event lines, its closing `result` line
 included; a held session's transcripts are per turn, each naming the zcode
@@ -1244,8 +1246,11 @@ on the same target.
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
-| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, or opened no session; no prompt was sent |
+| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared; no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
+| `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
+| `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
+| `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`) |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |
 | `agy.stop-reason` | `unclassified` | agy ended the turn other than normally: a refusal, a token or request limit, or a cancel it made itself |
@@ -1301,7 +1306,7 @@ the disjoint summary vocabulary above.
 | Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
 | opencode | At most one derived event, with `last` equal to `total`, aggregated for that attempt. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
-| agy | At most one event per turn. `last` is the usage from the `session/prompt` reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
+| agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
 | zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result, or the sum of its completed model requests where the run ended without one. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 
 To reproduce an attempt's summary, sum its events' `last` breakdowns and

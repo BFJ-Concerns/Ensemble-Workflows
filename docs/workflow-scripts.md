@@ -556,7 +556,7 @@ lists the accepted type names, and invalid `properties` asks for a JSON object.
 | `effort` | Resolved per model before thread creation | Resolved before session creation (`none` and `minimal` become `low`) | Canonical level resolved per model, or a declared raw `variant` | Resolved per model against the levels agy lists for it, then set as the session's thought level | Resolved per model against the reasoning levels zcode lists for it |
 | `schema` | Enforced by the Codex backend and checked again by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble |
 | `timeoutMs` | Ends the turn | Ends the wait for the session | Kills the subprocess | Cancels the turn, including any background follow-up. Ensemble stops the worker unless agy confirms within ten seconds with a prompt reply or, after the original reply, a failed update for the last outstanding background command | Kills the subprocess |
-| `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Not supported: throws before the worker spawns | Enforced by withholding zcode's tools for the run |
+| `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Enforced through a custom agent and agy's skill exclusions, confirmed before the worker spawns | Enforced by withholding zcode's tools for the run |
 | `lean` | Not supported: throws before the worker spawns | Custom context disabled with safe mode at dispatch | Isolated configuration with provider settings and permissions | Not supported: throws before the worker spawns | Not supported: throws before the worker spawns |
 | `fallback` entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
 | `session()` | Yes | Yes | No: throws before the worker spawns | Yes | Yes |
@@ -787,10 +787,48 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   and agent permission rules before launching the worker. The dispatch
   refuses the strip if a rule overrides a deny or an active external
   plugin can change the permissions after configuration loads.
-- **agy** rejects any strip before the worker spawns. Its `session/new`
-  takes a `DisableBuiltInTools` setting, read from agy 1.5.14 and never
-  driven, so no route that withholds its skills or subagent tools has been
-  established.
+- **agy** loads a stripped worker's restrictions from a private directory
+  in the system's temporary directory, passed with `--add-dir` and removed
+  when the run ends.
+  - An `agents` strip runs the worker as a custom agent (`--agent`) whose
+    built-in tools are `read_file`, `write_file`, `edit_file`,
+    `run_command`, `manage_task`, `schedule`, `update_steps`, `search_web`
+    and `ask_question`. That leaves out every tool that starts or messages
+    a subagent, `browser_subagent` included. The worker keeps the
+    operator's rules, skills and MCP servers. It loses the skills agy itself ships and the parts of agy's
+    own prompt about subagents and slash commands.
+  - A `skills` strip excludes every skill agy lists, by directory name, in
+    a `skills.json`. agy has no skill tool: it lists skills for the model
+    to read, so a stripped worker is told of none, and could still read a
+    `SKILL.md` it came upon. agy's exclusions do not reach skills in
+    `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` or a plugin. If
+    agy still lists one, the call is refused, naming it.
+
+  Before the first such worker in a directory starts, Ensemble opens up to
+  three short agy sessions whose model provider is a stand-in on this
+  machine, reads the tools and skills agy would have sent a model, and
+  refuses the strip if one it should have removed is there. No model is
+  called. Later calls in that directory with the same strips share the
+  restrictions. If agy cannot start or is signed out, that is an
+  availability failure and a remaining fallback entry is tried. Every
+  stripped worker is checked as it opens, and is stopped before its prompt
+  if agy did not load the restrictions.
+
+  agy reads its skills afresh at the start of every turn, so a `skills`
+  strip is confirmed again in the same way each time: for a message, for
+  agy's automatic follow-up to a background command or timer, and for a
+  subagent's turn. The private directory carries an agy hook that holds the
+  turn, before agy calls its model, until Ensemble has looked. This adds
+  about a second to a turn. If a skill has been added, Ensemble excludes it
+  and agy starts the turn again without it. Where agy does not start it
+  again by itself, Ensemble sends a blank message, which the transcript
+  shows; the task is not sent twice. If agy cannot hide the new skill, the
+  worker's turn is stopped there and the call is refused, naming the skill.
+  A strip is also refused where agy does not run the hook or does not heed
+  it, which is tried before the first worker starts.
+
+  The worker sees the private directory as a second workspace, whose top
+  level is read-only. Its shell can still run `agy` itself.
 - **zcode** withholds whole tools for the run with `--disallowed-tools`: a
   `skills` strip withholds the `Skill` tool, an `agents` strip the `Agent`
   subagent tool and the `CreateWorkflow` dynamic-workflow tool. A withheld
@@ -900,7 +938,8 @@ cannot pass silently:
   could not be opened, an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
-  be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
+  be enforced (on agy, a `skills` strip can be found so while the worker
+  runs, and throws then too), or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
   sentinel record it as the run's error. Before an engine's first attempt in a
@@ -1422,9 +1461,31 @@ signed in to, and the `agy` binary is found on the worker environment's
   availability; a turn agy itself ended other than normally — a refusal, a
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is
   unclassified. Any other JSON-RPC error on a prompt (`agy-prompt-error`)
-  is recorded with `rule: null`: what a reached usage limit looks like has
-  not been observed. In a held session, a worker that is gone is
-  `session-lost`.
+  is recorded with `rule: null`. In a held session, a worker that is gone
+  is `session-lost`.
+- **A reached quota, and agy's other notices:** when a model request fails,
+  agy ends the turn normally and sends a notice of its own where the answer
+  would be: a line opening with `⚠`, such as `⚠ Individual quota reached. …
+  Resets in 3h12m5s.` or `⚠ You have exhausted your quota on this model.`
+  The attempt fails with the notice in its message, on text and schema
+  calls alike, and the notice is never the call's answer. A worker that
+  writes a line of the same form has answered: after a worker's message agy
+  reports the model's usage or records the message as the model's, and it
+  does neither for a notice of its own. agy sends the notice at once even
+  while the worker's shell commands still run. The attempt fails then too,
+  without waiting for them or for a follow-up, and Ensemble cancels them.
+  - A quota or prepaid balance used up (`agy-quota-reached`,
+    `agy.quota-reached`) is availability, so the call moves to its next
+    chain entry. With none left it retries within the attempt bound and
+    resolves its failure value.
+  - An overloaded provider (`agy-overloaded`, `agy.overloaded`) is
+    availability too.
+  - Any other notice (`agy-turn-error`) is unclassified
+    (`agy.turn-error`) and retried on agy, unless its words show a failure
+    the runtime knows on every engine, such as a refused sign-in.
+
+  agy waits out a short rate limit itself, inside the turn. A held
+  session's retry sends the whole turn again, since agy never answered it.
 - **Prompt size:** agy (1.5.29 and 1.6.1) takes a prompt's text as one
   user request, wraps it in sections of its own (the local time, and the
   model on a first turn) and shows the worker at most 192,000 bytes of the
@@ -1464,7 +1525,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   the record is absent or unreadable, the turn's answer stands.
 - **What agy leaves behind:** each session leaves its conversation database
   under `~/.gemini/antigravity-cli/conversations/` and each process a
-  presence lock, which agy itself never removes.
+  presence lock, which agy itself never removes. The sessions that confirm
+  a strip leave the same.
 
 ### Budgets
 

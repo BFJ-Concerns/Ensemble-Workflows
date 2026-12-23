@@ -377,7 +377,9 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
 /**
  * The agy engine's failure kinds (`src/agy-engine.ts`). A refused start, a
  * missing sign-in at `session/new` and a session agy would not open are
- * thrown as `AgySubstrateRefusedError`, a substrate refusal. A prompt error
+ * thrown as `AgySubstrateRefusedError`, a substrate refusal. A strip found
+ * not to hold on a worker at work has kinds of its own, where one refused
+ * before the prompt is sent throws. A prompt error
  * with any other JSON-RPC code is left `rule: null` beside agy's own
  * message.
  *
@@ -409,6 +411,12 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
+  // agy listed a skill it cannot hide, which refuses a call outright where it is found before a worker starts, so no chain is consulted.
+  ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
+  // agy could not be asked what it lists, so the turn was stopped before its model was called.
+  ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],
+  // The worker answered, and nothing shows that each of its turns was checked first.
+  ["agy-strip-unchecked", { class: "unclassified", rule: "agy.strip-unchecked" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 

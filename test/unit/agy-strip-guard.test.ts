@@ -316,8 +316,8 @@ test("a record that is there but cannot be read, an agent's or the worker's own,
   await rm(recordOf(OWN));
   await mkdir(recordOf(OWN));
   const error = await guard.unproven(recordOf, ANSWERED);
-  assert.ok(error instanceof CapabilityStripUnsupportedError);
-  assert.match(error.message, /own\) could not be read.*The worker had started/);
+  assert.equal(error?.kind, "agy-strip-unchecked");
+  assert.match(error.message, /own\) could not be read, so nothing shows that the hook ran/);
 });
 
 test("an answer agy's record does not show is unproven, and a turn that gave none needs no record", async (t) => {

@@ -14613,9 +14613,9 @@ var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
   }
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, capability, detail, found = "before-dispatch") {
+  constructor(engine, capability, detail) {
     super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` + (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") + "Remove the strip request, or use an engine that can enforce it."
+      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. Remove the strip request, or use an engine that can enforce it.`
     );
     this.engine = engine;
     this.capability = capability;
@@ -20179,6 +20179,12 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
+  // agy listed a skill it cannot hide, which refuses a call outright where it is found before a worker starts, so no chain is consulted.
+  ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
+  // agy could not be asked what it lists, so the turn was stopped before its model was called.
+  ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],
+  // The worker answered, and nothing shows that each of its turns was checked first.
+  ["agy-strip-unchecked", { class: "unclassified", rule: "agy.strip-unchecked" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 function classifyAttemptFailure(evidence) {
@@ -26803,6 +26809,13 @@ var AgyStripGuard = class {
     if (this.#broken) return {};
     return this.#enforcementOf([...this.#excluded].slice(0, this.#ranUnder));
   }
+  /**
+   * Whether a turn is known to have run unchecked. It stays in the worker's
+   * conversation, so no later message of the worker can be answered.
+   */
+  get broken() {
+    return this.#broken;
+  }
   /** Notes that a message is about to be sent. */
   sending(conversation) {
     this.#own = { conversation, lastTurn: "none", from: null };
@@ -26821,6 +26834,10 @@ var AgyStripGuard = class {
   get leftStopped() {
     return this.#own?.lastTurn === "stopped";
   }
+  /** Whether the worker's model has been let see the last message. */
+  get showedMessage() {
+    return this.#own?.from != null;
+  }
   watch(watcher) {
     this.#watcher = watcher;
   }
@@ -26838,7 +26855,7 @@ var AgyStripGuard = class {
     const { conversation, lastTurn } = this.#own;
     const unchecked = () => {
       this.#broken = true;
-      return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
+      return uncheckedAnswer("agy called its model without running the hook that stops a turn listing a skill added during the run");
     };
     if (this.#broken || lastTurn === "none" && (answered || metered)) return unchecked();
     let own;
@@ -26850,7 +26867,7 @@ var AgyStripGuard = class {
     const ended = this.#answerEnd(own);
     const nextLetThrough = (after) => this.#passed.get(conversation)?.some((steps) => steps > after) === true;
     if (answered && (ended === null || own?.followedUp === true && !nextLetThrough(ended))) {
-      return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
+      return uncheckedAnswer(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = /* @__PURE__ */ new Set([conversation, ...this.#passed.keys()]);
     for (const each of conversations) {
@@ -26898,7 +26915,7 @@ var AgyStripGuard = class {
     try {
       await untilGone(this.#confirm(workspaces), gone);
     } catch (error) {
-      if (!(error instanceof EngineShutdownError)) tell((turn) => turn.onRefused(error));
+      if (!(error instanceof EngineShutdownError)) tell((turn) => turn.onRefused(stoppedTurn(error)));
       tellOwn("stopped", (turn) => turn.onTurnStopped());
       return false;
     }
@@ -26968,7 +26985,7 @@ var AgyStripPreparer = class {
       customisation,
       guard: async () => excludedSkills === null ? null : new AgyStripGuard(
         excludedSkills,
-        (workspaces) => this.#confirm(strip, workspaces, "while-running"),
+        (workspaces) => this.#confirm(strip, workspaces),
         (excluded) => enforcementOf(customisation, excluded)
       ).open(this.#gate)
     };
@@ -26999,16 +27016,16 @@ var AgyStripPreparer = class {
    * its skills; then refuses the strip if anything it should have removed is
    * still there.
    */
-  #confirm(strip, workspaces = [], found = "before-dispatch") {
+  #confirm(strip, workspaces = []) {
     const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
-    return this.#bounded(found, async (signal) => {
+    return this.#bounded(async (signal) => {
       for (; ; ) {
         const before = strip.excludedSkills?.size;
         const surface = await this.#look(strip, further, signal, async () => true);
-        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read", found);
+        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
         if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
         if (strip.excludedSkills?.size === before) {
-          refuseWhatIsLeft(strip.requested, surface, found);
+          refuseWhatIsLeft(strip.requested, surface);
           return;
         }
       }
@@ -27016,7 +27033,7 @@ var AgyStripPreparer = class {
   }
   /** Shows that agy asks before a turn, and calls no model for one it is told to stop; refuses the strip otherwise. */
   #proveStop(strip) {
-    return this.#bounded("before-dispatch", async (signal) => {
+    return this.#bounded(async (signal) => {
       let asked = false;
       const surface = await this.#look(strip, [], signal, async () => {
         asked = true;
@@ -27027,19 +27044,16 @@ var AgyStripPreparer = class {
     });
   }
   /** Runs looks within one bound, and says why where they fail. */
-  async #bounded(found, looks) {
+  async #bounded(looks) {
     const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
     try {
       await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
-      if (error instanceof CapabilityStripUnsupportedError) {
-        throw found === "while-running" ? new CapabilityStripUnsupportedError(error.engine, error.capability, error.detail, found) : error;
-      }
-      if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
+      if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
-      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : void 0);
+      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker: ${reason}`, error instanceof Error ? error : void 0);
     }
   }
   async #look({ cwd, customisation }, workspaces, signal, judge) {
@@ -27121,24 +27135,36 @@ function enforcementOf(customisation, excluded) {
     } : {}
   };
 }
-function refuseWhatIsLeft(strip, surface, found) {
+function refuseWhatIsLeft(strip, surface) {
   const agentTools = surface.tools.filter((tool) => AGENT_TOOLS.includes(tool));
   if (strip.includes("agents") && agentTools.length > 0) {
-    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`, found);
+    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
   }
   if (strip.includes("skills") && surface.listsSkills) {
     const left = surface.skillDirectories.length > 0 ? surface.skillDirectories.join(", ") : "skills this version of Ensemble cannot read";
-    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`, found);
+    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`);
   }
 }
-function unsupported(strip, detail, found) {
-  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail, found);
+function unsupported(strip, detail) {
+  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
 }
-function refusedWhileRunning(detail) {
-  return unsupported(["skills"], detail, "while-running");
+function stoppedTurn(error) {
+  if (error instanceof CapabilityStripUnsupportedError) {
+    return {
+      kind: "agy-strip-refused",
+      message: `the ${JSON.stringify(error.capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${error.detail}`
+    };
+  }
+  return {
+    kind: "agy-strip-unread",
+    message: "the strip could not be checked as a turn of the agy worker started, so the turn was stopped and no answer was taken from it: " + (error instanceof Error ? error.message : String(error))
+  };
+}
+function uncheckedAnswer(detail) {
+  return { kind: "agy-strip-unchecked", message: `the agy worker's answer was set aside, as its "skills" strip is not known to have held: ${detail}` };
 }
 function unreadable(record, error) {
-  return refusedWhileRunning(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` + (error instanceof Error ? error.message : String(error)));
+  return uncheckedAnswer(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` + (error instanceof Error ? error.message : String(error)));
 }
 function frontmatter(fields) {
   return `---
@@ -27657,6 +27683,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     transcript: [],
     stops: [],
     promptCut: null,
+    unprovenStrip: null,
     taskFile
   };
   let stopping = null;
@@ -27747,7 +27774,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     onTurnStopped: () => {
       if (wait !== null) awaitRestart(wait);
     },
-    onRefused: (error) => stop({ kind: "strip-refused", error })
+    onRefused: (failure) => stop({ kind: "strip-refused", failure })
   });
   const converse = async (text) => {
     wait = null;
@@ -27814,11 +27841,10 @@ async function runTurn(worker, sent, timeoutMs, context) {
     turn.promptCut = cut;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
-    const unproven = await worker.unprovenStrip({
+    turn.unprovenStrip = await worker.unprovenStrip({
       answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
-    if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
     worker.leaveUnjudged();
     if (ending.kind === "notice") turn.notice = ending.notice;
@@ -27902,9 +27928,10 @@ function turnEvidence(worker, turn, context) {
   };
   const model = worker.model;
   const { guard } = worker;
+  const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
     text: turn.finalText,
-    ...guard !== null ? { stripEnforcement: ending.kind === "strip-refused" ? {} : guard.enforcement } : {},
+    ...guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {},
     ...model !== null ? { resolvedModel: model } : {},
     ...worker.effort !== null ? { resolvedEffort: worker.effort } : {},
     deltaText: turn.allText,
@@ -27936,6 +27963,9 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
+      } else if (turn.unprovenStrip !== null) {
+        evidence.text = turn.allText;
+        evidence.attemptFailure = turn.unprovenStrip;
       }
       return evidence;
     case "deadline": {
@@ -27949,7 +27979,9 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
-      throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
+      evidence.text = turn.allText;
+      evidence.attemptFailure = ending.failure;
+      return evidence;
     case "background-silence": {
       const waitingFor = ending.commands.length > 0 ? `background tool calls ${ending.commands.join(", ")}` : "the automatic follow-up";
       evidence.attemptFailure = {
@@ -28074,6 +28106,7 @@ var AgyWorkerSession = class {
   }
   beginTurn(prompt, turn) {
     let turnDelivered = false;
+    const onlyTurn = !this.#opened;
     return {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
@@ -28094,14 +28127,22 @@ var AgyWorkerSession = class {
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
-          turnDelivered = ran.promptCut === null && ran.notice === null;
+          const unseen = ran.ending.kind === "strip-refused" && worker.guard?.showedMessage !== true;
+          turnDelivered = ran.promptCut === null && ran.notice === null && !unseen;
           this.#opened = true;
         }
-        const gone = ran.ending.kind === "lost" || worker.closed;
+        const unusable = worker.guard?.broken === true;
+        const gone = ran.ending.kind === "lost" || worker.closed || unusable;
         if (gone) ran.stops.push(await worker.close());
         const evidence = turnEvidence(worker, ran, context);
         if (this.#closed) throw shutdownWithEvidence(ran, evidence);
-        if (gone) {
+        if (unusable && onlyTurn) {
+          this.#worker = null;
+          this.#opened = false;
+          turnDelivered = false;
+        } else if (unusable) {
+          this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
+        } else if (gone) {
           const exit = await worker.client.exited;
           this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit);
           const lost = this.#lostResult();

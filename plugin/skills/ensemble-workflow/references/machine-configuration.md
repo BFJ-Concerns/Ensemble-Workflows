@@ -193,6 +193,55 @@ are withheld from Claude workers. A launcher that a Claude worker starts
 resolves them from this file and the defaults. The hold scope is passed
 through, so nested runs still share it.
 
+### When a declared key is refused
+
+A declared variable is given to the worker whatever account the engine is
+signed in to, so signing in does not change a key declared here. Where a
+provider refuses a worker's credentials and the engine has a key declared
+here, the `authentication-failure` names the declaration before any other
+step. It takes one of two forms:
+
+```text
+claude authentication failed. Its workers are given the credential declared in Ensemble's configuration as worker_environment.claude.<VARIABLE> (read from <path>). Correct it there: signing in does not change it. Engine diagnostic: …
+codex authentication failed. Its workers are given worker_environment.codex.<VARIABLE> (written inline) by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: Run `codex login`, or check the credentials configured for your model provider. Engine diagnostic: …
+```
+
+The message names each entry with the file its value is read from, or
+`written inline` for a value in the configuration itself. It never holds
+the value. A wrong key is the operator's to correct, so give the user each
+entry and where it is kept, as the message has them. A key does not show
+why it was refused, so do not print the file or the inline value to look.
+
+Which entries the message names, and what follows them, depends on the
+engine:
+
+- **`claude`:** Claude Code fixes the names of the variables it signs
+  with: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY` and
+  `AWS_BEARER_TOKEN_BEDROCK`. A declared one of those is what the worker
+  signed with, so the message names it and offers no sign-in. Do not
+  offer one either.
+- **Every other engine:** the model provider's own configuration chooses
+  the variable it reads, and the runtime cannot see which. The message
+  names every declared variable whose name ends in `KEY`, `TOKEN`,
+  `SECRET` or `PASSWORD`. One of them may be for a worker's tools, and
+  the provider may read none of them, so the engine's sign-in step
+  follows after `Otherwise:`. Give the user both in the message's order:
+  the entries, then the sign-in step for a provider that reads none of
+  them.
+- **A lean `opencode` worker:** what follows `Otherwise:` is to drop
+  `lean`, and no sign-in step is named. The entries still come first. A
+  declared variable reaches a worker lean or not, so dropping `lean`
+  mends nothing where the provider reads its key from one of them: that
+  key is the user's to correct, and the call stays lean. Drop `lean`
+  where the provider reads none of them, or where nobody can say. The
+  call then answers, or fails with a message that names the entries and
+  the sign-in step, and both of those are for the user.
+
+A corrected key kept in a file reaches the next worker dispatched, as
+above. A key written inline is read when a run starts, and Codex workers
+keep the values their run started with, so either takes a new run.
+
 ### Keep a key in a file of its own
 
 A key kept in a file of its own shows in the configuration only as the

@@ -175,28 +175,62 @@ Each attempt is one run of the opencode CLI.
   checkout it runs in, and keeps the operator's own, so that a checkout
   cannot send the operator's credentials to an address it chose. The
   project's permissions, and its limits on which providers may be used,
-  still apply. A call whose model has its provider defined only in the
-  project's configuration is refused before the worker spawns, as a
-  `LeanStartUnsupportedError` saying that the isolated configuration
-  cannot reach the registered model.
-  A lean worker reaches its provider with the credential an ordinary
-  worker would use: a key in the operator's opencode configuration, one
-  kept by `opencode auth login`, or one the provider finds in the
-  environment or the home directory, such as an AWS profile for Bedrock or
-  Google application credentials for Vertex. It is given none that only
-  the project's opencode configuration or an external plugin supplies. The
-  provider then refuses it, and the attempt fails as
-  `authentication-failure` with a message that names `lean`.
-  In both cases drop `lean` from the call, which under a run-wide `--lean`
-  means running without the flag: an ordinary worker reads the project's
-  configuration and loads the operator's plugins as opencode itself does,
-  and signing in supplies nothing the lean start withheld. The message
-  names `lean` whatever made the provider refuse, so a call that fails as
-  `authentication-failure` without `lean` as well has a credential the
-  provider does not accept, and its message then names the sign-in step.
-  Where the leg has to stay lean, the provider has to be defined in the
-  operator's configuration, with a credential a lean worker is given: ask
-  the user.
+  still apply. A lean worker reaches its provider with the credential an
+  ordinary worker would use: a key in the operator's opencode
+  configuration, one kept by `opencode auth login`, or one the provider
+  finds in the environment or the home directory, such as an AWS profile
+  for Bedrock or Google application credentials for Vertex. It is given
+  none that only the project's opencode configuration or an external
+  plugin supplies.
+
+  A lean call can fail in three ways that the same call without `lean`
+  does not:
+
+  - **The model's provider is defined only in the project's
+    configuration.** The call is refused before the worker spawns, as a
+    `LeanStartUnsupportedError` saying that the isolated configuration
+    cannot reach the registered model.
+  - **The system has no Linux `/proc`, as macOS has none, and the
+    operator's opencode configuration has provider settings.** The call
+    is refused before the worker spawns, as a `LeanStartUnsupportedError`
+    that names `/proc`. Provider settings can hold a key, and without
+    `/proc` the runtime cannot pass them to the worker without leaving
+    the key on disk if the runtime is killed. Where that configuration
+    has no provider settings, a lean worker starts there as it does on
+    Linux.
+  - **The provider needs a credential the lean worker was not given.**
+    The worker starts, and the provider refuses its request. A refusal
+    that reads as a credential failure (HTTP 401, 403 or 407, or words
+    about a key, a credential or authentication) fails the attempt as
+    `authentication-failure`, with a message that says to drop `lean`. A
+    provider can word a missing credential in any way, so every other
+    failure of a lean worker's run keeps its own kind, such as
+    `opencode-run-error`, and its message ends with the same advice
+    under a condition: drop `lean` if the provider needs a credential
+    that only the project's opencode configuration or an external plugin
+    supplies. Act on that ending only where the provider's credential
+    does come from one of those. Otherwise the failure is what its kind
+    and the provider's words say, and dropping `lean` repairs nothing. A
+    failure of one of the worker's own tools carries no such ending,
+    whatever it says of a key: a tool's credentials are not the
+    provider's.
+
+  The remedy for all three is to drop `lean` from the call, which under
+  a run-wide `--lean` means running without the flag. An ordinary worker
+  reads the operator's and the project's configuration itself and loads
+  the operator's plugins, as opencode does when the user runs it, and
+  signing in supplies nothing the lean start withheld. A lean worker's
+  failed run names `lean` whatever made the provider refuse, so a call
+  that fails the same way without `lean` was not failing for want of it:
+  handle that failure as its own message says, which for an
+  `authentication-failure` is then the sign-in step.
+
+  Where the leg has to stay lean, its provider and that provider's
+  credential have to come from the operator's own configuration, sign-in
+  or environment, and on a system without `/proc` it cannot start on
+  `opencode` while the operator's configuration has provider settings.
+  Those are the operator's to change: ask the user, or put the leg on
+  `claude`, the other engine that starts a worker lean.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`

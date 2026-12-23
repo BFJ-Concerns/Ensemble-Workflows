@@ -874,13 +874,15 @@ async function installValveStubs(dir: string, mode = "exact") {
   const handleName = path.basename(dir);
   const handle = { id: "valve-1", sessionId: "valve-session", name: handleName, cwd: dir };
   await writeFile(path.join(dir, "vi"), `#!/bin/sh\n${mode === "other-editor" ? "trap '' TERM\n" : ""}while :; do sleep 0.1; done\n`, { mode: 0o755 });
+  const sessionPid = path.join(dir, "session.pid");
   await writeFile(claude, `#!/usr/bin/env node
-    import { existsSync } from "node:fs";
+    import { existsSync, readFileSync } from "node:fs";
     if (process.argv[2] === "agents") process.stdout.write(JSON.stringify([
       { ...${JSON.stringify({ ...handle, kind: "background" })},
         state: existsSync(${JSON.stringify(dialog)}) || ${JSON.stringify(mode)} === "empty" ? "blocked" : "working",
         status: existsSync(${JSON.stringify(dialog)}) ? "waiting" : "idle",
-        waitingFor: existsSync(${JSON.stringify(dialog)}) ? "input needed" : undefined, pid: process.pid }
+        waitingFor: existsSync(${JSON.stringify(dialog)}) ? "input needed" : undefined,
+        pid: existsSync(${JSON.stringify(sessionPid)}) ? Number(readFileSync(${JSON.stringify(sessionPid)}, "utf8")) : process.pid }
     ]));
   `, { mode: 0o755 });
   await writeFile(tmux, `#!/usr/bin/env node
@@ -892,6 +894,15 @@ async function installValveStubs(dir: string, mode = "exact") {
     const state = path.join(root, "test-state.json");
     const target = path.join(root, "edited.txt");
     const mode = ${JSON.stringify(mode)};
+    // The recording of the terminal is no step of the delivery, so it is not
+    // listed as one. tmux undoubles '#' and '%' before the shell sees them.
+    const recorder = path.join(root, "test-recorder.sh");
+    if (command[0] === "pipe-pane") {
+      writeFileSync(recorder, command.at(-1).replaceAll("##", "#").replaceAll("%%", "%"));
+      process.exit(0);
+    }
+    const draw = text => execFileSync("sh", ["-c", readFileSync(recorder, "utf8")], { input: text });
+    const handover = "\\x1b[3mSave and close the editor to continue\u2026\\x1b[23m";
     appendFileSync(${JSON.stringify(path.join(dir, "calls.jsonl"))}, JSON.stringify({
       argv: process.argv.slice(2), env: {
         base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN,
@@ -909,9 +920,19 @@ async function installValveStubs(dir: string, mode = "exact") {
         console.error("no server running");
         process.exit(1);
       }
-      console.log(mode === "no-editor" ? "                 No editor is configured. Set $EDITOR or $VISUAL.\\n> " : "Input needed");
+      console.log(mode === "no-editor" ? "                 No editor is configured. Set $EDITOR or $VISUAL.\\n> " :
+        mode === "editor-unstartable" ? "  Couldn't open Dangling: ENOENT: no such file or directory, posix_spawn '/bin\u2026  \\n> " : "Input needed");
     }
     // Claude Code taking its prompt somewhere other than the valve's helper.
+    if (step === "C-g" && (mode === "editor-unstartable" || (mode === "brief-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
+      draw(handover + handover);
+      process.exit(0);
+    }
+    if (step === "C-g" && mode === "wrapped-editor") {
+      draw(handover);
+      writeFileSync(${JSON.stringify(path.join(dir, "open-editor"))}, "");
+      process.exit(0);
+    }
     const launch = ${JSON.stringify(path.join(dir, "launch.json"))};
     const launched = existsSync(launch) ? JSON.parse(readFileSync(launch, "utf8")) : null;
     if (step === "C-g" && launched?.model !== "fallback" && (mode === "no-editor" || mode === "other-editor" ||
@@ -926,6 +947,7 @@ async function installValveStubs(dir: string, mode = "exact") {
       const { editor } = JSON.parse(readFileSync(state, "utf8"));
       const [file, ...args] = editor.split(" ");
       execFileSync(file, [...args, target]);
+      draw(handover + handover);
       appendFileSync(${JSON.stringify(path.join(dir, "copied.jsonl"))}, JSON.stringify({
         text: readFileSync(target, "utf8"), mode: statSync(path.join(root, "prompt.txt")).mode & 0o777,
         editorMode: statSync(path.join(root, "editor.cjs")).mode & 0o777, root
@@ -990,7 +1012,7 @@ for (const mode of ["attach", "C-g", "Enter", "editor-missing-pane-gone"] as con
       assert.equal(result.submitted, false);
       if (!result.submitted) {
         assert.match(result.reason, mode === "editor-missing-pane-gone"
-          ? /prompt editor did not finish copying within 50ms; pane capture failed: no server running/
+          ? /prompt editor did not finish copying within 50ms; pane capture failed: no server running; an editor other than the one Ensemble set ends this way too/
           : /delivery refused/);
       }
       const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
@@ -1033,6 +1055,7 @@ test("a prompt Claude Code opens in another editor is taken back by attaching ag
 
 for (const [mode, account] of [
   ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\/vi \+1 .*\), and did so again .*restarting Claude Code's daemon cleared it/],
+  ["editor-unstartable", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Dangling: ENOENT: .*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["no-editor", /^Claude Code found no prompt editor to open, although Ensemble had set one, and did so again .*restarting Claude Code's daemon cleared it/]
 ] as const) {
   test(`a prompt that never reaches the copy helper is refused as such before the delivery bound: ${mode}`, async () => {
@@ -1053,6 +1076,76 @@ for (const [mode, account] of [
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
+
+test("a prompt whose editor came and went is taken back by attaching again", async () => {
+  // Seen from the terminal alone: no process can be read here. The socket
+  // path is one tmux would rewrite as a format and a date.
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-brief-editor-"));
+  const saved = process.env.TMUX_TMPDIR;
+  try {
+    process.env.TMUX_TMPDIR = path.join(dir, "it's-#S-%Y");
+    await mkdir(process.env.TMUX_TMPDIR);
+    const stub = await installValveStubs(dir, "brief-editor-once");
+    const control = new ClaudeCliControlPlane({
+      claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, procDir: path.join(dir, "no-proc")
+    });
+    const started = Date.now();
+    assert.deepEqual(await control.steer(stub.handle, "whole turn"), { submitted: true });
+    assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+    const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
+      .map(line => (JSON.parse(line) as { argv: string[] }).argv);
+    assert.deepEqual(calls.map(argv => argv.includes("new-session") ? "attach" : argv.at(-1)),
+      ["attach", "C-g", "kill-server", "attach", "C-g", "Enter", "kill-server"]);
+    assert.ok(calls[0]![1]!.startsWith(process.env.TMUX_TMPDIR), "the delivery did not use the directory under test");
+  } finally {
+    restoreEnv("TMUX_TMPDIR", saved);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an editor that hides the prompt file is known by the session's terminal, and nothing else on the session is closed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-wrapped-editor-"));
+  let session: ReturnType<typeof spawn> | undefined;
+  try {
+    const stub = await installValveStubs(dir, "wrapped-editor");
+    // A session on a terminal of its own, with a tool of the worker's beside
+    // the editors it opens: the tool does not read the terminal.
+    const sleeper = path.join(dir, "sleeper");
+    await writeFile(sleeper, "#!/bin/sh\nwhile :; do sleep 0.1; done\n", { mode: 0o755 });
+    const body = path.join(dir, "session.mjs");
+    await writeFile(body, `
+      import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+      import { spawn } from "node:child_process";
+      spawn(${JSON.stringify(sleeper)}, ["worker-tool"], { stdio: "ignore" });
+      setInterval(() => {
+        if (!existsSync(${JSON.stringify(path.join(dir, "open-editor"))})) return;
+        rmSync(${JSON.stringify(path.join(dir, "open-editor"))});
+        spawn(${JSON.stringify(sleeper)}, ["wrapped-editor"], { stdio: "inherit" });
+      }, 20);
+      writeFileSync(${JSON.stringify(path.join(dir, "session.pid.part"))}, String(process.pid));
+      renameSync(${JSON.stringify(path.join(dir, "session.pid.part"))}, ${JSON.stringify(path.join(dir, "session.pid"))});
+    `);
+    session = spawn("script", ["-qefc", `exec '${process.execPath}' '${body}'`, "/dev/null"], { stdio: ["pipe", "ignore", "ignore"] });
+    await waitForCondition(() => fileExists(path.join(dir, "session.pid")), "the session did not start");
+    await waitForCondition(async () => (await processesNaming(`${sleeper}\0worker-tool`)).length > 0, "the worker's tool did not start");
+    const control = new ClaudeCliControlPlane({
+      claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, reapGraceMs: 200
+    });
+    const started = Date.now();
+    const result = await control.steer(stub.handle, "never submitted");
+    assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+    assert.ok(!result.submitted);
+    assert.equal(result.otherEditor, true);
+    assert.match(result.reason, /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*sleeper wrapped-editor\), and did so again/);
+    assert.deepEqual(await processesNaming(`${sleeper}\0wrapped-editor`), [], "the other editor was left running");
+    assert.equal((await processesNaming(`${sleeper}\0worker-tool`)).length, 1, "the worker's own tool was closed");
+    assert.equal(session.exitCode ?? session.signalCode, null, "the session was closed");
+  } finally {
+    for (const pid of await processesNaming(path.join(dir, "sleeper"))) process.kill(pid, "SIGKILL");
+    session?.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("a background notification between attach and receipt does not acknowledge or corrupt delivery", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-notification-"));
@@ -1183,7 +1276,9 @@ test("a real private tmux server gives Claude its editor despite login shell ove
     const stalledControl = new ClaudeCliControlPlane({ ...controlOptions, valveDeliveryTimeoutMs: 1_000 });
     assert.deepEqual(await stalledControl.steer(stub.handle, "will time out"), {
       submitted: false,
-      reason: "prompt editor did not finish copying within 1000ms; pane showed: Waiting for input Choose an option"
+      reason: "prompt editor did not finish copying within 1000ms; pane showed: Waiting for input Choose an option; " +
+        "an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: " +
+        "another terminal attaching to the session can cause that"
     });
     assert.equal(await readFile(stub.transcript, "utf8"), transcript);
     await waitForCondition(async () => (await processesNaming(claude)).length === 0, "private attach client survived cleanup");

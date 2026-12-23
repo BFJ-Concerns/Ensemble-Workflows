@@ -21684,7 +21684,7 @@ function laterTurnPrompt(parts) {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
+import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, readlink, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
 import path17 from "node:path";
 
@@ -21948,8 +21948,12 @@ var VALVE_PANE_CAPTURE_TIMEOUT_MS = 2e3;
 var VALVE_ATTACHMENTS = 2;
 var PROMPT_EDITOR_CHECK_MS = 500;
 var PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
+var PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+var PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
+var PROMPT_EDITOR_NOTICE_WAIT_MS = 4e3;
 var NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL\.\s*$/m;
 var NO_PROMPT_EDITOR_GRACE_MS = 2e3;
+var UNSEEN_EDITOR_ACCOUNT = "an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: another terminal attaching to the session can cause that";
 var OWNER_FILENAME = "owner.json";
 var LEAN_START_FLAGS = ["--safe-mode"];
 var CLAUDE_ROSTER_ABSENCE_BOUND = 3;
@@ -22515,16 +22519,20 @@ var ClaudeCliControlPlane = class {
           await writeFile6(payload, sent, { mode: 384 });
         }
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
+        const screen = path17.join(socketDir, `screen-${attachment}`);
+        await this.#run(this.#tmuxBin, [...server, "pipe-pane", "-t", valve, tmuxShellCommand(`exec cat > ${shellQuote(screen)}`)]);
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
-        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, drafts, deadline: copyDeadline }, signal);
+        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, screen, drafts, deadline: copyDeadline }, signal);
         if (found === "copied") break;
         if (found === "timeout") {
-          return await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
+          const timedOut = await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
+          return timedOut.submitted ? timedOut : { ...timedOut, reason: `${timedOut.reason}; ${UNSEEN_EDITOR_ACCOUNT}` };
         }
         const closed = await this.#closePromptEditors(handle, editor, drafts, signal);
         if (!closed || attachment === VALVE_ATTACHMENTS) {
-          return { submitted: false, otherEditor: true, reason: otherEditorAccount(found.command, closed) };
+          const notice = found.kind === "ended" ? await this.#promptEditorNotice(server, valve, signal) : null;
+          return { submitted: false, otherEditor: true, reason: otherEditorAccount(found, notice, closed) };
         }
         await this.#run(this.#tmuxBin, [...server, "kill-server"]);
       }
@@ -22546,11 +22554,13 @@ var ClaudeCliControlPlane = class {
   }
   /**
    * Wait for the copy helper to say it ran. Claude Code opening another
-   * editor, or finding none to open, ends the wait at once: the helper is
-   * then never going to run. Without a readable proc filesystem another
-   * editor goes unseen and the wait runs to its deadline.
+   * editor, coming back from one, or finding none to open, ends the wait at
+   * once: the helper is then never going to run. Without a readable proc
+   * filesystem an editor that stays open goes unseen and the wait runs to
+   * its deadline.
    */
   async #awaitPromptCopy(delivery, signal) {
+    let editorEnded = false;
     let nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
     const believeNotice = Date.now() + NO_PROMPT_EDITOR_GRACE_MS;
     for (; ; ) {
@@ -22560,29 +22570,66 @@ var ClaudeCliControlPlane = class {
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }
+      if (editorEnded) return { kind: "ended" };
       const now = Date.now();
       if (now >= delivery.deadline) return "timeout";
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
-        if (other !== void 0) return { command: other.command };
+        if (other !== void 0) return { kind: "open", command: other.command };
         if (now >= believeNotice) {
           const pane = await this.#run(this.#tmuxBin, [...delivery.server, "capture-pane", "-p", "-t", delivery.valve], signal);
-          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { command: null };
+          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { kind: "none" };
         }
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
+        const drawn = await readFile9(delivery.screen, "utf8").catch(() => "");
+        editorEnded = (drawn.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        if (editorEnded) continue;
       }
       await delay(50, signal);
     }
   }
-  /** The session's processes that hold its prompt open in an editor other than the valve's copy helper. */
+  /**
+   * The session's processes that hold its prompt open in an editor other
+   * than the valve's copy helper: those that name the prompt file, and those
+   * that read the session's own terminal, which Claude Code lends to its
+   * editor and to nothing else it starts. A wrapper need not pass the file
+   * on, and an editor that leaves the terminal alone still names the file.
+   */
   async #otherPromptEditors(handle, helper) {
+    const session = this.#placements.get(handle.sessionId)?.pid;
+    const terminal = session === void 0 ? null : await this.#terminalOf(session);
+    const commandOf = async (pid) => (await readFile9(path17.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const own = session === void 0 ? "" : await commandOf(session);
+    const onTerminal = /* @__PURE__ */ new Set();
+    if (session !== void 0 && terminal !== null) {
+      for (const pid of await processTree(session, this.#procDir)) {
+        if (pid !== session && await this.#terminalOf(pid) === terminal) onTerminal.add(pid);
+      }
+    }
     const editors = [];
-    for (const pid of await this.#findTaggedProcesses(handle.name)) {
-      const commandLine = await readFile9(path17.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "");
-      const command = commandLine.split("\0").join(" ").trim();
-      if (PROMPT_EDITOR_FILE.test(command) && !command.includes(helper)) editors.push({ pid, command });
+    for (const pid of /* @__PURE__ */ new Set([...await this.#findTaggedProcesses(handle.name), ...onTerminal])) {
+      const command = await commandOf(pid);
+      if (command === "" || command === own || command.includes(helper)) continue;
+      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command });
     }
     return editors;
+  }
+  /** The terminal a process reads, or null where it reads none or cannot be inspected. */
+  async #terminalOf(pid) {
+    const input = await readlink(path17.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    return input.startsWith("/dev/pts/") ? input : null;
+  }
+  /** Claude Code's own account of an editor that would not start or that failed, or null where it gives none. */
+  async #promptEditorNotice(server, valve, signal) {
+    const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
+    for (; ; ) {
+      const pane = await this.#run(this.#tmuxBin, [...server, "capture-pane", "-p", "-t", valve], signal);
+      const notice = pane.ok ? PROMPT_EDITOR_NOTICE.exec(pane.stdout)?.[1] : void 0;
+      if (notice !== void 0) return notice;
+      if (!pane.ok || Date.now() >= deadline) return null;
+      await delay(PROMPT_EDITOR_CHECK_MS, signal);
+      signal?.throwIfAborted();
+    }
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
   async #closePromptEditors(handle, helper, drafts, signal) {
@@ -23032,8 +23079,8 @@ function refused(step, result) {
   const said = result.stderr.trim() || result.stdout.trim() || "exited without a message";
   return { submitted: false, reason: `${step} failed: ${boundedEvidence(said)}` };
 }
-function otherEditorAccount(command, closed) {
-  const opened = command === null ? "Claude Code found no prompt editor to open, although Ensemble had set one" : `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(command, 200)})`;
+function otherEditorAccount(miss, notice, closed) {
+  const opened = miss.kind === "none" ? "Claude Code found no prompt editor to open, although Ensemble had set one" : miss.kind === "open" ? `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(miss.command, 200)})` : "Claude Code came back from its prompt editor without the one Ensemble set having run " + (notice === null ? "(it gave no reason)" : `(it said: ${boundedEvidence(notice, 200)})`);
   const tried = closed ? "and did so again when Ensemble attached to the session afresh" : "and Ensemble could not close it";
   return `${opened}, ${tried}. Claude Code uses the editor of the terminal that attached to the session last, so another terminal attaching to it can cause this. With no other terminal attached, restarting Claude Code's daemon cleared it when it was last seen; a restart ends every background session the daemon serves`;
 }
@@ -23042,6 +23089,9 @@ function launchAccount(result) {
 }
 function tmuxCommandArgument(value) {
   return value.endsWith(";") ? value.slice(0, -1) + "\\;" : value;
+}
+function tmuxShellCommand(value) {
+  return value.replaceAll("#", "##").replaceAll("%", "%%");
 }
 function shellQuote(value) {
   return "'" + value.replaceAll("'", "'\\''") + "'";

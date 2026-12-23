@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
 
@@ -53,6 +53,21 @@ const VALVE_ATTACHMENTS = 2;
 const PROMPT_EDITOR_CHECK_MS = 500;
 /** The file Claude Code hands its prompt editor, on the editor's command line. */
 const PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
+/**
+ * What Claude Code draws when it hands its terminal to a prompt editor, and
+ * draws once more as it takes the terminal back (measured on 2.1.357, for
+ * editors that stay open, that exit at once and that cannot be started).
+ */
+const PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+/** What Claude Code says, on a line of its own, about an editor that would not start or that failed. */
+const PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
+/**
+ * How long to look for that notice before giving its absence as the answer.
+ * Claude Code shows one notice at a time, so this one can wait some seconds
+ * behind another; an editor that exits cleanly leaves none. The notice of
+ * the first attachment's editor is as good an account as the second's.
+ */
+const PROMPT_EDITOR_NOTICE_WAIT_MS = 4_000;
 /** What Claude Code shows, on a line of its own, when nothing names an editor and it finds none installed. */
 const NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL\.\s*$/m;
 /**
@@ -61,6 +76,16 @@ const NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL
  * Ctrl+G drew can still be showing while the helper starts.
  */
 const NO_PROMPT_EDITOR_GRACE_MS = 2_000;
+/** What a delivery that waited out its bound says of the case it cannot tell apart. */
+const UNSEEN_EDITOR_ACCOUNT = "an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: " +
+  "another terminal attaching to the session can cause that";
+
+/**
+ * How a prompt missed the copy helper: another editor holds it, an editor
+ * has come and gone (or never started), or there was none to open.
+ */
+type PromptEditorMiss = { kind: "open"; command: string } | { kind: "ended" } | { kind: "none" };
+
 /** The owner evidence written beside `settings.json`, judged by the next launcher's sweep. */
 const OWNER_FILENAME = "owner.json";
 
@@ -1138,18 +1163,25 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         // An editor already open on the prompt is somebody's draft: it is
         // neither evidence about this Ctrl+G nor the valve's to close.
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
+        // Everything Claude Code draws from here on, which outlasts an
+        // editor too brief to be seen running. Without the recording such an
+        // editor goes unseen, and the delivery is otherwise unaffected.
+        const screen = path.join(socketDir, `screen-${attachment}`);
+        await this.#run(this.#tmuxBin, [...server, "pipe-pane", "-t", valve, tmuxShellCommand(`exec cat > ${shellQuote(screen)}`)]);
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
-        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, drafts, deadline: copyDeadline }, signal);
+        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, screen, drafts, deadline: copyDeadline }, signal);
         if (found === "copied") break;
         if (found === "timeout") {
-          return await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
+          const timedOut = await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
+          return timedOut.submitted ? timedOut : { ...timedOut, reason: `${timedOut.reason}; ${UNSEEN_EDITOR_ACCOUNT}` };
         }
         // The prompt is free again once the other editor has ended, and a
         // new attachment makes the valve the last client to have attached.
         const closed = await this.#closePromptEditors(handle, editor, drafts, signal);
         if (!closed || attachment === VALVE_ATTACHMENTS) {
-          return { submitted: false, otherEditor: true, reason: otherEditorAccount(found.command, closed) };
+          const notice = found.kind === "ended" ? await this.#promptEditorNotice(server, valve, signal) : null;
+          return { submitted: false, otherEditor: true, reason: otherEditorAccount(found, notice, closed) };
         }
         await this.#run(this.#tmuxBin, [...server, "kill-server"]);
       }
@@ -1173,14 +1205,16 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
 
   /**
    * Wait for the copy helper to say it ran. Claude Code opening another
-   * editor, or finding none to open, ends the wait at once: the helper is
-   * then never going to run. Without a readable proc filesystem another
-   * editor goes unseen and the wait runs to its deadline.
+   * editor, coming back from one, or finding none to open, ends the wait at
+   * once: the helper is then never going to run. Without a readable proc
+   * filesystem an editor that stays open goes unseen and the wait runs to
+   * its deadline.
    */
   async #awaitPromptCopy(
-    delivery: { handle: ClaudeSessionHandle; server: string[]; valve: string; editor: string; copied: string; drafts: ReadonlySet<number>; deadline: number },
+    delivery: { handle: ClaudeSessionHandle; server: string[]; valve: string; editor: string; copied: string; screen: string; drafts: ReadonlySet<number>; deadline: number },
     signal?: AbortSignal
-  ): Promise<"copied" | "timeout" | { command: string | null }> {
+  ): Promise<"copied" | "timeout" | PromptEditorMiss> {
+    let editorEnded = false;
     let nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
     const believeNotice = Date.now() + NO_PROMPT_EDITOR_GRACE_MS;
     for (;;) {
@@ -1190,30 +1224,74 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      // The helper says it copied before it exits, so an editor that ended
+      // before this look for the copy, and left none, was not the helper.
+      if (editorEnded) return { kind: "ended" };
       const now = Date.now();
       if (now >= delivery.deadline) return "timeout";
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
-        if (other !== undefined) return { command: other.command };
+        if (other !== undefined) return { kind: "open", command: other.command };
         if (now >= believeNotice) {
           const pane = await this.#run(this.#tmuxBin, [...delivery.server, "capture-pane", "-p", "-t", delivery.valve], signal);
-          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { command: null };
+          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { kind: "none" };
         }
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
+        const drawn = await readFile(delivery.screen, "utf8").catch(() => "");
+        editorEnded = (drawn.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        if (editorEnded) continue;
       }
       await delay(50, signal);
     }
   }
 
-  /** The session's processes that hold its prompt open in an editor other than the valve's copy helper. */
+  /**
+   * The session's processes that hold its prompt open in an editor other
+   * than the valve's copy helper: those that name the prompt file, and those
+   * that read the session's own terminal, which Claude Code lends to its
+   * editor and to nothing else it starts. A wrapper need not pass the file
+   * on, and an editor that leaves the terminal alone still names the file.
+   */
   async #otherPromptEditors(handle: ClaudeSessionHandle, helper: string): Promise<Array<{ pid: number; command: string }>> {
+    const session = this.#placements.get(handle.sessionId)?.pid;
+    const terminal = session === undefined ? null : await this.#terminalOf(session);
+    const commandOf = async (pid: number): Promise<string> =>
+      (await readFile(path.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    // A child that has yet to become the program it was started for still
+    // carries the session's own command line.
+    const own = session === undefined ? "" : await commandOf(session);
+    const onTerminal = new Set<number>();
+    if (session !== undefined && terminal !== null) {
+      for (const pid of await processTree(session, this.#procDir)) {
+        if (pid !== session && await this.#terminalOf(pid) === terminal) onTerminal.add(pid);
+      }
+    }
     const editors: Array<{ pid: number; command: string }> = [];
-    for (const pid of await this.#findTaggedProcesses(handle.name)) {
-      const commandLine = await readFile(path.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "");
-      const command = commandLine.split("\0").join(" ").trim();
-      if (PROMPT_EDITOR_FILE.test(command) && !command.includes(helper)) editors.push({ pid, command });
+    for (const pid of new Set([...await this.#findTaggedProcesses(handle.name), ...onTerminal])) {
+      const command = await commandOf(pid);
+      if (command === "" || command === own || command.includes(helper)) continue;
+      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command });
     }
     return editors;
+  }
+
+  /** The terminal a process reads, or null where it reads none or cannot be inspected. */
+  async #terminalOf(pid: number): Promise<string | null> {
+    const input = await readlink(path.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    return input.startsWith("/dev/pts/") ? input : null;
+  }
+
+  /** Claude Code's own account of an editor that would not start or that failed, or null where it gives none. */
+  async #promptEditorNotice(server: string[], valve: string, signal?: AbortSignal): Promise<string | null> {
+    const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
+    for (;;) {
+      const pane = await this.#run(this.#tmuxBin, [...server, "capture-pane", "-p", "-t", valve], signal);
+      const notice = pane.ok ? PROMPT_EDITOR_NOTICE.exec(pane.stdout)?.[1] : undefined;
+      if (notice !== undefined) return notice;
+      if (!pane.ok || Date.now() >= deadline) return null;
+      await delay(PROMPT_EDITOR_CHECK_MS, signal);
+      signal?.throwIfAborted();
+    }
   }
 
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -1725,11 +1803,14 @@ function refused(step: string, result: CommandResult): ValveSubmission {
   return { submitted: false, reason: `${step} failed: ${boundedEvidence(said)}` };
 }
 
-/** Why a prompt never reached the copy helper; `command` is null where Claude Code found no editor at all. */
-function otherEditorAccount(command: string | null, closed: boolean): string {
-  const opened = command === null
+/** Why a prompt never reached the copy helper; `notice` is what Claude Code said of an editor that ended, if anything. */
+function otherEditorAccount(miss: PromptEditorMiss, notice: string | null, closed: boolean): string {
+  const opened = miss.kind === "none"
     ? "Claude Code found no prompt editor to open, although Ensemble had set one"
-    : `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(command, 200)})`;
+    : miss.kind === "open"
+      ? `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(miss.command, 200)})`
+      : "Claude Code came back from its prompt editor without the one Ensemble set having run " +
+        (notice === null ? "(it gave no reason)" : `(it said: ${boundedEvidence(notice, 200)})`);
   const tried = closed ? "and did so again when Ensemble attached to the session afresh" : "and Ensemble could not close it";
   return `${opened}, ${tried}. Claude Code uses the editor of the terminal that attached to the session last, so another ` +
     "terminal attaching to it can cause this. With no other terminal attached, restarting Claude Code's daemon cleared it " +
@@ -1745,6 +1826,11 @@ function launchAccount(result: CommandResult): string {
 /** tmux treats a trailing semicolon on argv as a command separator. */
 function tmuxCommandArgument(value: string): string {
   return value.endsWith(";") ? value.slice(0, -1) + "\\;" : value;
+}
+
+/** tmux expands `#` formats and `%` dates in a shell command it is given to run. */
+function tmuxShellCommand(value: string): string {
+  return value.replaceAll("#", "##").replaceAll("%", "%%");
 }
 
 function shellQuote(value: string): string {

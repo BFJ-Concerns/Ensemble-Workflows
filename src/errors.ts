@@ -682,9 +682,9 @@ export class ClaudeRegistrationTimeoutError extends ClaudeWorkerError {}
 
 /**
  * The session registered, but Claude Code opened an editor other than
- * Ensemble's copy helper for the prompt, or none, so the opening was never
- * submitted. Availability-classed like `ClaudeRegistrationTimeoutError`: the
- * session never held the prompt.
+ * Ensemble's copy helper for the prompt, could not start one, or found none,
+ * so the opening was never submitted. Availability-classed like
+ * `ClaudeRegistrationTimeoutError`: the session never held the prompt.
  */
 export class ClaudePromptEditorError extends ClaudeWorkerError {}
 

@@ -14,9 +14,16 @@ import { ClaudePromptEditorError } from "../../src/errors.js";
 // No model answers here: the private home's provider address refuses every
 // connection, and what is observed is the user row Claude Code writes when
 // it accepts the prompt.
-for (const { every, name } of [
-  { every: false, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
-  { every: true, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" }
+const LASTING = "#!/bin/sh\nwhile :; do sleep 0.1; done\n";
+const BRIEF = "#!/bin/sh\nexit 0\n";
+const WRAPPER = "#!/bin/sh\nexec sleep 90\n";
+for (const { every, rival, refusal, name } of [
+  { every: false, rival: LASTING, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
+  { every: false, rival: BRIEF, name: "a client whose editor exits at once does not cost a Claude opening" },
+  { every: true, rival: LASTING, refusal: /\(.*rival-editor .*claude-prompt-.*restarting Claude Code's daemon/, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" },
+  { every: true, rival: WRAPPER, refusal: /\(sleep 90\).*restarting Claude Code's daemon/, name: "an editor that hides the prompt file fails a Claude opening as the prompt editor" },
+  { every: true, rival: BRIEF, refusal: /came back from its prompt editor .*\(it gave no reason\).*restarting Claude Code's daemon/, name: "an editor that exits at once every time fails a Claude opening as the prompt editor" },
+  { every: true, rival: null, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started fails a Claude opening with Claude Code's own account of it" }
 ]) {
   test(name, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 120_000
@@ -32,7 +39,7 @@ for (const { every, name } of [
       await writeFile(path.join(configDir, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
       await writeFile(path.join(configDir, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }));
       const rivalEditor = path.join(dir, "rival-editor");
-      await writeFile(rivalEditor, "#!/bin/sh\nwhile :; do sleep 0.1; done\n", { mode: 0o755 });
+      if (rival !== null) await writeFile(rivalEditor, rival, { mode: 0o755 });
       const tmux = execFileSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
       const wrapper = path.join(dir, "tmux.mjs");
       // Just before the valve's Ctrl+G, a second terminal attaches to the
@@ -64,12 +71,13 @@ for (const { every, name } of [
       const prompt = "é😀\nthe whole opening";
       const started = Date.now();
       const opening = control.dispatch({ name: path.basename(dir), prompt, cwd: dir, model: "claude-haiku-5-5" });
-      if (every) {
+      if (refusal !== undefined) {
         await assert.rejects(opening, (error: unknown) => {
           assert.ok(error instanceof ClaudePromptEditorError, String(error));
-          assert.match(error.message, /rival-editor .*claude-prompt-.*restarting Claude Code's daemon/);
+          assert.match(error.message, refusal);
           return true;
         });
+        assert.ok(Date.now() - started < 34_000, "the opening waited out its delivery bound");
         assert.deepEqual(JSON.parse(execFileSync("claude", ["agents", "--json"], { env, encoding: "utf8" })), [], "the refused session was left behind");
       } else {
         const handle = await opening;

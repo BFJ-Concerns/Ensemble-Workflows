@@ -176,12 +176,18 @@ and variable in both `jq` commands:
 ```sh
 cd ~/.config/ensemble && (
   umask 077
+  set -C
   mkdir -p keys &&
-  jq -er '.worker_environment.claude.ANTHROPIC_AUTH_TOKEN' config.json > keys/gateway &&
+  jq -er '.worker_environment.claude.ANTHROPIC_AUTH_TOKEN | strings' config.json > keys/gateway &&
   jq '.worker_environment.claude.ANTHROPIC_AUTH_TOKEN = {"file": "~/.config/ensemble/keys/gateway"}' config.json > config.json.new &&
   mv config.json.new config.json
 )
 ```
+
+The commands stop, with the configuration unchanged, where the key file already
+exists or the entry is not a value written inline. A key file that was already
+there may hold the only copy of a key moved earlier, so look before removing
+one; a stop on the entry leaves a new, empty file to remove.
 
 Every copy of Ensemble on the machine reads this one file, and one too old to
 know the `file` form refuses every run over it, so upgrade the others first.

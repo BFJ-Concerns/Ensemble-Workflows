@@ -148,6 +148,15 @@ if (args[0] === "--bg") {
   assert.equal(await readFile(path.join(dir, "session"), "utf8"), "[]");
 });
 
+test("a run that never uses an engine does not need its key file", async (t) => {
+  const { dir, key, declared } = await keyFixture(t, "");
+  await rm(key);
+  const runtime = await createRuntime({
+    cwd: dir, workerEnvironment: { codex: declared, claude: declared, opencode: declared, agy: declared, zcode: declared }
+  });
+  await runtime.close();
+});
+
 test("a call whose key file is missing is refused before its engine starts, whatever attempts it has left", async (t) => {
   const { dir, key, bin, declared, seen } = await keyFixture(t, "note();");
   await rm(key);

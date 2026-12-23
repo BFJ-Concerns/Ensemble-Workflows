@@ -1324,27 +1324,34 @@ test("built CLI names the entry and the file of a declared key the provider refu
   await writeFile(keyFile, `${key}\n`);
   await writeFile(path.join(configHome, "ensemble", "config.json"), JSON.stringify({
     schema_version: 1,
-    worker_environment: { codex: { ENSEMBLE_GATEWAY_KEY: { file: keyFile } } }
+    worker_environment: { codex: { GATEWAY_AUTH: { file: keyFile } } }
   }));
   const refusal = {
-    error: { message: "unexpected status 401 Unauthorized: Invalid API key", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } },
+    error: { message: `unexpected status 401 Unauthorized: Invalid API key: ${key}`, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } },
     willRetry: false
   };
-  const result = await fixture.runArgsWithEnv(["agent", "--engine=codex", "--max-attempts=1", "hello"], {
+  const result = await fixture.runArgsWithEnv(["agent", "--engine=codex", "--max-attempts=2", "hello"], {
     XDG_CONFIG_HOME: configHome,
-    ENSEMBLE_FAKE_CODEX_ERROR_SEQUENCE: JSON.stringify([refusal]),
+    ENSEMBLE_FAKE_CODEX_ERROR_SEQUENCE: JSON.stringify([refusal, refusal]),
     ENSEMBLE_RUN_RECORD: "1",
     ENSEMBLE_RUN_RECORD_DIR: recordStore
   });
   assert.equal(result.code, 1, result.stderr);
-  const named = `worker_environment.codex.ENSEMBLE_GATEWAY_KEY (read from ${keyFile})`;
+  const named = `worker_environment.codex.GATEWAY_AUTH (read from ${keyFile})`;
   const { error } = JSON.parse(result.stdout);
   const agent = await loadOnlyAgentRecord(recordStore);
   assert.equal(error.kind, "authentication-failure");
   assert.ok(error.message.includes(named), error.message);
   assert.ok(result.stderr.includes(named), result.stderr);
   assert.deepEqual(agent.attempts.at(-1)?.failure, error);
-  assert.ok(!`${result.stdout}${result.stderr}${JSON.stringify(agent)}`.includes(key));
+  assert.ok(error.message.includes("Invalid API key: <worker_environment.codex.GATEWAY_AUTH>"), error.message);
+  assert.ok(!`${result.stdout}${result.stderr}`.includes(key));
+  assert.ok(!JSON.stringify(await fixture.messages()).includes(key), "the retry was sent the key");
+  const archived = (await readdir(recordStore, { recursive: true, withFileTypes: true })).filter((file) => file.isFile());
+  assert.ok(archived.some((file) => file.name.endsWith("transcript.codex.jsonl")));
+  for (const file of archived) {
+    assert.ok(!(await readFile(path.join(file.parentPath, file.name), "utf8")).includes(key), file.name);
+  }
 });
 
 test("built CLI fails loudly for an unparseable machine config before opening a worker", async () => {

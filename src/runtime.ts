@@ -130,6 +130,7 @@ import type {
 import { unknownWorktreeRecord } from "./worktree-isolation.js";
 import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
+import { maskDeclaredValues } from "./declared-value-masking.js";
 import { declaredCredentials } from "./worker-variables.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
@@ -2326,7 +2327,7 @@ export class EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...(liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event: unknown) => enqueue(async () => {
-            const path = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            const path = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event));
             if (path != null) this.progress.noteAgentTranscript(agentId, path);
           })
         } : liveTranscript?.held === "engine" ? {
@@ -2349,8 +2350,13 @@ export class EnsembleRuntime {
           }
         } : {})
       });
+      // A failure is masked whole. An answer is the worker's own and stays
+      // as given; its transcript can still hold a refusal the engine retried.
+      result = result.attemptFailure !== undefined ? maskDeclaredValues(engine, result)
+        : result.transcripts === undefined ? result : { ...result, transcripts: maskDeclaredValues(engine, result.transcripts) };
       return result;
     } catch (error) {
+      maskDeclaredValues(engine, error);
       result = failedTurnResultOf(error) ?? undefined;
       if (result === undefined && error instanceof Error &&
         (observedUsage.length > 0 || observedModel !== null || observedEffort !== null)) {
@@ -3177,6 +3183,8 @@ export class EnsembleRuntime {
     startedAt: number,
     attempts: TargetAttempts
   ): { refused: boolean; failure: PreviousAttemptFailure; settles: boolean } {
+    // An error met before the attempt ran, in a probe of the engine, comes here directly.
+    maskDeclaredValues(attempts.target.engine, error);
     const observed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: failureFromError(error),

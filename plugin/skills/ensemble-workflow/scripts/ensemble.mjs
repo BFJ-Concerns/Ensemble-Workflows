@@ -15916,28 +15916,53 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path4 from "node:path";
 function readWorkerVariables(engine, declared) {
-  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, value]) => [name, typeof value === "string" ? value : readValueFile(`worker_environment.${engine}.${name}`, value.file)]));
+  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, declaration]) => {
+    const value = typeof declaration === "string" ? declaration : readValueFile(entryOf(engine, name), declaration.file);
+    rememberCredential(engine, name, declaration, value);
+    return [name, value];
+  }));
 }
 function valueFilePath(file) {
   if (file.startsWith("~/")) return path4.join(homedir2(), file.slice(2));
   return path4.isAbsolute(file) ? file : null;
 }
-var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD)$/i;
+var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT)(_|\d|$)/i;
+var PLAIN_SETTING = /^([a-z][a-z0-9+.-]*:\/\/.*|(~|\.{0,2})\/.*|[\d.]+|true|false)$/i;
+var KEY_LENGTH = 16;
+var MASKED_LENGTH = 8;
 var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
   "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
   "AWS_BEARER_TOKEN_BEDROCK"
 ]);
 function declaredCredentials(engine, declared) {
-  return Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? CLAUDE_CREDENTIALS.has(name) : CREDENTIAL_NAME.test(name))).map(([name, value]) => ({
-    entry: `worker_environment.${engine}.${name}`,
-    file: typeof value === "string" ? null : value.file
-  }));
+  return Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? isClaudeCredential(name, value) : mayBeCredential(name, value))).map(([name, value]) => ({ entry: entryOf(engine, name), file: typeof value === "string" ? null : value.file }));
+}
+function isClaudeCredential(name, value) {
+  return CLAUDE_CREDENTIALS.has(name) || name === "ANTHROPIC_CUSTOM_HEADERS" && (typeof value !== "string" || /^\s*[\w-]*(authorization|api-?key|token)\s*:/im.test(value));
+}
+function mayBeCredential(name, value) {
+  return typeof value !== "string" || CREDENTIAL_NAME.test(name) || value.length >= KEY_LENGTH && !PLAIN_SETTING.test(value);
+}
+function entryOf(engine, name) {
+  return `worker_environment.${engine}.${name}`;
+}
+var readings = /* @__PURE__ */ new Map();
+function credentialReadings(engine) {
+  const all = [...readings.values()];
+  return [...all.filter((reading) => reading.engine !== engine), ...all.filter((reading) => reading.engine === engine)];
+}
+function rememberCredential(engine, name, declared, value) {
+  if (value.length >= MASKED_LENGTH && !PLAIN_SETTING.test(value) && (mayBeCredential(name, declared) || engine === "claude" && isClaudeCredential(name, declared))) {
+    const entry = entryOf(engine, name);
+    readings.set(`${entry}\0${value}`, { engine, entry, value });
+  }
 }
 function inlineCredentialEntries(environment) {
-  return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && CREDENTIAL_NAME.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
+  return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
 }
 function readValueFile(entry, file) {
   const refuse = (reason, cause) => new SubstrateRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
@@ -31722,6 +31747,54 @@ function promptWithFailureFeedback(prompt, failure) {
 ${previousFailureNotice(failure)}`;
 }
 
+// src/declared-value-masking.ts
+function maskDeclaredValues(engine, value) {
+  const replacements = maskedForms(engine);
+  return replacements.length === 0 ? value : mask(value, replacements, /* @__PURE__ */ new Map());
+}
+var KEY_LENGTH2 = 16;
+function maskedForms(engine) {
+  const forms = /* @__PURE__ */ new Map();
+  for (const { value, entry } of credentialReadings(engine)) {
+    const parts = /\s/.test(value) ? value.split(/\s+/).filter((part) => part.length >= KEY_LENGTH2) : [];
+    for (const plain of [value, ...parts]) {
+      const once = JSON.stringify(plain).slice(1, -1);
+      for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) forms.set(form, `<${entry}>`);
+    }
+  }
+  return [...forms].sort(([a], [b]) => b.length - a.length);
+}
+function mask(value, replacements, seen) {
+  if (typeof value === "string") {
+    return replacements.reduce((text, [form, marker]) => text.replaceAll(form, marker), value);
+  }
+  if (typeof value !== "object" || value === null) return value;
+  const done = seen.get(value);
+  if (done !== void 0) return done;
+  if (value instanceof Error) {
+    seen.set(value, value);
+    for (const key of Object.getOwnPropertyNames(value)) {
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (property?.writable !== true) continue;
+      const masked = mask(property.value, replacements, seen);
+      if (masked !== property.value) Object.defineProperty(value, key, { ...property, value: masked });
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const copy2 = [];
+    seen.set(value, copy2);
+    for (const item of value) copy2.push(mask(item, replacements, seen));
+    return copy2;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const copy = {};
+  seen.set(value, copy);
+  for (const [key, item] of Object.entries(value)) copy[key] = mask(item, replacements, seen);
+  return copy;
+}
+
 // src/runtime.ts
 function assertPromptFits(engine, prompt, schema) {
   if (engine === "zcode") assertZCodePromptFits(prompt, schema);
@@ -33282,7 +33355,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event));
             if (path27 != null) this.progress.noteAgentTranscript(agentId, path27);
           })
         } : liveTranscript?.held === "engine" ? {
@@ -33305,8 +33378,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
           }
         } : {}
       });
+      result = result.attemptFailure !== void 0 ? maskDeclaredValues(engine, result) : result.transcripts === void 0 ? result : { ...result, transcripts: maskDeclaredValues(engine, result.transcripts) };
       return result;
     } catch (error) {
+      maskDeclaredValues(engine, error);
       result = failedTurnResultOf(error) ?? void 0;
       if (result === void 0 && error instanceof Error && (observedUsage.length > 0 || observedModel !== null || observedEffort !== null)) {
         const transcript = partialTranscriptOf(error);
@@ -33962,6 +34037,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * the run is ending, not the target.
    */
   #recordThrownFailure(record, attempt, error, startedAt, attempts) {
+    maskDeclaredValues(attempts.target.engine, error);
     const observed2 = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: failureFromError(error),

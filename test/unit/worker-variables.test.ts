@@ -15,6 +15,8 @@ import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import { declaredCredentials, inlineCredentialEntries, readWorkerVariables, valueFilePath } from "../../src/worker-variables.js";
 import { ZCodeCliRunner } from "../../src/zcode-engine.js";
 
+import type { WorkerVariable } from "../../src/types.js";
+
 const scriptedAgent = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../test/fixtures/acp/scripted-agent.mjs");
 
 /** A directory with a key file in it, and a command there that appends the key each of its processes was given. */
@@ -79,7 +81,7 @@ test("an inline value looks like a credential by its variable's name and its len
 test("a declared credential is told by the engine's own variable names, or by its name where the provider chooses it", () => {
   const variables = {
     ANTHROPIC_AUTH_TOKEN: { file: "~/keys/gateway" }, ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "short",
-    GITHUB_TOKEN: "for-a-tool", ANTHROPIC_BASE_URL: "https://gateway"
+    GITHUB_TOKEN: "for-a-tool", ANTHROPIC_BASE_URL: "https://gateway", ANTHROPIC_CUSTOM_HEADERS: "X-Team: core"
   };
   assert.deepEqual(declaredCredentials("claude", variables), [
     { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway" },
@@ -90,6 +92,24 @@ test("a declared credential is told by the engine's own variable names, or by it
       [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file: "/keys/gateway" }]);
   }
   assert.deepEqual(declaredCredentials("claude", undefined), []);
+  for (const headers of ["X-Team: core\nAuthorization: Bearer abc", "x-api-key: abc", { file: "/keys/headers" }]) {
+    assert.equal(declaredCredentials("claude", { ANTHROPIC_CUSTOM_HEADERS: headers }).length, 1);
+  }
+});
+
+test("a credential under any name the provider chooses is found, and a plain setting is not taken for one", () => {
+  const named = (name: string, value: WorkerVariable) => declaredCredentials("codex", { [name]: value }).length === 1;
+  for (const name of ["GATEWAY_AUTH", "OPENAI_KEY_2", "AWS_ACCESS_KEY_ID", "GATEWAY_CREDENTIAL", "apitoken", "PROXY_AUTHORIZATION"]) {
+    assert.ok(named(name, "short"), name);
+  }
+  assert.ok(named("GATEWAY", { file: "~/keys/gateway" }), "a value kept in a file");
+  assert.ok(named("GATEWAY", "opaque-value-as-long-as-a-key"));
+  for (const [name, value] of [
+    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", "/home/somebody/.codex"], ["CONFIG", "~/somewhere/else/config"],
+    ["DEADLINE", "10000000000000000"], ["LOG_LEVEL", "debug"], ["GIT_AUTHOR_NAME", "Somebody"], ["MAX_TOKENS", "4096"]
+  ] as const) {
+    assert.ok(!named(name, value), name);
+  }
 });
 
 test("each opencode and zcode worker is launched with what its key file then holds", async (t) => {

@@ -21,8 +21,11 @@ export function readWorkerVariables(
   engine: EngineName,
   declared: Readonly<Record<string, WorkerVariable>> | undefined
 ): Record<string, string> {
-  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, value]) =>
-    [name, typeof value === "string" ? value : readValueFile(`worker_environment.${engine}.${name}`, value.file)]));
+  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, declaration]) => {
+    const value = typeof declaration === "string" ? declaration : readValueFile(entryOf(engine, name), declaration.file);
+    rememberCredential(engine, name, declaration, value);
+    return [name, value];
+  }));
 }
 
 /**
@@ -36,8 +39,17 @@ export function valueFilePath(file: string): string | null {
   return path.isAbsolute(file) ? file : null;
 }
 
-/** The names a credential's variable goes by, on any engine. */
-const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD)$/i;
+/** The words that name a credential's variable, on any engine: `OPENAI_API_KEY`, `GATEWAY_AUTH`, `APITOKEN_2`. */
+const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT)(_|\d|$)/i;
+
+/** An inline value that shows itself to be an address, a path, a number or a switch, and so no key. */
+const PLAIN_SETTING = /^([a-z][a-z0-9+.-]*:\/\/.*|(~|\.{0,2})\/.*|[\d.]+|true|false)$/i;
+
+/** The length at which a value under a name that says nothing is taken for a key. */
+const KEY_LENGTH = 16;
+
+/** The length below which a value is too ordinary a string to replace wherever it appears. */
+const MASKED_LENGTH = 8;
 
 /** The variables Claude Code signs its model requests with. Any other credential a Claude worker is given is for its tools. */
 const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
@@ -45,6 +57,7 @@ const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
   "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
   "AWS_BEARER_TOKEN_BEDROCK"
 ]);
 
@@ -58,22 +71,66 @@ export interface DeclaredCredential {
 
 /**
  * The declarations that may be the credential an engine's workers sign their
- * model requests with. Claude Code fixes those variables' names. On the other
- * engines the model provider's own configuration chooses the name, so every
- * variable named like a credential is returned, and one of them may serve a
- * worker's tools instead. A variable declared empty supplies nothing.
+ * model requests with. Claude Code fixes those variables' names, and also
+ * sends whatever headers `ANTHROPIC_CUSTOM_HEADERS` holds. On the other
+ * engines the model provider's own configuration chooses the name, which can
+ * be anything, so every declaration that could be a credential is returned
+ * (`mayBeCredential`), and one of them may serve a worker's tools instead. A
+ * variable declared empty supplies nothing.
  */
 export function declaredCredentials(
   engine: EngineName,
   declared: Readonly<Record<string, WorkerVariable>> | undefined
 ): DeclaredCredential[] {
   return Object.entries(declared ?? {})
-    .filter(([name, value]) => value !== "" &&
-      (engine === "claude" ? CLAUDE_CREDENTIALS.has(name) : CREDENTIAL_NAME.test(name)))
-    .map(([name, value]) => ({
-      entry: `worker_environment.${engine}.${name}`,
-      file: typeof value === "string" ? null : value.file
-    }));
+    .filter(([name, value]) => value !== "" && (engine === "claude" ? isClaudeCredential(name, value) : mayBeCredential(name, value)))
+    .map(([name, value]) => ({ entry: entryOf(engine, name), file: typeof value === "string" ? null : value.file }));
+}
+
+function isClaudeCredential(name: string, value: WorkerVariable): boolean {
+  return CLAUDE_CREDENTIALS.has(name) ||
+    (name === "ANTHROPIC_CUSTOM_HEADERS" && (typeof value !== "string" || /^\s*[\w-]*(authorization|api-?key|token)\s*:/im.test(value)));
+}
+
+/**
+ * Whether a declaration could hold a credential: its name says so, its value
+ * is kept in a file, or its value is as long as a key and is not plainly
+ * some other setting.
+ */
+function mayBeCredential(name: string, value: WorkerVariable): boolean {
+  return typeof value !== "string" || CREDENTIAL_NAME.test(name) || (value.length >= KEY_LENGTH && !PLAIN_SETTING.test(value));
+}
+
+function entryOf(engine: EngineName, name: string): string {
+  return `worker_environment.${engine}.${name}`;
+}
+
+/** A credential value a worker has been given, and the `worker_environment` key that declares it. */
+interface CredentialReading {
+  engine: EngineName;
+  entry: string;
+  value: string;
+}
+
+/**
+ * Every credential value this process has given a worker. A key file can be
+ * replaced while a worker still holds the key it was started with, so the
+ * values are remembered as they are read.
+ */
+const readings = new Map<string, CredentialReading>();
+
+/** The credential values given to workers so far, `engine`'s own last, so that its entry names a value several engines share. */
+export function credentialReadings(engine: EngineName): CredentialReading[] {
+  const all = [...readings.values()];
+  return [...all.filter((reading) => reading.engine !== engine), ...all.filter((reading) => reading.engine === engine)];
+}
+
+function rememberCredential(engine: EngineName, name: string, declared: WorkerVariable, value: string): void {
+  if (value.length >= MASKED_LENGTH && !PLAIN_SETTING.test(value) &&
+      (mayBeCredential(name, declared) || (engine === "claude" && isClaudeCredential(name, declared)))) {
+    const entry = entryOf(engine, name);
+    readings.set(`${entry}\0${value}`, { engine, entry, value });
+  }
 }
 
 /**
@@ -86,7 +143,7 @@ export function inlineCredentialEntries(environment: EngineWorkerEnvironment): s
   return Object.entries(environment).flatMap(([engine, variables]) =>
     Object.entries(variables)
       .filter(([name, value]) => typeof value === "string" &&
-        CREDENTIAL_NAME.test(name) && /^[^\s/~]\S{15,}$/.test(value))
+        /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value))
       .map(([name]) => `worker_environment.${engine}.${name}`));
 }
 

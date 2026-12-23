@@ -211,19 +211,36 @@ A declared key is given to the worker whatever account the engine is signed in
 to, so signing in does not mend a wrong one. Where the provider refuses a
 worker's credentials and the engine has a credential declared here, the
 `authentication-failure` names the entry first, with the file for a value kept
-in one, and never the value:
+in one:
 
 ```text
 claude authentication failed. Its workers are given the credential declared in Ensemble's configuration as worker_environment.claude.ANTHROPIC_AUTH_TOKEN (read from ~/.config/ensemble/keys/gateway). Correct it there: signing in does not change it. …
 ```
 
 For Claude these variables count as its credential: `ANTHROPIC_AUTH_TOKEN`,
-`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY` and
-`AWS_BEARER_TOKEN_BEDROCK`. On the other engines the model provider's
-configuration chooses the variable, so every declared name ending in `KEY`,
-`TOKEN`, `SECRET` or `PASSWORD` is named, and the engine's sign-in step follows
-in case the provider reads none of them. A variable declared as an empty string
-does not count.
+`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
+`ANTHROPIC_FOUNDRY_AUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, and
+`ANTHROPIC_CUSTOM_HEADERS` where it is kept in a file or holds an authorisation,
+API key or token header. On the other engines the model provider's configuration
+chooses the variable and can call it anything, so the failure names every entry
+that could be a credential, and the engine's sign-in step follows in case the
+provider reads none of them. An entry could be one when:
+
+- its value is kept in a file;
+- its name has a part ending in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
+  `AUTH`, `AUTHORIZATION`, `CREDENTIAL`, `CREDENTIALS`, `BEARER` or `JWT`; or
+- its inline value has at least 16 characters and is not a URL, a path, a
+  number or a boolean.
+
+A variable declared as an empty string does not count on any engine.
+
+A provider can quote the key it refuses. In a failed attempt's error, evidence
+and retry, and in the transcripts Ensemble archives, Ensemble replaces the value
+of any entry that could be a credential with the entry's name, as in
+`Invalid API key: <worker_environment.codex.GATEWAY_AUTH>`. It leaves values
+shorter than 8 characters, URLs, paths, numbers and booleans as they are, and
+never alters a worker's answer. An engine's own files, such as the session
+transcripts Claude Code keeps, are outside this.
 
 #### How the values reach a worker
 

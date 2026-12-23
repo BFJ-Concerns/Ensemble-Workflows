@@ -1192,6 +1192,8 @@ start another session or become reparented. Stop uses SIGTERM, a two-second
 grace, then SIGKILL with three seconds to confirm the containment is empty. Output
 pipes drain for at most one further second after the stop attempt; a descendant
 holding a pipe cannot indefinitely delay the run's teardown report.
+An opencode 2 worker is first given time to cancel its turn (see
+[Stopped opencode 2 workers](#stopped-opencode-2-workers)).
 
 Without a reachable user manager, or when scope placement is refused, the
 command runs in its own process group. An unreadable process-membership list
@@ -1300,6 +1302,37 @@ When a single `ensemble agent` run times out, the error says which deadline
 expired, because the remedies differ: the call's own `timeoutMs` (raise it or
 narrow the work), or the Codex transport's request deadline (where raising
 `timeoutMs` will not help).
+
+### Stopped opencode 2 workers
+
+opencode 2 keeps a mark on a session whose turn was cut off, and its
+background service resumes every marked session when it next starts: it tells
+the model to carry on, and the model can run commands again. A worker Ensemble
+stops must not come back that way. So a stop first sends SIGTERM to
+`opencode run` alone and gives it up to five seconds to cancel its turn and
+its subagents' turns, which clears the mark; the stop described under
+[Retries](#retries) then ends whatever is left. The cancelled session stays
+in opencode's own list.
+
+If opencode does not cancel in that time, or its process was killed from
+outside, Ensemble deletes the session from opencode's store, subagents'
+sessions included. The attempt keeps the text, stream and any export it had
+already read. If the deletion fails, `diagnostics.unestablishedStops` and
+stderr name the session and the command that clears it.
+
+Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
+power cut. A worker whose own processes survive runs on to the end of its
+turn. One that dies with Ensemble, or whose scope is later ended by force,
+leaves a marked session for the background service to resume. To clear it,
+before opencode next starts its service, run these in the worker's directory:
+
+```sh
+opencode --standalone session list          # Ensemble's are titled ensemble-worker
+opencode --standalone session delete <id>
+```
+
+Keep `--standalone`: without it, the command itself starts the background
+service. opencode 1 has no such service and resumes nothing.
 
 ### Whitespace streams
 

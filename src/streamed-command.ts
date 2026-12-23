@@ -23,6 +23,8 @@ export interface StreamedCommandOptions {
   /** Omitted, the command is not stopped on a deadline. */
   timeoutMs: number | undefined;
   killGraceMs: number;
+  /** How long a stop gives the command's own process to wind up before it reaches the rest (`ContainOptions.windUpMs`). */
+  windUpMs?: number | undefined;
   /** Aborting stops the command's containment (SIGTERM, escalating to SIGKILL). */
   signal: AbortSignal | undefined;
   /** Called once, on the first stdout chunk: the earliest observable sign of worker output. */
@@ -97,7 +99,8 @@ export async function runStreamedCommand(options: StreamedCommandOptions): Promi
     let command: ContainedCommand;
     try {
       command = await containment.contain(options.label, options.file, options.args, {
-        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"]
+        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        ...(options.windUpMs === undefined ? {} : { windUpMs: options.windUpMs })
       });
     } catch (error) {
       throw unstartable(options.label, error);

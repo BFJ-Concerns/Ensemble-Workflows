@@ -189,7 +189,8 @@ function routedRuntime(binding: Pick<OpenCodeModelRegistryEntry, "key" | "provid
         return { exitCode: 0, signal: null, durationMs: 1, stderr: "",
           stdout: JSON.stringify({ type: "text", part: { type: "text", text: "done" } }) + "\n" };
       },
-      exportSession: async () => ({ status: "command-failed", exitCode: 1, signal: null, stderr: "no session" })
+      exportSession: async () => ({ status: "command-failed", exitCode: 1, signal: null, stderr: "no session" }),
+      deleteSession: async () => null
     }
   });
   const runtime = new EnsembleRuntime({ engines: new EngineRegistry([adapter]), defaultMaxAttempts: 1,

@@ -1103,7 +1103,10 @@ The fields present throughout a record's lifetime are:
     manager did not report the scope's processes; the process group's
     membership could not be read; or the command was cut short where no
     scope held it, so a process it had started outside its process group
-    was never visible. `reason` is a description, not a fixed vocabulary.
+    was never visible. An opencode 2 session whose turn was cut off, and
+    which could not be deleted, is listed here too, even when the run's own
+    ending cut it short: `owner` names the session and `reason` gives the
+    command that clears it. `reason` is a description, not a fixed vocabulary.
     The key is absent when the attempt has
     no such stop. It does not change the attempt's `status` or the run's
     outcome. A command the run's own ending cut short is reported by the

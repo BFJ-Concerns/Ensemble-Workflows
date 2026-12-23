@@ -19507,6 +19507,7 @@ var CommandContainment = class {
       gated.child,
       held.reach,
       held.stopper,
+      options.windUpMs,
       () => this.#runEnding ? "run-ending" : "attempt",
       (stopped) => this.#owned.delete(stopped)
     );
@@ -19606,6 +19607,7 @@ var Contained = class {
   reach;
   #name;
   #stopper;
+  #windUpMs;
   #occasionNow;
   #release;
   /** The first stop: its occasion, whether it found the command still running, and what it observed. */
@@ -19615,11 +19617,12 @@ var Contained = class {
    * `occasionNow` reads the run's state as a stop begins. `release` tells
    * the run its close no longer answers for the command.
    */
-  constructor(name, child, reach, stopper, occasionNow, release) {
+  constructor(name, child, reach, stopper, windUpMs, occasionNow, release) {
     this.#name = name;
     this.child = child;
     this.reach = reach;
     this.#stopper = stopper;
+    this.#windUpMs = windUpMs;
     this.#occasionNow = occasionNow;
     this.#release = release;
   }
@@ -19635,10 +19638,15 @@ var Contained = class {
     return this.#stop;
   }
   async #stopFirst(bounds) {
+    const cutShort = this.child.exitCode === null && this.child.signalCode === null;
+    const windUpMs = cutShort ? this.#windUpMs : void 0;
     const first = {
       occasion: this.#occasionNow(),
-      cutShort: this.child.exitCode === null && this.child.signalCode === null,
-      observing: observed(() => this.#stopper.stop(bounds))
+      cutShort,
+      observing: observed(async () => {
+        if (windUpMs !== void 0) await windUp(this.child, windUpMs);
+        return this.#stopper.stop(bounds);
+      })
     };
     this.#first = first;
     const outcome = await first.observing;
@@ -19693,6 +19701,15 @@ var Contained = class {
     return null;
   }
 };
+async function windUp(child, boundMs) {
+  let bound;
+  await new Promise((resolve) => {
+    child.once("exit", () => resolve());
+    bound = setTimeout(resolve, boundMs);
+    child.kill("SIGTERM");
+  });
+  clearTimeout(bound);
+}
 var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 async function spawnGated(file, args, options) {
   const executable = await resolveExecutable(file, args, options);
@@ -28084,6 +28101,15 @@ var OPENCODE_2 = {
     "ensemble-worker"
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  openTurns: {
+    // Told to end, opencode 2.6.7 exits in under a second, a running shell
+    // command that ignores SIGTERM included. Its server must outlive the
+    // cancellation: one ended first leaves the turn open.
+    cancelMs: 5e3,
+    cancelledExitCode: 143,
+    // A command without --standalone would start the service that resumes the turn.
+    deleteArguments: (sessionId) => ["--standalone", "session", "delete", sessionId]
+  },
   prepareLaunch: prepareOpenCode2Launch
 };
 function openCodeReleaseOf(versionOutput) {
@@ -28115,7 +28141,8 @@ async function runStreamedCommand(options) {
       command = await containment.contain(options.label, options.file, options.args, {
         cwd: options.cwd,
         env: options.env,
-        stdio: [options.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"]
+        stdio: [options.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"],
+        ...options.windUpMs === void 0 ? {} : { windUpMs: options.windUpMs }
       });
     } catch (error) {
       throw unstartable(options.label, error);
@@ -28320,6 +28347,7 @@ var OpenCodeCliRunner = class {
           commands: this.#commands,
           timeoutMs: options.timeoutMs,
           killGraceMs: this.#killGraceMs,
+          windUpMs: release.openTurns?.cancelMs,
           signal,
           onFirstData: options.onFirstData,
           onData: options.onData,
@@ -28331,8 +28359,11 @@ var OpenCodeCliRunner = class {
             readLine: openCodeRetrySign
           }
         });
-        if (result.exitCode !== 0) this.#forgetRelease();
-        return result;
+        const stopped = signal?.aborted === true || wasStopped(result);
+        if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
+        const { openTurns } = release;
+        const turnLeftOpen = openTurns !== void 0 && (result.exitCode === null || stopped && result.exitCode !== 0 && result.exitCode !== openTurns.cancelledExitCode);
+        return turnLeftOpen ? { ...result, turnLeftOpen } : result;
       } finally {
         await launch.close?.();
       }
@@ -28370,6 +28401,17 @@ var OpenCodeCliRunner = class {
     }
     return { status: "ok", stdout: result.stdout };
   }
+  async deleteSession(sessionId, cwd, onCommandStop) {
+    try {
+      const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
+      const { openTurns } = await this.#installedRelease(cwd, supervision);
+      if (openTurns === void 0) return null;
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
+      return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
   /**
    * The installed release. An opencode that cannot name its version is
    * refused as the worker's substrate, before the worker exists. Callers take
@@ -28395,7 +28437,7 @@ var OpenCodeCliRunner = class {
     return this.#release = release;
   }
   /** One short opencode command, whose output is read whole. */
-  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`) {
+  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = 3e4) {
     return runStreamedCommand({
       label,
       file: this.#bin,
@@ -28403,7 +28445,7 @@ var OpenCodeCliRunner = class {
       cwd,
       env,
       commands: this.#commands,
-      timeoutMs: 3e4,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: supervision.signal,
       onCommandStop: supervision.onCommandStop
@@ -28518,6 +28560,8 @@ var OpenCodeEngineInvocation = class {
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
     const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
         attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
@@ -28579,6 +28623,8 @@ var OpenCodeEngineInvocation = class {
           attachPartialWorkerText(error, fallback);
         }
         throw error;
+      } finally {
+        if (!stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
       }
       if (exportResult.status === "command-failed") {
         exportDiagnostic = {
@@ -28657,6 +28703,29 @@ var OpenCodeEngineInvocation = class {
         }
       }
     };
+  }
+  /**
+   * Deletes the session of a turn opencode would otherwise resume later,
+   * outside any run. One that stays is disclosed with the attempt's stops,
+   * with the command that clears it. So is one whose worker never named its
+   * session, unless SIGTERM ended the worker's process: opencode handles that
+   * signal from before it opens a session.
+   */
+  async #deleteOpenTurn(run, sessionId, onCommandStop) {
+    if (run.turnLeftOpen !== true) return;
+    let owner;
+    let reason;
+    if (sessionId === null) {
+      if (run.signal === "SIGTERM") return;
+      owner = "opencode session of unknown id";
+      reason = `its turn was cut off before opencode named the session. If it is there, opencode's background service will resume it when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, and clear it with \`opencode --standalone session delete <id>\``;
+    } else {
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      if (prevented === null) return;
+      owner = `opencode session ${sessionId}`;
+      reason = `its turn was cut off and it could not be deleted: ${prevented}. opencode's background service will resume it when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
+    }
+    onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
   #attemptEvidence(parsedRun, exportEvent, sessionId, usage2) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
@@ -28738,6 +28807,9 @@ var OpenCodeEngineInvocation = class {
     });
   }
 };
+function wasStopped(run) {
+  return run.deadlineExpired === true || run.whitespaceLimitReached === true || run.brokenRetryPromise !== void 0;
+}
 function stoppedBeforeLaunch() {
   return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 0 };
 }

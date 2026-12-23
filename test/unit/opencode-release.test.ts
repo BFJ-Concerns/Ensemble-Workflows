@@ -162,7 +162,8 @@ function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeo
       run: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, ...run }),
       exportSession: async () => exported === null
         ? { status: "command-failed", exitCode: 1, signal: null, stderr: "Session not found" }
-        : { status: "ok", stdout: exported }
+        : { status: "ok", stdout: exported },
+      deleteSession: async () => null
     }
   }).runAttempt({ attempt: 1 });
 }

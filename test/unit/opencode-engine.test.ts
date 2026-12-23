@@ -97,6 +97,10 @@ class FakeOpenCodeRunner implements OpenCodeRunner {
     this.exports.push(sessionId);
     return this.#exportResult;
   }
+
+  async deleteSession(): Promise<string | null> {
+    throw new Error("no turn was left open");
+  }
 }
 
 class HangingOpenCodeRunner implements OpenCodeRunner {
@@ -115,6 +119,10 @@ class HangingOpenCodeRunner implements OpenCodeRunner {
 
   async exportSession(): Promise<OpenCodeSessionExportResult> {
     throw new Error("a cancelled run must not export");
+  }
+
+  async deleteSession(): Promise<string | null> {
+    throw new Error("no turn was left open");
   }
 }
 
@@ -570,8 +578,8 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
   const commands = new CommandContainment(new NoWorkerScopes());
   const stop = t.mock.fn(async () => {
     await Promise.resolve();
-    child.emit("exit", null, "SIGTERM");
-    child.emit("close", null, "SIGTERM");
+    child.emit("exit", 143, null);
+    child.emit("close", 143, null);
     return { outcome: { kind: "stopped" as const }, attemptAccount: null };
   });
   const retryChild = new ChildProcess();

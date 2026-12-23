@@ -7,7 +7,12 @@ listing and answering holds from the shell.
 ## Multi-turn sessions
 
 ```js
-const builder = session({ engine: "claude", effort: "medium", label: "builder" });
+const builder = session({
+  engine: "claude",
+  model: "<a Claude model>",
+  effort: "medium",
+  label: "builder",
+});
 
 const plan = await builder.send("Read docs/parser.md and propose a plan for the parser.");
 if (plan === null) throw new Error("the builder produced no plan");
@@ -156,6 +161,32 @@ Any process can also answer by hand. The hold is a JSON file under
 that names a `nonce` and a `decision_path`. Write
 `{ "nonce": "<the hold's nonce>", "verdict": "<one of the verdicts>", "note": "<optional>" }`
 to a temporary file beside `decision_path`, then rename it into place.
+
+Nothing replies to an answer written by hand. The run judges it at its next
+poll, and until then the listing is as it was before the answer: `open`
+with no rejection for a first answer, and still `bounced` with the earlier
+rejection for an answer that corrects a rejected one. Neither says that the
+new answer was accepted or rejected. A rejected answer is consumed, and the
+hold is then listed `bounced` with the reason. That rejection stays on the
+hold until a later one replaces it, so it is about the answer you wrote
+only if it was made after you put that answer in place. Note the time you
+rename a correction into place and compare it with
+`answer_rejection.rejected_at` in `holds --json`; the plain listing does
+not show that time.
+
+An accepted answer removes the hold. A hold also goes when its `timeoutMs`
+runs out, when its run ends, and when the run that raised it is found dead
+and its holds are retired. So an answer has taken effect only once a later
+listing shows the hold changed: gone, or carrying a rejection made after
+the answer was put in place. A hold that has gone was not necessarily
+accepted, and the run's live status file cannot say which: it only stops
+listing a hold that has gone, whatever ended it. Where the difference
+matters, read `hold_events` in the run's archive
+([run-evidence.md](run-evidence.md)): an accepted answer has an entry for
+that hold whose `event` is `answered`, with its verdict, and a timeout has
+an entry of its own. With archiving turned off, nothing on disk records an
+acceptance, so answer with `node <launcher> holds answer` and not by hand:
+its exit code, in the table above, reports what became of the answer.
 
 **Whose answer it is.** A hold exists because the decision is not the
 script's. Answer on your own account only a hold the user has delegated to

@@ -23,7 +23,7 @@ import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { object } from "./opencode-json.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
 import type { SubagentSessions, SubagentUsageDiagnostic } from "./opencode-subagent-sessions.js";
-import { isTokenCount, subtractUsage, TokenCountReader } from "./usage-summary.js";
+import { isTokenCount, subtractUsage, tellsMoreUsage, unreadableMark } from "./usage-summary.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
 import { commandEnding, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { openingPrompt } from "./worker-instructions.js";
@@ -876,7 +876,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
 
   #reportUsage(sessionId: string, total: TokenUsageBreakdown, cost: unknown): TokenUsageEvent | null {
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === undefined) {
       return null;
     }
     this.#reportedUsage = total;
@@ -1092,35 +1092,34 @@ function streamedAnswer(events: unknown[]): string {
 }
 
 /**
- * opencode's own total for the session covers calls that leave no assistant
- * message, such as a compaction's on opencode 2, so it stands unless the
- * messages or the worker's stream show more. Of two that show the same, one
- * that could be read whole stands.
+ * The worker's usage as whichever account tells most of it. opencode's own
+ * total for the session covers calls that leave no assistant message, such as
+ * a compaction's on opencode 2, so it stands unless the messages or the
+ * worker's stream show more. Where those two show the same, one that holds an
+ * unreadable call says the other may be missing it.
  */
 function usageFromExport(exportData: OpenCodeExport, streamed: OpenCodeUsage): OpenCodeUsage {
   const cost = exportData.info?.cost ?? null;
-  const [session, messages] = [[exportData.info?.tokens], assistantMessages(exportData).map(({ fields }) => fields.tokens)]
-    .map((tokens): OpenCodeUsage => ({ breakdown: aggregateOpenCodeUsage(tokens), cost }));
-  return [session!, messages!, { ...streamed, cost: streamed.cost ?? cost }].reduce((best, next) => {
-    const more = (next.breakdown?.totalTokens ?? 0) - (best.breakdown?.totalTokens ?? 0);
-    return more > 0 || (more === 0 && best.breakdown?.partial === true && next.breakdown?.partial === undefined) ? next : best;
-  });
+  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const stream = streamed.breakdown;
+  const streamTellsMost = messages === null || (stream !== null && (stream.totalTokens > messages.totalTokens ||
+    (stream.totalTokens === messages.totalTokens && stream.unreadable !== undefined)));
+  const calls = streamTellsMost ? stream : messages;
+  if (session !== null && !tellsMoreUsage(calls, session)) return { breakdown: session, cost };
+  return { breakdown: calls, cost: streamTellsMost ? streamed.cost ?? cost : cost };
 }
 
 function usageFromStream(events: unknown[]): OpenCodeUsage {
   const stepTokens: unknown[] = [];
   let cost: number | null = null;
   for (const event of events) {
-    if (
-      !isRecord(event) ||
-      event.type !== "step_finish" ||
-      !isRecord(event.part) ||
-      event.part.type !== "step-finish"
-    ) {
+    if (!isRecord(event) || event.type !== "step_finish") {
       continue;
     }
-    stepTokens.push(event.part.tokens);
-    const stepCost = numberValue(event.part.cost);
+    const part = object(event.part);
+    stepTokens.push(part.tokens);
+    const stepCost = numberValue(part.cost);
     if (stepCost !== null) {
       cost = (cost ?? 0) + stepCost;
     }
@@ -1135,11 +1134,17 @@ function sessionModel({ model }: Record<string, unknown>): string | null {
     : null;
 }
 
-/** Whether a session's `tokens` can be read whole: both releases give every session all five counts. */
+/** Whether a session's, message's or step's `tokens` can be read whole: both releases give each all five counts. */
 function isWholeTokenAccount(tokens: unknown): boolean {
   if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
   return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write]
     .every(isTokenCount);
+}
+
+/** Whether `tokens` gives its spend as one total and no classes. */
+function isTotalAlone(tokens: unknown): boolean {
+  return isRecord(tokens) && isTokenCount(tokens.total) &&
+    [tokens.input, tokens.output, tokens.reasoning, tokens.cache].every((count) => count === undefined);
 }
 
 /**
@@ -1156,11 +1161,11 @@ function startedSubagent(events: unknown[], exportData: OpenCodeExport): boolean
   ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
 
-function openCodeTokenSnapshot(tokens: unknown, counts: TokenCountReader): OpenCodeTokenSnapshot | null {
+function openCodeTokenSnapshot(tokens: unknown): OpenCodeTokenSnapshot | null {
   if (!isRecord(tokens)) {
     return null;
   }
-  const count = (source: Record<string, unknown>, key: string): number | null => counts.read(source[key]) ?? null;
+  const count = (source: Record<string, unknown>, key: string): number | null => isTokenCount(source[key]) ? source[key] : null;
   const inputTokens = count(tokens, "input");
   const outputTokens = count(tokens, "output");
   const reasoningOutputTokens = count(tokens, "reasoning");
@@ -1198,7 +1203,7 @@ function openCodeTokenSnapshot(tokens: unknown, counts: TokenCountReader): OpenC
 
 /** Every step is a call to the provider, charged for its own input as well as for what it generated. */
 function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown | null {
-  const counts = new TokenCountReader();
+  let unreadable = 0;
   let sawUsage = false;
   let cachedInputTokens = 0;
   let cacheCreationInputTokens: number | undefined;
@@ -1207,7 +1212,8 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
   let reasoningOutputTokens = 0;
   let uncategorisedTokens = 0;
   for (const tokens of tokenSnapshots) {
-    const snapshot = openCodeTokenSnapshot(tokens, counts);
+    if (!isWholeTokenAccount(tokens) && !isTotalAlone(tokens)) unreadable += 1;
+    const snapshot = openCodeTokenSnapshot(tokens);
     if (snapshot === null) {
       continue;
     }
@@ -1235,7 +1241,7 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
     outputTokens,
     reasoningOutputTokens,
     totalTokens,
-    ...counts.mark
+    ...unreadableMark(unreadable)
   };
 }
 

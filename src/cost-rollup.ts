@@ -99,8 +99,9 @@ export interface UnobservedSpend {
  * - `subagents-unread`: the attempt settled and its worker's own usage was
  *   reported, but the spend of a subagent, or whether it had any, could not
  *   be read.
- * - `usage-unreadable`: the attempt settled and its engine reported usage in
- *   which a figure was no token count, so only the rest is counted.
+ * - `usage-unreadable`: the attempt settled and its engine reported usage, but
+ *   the spend of a model call or turn was missing from it or could not be
+ *   read whole, so only the rest is counted.
  * - `engine-reported-no-usage`: the attempt settled on its engine's own
  *   account and that account carried no usage.
  */
@@ -424,10 +425,10 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
       let unnamedSubagentModel = false;
       for (const event of attempt.tokenUsageEvents) {
         const bucket = event.subagent === undefined ? workerBucket : subagentBucket(event.subagent.model);
-        bookUsage(bucket, event);
+        workerUsageUnreadable ||= event.subagent === undefined && event.last.unreadable !== undefined;
+        if (!bookUsage(bucket, event)) continue;
         measured.add(bucket);
         workerReported ||= event.subagent === undefined;
-        workerUsageUnreadable ||= event.subagent === undefined && event.last.partial === true;
         unnamedSubagentModel ||= event.subagent?.model === null;
       }
       if (unnamedSubagentModel) {
@@ -482,11 +483,13 @@ interface Bucket {
   unnamedSubagentModels: { agent: number; attempt: number }[];
 }
 
-function bookUsage(bucket: Bucket, event: TokenUsageEvent): void {
+/** Adds an event's figures to a leaf; false where nothing in it could be read. */
+function bookUsage(bucket: Bucket, event: TokenUsageEvent): boolean {
   const summary = summariseUsage(bucket.engine, [event]);
-  if (summary === null) return;
+  if (summary === null) return false;
   bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
   addProviderCost(bucket.cost, event);
+  return true;
 }
 
 /**

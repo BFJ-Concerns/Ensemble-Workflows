@@ -911,20 +911,23 @@ function safely(observe: () => void): void {
 }
 
 /** Turns a reply's counts into the shared breakdown: agy's input excludes the cached share, and its output includes the thought tokens. */
-function breakdownOf(usage: AcpUsage): TokenUsageBreakdown {
+function breakdownOf(usage: Partial<AcpUsage>): TokenUsageBreakdown {
   const counts = new TokenCountReader();
-  const cachedRead = counts.read(usage.cachedReadTokens) ?? 0;
-  const cachedWrite = counts.read(usage.cachedWriteTokens);
-  const input = counts.read(usage.inputTokens) ?? 0;
-  const output = counts.read(usage.outputTokens) ?? 0;
-  const thought = counts.read(usage.thoughtTokens);
+  const cachedRead = counts.optional(usage.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.optional(usage.cachedWriteTokens);
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share the reply leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const thought = counts.optional(usage.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
     ...(cachedWrite !== undefined ? { cacheCreationInputTokens: cachedWrite } : {}),
     outputTokens: output,
     ...(thought !== undefined ? { reasoningOutputTokens: thought } : {}),
-    totalTokens: counts.read(usage.totalTokens) ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    totalTokens: reportedTotal ?? input + cachedRead + (cachedWrite ?? 0) + output,
     ...counts.mark
   };
 }
@@ -943,17 +946,25 @@ class AgyAccount {
     this.#onEvent = onEvent;
   }
 
-  /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker: AgyWorker, reply: AcpPromptResult, context: EngineAttemptContext): TokenUsageEvent | null {
-    if (reply.usage === null) return null;
-    const last = breakdownOf(reply.usage);
-    if (last.totalTokens === 0) return null;
+  /**
+   * Records the usage of a turn's replies, reports it, and returns its
+   * events: none where no reply carried any. Where another reply did, one
+   * that carried none is spend agy did not tell.
+   */
+  usage(worker: AgyWorker, replies: readonly AcpPromptResult[], context: EngineAttemptContext): TokenUsageEvent[] {
+    if (replies.every((reply) => reply.usage === null)) return [];
+    return replies.map(({ usage }) => this.#reply(worker, usage ?? {}, context)).filter((event) => event !== null);
+  }
+
+  #reply(worker: AgyWorker, usage: Partial<AcpUsage>, context: EngineAttemptContext): TokenUsageEvent | null {
+    const last = breakdownOf(usage);
+    if (last.totalTokens === 0 && last.unreadable === undefined) return null;
     this.#total = addUsage(this.#total, last);
     this.#turns += 1;
     const threadId = worker.session.id;
     const turnId = `${threadId}:agy-${this.#turns}`;
     const raw: JsonObject = {
-      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...reply.usage }
+      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...usage }
     };
     const event: TokenUsageEvent = { threadId, turnId, last, total: this.#total, raw };
     safely(() => context.onUsage?.(event));
@@ -969,7 +980,7 @@ class AgyAccount {
  */
 function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptContext): EngineAttemptResult {
   const ending = turn.ending;
-  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
+  const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript: EngineTranscriptArtifact = {
     filename: "transcript.agy.jsonl",

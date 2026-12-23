@@ -529,6 +529,17 @@ test("a turn agy leaves stopped is taken up by a blank message, and the attempt 
   assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
 });
 
+test("a reply without usage beside one that has it is spend agy did not tell", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { skillsFrom, turns: [[
+    say("so far"), { add: path.join(skillsFrom, "new") }, { turn: true }, say("the answer"), UNMETERED
+  ]] });
+  const strip: ("skills" | "agents")[] = ["skills", "agents"];
+  const invocation = adapter.createInvocation("go", { cwd: dir, strip, preparedStrip: await adapter.prepareStrip(strip, { cwd: dir }) });
+  const { tokenUsageEvents } = await invocation.runAttempt({ attempt: 1 });
+  assert.deepEqual(tokenUsageEvents.map(({ last }) => [last.totalTokens, last.unreadable]), [[110, undefined], [0, 1]]);
+});
+
 test("a stopped follow-up is taken up while a command agy already replied for still runs", async (t) => {
   const skillsFrom = await skillsDirectory(t);
   const command = { update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" } };
@@ -1755,7 +1766,21 @@ test("an agy count that is no count of tokens is left out and marks the usage pa
   const invocation = adapter.createInvocation("go", { cwd: dir });
   const [event] = (await invocation.runAttempt({ attempt: 1 })).tokenUsageEvents;
   await invocation.close?.();
-  assert.deepEqual(event?.last, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 7, totalTokens: 7, partial: true });
+  assert.deepEqual(event?.last, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 7, totalTokens: 7, unreadable: 1 });
+});
+
+test("an agy count that is not a number, or is left out with no total to cover it, marks the usage", async (t) => {
+  for (const [usage, total, unreadable] of [
+    [{ inputTokens: "10", outputTokens: 2 }, 2, 1], [{ outputTokens: 2 }, 2, 1], [{ inputTokens: "10", outputTokens: 2, totalTokens: 12 }, 12, 1],
+    ["malformed", 0, 1], [{ totalTokens: 12 }, 12, undefined],
+    [{ inputTokens: 10, outputTokens: 2, cachedReadTokens: null, thoughtTokens: null }, 12, undefined]
+  ] as const) {
+    const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("done"), { result: { stopReason: "end_turn", usage } }]] });
+    const invocation = adapter.createInvocation("go", { cwd: dir });
+    const [event] = (await invocation.runAttempt({ attempt: 1 })).tokenUsageEvents;
+    await invocation.close?.();
+    assert.deepEqual([event?.last.totalTokens, event?.last.unreadable], [total, unreadable], JSON.stringify(usage));
+  }
 });
 
 test("a held agy worker reads stale after five minutes idle", async (t) => {

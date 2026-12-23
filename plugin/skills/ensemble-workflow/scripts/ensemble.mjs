@@ -17003,19 +17003,33 @@ function timeOf(session, moment) {
 // src/usage-summary.ts
 var TokenCountReader = class {
   #unreadable = false;
-  read(value) {
-    if (value === void 0 || value === null) return void 0;
+  /** A count the engine always gives, so that one left out is spend untold. */
+  required(value) {
     if (isTokenCount(value)) return value;
     this.#unreadable = true;
     return void 0;
   }
+  /** A count the engine may leave out, or give as null. */
+  optional(value) {
+    return value === void 0 || value === null ? void 0 : this.required(value);
+  }
   /** The mark a breakdown made from these counts carries. */
   get mark() {
-    return this.#unreadable ? { partial: true } : {};
+    return unreadableMark(this.#unreadable ? 1 : 0);
   }
 };
+function unreadableMark(accounts) {
+  return accounts > 0 ? { unreadable: accounts } : {};
+}
+function tellsNothing({ last }) {
+  return last.totalTokens === 0 && last.unreadable !== void 0;
+}
 function isTokenCount(value) {
   return Number.isSafeInteger(value) && value >= 0;
+}
+function tellsMoreUsage(account, than) {
+  if (account === null || than === null) return account !== null;
+  return account.totalTokens > than.totalTokens || account.totalTokens === than.totalTokens && (account.unreadable ?? 0) < (than.unreadable ?? 0);
 }
 function addUsage(total, last) {
   if (total === null) return last;
@@ -17027,7 +17041,7 @@ function addUsage(total, last) {
     totalTokens: total.totalTokens + last.totalTokens,
     ...optional("cacheCreationInputTokens"),
     ...optional("reasoningOutputTokens"),
-    ...total.partial === true || last.partial === true ? { partial: true } : {}
+    ...unreadableMark((total.unreadable ?? 0) + (last.unreadable ?? 0))
   };
 }
 function subtractUsage(total, previous) {
@@ -17047,7 +17061,7 @@ function subtractUsage(total, previous) {
     outputTokens: Math.max(0, total.outputTokens - before.outputTokens),
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
     totalTokens: Math.max(0, total.totalTokens - before.totalTokens),
-    ...total.partial === true ? { partial: true } : {}
+    ...unreadableMark((total.unreadable ?? 0) - (before.unreadable ?? 0))
   };
 }
 var ENGINE_INCLUSION_RULES = {
@@ -17058,7 +17072,7 @@ var ENGINE_INCLUSION_RULES = {
   zcode: { cachedWithinInput: true, reasoningWithinOutput: true }
 };
 function summariseUsage(engine, events) {
-  if (events.length === 0) {
+  if (events.every(tellsNothing)) {
     return null;
   }
   const rules = ENGINE_INCLUSION_RULES[engine];
@@ -17225,10 +17239,10 @@ function buildCostRollup(agents) {
       let unnamedSubagentModel = false;
       for (const event of attempt.tokenUsageEvents) {
         const bucket = event.subagent === void 0 ? workerBucket : subagentBucket(event.subagent.model);
-        bookUsage(bucket, event);
+        workerUsageUnreadable ||= event.subagent === void 0 && event.last.unreadable !== void 0;
+        if (!bookUsage(bucket, event)) continue;
         measured.add(bucket);
         workerReported ||= event.subagent === void 0;
-        workerUsageUnreadable ||= event.subagent === void 0 && event.last.partial === true;
         unnamedSubagentModel ||= event.subagent?.model === null;
       }
       if (unnamedSubagentModel) {
@@ -17276,9 +17290,10 @@ function buildCostRollup(agents) {
 }
 function bookUsage(bucket, event) {
   const summary = summariseUsage(bucket.engine, [event]);
-  if (summary === null) return;
+  if (summary === null) return false;
   bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
   addProviderCost(bucket.cost, event);
+  return true;
 }
 function publishedCost(accumulator) {
   if (accumulator.unlike) {
@@ -19273,43 +19288,29 @@ var TokenBudget = class {
 function tokenUsageEventFromParams(params) {
   const threadId = params.threadId;
   const turnId = params.turnId;
-  const tokenUsage = params.tokenUsage;
-  if (typeof threadId !== "string" || typeof turnId !== "string" || !isJsonObject(tokenUsage)) {
+  if (typeof threadId !== "string" || typeof turnId !== "string") {
     return null;
   }
-  const last = breakdownFromUnknown(tokenUsage.last);
-  const total = breakdownFromUnknown(tokenUsage.total);
-  if (last === null || total === null) {
-    return null;
-  }
-  return { threadId, turnId, last, total, raw: params };
+  const tokenUsage = isJsonObject(params.tokenUsage) ? params.tokenUsage : {};
+  return { threadId, turnId, last: breakdownFromUnknown(tokenUsage.last), total: breakdownFromUnknown(tokenUsage.total), raw: params };
 }
 function breakdownFromUnknown(value) {
-  if (!isJsonObject(value)) {
-    return null;
-  }
+  const source = isJsonObject(value) ? value : {};
   const counts = new TokenCountReader();
-  const cachedInputTokens = numericField(value, "cachedInputTokens", counts);
-  const inputTokens = numericField(value, "inputTokens", counts);
-  const outputTokens = numericField(value, "outputTokens", counts);
-  const reasoningOutputTokens = value.reasoningOutputTokens === void 0 ? void 0 : numericField(value, "reasoningOutputTokens", counts);
-  const totalTokens = numericField(value, "totalTokens", counts);
-  if (cachedInputTokens === null || inputTokens === null || outputTokens === null || reasoningOutputTokens === null || totalTokens === null) {
-    return null;
-  }
+  const cachedInputTokens = counts.required(source.cachedInputTokens) ?? 0;
+  const inputTokens = counts.required(source.inputTokens) ?? 0;
+  const outputTokens = counts.required(source.outputTokens) ?? 0;
+  const reasoningOutputTokens = counts.optional(source.reasoningOutputTokens);
+  const totalTokens = counts.required(source.totalTokens) ?? inputTokens + outputTokens;
+  const unreadable2 = Math.max(counts.mark.unreadable ?? 0, isTokenCount(source.unreadable) ? source.unreadable : 0);
   return {
     cachedInputTokens,
     inputTokens,
     outputTokens,
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    // A total that is no count leaves the classes, which here hold their cached and reasoning shares.
-    totalTokens: isTokenCount(value.totalTokens) ? totalTokens : inputTokens + outputTokens,
-    ...counts.mark
+    totalTokens,
+    ...unreadableMark(unreadable2)
   };
-}
-function numericField(source, key, counts) {
-  const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? counts.read(value) ?? 0 : null;
 }
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -21695,41 +21696,34 @@ function usageSince(entries, fromIndex = 0) {
       counted.add(id);
     }
   }
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheRead = 0;
-  let cacheCreation = 0;
-  let sawUsage = false;
-  const counts = new TokenCountReader();
+  const calls = /* @__PURE__ */ new Map();
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === void 0 || entry.type !== "assistant") {
       continue;
     }
-    const usage2 = asRecord(entry.message?.usage);
-    if (usage2 === null) {
+    const { id, usage: usage2, model } = entry.message ?? {};
+    if (typeof id === "string" && counted.has(id) || usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) {
       continue;
     }
-    const id = entry.message?.id;
-    if (typeof id === "string") {
-      if (counted.has(id)) {
-        continue;
-      }
-      counted.add(id);
-    }
-    sawUsage = true;
-    inputTokens += counts.read(usage2.input_tokens) ?? 0;
-    outputTokens += counts.read(usage2.output_tokens) ?? 0;
-    cacheRead += counts.read(usage2.cache_read_input_tokens) ?? 0;
-    cacheCreation += counts.read(usage2.cache_creation_input_tokens) ?? 0;
+    const call = typeof id === "string" ? id : index;
+    const told = callUsage(usage2);
+    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
   }
-  if (!sawUsage) {
-    return zeroUsage();
-  }
-  const cachedInputTokens = cacheRead + cacheCreation;
+  let total = null;
+  for (const call of calls.values()) total = addUsage(total, call);
+  return total ?? zeroUsage();
+}
+function callUsage(reported) {
+  const usage2 = asRecord(reported);
+  const counts = new TokenCountReader();
+  const inputTokens = counts.required(usage2?.input_tokens) ?? 0;
+  const outputTokens = counts.required(usage2?.output_tokens) ?? 0;
+  const cacheCreationInputTokens = counts.optional(usage2?.cache_creation_input_tokens) ?? 0;
+  const cachedInputTokens = (counts.optional(usage2?.cache_read_input_tokens) ?? 0) + cacheCreationInputTokens;
   return {
     cachedInputTokens,
-    cacheCreationInputTokens: cacheCreation,
+    ...usage2 === null ? {} : { cacheCreationInputTokens },
     inputTokens,
     outputTokens,
     totalTokens: inputTokens + cachedInputTokens + outputTokens,
@@ -24626,7 +24620,7 @@ var ClaudeEngineInvocation = class {
   #reportUsage(handle, entries, observers) {
     const total = this.#unaccountedUsage(handle, entries);
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === void 0) {
       return;
     }
     this.#reportedUsage = total;
@@ -26904,9 +26898,9 @@ function selectValues(options) {
   });
 }
 function usageOf(usage2) {
-  const reported = asObject(usage2);
-  if (reported === null) return null;
-  const count = (key) => typeof reported[key] === "number" ? reported[key] : null;
+  if (usage2 === void 0 || usage2 === null) return null;
+  const reported = asObject(usage2) ?? {};
+  const count = (key) => reported[key] ?? null;
   return {
     inputTokens: count("inputTokens"),
     outputTokens: count("outputTokens"),
@@ -28295,18 +28289,20 @@ function safely(observe2) {
 }
 function breakdownOf(usage2) {
   const counts = new TokenCountReader();
-  const cachedRead = counts.read(usage2.cachedReadTokens) ?? 0;
-  const cachedWrite = counts.read(usage2.cachedWriteTokens);
-  const input = counts.read(usage2.inputTokens) ?? 0;
-  const output = counts.read(usage2.outputTokens) ?? 0;
-  const thought = counts.read(usage2.thoughtTokens);
+  const cachedRead = counts.optional(usage2.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.optional(usage2.cachedWriteTokens);
+  const reportedTotal = counts.optional(usage2.totalTokens);
+  const share = (value) => (reportedTotal === void 0 ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage2.inputTokens);
+  const output = share(usage2.outputTokens);
+  const thought = counts.optional(usage2.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
     ...cachedWrite !== void 0 ? { cacheCreationInputTokens: cachedWrite } : {},
     outputTokens: output,
     ...thought !== void 0 ? { reasoningOutputTokens: thought } : {},
-    totalTokens: counts.read(usage2.totalTokens) ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    totalTokens: reportedTotal ?? input + cachedRead + (cachedWrite ?? 0) + output,
     ...counts.mark
   };
 }
@@ -28317,11 +28313,18 @@ var AgyAccount = class {
   constructor(onEvent) {
     this.#onEvent = onEvent;
   }
-  /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker, reply, context) {
-    if (reply.usage === null) return null;
-    const last = breakdownOf(reply.usage);
-    if (last.totalTokens === 0) return null;
+  /**
+   * Records the usage of a turn's replies, reports it, and returns its
+   * events: none where no reply carried any. Where another reply did, one
+   * that carried none is spend agy did not tell.
+   */
+  usage(worker, replies, context) {
+    if (replies.every((reply) => reply.usage === null)) return [];
+    return replies.map(({ usage: usage2 }) => this.#reply(worker, usage2 ?? {}, context)).filter((event) => event !== null);
+  }
+  #reply(worker, usage2, context) {
+    const last = breakdownOf(usage2);
+    if (last.totalTokens === 0 && last.unreadable === void 0) return null;
     this.#total = addUsage(this.#total, last);
     this.#turns += 1;
     const threadId = worker.session.id;
@@ -28331,7 +28334,7 @@ var AgyAccount = class {
       turnId,
       model: worker.model,
       tokenUsage: { last: { ...last }, total: { ...this.#total } },
-      usage: { ...reply.usage }
+      usage: { ...usage2 }
     };
     const event = { threadId, turnId, last, total: this.#total, raw };
     safely(() => context.onUsage?.(event));
@@ -28341,7 +28344,7 @@ var AgyAccount = class {
 };
 function turnEvidence(worker, turn, context) {
   const ending = turn.ending;
-  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
+  const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript = {
     filename: "transcript.agy.jsonl",
@@ -30108,7 +30111,7 @@ var OpenCodeEngineInvocation = class {
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === void 0) {
       return null;
     }
     this.#reportedUsage = total;
@@ -30271,21 +30274,24 @@ function streamedAnswer(events) {
 }
 function usageFromExport(exportData, streamed) {
   const cost = exportData.info?.cost ?? null;
-  const [session, messages] = [[exportData.info?.tokens], assistantMessages(exportData).map(({ fields }) => fields.tokens)].map((tokens) => ({ breakdown: aggregateOpenCodeUsage(tokens), cost }));
-  return [session, messages, { ...streamed, cost: streamed.cost ?? cost }].reduce((best, next) => {
-    const more = (next.breakdown?.totalTokens ?? 0) - (best.breakdown?.totalTokens ?? 0);
-    return more > 0 || more === 0 && best.breakdown?.partial === true && next.breakdown?.partial === void 0 ? next : best;
-  });
+  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const stream = streamed.breakdown;
+  const streamTellsMost = messages === null || stream !== null && (stream.totalTokens > messages.totalTokens || stream.totalTokens === messages.totalTokens && stream.unreadable !== void 0);
+  const calls = streamTellsMost ? stream : messages;
+  if (session !== null && !tellsMoreUsage(calls, session)) return { breakdown: session, cost };
+  return { breakdown: calls, cost: streamTellsMost ? streamed.cost ?? cost : cost };
 }
 function usageFromStream(events) {
   const stepTokens = [];
   let cost = null;
   for (const event of events) {
-    if (!isRecord(event) || event.type !== "step_finish" || !isRecord(event.part) || event.part.type !== "step-finish") {
+    if (!isRecord(event) || event.type !== "step_finish") {
       continue;
     }
-    stepTokens.push(event.part.tokens);
-    const stepCost = numberValue(event.part.cost);
+    const part = object(event.part);
+    stepTokens.push(part.tokens);
+    const stepCost = numberValue(part.cost);
     if (stepCost !== null) {
       cost = (cost ?? 0) + stepCost;
     }
@@ -30299,6 +30305,9 @@ function isWholeTokenAccount(tokens) {
   if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
   return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every(isTokenCount);
 }
+function isTotalAlone(tokens) {
+  return isRecord(tokens) && isTokenCount(tokens.total) && [tokens.input, tokens.output, tokens.reasoning, tokens.cache].every((count) => count === void 0);
+}
 var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
 function startedSubagent(events, exportData) {
   return [
@@ -30306,11 +30315,11 @@ function startedSubagent(events, exportData) {
     ...assistantMessages(exportData).flatMap(({ parts }) => parts)
   ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
-function openCodeTokenSnapshot(tokens, counts) {
+function openCodeTokenSnapshot(tokens) {
   if (!isRecord(tokens)) {
     return null;
   }
-  const count = (source, key) => counts.read(source[key]) ?? null;
+  const count = (source, key) => isTokenCount(source[key]) ? source[key] : null;
   const inputTokens = count(tokens, "input");
   const outputTokens = count(tokens, "output");
   const reasoningOutputTokens = count(tokens, "reasoning");
@@ -30333,7 +30342,7 @@ function openCodeTokenSnapshot(tokens, counts) {
   };
 }
 function aggregateOpenCodeUsage(tokenSnapshots) {
-  const counts = new TokenCountReader();
+  let unreadable2 = 0;
   let sawUsage = false;
   let cachedInputTokens = 0;
   let cacheCreationInputTokens;
@@ -30342,7 +30351,8 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
   let reasoningOutputTokens = 0;
   let uncategorisedTokens = 0;
   for (const tokens of tokenSnapshots) {
-    const snapshot = openCodeTokenSnapshot(tokens, counts);
+    if (!isWholeTokenAccount(tokens) && !isTotalAlone(tokens)) unreadable2 += 1;
+    const snapshot = openCodeTokenSnapshot(tokens);
     if (snapshot === null) {
       continue;
     }
@@ -30369,7 +30379,7 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     outputTokens,
     reasoningOutputTokens,
     totalTokens,
-    ...counts.mark
+    ...unreadableMark(unreadable2)
   };
 }
 function openCodeFailureMessage(run, events) {
@@ -31078,8 +31088,10 @@ var ZCodeStream = class {
   #messageText = /* @__PURE__ */ new Map();
   #lastTextMessage = null;
   #firstTextAt = null;
-  #requests = /* @__PURE__ */ new Set();
-  #requestTotal = null;
+  /** Each completed request's usage, by its id. */
+  #requests = /* @__PURE__ */ new Map();
+  /** The run's own usage, from its closing result. */
+  #resultUsage = null;
   #reported = null;
   #liveUsage = [];
   #resolvedModel = null;
@@ -31120,8 +31132,8 @@ var ZCodeStream = class {
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "result") {
       this.#result = event;
-      const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
-      if (usage2 !== null) this.#report(usage2);
+      if (event.usage !== void 0 && event.usage !== null) this.#resultUsage = usageBreakdown(event.usage);
+      this.#report();
       return;
     }
     const payload = isRecord2(event.payload) ? event.payload : null;
@@ -31155,20 +31167,21 @@ var ZCodeStream = class {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage2 = isRecord2(payload.usage) && payload.durationMs !== void 0 ? usageBreakdown(payload.usage) : null;
-    if (usage2 === null || this.#requests.has(payload.requestId)) return;
-    this.#requests.add(payload.requestId);
-    this.#requestTotal = this.#requestTotal === null ? usage2 : addUsage2(this.#requestTotal, usage2);
-    this.#report(this.#requestTotal);
+    if (payload.durationMs === void 0) return;
+    const requestId = payload.requestId;
+    const usage2 = usageBreakdown(payload.usage);
+    if (!tellsMoreUsage(usage2, this.#requests.get(requestId) ?? null)) return;
+    this.#requests.set(requestId, usage2);
+    this.#report();
   }
   /** Reports the run's spend so far, as the delta from what was reported before. */
-  #report(total) {
+  #report() {
+    const requests = [...this.#requests.values()].reduce((sum, usage2) => sum === null ? usage2 : addUsage2(sum, usage2), null);
+    const total = tellsMoreUsage(requests, this.#resultUsage) ? requests : this.#resultUsage;
+    if (total === null || total.totalTokens === 0) return;
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) {
-      if (this.#reported !== null && total.totalTokens === this.#reported.totalTokens) this.#reported = total;
-      return;
-    }
     this.#reported = total;
+    if (last.totalTokens === 0 && last.unreadable === void 0) return;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
     observe(() => this.#context.onUsage?.(event));
@@ -31247,22 +31260,23 @@ var ZCodeStream = class {
     };
   }
 };
-function usageBreakdown(usage2) {
+function usageBreakdown(reported) {
+  const usage2 = isRecord2(reported) ? reported : {};
   const counts = new TokenCountReader();
-  const input = counts.read(usage2.inputTokens) ?? 0;
-  const output = counts.read(usage2.outputTokens) ?? 0;
-  const cacheRead = counts.read(usage2.cacheReadTokens) ?? 0;
-  const cacheWrite = counts.read(usage2.cacheWriteTokens);
-  const reasoning = counts.read(usage2.reasoningTokens);
-  const total = counts.read(usage2.totalTokens) ?? input + output;
-  if (total === 0 && input === 0 && output === 0 && counts.mark.partial === void 0) return null;
+  const reportedTotal = counts.optional(usage2.totalTokens);
+  const share = (value) => (reportedTotal === void 0 ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage2.inputTokens);
+  const output = share(usage2.outputTokens);
+  const cacheRead = counts.optional(usage2.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.optional(usage2.cacheWriteTokens);
+  const reasoning = counts.optional(usage2.reasoningTokens);
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...cacheWrite !== void 0 ? { cacheCreationInputTokens: cacheWrite } : {},
     inputTokens: input,
     outputTokens: output,
     ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
-    totalTokens: total,
+    totalTokens: reportedTotal ?? input + output,
     ...counts.mark
   };
 }
@@ -31276,7 +31290,7 @@ function addUsage2(left, right) {
     outputTokens: left.outputTokens + right.outputTokens,
     ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
     totalTokens: left.totalTokens + right.totalTokens,
-    ...left.partial === true || right.partial === true ? { partial: true } : {}
+    ...unreadableMark((left.unreadable ?? 0) + (right.unreadable ?? 0))
   };
 }
 function observe(callback) {

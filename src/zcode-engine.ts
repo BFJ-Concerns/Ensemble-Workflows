@@ -21,7 +21,7 @@ import {
 } from "./errors.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage, TokenCountReader } from "./usage-summary.js";
+import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -864,8 +864,10 @@ class ZCodeStream {
   #messageText = new Map<string, string>();
   #lastTextMessage: string | null = null;
   #firstTextAt: number | null = null;
-  #requests = new Set<string>();
-  #requestTotal: TokenUsageBreakdown | null = null;
+  /** Each completed request's usage, by its id. */
+  #requests = new Map<string, TokenUsageBreakdown>();
+  /** The run's own usage, from its closing result. */
+  #resultUsage: TokenUsageBreakdown | null = null;
   #reported: TokenUsageBreakdown | null = null;
   #liveUsage: TokenUsageEvent[] = [];
   #resolvedModel: string | null = null;
@@ -914,8 +916,8 @@ class ZCodeStream {
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "result") {
       this.#result = event;
-      const usage = isRecord(event.usage) ? usageBreakdown(event.usage) : null;
-      if (usage !== null) this.#report(usage);
+      if (event.usage !== undefined && event.usage !== null) this.#resultUsage = usageBreakdown(event.usage);
+      this.#report();
       return;
     }
     const payload = isRecord(event.payload) ? event.payload : null;
@@ -954,22 +956,23 @@ class ZCodeStream {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage = isRecord(payload.usage) && payload.durationMs !== undefined ? usageBreakdown(payload.usage) : null;
-    if (usage === null || this.#requests.has(payload.requestId as string)) return;
-    this.#requests.add(payload.requestId as string);
-    this.#requestTotal = this.#requestTotal === null ? usage : addUsage(this.#requestTotal, usage);
-    this.#report(this.#requestTotal);
+    if (payload.durationMs === undefined) return;
+    const requestId = payload.requestId as string;
+    const usage = usageBreakdown(payload.usage);
+    if (!tellsMoreUsage(usage, this.#requests.get(requestId) ?? null)) return;
+    this.#requests.set(requestId, usage);
+    this.#report();
   }
 
   /** Reports the run's spend so far, as the delta from what was reported before. */
-  #report(total: TokenUsageBreakdown): void {
+  #report(): void {
+    const requests = [...this.#requests.values()].reduce<TokenUsageBreakdown | null>((sum, usage) => sum === null ? usage : addUsage(sum, usage), null);
+    const total = tellsMoreUsage(requests, this.#resultUsage) ? requests : this.#resultUsage;
+    // Spend of which nothing could be read is no report of any.
+    if (total === null || total.totalTokens === 0) return;
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) {
-      // The same spend told again can still say whether all of it was read.
-      if (this.#reported !== null && total.totalTokens === this.#reported.totalTokens) this.#reported = total;
-      return;
-    }
     this.#reported = total;
+    if (last.totalTokens === 0 && last.unreadable === undefined) return;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
     observe(() => this.#context.onUsage?.(event));
@@ -1049,26 +1052,29 @@ class ZCodeStream {
 }
 
 /** zcode's usage fields as a breakdown: input includes its cached share, output its reasoning. */
-function usageBreakdown(usage: Record<string, unknown>): TokenUsageBreakdown | null {
+function usageBreakdown(reported: unknown): TokenUsageBreakdown {
+  const usage = isRecord(reported) ? reported : {};
   const counts = new TokenCountReader();
-  const input = counts.read(usage.inputTokens) ?? 0;
-  const output = counts.read(usage.outputTokens) ?? 0;
-  const cacheRead = counts.read(usage.cacheReadTokens) ?? 0;
-  const cacheWrite = counts.read(usage.cacheWriteTokens);
-  const reasoning = counts.read(usage.reasoningTokens);
-  const total = counts.read(usage.totalTokens) ?? input + output;
-  if (total === 0 && input === 0 && output === 0 && counts.mark.partial === undefined) return null;
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share zcode leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const cacheRead = counts.optional(usage.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.optional(usage.cacheWriteTokens);
+  const reasoning = counts.optional(usage.reasoningTokens);
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...(cacheWrite !== undefined ? { cacheCreationInputTokens: cacheWrite } : {}),
     inputTokens: input,
     outputTokens: output,
     ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
-    totalTokens: total,
+    totalTokens: reportedTotal ?? input + output,
     ...counts.mark
   };
 }
 
+/** Sums two requests' usage. A class either left out is no part of the sum. */
 function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenUsageBreakdown {
   const creation = left.cacheCreationInputTokens === undefined || right.cacheCreationInputTokens === undefined
     ? undefined : left.cacheCreationInputTokens + right.cacheCreationInputTokens;
@@ -1081,7 +1087,7 @@ function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenU
     outputTokens: left.outputTokens + right.outputTokens,
     ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
     totalTokens: left.totalTokens + right.totalTokens,
-    ...(left.partial === true || right.partial === true ? { partial: true } : {})
+    ...unreadableMark((left.unreadable ?? 0) + (right.unreadable ?? 0))
   };
 }
 

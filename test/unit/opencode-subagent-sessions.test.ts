@@ -322,15 +322,35 @@ test("a worker's streamed usage stands where its export shows none or less, what
       const { usage, spent } = await call({ tool, exportTokens });
       assert.deepEqual(usage.map(({ threadId, last }) => [threadId, last.totalTokens]),
         [["ses_a", 15], ...(tool === "task" ? [["ses_b", 420], ["ses_c", 2]] : [])], JSON.stringify(exportTokens));
-      assert.equal(usage[0]?.last.partial, undefined);
+      assert.equal(usage[0]?.last.unreadable, undefined);
       assert.equal(spent, tool === "task" ? 437 : 15);
     }
   }
 });
 
-test("a worker's own count that is no count of tokens marks its usage partial", async () => {
+test("a worker's own count that is no count of tokens marks its usage", async () => {
   const stdout = line("text", { text: "answer" }) + line("step_finish", { reason: "stop", tokens: { ...tokens(0, 5), input: -10 } });
   const { usage, spent } = await call({ exported: false, run: { stdout }, options: { strip: ["agents"] } });
-  assert.deepEqual(usage.map(({ last }) => [last.totalTokens, last.partial]), [[5, true]]);
+  assert.deepEqual(usage.map(({ last }) => [last.totalTokens, last.unreadable]), [[5, 1]]);
   assert.equal(spent, 5);
+});
+
+test("a worker's step that does not tell its spend whole marks its usage, unless the export tells it", async () => {
+  const step = (part: object) => line("step_finish", { reason: "stop", ...part });
+  for (const [bad, total] of [
+    [{}, 12], [{ tokens: "14" }, 12], [{ tokens: { ...tokens(0, 2), input: null } }, 14], [{ tokens: { input: 1, output: 1 } }, 14],
+    [{ tokens: { ...tokens(1, 1), cache: undefined } }, 14]
+  ] as const) {
+    const run = { stdout: line("text", { text: "answer" }) + step({ tokens: tokens(10, 2) }) + step(bad) };
+    for (const worker of [{ exportTokens: {} }, { exported: false }, { exportTokens: { message: tokens(10, 2) } }]) {
+      const { usage } = await call({ ...worker, tool: "task", run });
+      assert.deepEqual([usage[0]?.last.totalTokens, usage[0]?.last.unreadable], [total, 1], JSON.stringify([bad, worker]));
+      assert.deepEqual(usage.slice(1).map(({ last }) => last.totalTokens), [420, 2]);
+    }
+    const { usage: [told] } = await call({ run, exportTokens: { session: tokens(20, 6) } });
+    assert.deepEqual([told?.last.totalTokens, told?.last.unreadable], [26, undefined]);
+  }
+  const totalAlone = { stdout: line("text", { text: "answer" }) + step({ tokens: { total: 9 } }) };
+  const { usage: [event] } = await call({ run: totalAlone, exported: false, options: { strip: ["agents"] } });
+  assert.deepEqual([event?.last.totalTokens, event?.last.unreadable], [9, undefined]);
 });

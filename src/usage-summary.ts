@@ -40,29 +40,50 @@ export interface UsageSummary {
 }
 
 /**
- * Reads the token counts of one usage account as its engine gave them. A
- * count the engine left out is undefined. So is one that is no count of
- * tokens (negative, fractional or not a number), which also makes the
- * account `partial`: such a figure would lower the spend it is added to.
+ * Reads the token counts of one usage account as its engine gave them: one
+ * model call's, or one turn's. A figure that is no count of tokens
+ * (negative, fractional or not a number) reads as undefined, since summing
+ * it could lower the spend, and leaves the account unreadable.
  */
 export class TokenCountReader {
   #unreadable = false;
 
-  read(value: unknown): number | undefined {
-    if (value === undefined || value === null) return undefined;
+  /** A count the engine always gives, so that one left out is spend untold. */
+  required(value: unknown): number | undefined {
     if (isTokenCount(value)) return value;
     this.#unreadable = true;
     return undefined;
   }
 
-  /** The mark a breakdown made from these counts carries. */
-  get mark(): { partial?: true } {
-    return this.#unreadable ? { partial: true } : {};
+  /** A count the engine may leave out, or give as null. */
+  optional(value: unknown): number | undefined {
+    return value === undefined || value === null ? undefined : this.required(value);
   }
+
+  /** The mark a breakdown made from these counts carries. */
+  get mark(): { unreadable?: number } {
+    return unreadableMark(this.#unreadable ? 1 : 0);
+  }
+}
+
+export function unreadableMark(accounts: number): { unreadable?: number } {
+  return accounts > 0 ? { unreadable: accounts } : {};
+}
+
+/** Whether a usage event tells of spend that could not be read, and of nothing that could. */
+function tellsNothing({ last }: TokenUsageEvent): boolean {
+  return last.totalTokens === 0 && last.unreadable !== undefined;
 }
 
 export function isTokenCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** Whether one account of some spend tells more of it than another: more tokens, or as many with less left unread. */
+export function tellsMoreUsage(account: TokenUsageBreakdown | null, than: TokenUsageBreakdown | null): boolean {
+  if (account === null || than === null) return account !== null;
+  return account.totalTokens > than.totalTokens ||
+    (account.totalTokens === than.totalTokens && (account.unreadable ?? 0) < (than.unreadable ?? 0));
 }
 
 /** Sum two usages reported apart. A class neither reported stays absent. */
@@ -77,7 +98,7 @@ export function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBrea
     totalTokens: total.totalTokens + last.totalTokens,
     ...optional("cacheCreationInputTokens"),
     ...optional("reasoningOutputTokens"),
-    ...(total.partial === true || last.partial === true ? { partial: true } : {})
+    ...unreadableMark((total.unreadable ?? 0) + (last.unreadable ?? 0))
   };
 }
 
@@ -87,7 +108,7 @@ export function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBrea
  * each field keeps the event stream delta-shaped and never charges a reset.
  */
 export function subtractUsage(total: TokenUsageBreakdown, previous: TokenUsageBreakdown | null): TokenUsageBreakdown {
-  const before = previous ?? {
+  const before: TokenUsageBreakdown = previous ?? {
     cachedInputTokens: 0,
     inputTokens: 0,
     outputTokens: 0,
@@ -109,7 +130,7 @@ export function subtractUsage(total: TokenUsageBreakdown, previous: TokenUsageBr
     outputTokens: Math.max(0, total.outputTokens - before.outputTokens),
     ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
     totalTokens: Math.max(0, total.totalTokens - before.totalTokens),
-    ...(total.partial === true ? { partial: true } : {})
+    ...unreadableMark((total.unreadable ?? 0) - (before.unreadable ?? 0))
   };
 }
 
@@ -169,12 +190,12 @@ const ENGINE_INCLUSION_RULES: Record<
 /**
  * Summarise an agent's usage events into the declared vocabulary. Deltas
  * (`event.last`) are summed, matching the rollup's long-standing
- * convention. Returns `null` when there are no events at all — the caller
+ * convention. Returns `null` when no event tells of any spend — the caller
  * records *why* there is no summary rather than publishing a zero-spend
  * figure no engine reported.
  */
 export function summariseUsage(engine: EngineName, events: readonly TokenUsageEvent[]): UsageSummary | null {
-  if (events.length === 0) {
+  if (events.every(tellsNothing)) {
     return null;
   }
   const rules = ENGINE_INCLUSION_RULES[engine];

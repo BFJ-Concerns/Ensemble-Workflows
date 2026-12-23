@@ -424,11 +424,12 @@ export interface TokenUsageBreakdown {
   reasoningOutputTokens?: number;
   totalTokens: number;
   /**
-   * Set where the engine gave something that is no token count, such as a
-   * negative number. What could be read is counted, so the figures are a
-   * lower bound.
+   * How many of the accounts summed here (a model call's, or a turn's) did
+   * not tell their spend whole: a figure was missing, or was no count of
+   * tokens. What could be read is counted, so the figures are a lower bound.
+   * Absent where every account was read whole.
    */
-  partial?: true;
+  unreadable?: number;
 }
 
 export interface TokenUsageEvent {

@@ -1005,7 +1005,7 @@ The fields present throughout a record's lifetime are:
   worker short before usage was reported), `"worker-lost"` (the worker was
   gone before final usage), `"whitespace-stream-stopped"` (the whitespace
   bound stopped the attempt before final usage), or `"engine-reported-no-usage"`
-  (a settled worker supplied no usage). Any usage the engine did report,
+  (a settled worker supplied no usage that could be read). Any usage the engine did report,
   including zero tokens, is retained as a summary instead of an absence reason.
 - `queued_ms`, `execution_ms`: time spent waiting for admission and time
   spent executing. `null` on an unsettled record means the interval has not
@@ -1350,9 +1350,11 @@ engine payload, or the adapter's derived payload). A breakdown has numeric
 `inputTokens`, `cachedInputTokens`, `outputTokens` and `totalTokens`, plus
 optional numeric `reasoningOutputTokens` and `cacheCreationInputTokens`.
 An absent optional field means the engine did not separate that class.
-`partial: true` marks a breakdown whose engine gave something that is no token
-count, such as a negative number: that figure is left out, the rest is
-counted, and the breakdown is a lower bound.
+A breakdown with `unreadable` sums that many model calls or turns whose spend
+the engine did not tell whole: a figure was missing, or was no token count, as
+a negative number is. What could be read is counted, so the breakdown is a
+lower bound. The field is absent where everything was read. An event whose
+`last` has `unreadable` and a `totalTokens` of `0` tells of no usage at all.
 These native breakdowns retain each engine's inclusion rules; they are not
 the disjoint summary vocabulary above.
 
@@ -1386,8 +1388,8 @@ session. When the attempt ends, the adapter adds a usage event for each such
 session from its `tokens` and `cost`, those of a subagent's own subagents
 included. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
-unclassified spend. The opencode adapter fills an omitted native reasoning
-count with `0`.
+unclassified spend. A native count that opencode omits is `0` in the
+breakdown, which then has `unreadable`.
 
 `cost_rollup` keys spend per engine and per *served* model. An agent whose
 fallback chain crossed engines books each attempt under the engine that ran
@@ -1447,7 +1449,7 @@ Each leaf has four fields, and a fifth where it applies:
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
   | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
-  | `usage-unreadable` | settled with usage reported for its worker in which a figure was no token count, so only the rest is in the figures. The usage event's breakdown is marked `partial` |
+  | `usage-unreadable` | settled with usage reported for its worker, while the spend of a model call or turn was missing from it or could not be read whole, so only the rest is in the figures. The breakdown on the usage event has `unreadable` |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
 
   An attempt that was cut short has an entry on every leaf it booked under,

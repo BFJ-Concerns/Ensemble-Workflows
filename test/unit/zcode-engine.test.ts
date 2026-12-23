@@ -244,7 +244,7 @@ test("a zcode worker answers through one run, recording the served model, its sp
   }
 });
 
-test("a zcode count that is no count of tokens is left out and marks the spend partial", async () => {
+test("a zcode count that is no count of tokens is left out and marks the spend", async () => {
   const bad = { ...USAGE, inputTokens: -1200, totalTokens: -1170 };
   const run = finishedRun("sess_a", "pong");
   const events = (run.events as JsonObject[]).map((event) => event.type === "result" ? { ...event, usage: bad }
@@ -254,10 +254,34 @@ test("a zcode count that is no count of tokens is left out and marks the spend p
   try {
     await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol" });
     const [event] = records.at(-1)!.attempts[0]!.tokenUsageEvents;
-    assert.deepEqual([event?.last.inputTokens, event?.last.totalTokens, event?.last.partial], [0, 30, true]);
+    assert.deepEqual([event?.last.inputTokens, event?.last.totalTokens, event?.last.unreadable], [0, 30, 1]);
     assert.equal(runtime.budget.spent("zcode"), 30);
   } finally {
     await runtime.close();
+  }
+});
+
+test("a zcode request whose usage cannot be read marks the spend, unless the run's own usage tells it", async () => {
+  const request = (requestId: string, usage?: unknown) => ({ type: "session.updated", sessionId: "s",
+    payload: { requestId, providerId: "gateway", modelId: "gpt-6.2-sol", durationMs: 4, ...(usage === undefined ? {} : { usage }) } });
+  const spend = async (events: object[], usage?: unknown) => {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ events: [...events,
+      { type: "result", sessionId: "s", response: "ok", outcome: "finished", ...(usage === undefined ? {} : { usage }) }] }]));
+    try {
+      await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol" });
+      return records.at(-1)!.attempts[0]!.tokenUsageEvents.map(({ last }) => [last.totalTokens, last.unreadable]);
+    } finally {
+      await runtime.close();
+    }
+  };
+  for (const bad of [undefined, null, "12", {}, { inputTokens: 0 }]) {
+    for (const events of [[request("a", USAGE), request("b", bad)], [request("b", bad), request("a", USAGE)]]) {
+      assert.deepEqual(await spend(events), [[1230, 1]], JSON.stringify(bad));
+      assert.deepEqual(await spend(events, "malformed"), [[1230, 1]]);
+      assert.deepEqual(await spend(events, { ...USAGE, totalTokens: 2000 }), [[2000, undefined]]);
+    }
+    assert.deepEqual(await spend([request("b", bad)]), []);
+    assert.deepEqual(await spend([request("a", bad), request("a", USAGE)]), [[1230, undefined]]);
   }
 });
 

@@ -520,18 +520,28 @@ test("an attempt recorded as sending nothing spent nothing, whatever its failure
 });
 
 test("usage that could not be read whole is a lower bound on its worker's leaf", () => {
-  const partial = { ...usage, last: { ...usage.last, partial: true as const } };
+  const partial = { ...usage, last: { ...usage.last, unreadable: 1 } };
   const leaf = (overrides: Partial<RollupAttemptView>) =>
     buildCostRollup([agent(1, [attempt(1, { tokenUsageEvents: [usage, partial], ...overrides })])]).codex?.["gpt-6-luna"];
   assert.deepEqual(leaf({})?.unobserved, [{ agent: 1, attempt: 1, reason: "usage-unreadable", measured: "partial" }]);
   assert.equal(leaf({})?.complete, false);
+  // Usage of which nothing could be read is no figure at all, and never a zero one.
+  const nothing = { ...usage, last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, unreadable: 1 } };
+  assert.equal(leaf({ tokenUsageEvents: [usage, nothing] })?.unobserved[0]?.reason, "usage-unreadable");
+  const alone = leaf({ tokenUsageEvents: [nothing] });
+  assert.deepEqual(alone?.tokens, { unavailable: "engine-reported-no-usage" });
+  assert.deepEqual(alone?.unobserved, [{ agent: 1, attempt: 1, reason: "engine-reported-no-usage", measured: "none" }]);
   assert.equal(leaf({ unreadSubagents: [null] })?.unobserved[0]?.reason, "subagents-unread");
   assert.equal(leaf({ failureKind: "TurnTimeoutError" })?.unobserved[0]?.reason, "worker-timed-out");
 });
 
-test("a negative count never lowers codex's spend, and marks the usage partial", () => {
+test("a count codex gives unreadably or not at all never lowers its spend, and marks the usage", () => {
   const counts = { cachedInputTokens: 0, inputTokens: 10, outputTokens: 4, totalTokens: 14 };
   const read = (last: object) => tokenUsageEventFromParams({ threadId: "t", turnId: "u", tokenUsage: { last, total: counts } })?.last;
   assert.deepEqual(read(counts), counts);
-  assert.deepEqual(read({ ...counts, inputTokens: -10, totalTokens: -6 }), { ...counts, inputTokens: 0, totalTokens: 4, partial: true });
+  assert.deepEqual(read({ ...counts, inputTokens: -10, totalTokens: -6 }), { ...counts, inputTokens: 0, totalTokens: 4, unreadable: 1 });
+  assert.deepEqual(read({ ...counts, inputTokens: "10" }), { ...counts, inputTokens: 0, unreadable: 1 });
+  assert.deepEqual(read({ ...counts, inputTokens: undefined }), { ...counts, inputTokens: 0, unreadable: 1 });
+  assert.deepEqual(read([]), { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, unreadable: 1 });
+  assert.equal(tokenUsageEventFromParams({ threadId: "t", turnId: "u" })?.last.unreadable, 1);
 });

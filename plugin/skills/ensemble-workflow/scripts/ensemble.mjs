@@ -26159,7 +26159,7 @@ var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 var COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
 var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(.*))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
-var JSON_ANSWER = /^: (?:[^"()A-Za-z]|true|false|null|"(?:[^"\\]|\\.)*(?:"|$))*$/u;
+var JSON_ANSWER = /^: (?:[\d{}[\]:,.-]|\d[eE]\+?|true|false|null|[a-z]+\.{3}$|"(?:[^"\\]|\\.)*(?:"|\\?\.{3}$))*$/u;
 async function readAgyModelCalls(record) {
   let text;
   try {

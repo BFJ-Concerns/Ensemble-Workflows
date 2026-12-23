@@ -230,19 +230,26 @@ test("a call cancelled before it was answered vouches for no later message", asy
 });
 
 test("each agent of a workflow is found whatever its prompt and answer read like, and nothing they name is taken for one", async (t) => {
-  const [first, quoting, brief, nested, copying, unclosed, earlier, other] = [
+  const [first, quoting, brief, nested, copying, unclosed, numeric, cut, cutQuoting, digit, shortened, earlier, other] = [
     "3bf88cc0-271c-4c22-8c1c-dfe5817e0c59", "e8c81e8a-3870-4fc1-a787-3028af3b42e1", "39f7b494-70ac-4b06-9156-d131958a0c88", "8000b900-d278-471b-8989-7b02ca9a15c0",
-    "a6c80054-5b45-4e4a-ba39-1e5bce29f47f", "c8aac191-4151-4d90-953d-808ef8be70b3", "b143605c-dd7a-4214-9292-996f651c48f7", "3903ed13-c5c6-43a8-b0da-b31fecd2bb69"
+    "a6c80054-5b45-4e4a-ba39-1e5bce29f47f", "c8aac191-4151-4d90-953d-808ef8be70b3", "cd6042fe-912f-4b90-8633-2cf9b6788bcb", "75ed6c45-e8d4-42a5-abad-6f1d24faf128",
+    "57e7ca6d-6aad-4038-80ab-990cb6c83103", "792b46b5-f43d-40dc-bac4-5fd8a7bb26b6", "044052f9-9363-451d-b09d-8df332fb628f",
+    "b143605c-dd7a-4214-9292-996f651c48f7", "3903ed13-c5c6-43a8-b0da-b31fecd2bb69"
   ] as const;
-  const agents = [first, AGENT_ID, quoting, brief, nested, copying, unclosed];
+  const agents = [first, AGENT_ID, quoting, brief, nested, copying, unclosed, numeric, cut, cutQuoting, digit, shortened];
   const lines = [
     `- [agent:self] First: done (${first}): "Tests: passed (unit), last run: done (${other})"`,
     `- [agent:self] ${"\u{1f600}".repeat(59)}…: done (${AGENT_ID}): {"k":"v"}`,
     `- [agent:self] Redo: done (${earlier}): error (${quoting}): failed to run agent "${quoting}": last run: done (${other})`,
     `- [agent:self] Go: done (${brief}): "x: done (${earlier})"`,
     `- [agent:self] Do: done (${nested}): {"a":"b: done (${earlier})"}`,
+    `- [agent:self] N: done (${numeric}): [1e+21,": done (${earlier})",tru...`,
     `- [agent:self] A: done (${earlier}): "ok": done (${copying}): "b"`,
-    `- [agent:self] B: done (${earlier}): "ok: done (${unclosed}): "b"`
+    `- [agent:self] B: done (${earlier}): "ok: done (${unclosed}): "b"`,
+    `- [agent:self] Do: this: done (${earlier}): {"k…: done (${cut}): 1`,
+    `- [agent:self] ${"Do: this".padEnd(11, "!")}: done (${earlier}): "…: done (${cutQuoting}): "\\": 1"`,
+    `- [agent:self] C: done (${earlier}): "ok: done (${digit}): "1"`,
+    `- [agent:self] D: done (${shortened}): "x: done (${earlier}) and lo...`
   ];
   const recordOf = await records(t, {
     [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${lines.join("\n")}\nLog: x`) + said(3),

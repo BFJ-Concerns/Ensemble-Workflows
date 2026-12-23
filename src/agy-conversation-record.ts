@@ -136,11 +136,13 @@ const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this tur
  * Such a line: the first line of the agent's prompt, cut to 60 characters,
  * then how it ended, its conversation, and its answer as JSON or its error.
  * The prompt and the answer can each quote another conversation in the same
- * form, so this takes the first and the last [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} near enough to be the agent's.
+ * form. This captures the first conversation near enough to be the agent's,
+ * the rest of the line, and the last one near enough. The agent's is the
+ * first where the rest reads as its answer, and otherwise the last.
  */
 const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(.*))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
-/** What follows an agent's [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} where its answer is JSON, which agy can cut short: no word or bracket but JSON's own outside a string. */
-const JSON_ANSWER = /^: (?:[^"()A-Za-z]|true|false|null|"(?:[^"\\]|\\.)*(?:"|$))*$/u;
+/** An answer after its agent's conversation: JSON, which agy can cut short with `...`, so with nothing outside a string but JSON's own marks and words. */
+const JSON_ANSWER = /^: (?:[\d{}[\]:,.-]|\d[eE]\+?|true|false|null|[a-z]+\.{3}$|"(?:[^"\\]|\\.)*(?:"|\\?\.{3}$))*$/u;
 
 /**
  * Reads every model call a conversation's record shows, whether or not agy

@@ -223,15 +223,17 @@ JSON, the marker can stand for that part alone, and the entry it names
 holds the whole.
 
 In a failed attempt the replacement covers every declared value that
-could be a key, and an ordinary setting's value can be one of those. A
-marker is therefore a quoted key only where the provider's words around
-it say so, and that entry is then the one to point the user to first. A
-marker anywhere else shows only that the diagnostic carried that entry's
-value. The transcripts Ensemble archives from attempts that did not fail
-are marked more sparingly: only a value likely to be a key is replaced
-there. A very short value is never replaced, so a diagnostic can still
-show a short key. Do not copy into anything you write a value that a
-diagnostic gives as a key.
+could be a key, whatever its length, and an ordinary setting's value can
+be one of those. A marker is therefore a quoted key only where the
+provider's words around it say so, and that entry is then the one to
+point the user to first. A marker anywhere else shows only that the
+diagnostic carried that entry's value. The transcripts Ensemble archives
+from attempts that did not fail are marked more sparingly: only a value
+likely to be a key is replaced there, and not a very short one. Only
+declared values are replaced. A key the worker inherited from the
+launching process, with no declaration here, appears as the provider
+quoted it. A diagnostic can therefore still show a key, so do not copy
+into anything you write a value that a diagnostic gives as a key.
 
 Which entries the message names, and what follows them, depends on the
 engine:
@@ -255,9 +257,9 @@ engine:
 - **Every other engine:** the model provider's own configuration chooses
   the variable it reads and can call it anything, and the runtime cannot
   see which. The message names every declared entry that is not plainly
-  another setting, such as a switch, a small number, a path that exists
-  or a URL with no credential in it. Those named like a credential or
-  kept in a file come first. Being named does not make an entry a key.
+  another setting, such as a switch, a path that exists or a URL with no
+  credential in it. Those named like a credential or kept in a file come
+  first. Being named does not make an entry a key.
   It may be for a worker's tools or an ordinary setting, and the provider
   may read none of them, so the engine's sign-in step follows after
   `Otherwise:`. Give the user both in the message's order: the entries,

@@ -619,7 +619,13 @@ function isLeanOpenCodeCondition({ engine, lean, failure }: AttemptFailureEviden
 }
 
 function isOpenCodeToolFailure({ engine, failure }: AttemptFailureEvidence): boolean {
-  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+  return failedToolOf(engine, failure) !== null;
+}
+
+/** The tool whose failure an opencode worker's turn ended on without an answer, or null where the attempt failed otherwise. */
+export function failedToolOf(engine: EngineName, failure: { kind: string; message: string }): string | null {
+  if (engine !== "opencode" || failure.kind !== "opencode-run-error") return null;
+  return /^opencode run failed: tool (\S+) failed:/.exec(failure.message)?.[1] ?? null;
 }
 
 /**

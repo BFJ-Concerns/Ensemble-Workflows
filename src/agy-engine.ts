@@ -1377,7 +1377,7 @@ class AgyWorkerSession implements EngineWorkerSession {
   /**
    * A turn's message: the opening prompt for the session's first, which
    * carries the standing instructions, and the later-turn prompt after.
-   * An opening resent after a failure it never saw is told of the failure.
+   * A turn sent again carries the notice of the failure, where one is due.
    * A task too long for the message goes to the worker as a file.
    */
   #turnMessage(prompt: string, schema: JsonSchema | undefined, previousFailure: PreviousAttemptFailure | undefined): Promise<DeliverableMessage> {
@@ -1385,7 +1385,8 @@ class AgyWorkerSession implements EngineWorkerSession {
     return agyMessage(prompt, (task) => {
       if (opened) {
         const message = laterTurnPrompt({ task, ...(schema !== undefined ? { schema } : {}) });
-        return previousFailure === undefined ? message : `${previousFailureNotice(previousFailure)}\n\n${message}`;
+        const notice = previousFailureNotice(previousFailure);
+        return notice === null ? message : `${notice}\n\n${message}`;
       }
       return openingPrompt({
         task,

@@ -685,7 +685,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
    * accepted without a verified receipt, what goes is the redelivery. A
-   * retry names the failure it follows after either.
+   * notice of the failure a retry follows, where one is due, comes after either.
    */
   async #sendTurnInSession(
     handle: ClaudeSessionHandle,
@@ -1681,12 +1681,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * first word is `/<skill>` runs that skill exactly as an operator's typed
    * message would, unless the worker is stripped of skills; the standing instructions are appended to Claude Code's
    * default system prompt at launch (`WORKER_STANDING_INSTRUCTIONS`), and the turn's
-   * schema contract and any previous attempt's failure follow the task.
+   * schema contract and any notice of a previous attempt follow the task.
    */
   #buildDispatchPrompt(previousFailure: PreviousAttemptFailure | undefined): string {
     const after: string[] = [];
     if (this.#turnSchema !== undefined) after.push(schemaContract(this.#turnSchema, "opening"));
-    if (previousFailure !== undefined) after.push(previousFailureNotice(previousFailure));
+    const notice = previousFailureNotice(previousFailure);
+    if (notice !== null) after.push(notice);
     // Native submission trims the message at both ends. A task ending in
     // whitespace keeps it by having a line follow it: the turn's contract
     // when there is one, otherwise a closing line saying where the task
@@ -1753,10 +1754,12 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
 /**
  * A turn's message for an attempt that follows `failure`: the turn first, so
- * a task that opens with a command stays one, then the failure.
+ * a task that opens with a command stays one, then the notice of the failure
+ * where the worker is given one.
  */
 function turnMessageAfter(turnMessage: string, failure: PreviousAttemptFailure | undefined): { message: string; turnMessage: string } {
-  return { message: failure === undefined ? turnMessage : `${turnMessage}\n\n${previousFailureNotice(failure)}`, turnMessage };
+  const notice = previousFailureNotice(failure);
+  return { message: notice === null ? turnMessage : `${turnMessage}\n\n${notice}`, turnMessage };
 }
 
 /**

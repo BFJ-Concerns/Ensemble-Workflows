@@ -1531,9 +1531,7 @@ test("a held turn is retried with its own prompt when an earlier turn's prompt i
       }
     }
     assert.equal(sent.length, 4);
-    assert.match(sent[1]!, /^first task\n\nA previous attempt failed \(TurnTimeoutError\)/);
-    assert.equal(sent[2], "second task");
-    assert.match(sent[3]!, /^second task\n\nA previous attempt failed \(.*turn refused/);
+    assert.deepEqual(sent.slice(1), ["first task", "second task", "second task"]);
   } finally {
     await adapter.close();
   }

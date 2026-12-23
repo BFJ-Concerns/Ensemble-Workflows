@@ -21031,7 +21031,11 @@ function isLeanOpenCodeCondition({ engine, lean, failure }) {
   return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
 }
 function isOpenCodeToolFailure({ engine, failure }) {
-  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+  return failedToolOf(engine, failure) !== null;
+}
+function failedToolOf(engine, failure) {
+  if (engine !== "opencode" || failure.kind !== "opencode-run-error") return null;
+  return /^opencode run failed: tool (\S+) failed:/.exec(failure.message)?.[1] ?? null;
 }
 function isLeanCredentialRefusal(evidence) {
   if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
@@ -22732,18 +22736,41 @@ function schemaContract(schema, turn) {
   ].join("\n");
 }
 var CARRIED_FAILURE_MESSAGE_CHARACTERS = 2e3;
+var MENDABLE_FAILURE_KINDS = /* @__PURE__ */ new Set([
+  "empty-output",
+  "invalid-json",
+  "schema-validation",
+  "WhitespaceStreamError",
+  // The worker waited for an answer from a person, and nobody is there.
+  "claude-blocked",
+  // agy ended the turn at a token or request limit, or as a refusal.
+  "agy-stop-reason",
+  // The worker left a command of its own running that said nothing for minutes.
+  "agy-background-silence"
+]);
+var TIME_LIMIT_KINDS = /* @__PURE__ */ new Set(["TurnTimeoutError", "claude-poll-timeout"]);
+function mendableAccount(failure) {
+  if (failure.turnLimitMs !== void 0 && TIME_LIMIT_KINDS.has(failure.kind)) {
+    return `the turn ran past its time limit of ${durationInWords(failure.turnLimitMs)}`;
+  }
+  if (failure.failedTool !== void 0) return `the turn ended with no answer after its ${failure.failedTool} tool failed`;
+  return MENDABLE_FAILURE_KINDS.has(failure.kind) ? failure.message : null;
+}
 var LONGEST_CARRIED_FAILURE = {
-  kind: "x".repeat(64),
+  kind: [...MENDABLE_FAILURE_KINDS].reduce((longest, kind) => kind.length > longest.length ? kind : longest),
   message: "\uFFFF".repeat(CARRIED_FAILURE_MESSAGE_CHARACTERS + 1)
 };
 function carriedFailure(failure) {
   return failure.message.length > CARRIED_FAILURE_MESSAGE_CHARACTERS ? { ...failure, message: `${failure.message.slice(0, CARRIED_FAILURE_MESSAGE_CHARACTERS)}\u2026` } : failure;
 }
 function previousFailureNotice(failure) {
-  return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
+  if (failure === void 0) return null;
+  const account = mendableAccount(failure);
+  return account === null ? null : `A previous attempt failed (${failure.kind}): ${account}. Correct it this time.`;
 }
 function inSessionCorrection(failure) {
   if (failure.turnLimitMs !== void 0) return timeLimitCorrection(failure.turnLimitMs);
+  const account = mendableAccount(failure);
   switch (failure.kind) {
     case "schema-validation":
       return `Your final JSON did not satisfy the required schema. Validation errors: ${failure.message}. Reply with a corrected JSON value that conforms to the schema. You may surround the value with prose or markdown fences.`;
@@ -22754,7 +22781,7 @@ function inSessionCorrection(failure) {
     case "WhitespaceStreamError":
       return "Your last turn was stopped because it had streamed nothing but whitespace for two minutes. The work you had already done stands. Please continue the task from where it stopped and output your final answer.";
     default:
-      return `Your last turn did not complete (${failure.kind}: ${failure.message}). Please complete the task and output your final answer now.`;
+      return `Your last turn did not complete${account === null ? "" : ` (${failure.kind}: ${account})`}. Please complete the task and output your final answer now.`;
   }
 }
 function timeLimitCorrection(turnLimitMs) {
@@ -22787,7 +22814,8 @@ function taskFilePointer(file) {
 function openingPrompt(parts) {
   const lines = [WORKER_STANDING_INSTRUCTIONS];
   if (parts.schema !== void 0) lines.push(schemaContract(parts.schema, "opening"));
-  if (parts.previousFailure !== void 0) lines.push(previousFailureNotice(parts.previousFailure));
+  const notice = previousFailureNotice(parts.previousFailure);
+  if (notice !== null) lines.push(notice);
   lines.push("", "Task:", parts.task);
   return lines.join("\n");
 }
@@ -24796,7 +24824,7 @@ var ClaudeEngineInvocation = class {
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
    * accepted without a verified receipt, what goes is the redelivery. A
-   * retry names the failure it follows after either.
+   * notice of the failure a retry follows, where one is due, comes after either.
    */
   async #sendTurnInSession(handle, previousFailure, fromIndex, observers) {
     const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
@@ -25627,12 +25655,13 @@ var ClaudeEngineInvocation = class {
    * first word is `/<skill>` runs that skill exactly as an operator's typed
    * message would, unless the worker is stripped of skills; the standing instructions are appended to Claude Code's
    * default system prompt at launch (`WORKER_STANDING_INSTRUCTIONS`), and the turn's
-   * schema contract and any previous attempt's failure follow the task.
+   * schema contract and any notice of a previous attempt follow the task.
    */
   #buildDispatchPrompt(previousFailure) {
     const after = [];
     if (this.#turnSchema !== void 0) after.push(schemaContract(this.#turnSchema, "opening"));
-    if (previousFailure !== void 0) after.push(previousFailureNotice(previousFailure));
+    const notice = previousFailureNotice(previousFailure);
+    if (notice !== null) after.push(notice);
     const task = this.#turnPrompt;
     const framed = task === "" || task.trimStart() !== task || this.#options.strip?.includes("skills") === true;
     if (!framed && after.length === 0 && task.trimEnd() !== task) after.push(CLAUDE_TASK_END_LINE);
@@ -25680,9 +25709,10 @@ var ClaudeEngineInvocation = class {
   }
 };
 function turnMessageAfter(turnMessage, failure) {
-  return { message: failure === void 0 ? turnMessage : `${turnMessage}
+  const notice = previousFailureNotice(failure);
+  return { message: notice === null ? turnMessage : `${turnMessage}
 
-${previousFailureNotice(failure)}`, turnMessage };
+${notice}`, turnMessage };
 }
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
@@ -29716,7 +29746,7 @@ var AgyWorkerSession = class {
   /**
    * A turn's message: the opening prompt for the session's first, which
    * carries the standing instructions, and the later-turn prompt after.
-   * An opening resent after a failure it never saw is told of the failure.
+   * A turn sent again carries the notice of the failure, where one is due.
    * A task too long for the message goes to the worker as a file.
    */
   #turnMessage(prompt, schema, previousFailure) {
@@ -29724,7 +29754,8 @@ var AgyWorkerSession = class {
     return agyMessage(prompt, (task) => {
       if (opened) {
         const message = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
-        return previousFailure === void 0 ? message : `${previousFailureNotice(previousFailure)}
+        const notice = previousFailureNotice(previousFailure);
+        return notice === null ? message : `${notice}
 
 ${message}`;
       }
@@ -32206,7 +32237,8 @@ var ZCodeWorkerSession = class {
       const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
         if (opening) return openingRunPrompt(task, schema, context.previousFailure);
         const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
-        return failure === void 0 ? later : `${previousFailureNotice(failure)}
+        const notice = previousFailureNotice(failure);
+        return notice === null ? later : `${notice}
 
 ${later}`;
       }, this.#settings.files);
@@ -33696,12 +33728,10 @@ async function startCodexThread(transport, options, cwd) {
   }
 }
 function promptWithFailureFeedback(prompt, failure) {
-  if (failure === void 0) {
-    return prompt;
-  }
-  return `${prompt}
+  const notice = previousFailureNotice(failure);
+  return notice === null ? prompt : `${prompt}
 
-${previousFailureNotice(failure)}`;
+${notice}`;
 }
 
 // src/runtime.ts
@@ -36003,7 +36033,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       )
     );
     const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
-    return { failure: carriedToRetry(failure, timeLimit), refused: refused2, settles };
+    return { failure: carriedToRetry(attempts.target.engine, failure, timeLimit), refused: refused2, settles };
   }
   /**
    * A thrown failure (the Codex transport's shape, and any engine's
@@ -36069,7 +36099,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
     const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
-    return { refused: refused2, leaves, failure: carriedToRetry(observed2, timeLimit), settles };
+    return { refused: refused2, leaves, failure: carriedToRetry(attempts.target.engine, observed2, timeLimit), settles };
   }
   /**
    * What a target needs before its attempts can run: a placement, a resolved
@@ -36390,8 +36420,14 @@ function requireTransport(transport) {
   }
   return transport;
 }
-function carriedToRetry(failure, turnLimitMs) {
-  return { kind: failure.kind, message: failure.message, ...turnLimitMs === null ? {} : { turnLimitMs } };
+function carriedToRetry(engine, failure, turnLimitMs) {
+  const failedTool = failedToolOf(engine, failure);
+  return {
+    kind: failure.kind,
+    message: failure.message,
+    ...turnLimitMs === null ? {} : { turnLimitMs },
+    ...failedTool === null ? {} : { failedTool }
+  };
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;

@@ -29,9 +29,8 @@ import type {
 } from "../../src/claude-control-plane.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
-import type { EngineAdapter, EngineAttemptResult, PreviousAttemptFailure } from "../../src/engines.js";
+import type { EngineAdapter, EngineAttemptResult } from "../../src/engines.js";
 import type { OpenCodeRunner } from "../../src/opencode-engine.js";
-import { previousFailureNotice } from "../../src/worker-instructions.js";
 import type { FallbackTarget, RuntimeTransport, ThreadStartOptions, TurnResult, TurnStartOptions } from "../../src/types.js";
 
 const ignoreAttemptStart: RunRecordWriter["recordAttemptStart"] = async () => undefined;
@@ -207,8 +206,8 @@ test("a codex session whose thread fails to open sends its task when a retry ope
   assert.deepEqual(await session.send("produce the flag", { schema: { type: "object" } }), { ok: true });
 
   assert.equal(transport.turns.length, 2);
-  assert.match(transport.turns[0]!.prompt, /^produce the flag\n\nA previous attempt failed \(.*\): .*no such luck.* Correct it this time\.$/);
-  // The thread now holds the task, so the next correction names only the failure.
+  assert.match(transport.turns[0]!.prompt, /^produce the flag$/);
+  // The thread now holds the task, so the next correction says only what went wrong.
   assert.match(transport.turns[1]!.prompt, /^Your last final message was not valid JSON for the required schema\./);
   assert.ok(!transport.turns[1]!.prompt.includes("produce the flag"));
   await runtime.close();
@@ -231,9 +230,8 @@ test("a codex session's later turn is retried with its own prompt until the thre
   const [first, refused, resent, corrected] = transport.turns.map((turn) => turn.prompt);
   assert.equal(first, "first prompt");
   assert.equal(refused, "second prompt");
-  assert.match(resent!, /^second prompt\n\nA previous attempt failed \(.*\): .*turn\/start refused/);
-  assert.match(corrected!, /^Your last turn did not complete \(.*the stream ended early\)/);
-  assert.ok(!corrected!.includes("second prompt"));
+  assert.match(resent!, /^second prompt$/);
+  assert.equal(corrected, "Your last turn did not complete. Please complete the task and output your final answer now.");
   await runtime.close();
 });
 
@@ -251,7 +249,7 @@ test("a held codex worker is told its turn ran out of time only where the call's
 
   const [, timedOut, unanswered] = transport.turns.map((turn) => turn.prompt);
   assert.match(timedOut!, /^Your last turn ran out of time: its limit of 1 minute 30 seconds passed .* new turn with the same limit of 1 minute 30 seconds: /);
-  assert.match(unanswered!, /^Your last turn did not complete \(TurnTimeoutError: turn\/start request 7 timed out\)/);
+  assert.match(unanswered!, /^Your last turn did not complete\. /);
   await runtime.close();
 });
 
@@ -1045,7 +1043,7 @@ test("a whitespace follow-up's replacement retains its boundary under native tri
       assert.equal(await held.send(prompt), "replacement reply");
       assert.equal(controlPlane.steered.length, 2);
       assert.match(controlPlane.steered[1]!, REPLACEMENT);
-      assert.ok(controlPlane.steered[1]!.includes(`\n\n${controlPlane.steered[0]}\n\nA previous attempt failed (claude-delivery-error): `));
+      assert.ok(controlPlane.steered[1]!.endsWith(`\n\n${controlPlane.steered[0]}`));
       assert.ok(controlPlane.steered[1]!.includes(prompt));
       assert.deepEqual(controlPlane.steeredMidTurn, [false, false]);
       assert.deepEqual(records.at(-1)?.attempts.map(attempt => attempt.failure?.kind ?? null), ["claude-delivery-error", null]);
@@ -1171,7 +1169,7 @@ test("a follow-up the session received altered is never submitted again as it wa
       assert.equal(controlPlane.steered.length, 2);
       assert.equal(controlPlane.steered[0], "wanted fixture");
       assert.match(controlPlane.steered[1] ?? "", REPLACEMENT);
-      assert.match(controlPlane.steered[1] ?? "", /\n\nwanted fixture\n\nA previous attempt failed \(claude-delivery-error\): .* Correct it this time\.$/);
+      assert.match(controlPlane.steered[1] ?? "", /\n\nwanted fixture$/);
       // And nothing was submitted into a turn still running: the altered
       // turn was followed to its end before the retry sent anything.
       assert.deepEqual(controlPlane.steeredMidTurn, [false, false]);
@@ -1257,7 +1255,7 @@ test("a submitted follow-up that never lands is replaced, not repeated", async (
   );
 });
 
-test("a follow-up the valve never submitted is sent again with the latest failure after it", async () => {
+test("a follow-up the valve never submitted is sent again as it was, without the refusals", async () => {
   await withClaudeRuntime(
     [
       { text: "first reply" },
@@ -1272,13 +1270,11 @@ test("a follow-up the valve never submitted is sent again with the latest failur
 
       // Nothing reached the session, so there is no earlier copy to replace.
       assert.equal(await session.send("now fix the tests"), "second reply");
-      const failures = records.at(-1)!.attempts.map((attempt) => attempt.failure);
-      const after = (failure: PreviousAttemptFailure | null | undefined) => `now fix the tests\n\n${previousFailureNotice(failure!)}`;
-      assert.deepEqual(controlPlane.steered, ["now fix the tests", after(failures[0]), after(failures[1])]);
-      assert.match(controlPlane.steered[1]!, /the first refusal/);
-      assert.match(controlPlane.steered[2]!, /the second refusal/);
-      assert.doesNotMatch(controlPlane.steered[2]!, /the first refusal/);
-      assert.equal(records.at(-1)?.attempts[0]?.failure?.kind, "claude-valve-error");
+      assert.deepEqual(controlPlane.steered, ["now fix the tests", "now fix the tests", "now fix the tests"]);
+      const [first, second] = records.at(-1)!.attempts.map((attempt) => attempt.failure);
+      assert.equal(first?.kind, "claude-valve-error");
+      assert.match(first.message, /the first refusal/);
+      assert.match(second?.message ?? "", /the second refusal/);
       await runtime.close();
     }
   );
@@ -1305,7 +1301,7 @@ test("a refused nudge while draining an earlier turn cannot answer a new unsent 
 
         assert.equal(await session.send("current task"), "current turn completed");
         assert.equal(controlPlane.dispatchCount, 1);
-        assert.match(controlPlane.steered.at(-1) ?? "", /^current task\n\nA previous attempt failed \(claude-delivery-error\)/,
+        assert.equal(controlPlane.steered.at(-1), "current task",
           "the current prompt must actually reach the held session");
         assert.equal(controlPlane.steered[3], controlPlane.steered[4], "retry only the refused nudge");
         const settled = records.at(-1);
@@ -1338,7 +1334,7 @@ test("a held session whose opening prompt arrived altered is never launched agai
       assert.equal(opening, "orient yourself");
       assert.equal(controlPlane.steered.length, 1);
       assert.match(controlPlane.steered[0] ?? "", REPLACEMENT);
-      assert.ok(controlPlane.steered[0]?.includes(`\n\n${opening}\n\nA previous attempt failed (claude-delivery-error): `));
+      assert.ok(controlPlane.steered[0]?.endsWith(`\n\n${opening}`));
       assert.deepEqual(controlPlane.steeredMidTurn, [false]);
 
       const settled = records.at(-1);

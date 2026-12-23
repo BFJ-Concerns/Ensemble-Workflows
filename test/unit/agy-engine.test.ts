@@ -12,7 +12,7 @@ import { agyConversationRecordPath } from "../../src/agy-conversation-record.js"
 import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../src/agy-engine.js";
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
-import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
+import { EngineRegistry, type EngineAdapter, type EngineAttemptResult, type PreviousAttemptFailure } from "../../src/engines.js";
 import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { parallel } from "../../src/hooks.js";
@@ -303,7 +303,7 @@ test("the opening prompt carries the standing instructions, the schema contract 
   assert.ok(String(runtime.lastAgentRecord()?.attempts[0]?.rawOutput).startsWith(openingPrompt({ task: "check it", schema })));
 });
 
-test("a worker whose process ends mid-turn is replaced, and the new session is told of the failure it never saw", async (t) => {
+test("a worker whose process ends mid-turn is replaced, and the new worker is given its task as a first attempt is", async (t) => {
   const { bin, dir } = await scriptedAgy(t);
   const counter = path.join(dir, "turns");
   const commands = new CommandContainment(new NoWorkerScopes());
@@ -323,8 +323,7 @@ test("a worker whose process ends mid-turn is replaced, and the new session is t
   assert.match(String(first?.failure?.message), /agy acp exited with code 3; its last stderr: agy crashed/);
   assert.deepEqual(first?.classification, { class: "availability", rule: "agy.worker-lost" });
   assert.deepEqual(first?.workerExit, { exitCode: 3, signal: null });
-  assert.equal(answer, openingPrompt({ task: "do it", previousFailure: { kind: "agy-worker-lost", message: String(first?.failure?.message) } }));
-  assert.ok(String(answer).includes(previousFailureNotice({ kind: "agy-worker-lost", message: String(first?.failure?.message) })));
+  assert.equal(answer, openingPrompt({ task: "do it" }), "a lost process is nothing the new worker could mend");
 });
 
 test("a turn past its deadline is cancelled, classed as agy's deadline, and retried on a fresh worker told of it", async (t) => {
@@ -335,7 +334,8 @@ test("a turn past its deadline is cancelled, classed as agy's deadline, and retr
   const first = record?.attempts[0];
   assert.equal(first?.failure?.kind, "TurnTimeoutError");
   assert.deepEqual(first?.classification, { class: "unclassified", rule: "agy.deadline" });
-  assert.equal(answer, openingPrompt({ task: "slow task", previousFailure: { kind: "TurnTimeoutError", message: String(first?.failure?.message) } }));
+  assert.equal(answer, openingPrompt({ task: "slow task", previousFailure: { kind: "TurnTimeoutError", message: String(first?.failure?.message), turnLimitMs: 300 } }));
+  assert.match(String(answer), /A previous attempt failed \(TurnTimeoutError\): the turn ran past its time limit of 300 milliseconds\. Correct it this time\./);
 });
 
 test("the turn deadline throws with the turn's evidence attached", async (t) => {
@@ -930,7 +930,7 @@ test("a held agy worker whose message was stopped before its model saw it is sen
   assert.equal(attemptFailure?.kind, "agy-strip-refused");
   await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
   const { text } = await turn.runAttempt({ attempt: 2, previousFailure: attemptFailure });
-  assert.equal(text, `${previousFailureNotice(attemptFailure)}\n\n${laterTurnPrompt({ task })}`);
+  assert.equal(text, laterTurnPrompt({ task }), "the refused strip is not the worker's to mend");
 });
 
 for (const [when, shown, resends] of [
@@ -1103,8 +1103,8 @@ for (const [when, maxAttempts] of [["its retry", 2], ["the next message", 1]] as
     if (maxAttempts === 1) assert.equal(await session.send(task), null);
     const answer = await session.send(task);
     const failure = runtime.lastAgentRecord()!.attempts[0]!.failure;
-    assert.equal(answer, openingPrompt({ task, ...(failure !== null ? { previousFailure: failure } : {}) }), "the new worker is given the opening whole");
-    assert.equal(failure?.kind, maxAttempts === 2 ? "agy-strip-unchecked" : undefined, "a retry says what failed");
+    assert.equal(answer, openingPrompt({ task }), "the new worker is given the opening whole");
+    assert.equal(failure?.kind, maxAttempts === 2 ? "agy-strip-unchecked" : undefined);
     assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", /checked again as each turn starts/);
     assert.equal(await session.send("next"), "two");
     assert.equal(session.lost, false);
@@ -2082,8 +2082,7 @@ test("agy's record still judges a message that points at a task file: a cut fail
   const [first, retry] = [agyTaskFile(record, 0), agyTaskFile(record, 1)];
   assert.ok(first !== undefined && retry !== undefined);
   assert.equal(retry.path, first.path, "the retry points at the file already written");
-  const failure = record!.attempts[0]!.failure!;
-  assert.equal(answer, openingPrompt({ task: taskFilePointer(first.path), previousFailure: { kind: failure.kind, message: failure.message } }));
+  assert.equal(answer, openingPrompt({ task: taskFilePointer(first.path) }));
 });
 
 test("a held agy session's later turn too long to send whole points at its task's file", async (t) => {
@@ -2130,8 +2129,7 @@ test("a one-shot agy retry after a cut sends a fresh worker the whole task, and 
   const answer = await runtime.agent(task, { engine: "agy" });
   const attempts = runtime.lastAgentRecord()!.attempts;
   assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", null]);
-  const failure = attempts[0]!.failure!;
-  assert.equal(answer, openingPrompt({ task, previousFailure: { kind: failure.kind, message: failure.message } }));
+  assert.equal(answer, openingPrompt({ task }));
 });
 
 test("a held agy session catches a cut after its first message: a later turn, and a retry that is itself cut", async (t) => {
@@ -2149,8 +2147,7 @@ test("a held agy session catches a cut after its first message: a later turn, an
   const answer = await held.send(task);
   const attempts = retried.runtime.lastAgentRecord()!.attempts;
   assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", "agy-prompt-cut", null]);
-  const failure = attempts[1]!.failure!;
-  assert.equal(answer, `${previousFailureNotice({ kind: failure.kind, message: failure.message })}\n\n${laterTurnPrompt({ task })}`);
+  assert.equal(answer, laterTurnPrompt({ task }));
 });
 
 test("a schema agy cannot be given is refused before the primary opens when agy is only a fallback entry", async (t) => {
@@ -2175,8 +2172,11 @@ test("a schema agy cannot be given is refused before the primary opens when agy 
 });
 
 for (const position of ["opening", "follow-up"] as const) {
-  const whole = (task: string, failure: { kind: string; message: string }): string => position === "opening"
-    ? openingPrompt({ task, previousFailure: failure }) : `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}`;
+  const whole = (task: string, failure: PreviousAttemptFailure): string => {
+    if (position === "opening") return openingPrompt({ task, previousFailure: failure });
+    const notice = previousFailureNotice(failure);
+    return `${notice === null ? "" : `${notice}\n\n`}${laterTurnPrompt({ task })}`;
+  };
 
   test(`a held agy ${position} refused as its deadline cancels it is sent again whole`, async (t) => {
     const agent = inProcessAgent(t, { cancelError: { code: -32602, message: "prompt refused before submission" } });
@@ -2196,7 +2196,7 @@ for (const position of ["opening", "follow-up"] as const) {
     await until(() => agent.prompts.length === sent + 1);
     t.mock.timers.tick(500);
     assert.ok(await refused instanceof TurnTimeoutError);
-    const previousFailure = { kind: "TurnTimeoutError", message: "agy turn timed out after 500ms" };
+    const previousFailure = { kind: "TurnTimeoutError", message: "agy turn timed out after 500ms", turnLimitMs: 500 };
     const retry = turn.runAttempt({ attempt: 2, previousFailure });
     await until(() => agent.prompts.length === sent + 2);
     assert.equal(agent.prompts.at(-1)!.text, whole("TASKMARK", previousFailure));
@@ -2225,8 +2225,8 @@ for (const position of ["opening", "follow-up"] as const) {
       if (position === "follow-up") assert.equal(await session.send("go"), "first");
       const answer = await session.send("TASKMARK");
       const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
-      assert.equal(answer, resent ? whole("TASKMARK", { kind, message })
-        : inSessionCorrection({ kind, message, ...(timeoutMs !== undefined ? { turnLimitMs: timeoutMs } : {}) }));
+      const failure = { kind, message, ...(timeoutMs !== undefined ? { turnLimitMs: timeoutMs } : {}) };
+      assert.equal(answer, resent ? whole("TASKMARK", failure) : inSessionCorrection(failure));
     });
   }
 }
@@ -2272,7 +2272,7 @@ async function heldRetry(t: TestContext, options: {
   return agent.prompts.at(-1)!.text;
 }
 
-const PREVIOUS = { kind: "Failed", message: "the attempt failed" };
+const PREVIOUS = { kind: "agy-stop-reason", message: "the attempt failed" };
 const REFUSAL: LastWord = { stopReason: "refusal" };
 const REJECTED: LastWord = { code: -32602, message: "prompt refused" };
 const CANCELLED: LastWord = { stopReason: "cancelled" };
@@ -2315,14 +2315,13 @@ test("a held agy turn after one that never arrived still opens the session, and 
 
 test("a held agy turn whose message agy cut is retried by sending it again whole, never by a correction", async (t) => {
   const task = "x".repeat(2_000);
-  const resent = (failure: { kind: string; message: string }): string => `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}`;
   const replied = await scriptedRuntime(t, { record: { bound: [1_000, 192_000] }, turns: [[say("part")], [ECHO]] }, 2);
   const session = replied.runtime.createWorkerSession({ engine: "agy" });
   t.after(() => session.close());
   const answer = await session.send(task);
   const failure = replied.runtime.lastAgentRecord()!.attempts[0]!.failure!;
   assert.equal(failure.kind, "agy-prompt-cut");
-  assert.equal(answer, resent({ kind: failure.kind, message: failure.message }));
+  assert.equal(answer, laterTurnPrompt({ task }));
 
   // A turn that ended without a reply is judged before its retry: a deadline, or a reply agy malformed.
   for (const [ending, timeoutMs, kind] of [[{ untilCancelled: true }, 300, "TurnTimeoutError"], [{ result: {} }, undefined, "agy-invalid-prompt-reply"]] as const) {
@@ -2332,7 +2331,7 @@ test("a held agy turn whose message agy cut is retried by sending it again whole
     const echoed = await held.send(task);
     const first = runtime.lastAgentRecord()!.attempts[0]!.failure!;
     assert.equal(first.kind, kind);
-    assert.equal(echoed, openingPrompt({ task, previousFailure: { kind: first.kind, message: first.message } }), `${kind}: the retry sent the task again`);
+    assert.equal(echoed, openingPrompt({ task, previousFailure: { kind: first.kind, message: first.message, ...(timeoutMs !== undefined ? { turnLimitMs: timeoutMs } : {}) } }), `${kind}: the retry sent the task again`);
   }
 });
 
@@ -2406,15 +2405,17 @@ test("a held agy turn is judged on its own message: a cut turn fails and the nex
   assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure, null);
 });
 
-test("an agy retry repeats at most 2000 characters of the failure's message", async (t) => {
+test("an agy retry repeats at most 2000 characters of a failure the worker can mend", async (t) => {
   const { dir } = await scriptedAgy(t);
   const { runtime } = await scriptedRuntime(t, {
-    counter: path.join(dir, "turns"), turns: [[{ error: { code: -32099, message: "y".repeat(5_000) } }], [ECHO]]
+    counter: path.join(dir, "turns"), turns: [[say('"an answer outside the schema"')], [ECHO]]
   });
-  const answer = await runtime.agent("work", { engine: "agy" });
+  const schema = { enum: ["y".repeat(5_000)] };
+  await runtime.agent("work", { engine: "agy", schema });
+  const answer = runtime.lastAgentRecord()!.attempts[1]!.rawOutput;
   const failure = runtime.lastAgentRecord()!.attempts[0]!.failure!;
   assert.ok(failure.message.length > 2_000);
-  assert.equal(answer, openingPrompt({ task: "work", previousFailure: { kind: failure.kind, message: `${failure.message.slice(0, 2_000)}…` } }));
+  assert.equal(answer, openingPrompt({ task: "work", schema, previousFailure: { kind: failure.kind, message: `${failure.message.slice(0, 2_000)}…` } }));
 });
 
 test("a held agy turn that ended without a reply leaves its cut message behind, and the next turn is not blamed for it", async (t) => {

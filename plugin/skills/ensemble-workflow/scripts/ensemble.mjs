@@ -20753,7 +20753,7 @@ function diagnosedCause(evidence) {
   if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(failure.message, diagnostics)) {
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
@@ -20788,7 +20788,7 @@ function diagnosedCause(evidence) {
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && /^zcode run failed: Unknown (?:model|provider) "/.test(failure.message)) {
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeUnlistedRefusal(failure.message)) {
     return { kind: "model-not-found", message: `ZCode does not list the model: name a provider and model as \`zcode models\` prints them, spelt provider/model. Engine diagnostic: ${failure.message}` };
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic" && (status == null || status === 400 || status === 404) && /\bunknown provider for model\s+\S+/i.test(failure.message)) {
@@ -20946,7 +20946,13 @@ var ZCODE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["provider_not_configured", "zcode.provider-not-configured"],
   ["insufficient_quota", "zcode.quota"]
 ]);
-function isZCodeCredentialFailure(diagnostics) {
+function isZCodeUnlistedRefusal(message) {
+  return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
+}
+function isZCodeCredentialFailure(message, diagnostics) {
+  if (isZCodeUnlistedRefusal(message)) {
+    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
   const code = objectField(turnError, "code");
@@ -32128,17 +32134,21 @@ function zcodeRunArguments(options) {
 }
 var ZCodeListing = class {
   #levels = /* @__PURE__ */ new Map();
+  #failures;
   /**
-   * Whether zcode read every provider's listing. A provider whose listing
-   * failed (zcode reports `"status": "failed"`, as a NanoGPT listing that
-   * timed out does, and exits 1) has no models here.
+   * `failures` gives, by provider, zcode's reason for each listing it could
+   * not read (`"status": "failed"`, as for a NanoGPT listing that timed
+   * out). Such a provider has no models here beyond those configured by name.
    */
-  complete;
-  constructor(models, complete = true) {
+  constructor(models, failures) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.complete = complete;
+    this.#failures = failures;
+  }
+  /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
+  failure(provider) {
+    return this.#failures.get(provider);
   }
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
@@ -32169,8 +32179,8 @@ function parseZCodeListing(stdout) {
       reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : []
     }] : []
   );
-  const complete = !Array.isArray(parsed2.listings) || parsed2.listings.every((listing) => !isRecord3(listing) || listing.status === void 0 || listing.status === "read");
-  return new ZCodeListing(models, complete);
+  const failures = (Array.isArray(parsed2.listings) ? parsed2.listings : []).flatMap((listing) => isRecord3(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string" ? [[listing.provider, listing.reason]] : []);
+  return new ZCodeListing(models, new Map(failures));
 }
 function defaultZCodeReasoningLevel(levels2) {
   if (levels2 === void 0 || levels2.length === 0) return void 0;
@@ -32521,6 +32531,14 @@ function supportedLevelsOfRefusal(message) {
   const levels2 = match[1].split(",").map((level) => level.trim()).filter((level) => level.length > 0);
   return levels2.length === 0 ? null : levels2;
 }
+async function listingFailureBehind(refusal2, settings, signal) {
+  if (refusal2 === null || !isZCodeUnlistedRefusal(refusal2.message) || signal.aborted) return null;
+  try {
+    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+  } catch {
+    return null;
+  }
+}
 async function runZCodeAttempt(settings, request) {
   const stops = [];
   const startedAt = Date.now();
@@ -32583,6 +32601,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
+  const failure = evidence.failure(run);
+  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,
@@ -32594,7 +32614,11 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     transcripts: evidence.transcripts,
     ...evidence.resolvedModel !== null ? { resolvedModel: evidence.resolvedModel } : {},
     ...evidence.resolvedEffort !== null ? { resolvedEffort: evidence.resolvedEffort } : {},
-    diagnostics: { zcode: { ...evidence.diagnostics(run), ...taskFileDiagnostics(request.taskFile) } }
+    diagnostics: { zcode: {
+      ...evidence.diagnostics(run),
+      ...listingFailure !== null ? { listing_failure: { provider: selection.provider, reason: listingFailure } } : {},
+      ...taskFileDiagnostics(request.taskFile)
+    } }
   };
   if (request.signal.aborted) {
     throw attachWorkerExitStatus(attachPartialWorkerText(new EngineShutdownError("zcode"), text), workerExit);
@@ -32609,7 +32633,9 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
     throw attachWorkerExitStatus(attachPartialWorkerText(error, text), workerExit);
   }
-  const failure = evidence.failure(run);
+  if (failure !== null && listingFailure !== null) {
+    failure.message += ` (\`zcode models\` could not list provider ${JSON.stringify(selection.provider)}: ${listingFailure})`;
+  }
   return {
     result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,

@@ -123,9 +123,10 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
-  // ZCode names a credential failure by its own reason or code, which
-  // also classes it availability: it is diagnosed before that return.
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
+  // ZCode names a credential failure by its own reason or code, or in its
+  // listing. The first also class it availability, so it is diagnosed
+  // before that return.
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(failure.message, diagnostics)) {
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
@@ -176,8 +177,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" &&
-      /^zcode run failed: Unknown (?:model|provider) "/.test(failure.message)) {
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeUnlistedRefusal(failure.message)) {
     return { kind: "model-not-found", message: `ZCode does not list the model: name a provider and model as \`zcode models\` prints them, spelt provider/model. Engine diagnostic: ${failure.message}` };
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic" &&
@@ -443,8 +443,21 @@ const ZCODE_AVAILABILITY_CODES = new Map<string, string>([
   ["insufficient_quota", "zcode.quota"]
 ]);
 
-/** Whether zcode's `turn.failed` reported a missing or rejected credential. */
-function isZCodeCredentialFailure(diagnostics: JsonObject | undefined): boolean {
+/** Whether zcode refused a run because it lists no such provider, or no such model for it. */
+export function isZCodeUnlistedRefusal(message: string): boolean {
+  return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
+}
+
+/**
+ * Whether zcode reported a missing or rejected credential: in its
+ * `turn.failed`, or, for a run it refused as unlisted, in the 401 that
+ * failed the provider's own listing. zcode has no models for a provider
+ * whose listing failed, so it calls a refused one unknown.
+ */
+function isZCodeCredentialFailure(message: string, diagnostics: JsonObject | undefined): boolean {
+  if (isZCodeUnlistedRefusal(message)) {
+    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
   const code = objectField(turnError, "code");

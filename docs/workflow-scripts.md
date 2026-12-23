@@ -700,7 +700,8 @@ is an availability failure, so a remaining fallback entry runs instead.
 - zcode prints its listing and exits 1 when one provider's listing fails (a
   NanoGPT listing that timed out, say); that listing still serves, and serves
   the rest of the run: Ensemble reads the listing once per run, so a provider
-  that did not answer costs that wait once.
+  that did not answer costs that wait once. It is read again only to learn why
+  zcode called a run's provider or model unknown.
 - A `zcode` or `opencode` command that cannot be started (its executable
   gone or not executable, or the system refusing the spawn), or an `opencode`
   whose `--version` fails, is refused as its substrate
@@ -1430,7 +1431,10 @@ failure even when a retry-promise bound ends the turn. A dead or unstartable sub
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
 listing lacks, record `model-not-found` with a hint to choose an available
-model and retain the normal attempt bound. zcode's refusal of a reasoning
+model and retain the normal attempt bound. zcode lists nothing for a provider
+that refuses its key, and so calls it unknown: when zcode refuses a run in that
+way, Ensemble reads `zcode models` again, and a listing refused with an HTTP
+401 makes the failure an `authentication-failure`. zcode's refusal of a reasoning
 level it does not hold for the model settles the call like any provider
 refusal of a level.
 

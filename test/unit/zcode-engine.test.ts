@@ -87,6 +87,8 @@ class FakeZCodeRunner implements ZCodeRunner {
   #script: ScriptedRun[];
   #help: string;
   #models: string;
+  /** What `zcode models` prints once a run has been made, where that differs. */
+  modelsAfterRun: string | undefined;
   #modelsExit: number;
 
   constructor(script: ScriptedRun[], options: { help?: string; models?: string; modelsExit?: number } = {}) {
@@ -99,7 +101,7 @@ class FakeZCodeRunner implements ZCodeRunner {
   async inspect(args: readonly string[]): Promise<StreamedCommandResult> {
     this.inspections.push([...args]);
     return args[0] === "models"
-      ? { exitCode: this.#modelsExit, signal: null, stdout: this.#models, stderr: this.#modelsExit === 0 ? "" : "Error: no models", durationMs: 1 }
+      ? { exitCode: this.#modelsExit, signal: null, stdout: (this.runs.length > 0 ? this.modelsAfterRun : undefined) ?? this.#models, stderr: this.#modelsExit === 0 ? "" : "Error: no models", durationMs: 1 }
       : { exitCode: 0, signal: null, stdout: this.#help, stderr: "", durationMs: 1 };
   }
 
@@ -468,6 +470,52 @@ test("zcode's refusals of an unlisted model and of a level it does not hold are 
   );
   assert.deepEqual(classifyAttemptFailure({ ...evidence("x"), failure: { kind: "ZCodeSubstrateRefusedError", message: "x" } }),
     { class: "availability", rule: "zcode.substrate-refused" });
+});
+
+test("a provider zcode calls unknown for a key it refuses is an authentication failure that names it, and the chain moves on", async () => {
+  const unknown = 'Unknown provider "gateway". Run zcode models to list usable models.';
+  const runner = new FakeZCodeRunner([finishedRun("sess_a", "first"), failedRun(null, unknown), finishedRun("sess_b", "from the fallback", "z-ai/glm-5.3-flash")]);
+  const { runtime, records } = runtimeWith(runner);
+  try {
+    assert.equal(await runtime.agent("one", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "first");
+    // The key goes bad once the run has read its listing.
+    runner.modelsAfterRun = JSON.stringify({ models: LISTING.models.slice(3), listings: [{ provider: "gateway", status: "failed", reason: "HTTP 401" }] });
+    assert.equal(await runtime.agent("two", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol", fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    }), "from the fallback");
+    const attempts = records.at(-1)!.attempts;
+    assert.equal(attempts.length, 2, "nothing is retried on the refused provider");
+    assert.equal(attempts[0]?.failure?.kind, "authentication-failure");
+    assert.match(attempts[0]?.failure?.message ?? "", /Configure the provider's credentials in ZCode.*Unknown provider "gateway".*could not list provider "gateway": HTTP 401/);
+    assert.deepEqual(attempts[0]?.classification, { class: "availability", rule: "zcode.authentication-failure" });
+    assert.deepEqual((attempts[0]?.diagnostics?.zcode as JsonObject).listing_failure, { provider: "gateway", reason: "HTTP 401" });
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a provider or model zcode does not list stays model-not-found, with zcode's reason where it could not list the provider", async () => {
+  const failed = (provider: string, reason: string) => JSON.stringify({ models: LISTING.models, listings: [{ provider, status: "failed", reason }] });
+  for (const [models, reason] of [
+    [JSON.stringify(LISTING), null],
+    [failed("nanogpt", "HTTP 401"), null],
+    [failed("gateway", "HTTP 502"), "HTTP 502"],
+    ["not a listing", null]
+  ] as const) {
+    const runner = new FakeZCodeRunner([failedRun(null, 'Unknown model "nope" for provider "gateway". Run zcode models to list usable models.')]);
+    const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+    try {
+      runner.modelsAfterRun = models;
+      assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/nope" }), null);
+      const attempt = records.at(-1)!.attempts[0]!;
+      assert.equal(attempt.failure?.kind, "model-not-found");
+      assert.deepEqual(attempt.classification, { class: "unclassified", rule: "zcode.model-not-found" });
+      const said = attempt.failure?.message ?? "";
+      assert.ok(said.endsWith(reason === null ? "to list usable models." : `could not list provider "gateway": ${reason})`), said);
+    } finally {
+      await runtime.close();
+    }
+  }
 });
 
 for (const inspecting of ["--help", "models"]) {

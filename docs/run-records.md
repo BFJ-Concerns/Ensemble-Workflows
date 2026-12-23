@@ -1140,9 +1140,11 @@ The fields present throughout a record's lifetime are:
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
     `code`, `type`, `message` and attribution `reason` and `source`, or
     `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
-    where there was any, and `task_file` (its `path` and the task's
-    `bytes`) where the task was too long to send whole and went to the
-    worker as a file.
+    where there was any, `listing_failure` (the `provider` and zcode's
+    `reason`, such as `HTTP 401`) where zcode called the run's provider or
+    model unknown and could not list that provider's models, and `task_file`
+    (its `path` and the task's `bytes`) where the task was too long to send
+    whole and went to the worker as a file.
     An agy attempt that sent its message supplies `diagnostics.agy`: the
     `session_id`, the turn's `stop_reason` (`null` without a prompt
     reply), the JSON-RPC `error` (`code` and `message`) where agy answered
@@ -1219,7 +1221,9 @@ The fields present throughout a record's lifetime are:
   `<engine>.authentication-failure`; Codex `modelNotFound`, Claude's
   `unknown provider for model` and zcode's `Unknown model` or `Unknown
   provider` diagnostics use kind `model-not-found` and rule
-  `<engine>.model-not-found`. Both keep the engine's
+  `<engine>.model-not-found`. zcode also calls a provider unknown where it could
+  not list it, so one whose listing was refused with an HTTP 401 is a
+  credential failure. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`, which for a
   refused credential names any
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
@@ -1367,10 +1371,10 @@ on the same target.
 | `zcode.overloaded` | `availability` | The turn failed with the provider overloaded (reason `provider_overloaded`) |
 | `zcode.provider-internal-error` | `availability` | The turn failed on a provider server error (reason `server_error`) |
 | `zcode.provider-unreachable` | `availability` | The turn failed on a network error (reason `network_error`) |
-| `zcode.authentication-failure` | `availability` | The provider refused its credentials, or none were configured (reason `auth_failed`, or code `model_request_auth_missing`); kind `authentication-failure`, its message naming the step that mends it |
+| `zcode.authentication-failure` | `availability` | The provider refused its credentials, or none were configured (reason `auth_failed`, or code `model_request_auth_missing`), or zcode called the provider or model unknown and `zcode models` shows that provider's listing refused with an HTTP 401; kind `authentication-failure`, its message naming the step that mends it |
 | `zcode.provider-not-configured` | `availability` | The provider has no usable configuration in ZCode |
 | `zcode.quota` | `availability` | The provider reported its quota exhausted (code `insufficient_quota`) |
-| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model |
+| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model. Where `zcode models` gives a reason for having no listing of the provider, such as `HTTP 502`, the message ends with it; an `HTTP 401` is `zcode.authentication-failure` |
 | `zcode.no-model-request` | `unclassified` | The run finished without asking a model for anything, as when a `UserPromptSubmit` hook blocks the prompt (kind `zcode-no-model-request`, its message giving the hook's reason) |
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |

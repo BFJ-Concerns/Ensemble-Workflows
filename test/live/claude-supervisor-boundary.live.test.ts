@@ -15,12 +15,18 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { containingSlice, parentSlice } from "../../src/worker-scopes.js";
 
 import { heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
-import { assertWorkersHadCredentials } from "./worker-credentials.js";
+import { EndedWhileHeld, archivedDepartures, assertReplied, assertRunSound, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { assertWorkersHadCredentials, credentialRefusal } from "./worker-credentials.js";
 
 const execFileAsync = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const claudeModel = process.env.ENSEMBLE_LIVE_CLAUDE_MODEL ?? "haiku";
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
+
+/** How long each wait on the owned roster, or on a placement, may take. */
+const REGISTRATION_MS = 120_000;
+const PLACEMENT_MS = 30_000;
+const ROSTER_MS = 60_000;
 
 let claude: Awaited<ReturnType<typeof selectClaudeExecutable>>;
 after(async () => { await claude?.dispose(); });
@@ -33,13 +39,14 @@ after(async () => { await claude?.dispose(); });
  * and the supervisor serves the sibling through completion. Only a logged
  * upgrade may explain a replacement supervisor.
  */
-test("the built launcher preserves an owned supervisor and sibling while moving workers", { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 900_000 }, async (t) => {
+test("the built launcher preserves an owned supervisor and sibling while moving workers", { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 900_000 }, (t) => untilProcedureFollowed(t, async () => {
   const shared = await suiteClaudeDaemon();
   assert.ok(shared.origin !== "unavailable", `UNPROVEN: shared Claude daemon unavailable: ${JSON.stringify(shared)}`);
   claude ??= await selectClaudeExecutable("claude", tmpdir(), suiteClaudeEnvironment());
   const operatorDaemon = shared.baseline;
   const root = await mkdtemp(path.join(tmpdir(), "ensemble-supervisor-boundary-"));
   const env = await ownedSupervisorEnvironment(root);
+  const departures = archivedDepartures(env.ENSEMBLE_RUN_RECORD_DIR!);
   const first: HeldProbe = { paths: probePaths(root, "first"), evidence: { kind: "cgroup" }, token: `FIRST_${randomUUID()}` };
   const sibling: HeldProbe = { paths: probePaths(root, "sibling"), evidence: { kind: "cgroup" }, token: `SIBLING_${randomUUID()}` };
   const ownCgroup = cgroupPath(await readFile("/proc/self/cgroup", "utf8"));
@@ -53,27 +60,30 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     assert.equal(await daemonPid(claude.executable, env), null, "the private config directory already had a daemon");
     const run1 = launchInBox(boxes[0]!, slice, env, heldProbePrompt(first));
     runs.push(run1);
-    const seen = await watchRoster(env, 120_000, undefined, () => run1.settled);
+    const seen = await watchRoster(env, REGISTRATION_MS, undefined, () => run1.ended.aborted);
     observations.firstRegistration = seen;
-    assert.ok(seen.registered !== null, "the worker never registered in the owned roster");
-    assert.ok(seen.pid !== null, "the roster never named the worker's pid");
+    await assertStillHeld(run1.ended, [first], departures);
+    assert.ok(seen.registered !== null, `the worker did not register in the owned roster within ${REGISTRATION_MS}ms`);
+    assert.ok(seen.pid !== null, `the roster did not name the worker's pid within ${REGISTRATION_MS}ms`);
     assert.ok(seen.processIdentity !== null, "the roster pid did not name a live process");
-    const workerCgroup = await waitForCgroup(seen.pid, (cgroup) => /\/ensemble-\d+-.*\.scope$/.test(cgroup), 30_000);
+    const workerCgroup = await waitForCgroup(seen.pid, (cgroup) => /\/ensemble-\d+-.*\.scope$/.test(cgroup), PLACEMENT_MS);
     observations.workerCgroup = workerCgroup;
-    assert.ok(workerCgroup !== null, "the worker's process was never placed in an ensemble worker scope");
+    await assertUnlessDeparted(workerCgroup !== null, `the worker's process was not placed in an ensemble worker scope within ${PLACEMENT_MS}ms`, [first], departures);
+    assert.ok(workerCgroup !== null);
     assert.ok(!workerCgroup.includes(`/${boxes[0]}`), `the worker sits inside the box itself: ${workerCgroup}`);
     if (slice !== null) {
       assert.equal(containingSlice(`0::${workerCgroup}\n`), slice, "the worker is outside the launcher's containing slice");
     }
-    await waitWhileRunning(first.paths.ready, run1);
-    assert.equal(run1.settled, false, "the first worker settled before observation");
+    await waitUntilHeld(first, departures, 420_000, run1.ended);
+    await assertStillHeld(run1.ended, [first], departures);
     observations.firstShellCgroup = await readFile(first.paths.evidence, "utf8");
     assert.equal(cgroupPath(String(observations.firstShellCgroup)), workerCgroup, "the first worker's shell escaped its placement");
 
     let supervisorState = await supervisorSnapshot(claude.executable, env);
     const daemon = supervisorState.identity.pid;
     observations.ownedSupervisorBefore = supervisorState;
-    assert.ok(daemon !== null, "the launcher's claude commands did not start the owned daemon");
+    await assertUnlessDeparted(daemon !== null, "the launcher's claude commands did not start the owned daemon", [first], departures);
+    assert.ok(daemon !== null);
     assert.equal(supervisorState.selectedVersion, claude.version);
     assertFixedClaudeVersion(supervisorState, supervisorState, "owned supervisor startup");
     assert.notEqual(daemon, seen.pid, "the roster pid names the supervisor rather than the worker");
@@ -93,19 +103,21 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     // exercises the supervisor, not just its status endpoint.
     const run2 = launchInBox(boxes[1]!, slice, env, heldProbePrompt(sibling));
     runs.push(run2);
-    const seen2 = await watchRoster(env, 120_000, seen.registered.sessionId, () => run2.settled);
+    const seen2 = await watchRoster(env, REGISTRATION_MS, seen.registered.sessionId, () => run2.ended.aborted);
     observations.siblingRegistration = seen2;
-    assert.ok(seen2.pid !== null, "the sibling worker's pid was never named");
+    await assertStillHeld(run2.ended, [sibling], departures);
+    assert.ok(seen2.pid !== null, `the sibling worker's pid was not named within ${REGISTRATION_MS}ms`);
     assert.notEqual(seen2.pid, seen.pid, "the roster returned the first worker as its sibling");
     assert.notEqual(seen2.pid, daemon, "the sibling roster pid names the supervisor");
-    const siblingCgroup = await waitForCgroup(seen2.pid, (cgroup) => /\/ensemble-\d+-.*\.scope$/.test(cgroup), 30_000);
-    assert.ok(siblingCgroup !== null, "the sibling worker was never placed");
+    const siblingCgroup = await waitForCgroup(seen2.pid, (cgroup) => /\/ensemble-\d+-.*\.scope$/.test(cgroup), PLACEMENT_MS);
+    await assertUnlessDeparted(siblingCgroup !== null, `the sibling worker was not placed within ${PLACEMENT_MS}ms`, [sibling], departures);
+    assert.ok(siblingCgroup !== null);
     assert.notEqual(siblingCgroup, workerCgroup, "different workers share a scope in worker mode");
     if (slice !== null) {
       assert.equal(containingSlice(`0::${siblingCgroup}\n`), slice);
     }
-    await waitWhileRunning(sibling.paths.ready, run2);
-    assert.equal(run2.settled, false, "the sibling settled before observation");
+    await waitUntilHeld(sibling, departures, 420_000, run2.ended);
+    await assertStillHeld(run2.ended, [sibling], departures);
     observations.siblingShellCgroup = await readFile(sibling.paths.evidence, "utf8");
     assert.equal(cgroupPath(String(observations.siblingShellCgroup)), siblingCgroup);
     const afterSibling = await supervisorSnapshot(claude.executable, env);
@@ -122,14 +134,15 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
       // --collect may already have removed an empty box when its launcher exited.
       if (!(error instanceof Error) || !/not loaded|not found/.test(error.message)) throw error;
     });
+    // The supervisor and the sibling's process last only while the sibling holds.
+    const siblingRow = await waitForRow(env, seen2.registered!.sessionId, (row) => row.pid === seen2.pid, PLACEMENT_MS);
+    await assertUnlessDeparted(siblingRow !== null, `the supervisor did not list its sibling within ${PLACEMENT_MS}ms of the first box's end`, [sibling], departures);
+    await assertStillHeld(run2.ended, [sibling], departures);
     const afterBox = await supervisorSnapshot(claude.executable, env);
     observations.afterBox = afterBox;
     observations.afterBoxTransition = assertFixedClaudeVersion(supervisorState, afterBox, "afterBox");
     supervisorState = afterBox;
     assert.equal(containingSlice(afterBox.identity.cgroup!), slice === null ? null : parentSlice(slice), "the supervisor moved into the launcher's slice");
-    const siblingRow = await waitForRow(env, seen2.registered!.sessionId, (row) => row.pid === seen2.pid, 30_000);
-    assert.ok(siblingRow !== null, "the supervisor lost its sibling when the first box ended");
-    assert.equal(run2.settled, false, "the sibling ended with the first launcher's box");
     assert.equal(cgroupPath(await readFile(`/proc/${seen2.pid}/cgroup`, "utf8")), siblingCgroup);
     observations.siblingAfterBox = { pid: seen2.pid, cgroup: siblingCgroup, daemon: await daemonPid(claude.executable, env) };
 
@@ -144,6 +157,7 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     assert.equal((await supervisorLifecycle(env.CLAUDE_CONFIG_DIR!)).filter(row => row.event === "start").length, 1, "the private home had more than one daemon startup");
   } catch (error) {
     testFailed = true;
+    await auditDeparture(error, runs.map(({ ended }) => () => { assertRunSound(ended); }));
     throw error;
   } finally {
     await Promise.all([first, sibling].map((probe) => writeFile(probe.paths.release, "")));
@@ -165,17 +179,18 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     assert.notEqual(observations.operatorTransition, "unexplained", "the operator's daemon changed without a recorded upgrade");
     if (testFailed) for (const { stderr } of runResults) assertWorkersHadCredentials(stderr);
   }
-});
+}));
 
 /** A held session remains owned after its last turn, so its replacement must
  * move without a new send() or a test calling a control-plane poll. */
-test("the built launcher re-places an idle held session after respawn without another turn", { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 600_000 }, async (t) => {
+test("the built launcher re-places an idle held session after respawn without another turn", { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 600_000 }, (t) => untilProcedureFollowed(t, async () => {
   const shared = await suiteClaudeDaemon();
   assert.ok(shared.origin !== "unavailable", `UNPROVEN: shared Claude daemon unavailable: ${JSON.stringify(shared)}`);
   claude ??= await selectClaudeExecutable("claude", tmpdir(), suiteClaudeEnvironment());
   const operatorDaemon = shared.baseline;
   const root = await mkdtemp(path.join(tmpdir(), "ensemble-supervisor-replacement-"));
   const env = await ownedSupervisorEnvironment(root);
+  const departures = archivedDepartures(env.ENSEMBLE_RUN_RECORD_DIR!);
   const slice = containingSlice(await readFile("/proc/self/cgroup", "utf8"));
   const probe: HeldProbe = { paths: probePaths(root, "replacement"), evidence: { kind: "cgroup" }, token: `REPLACEMENT_${randomUUID()}`, holdLimitSeconds: 240 };
   const idle = path.join(root, "idle");
@@ -200,9 +215,10 @@ test("the built launcher re-places an idle held session after respawn without an
     `);
     assert.equal(await daemonPid(claude.executable, env), null, "the private config directory already had a daemon");
     run = launchCliInBox(box, slice, env, [workflow]);
-    const seen = await watchRoster(env, 120_000, undefined, () => run!.settled);
-    assert.ok(seen.registered !== null && seen.pid !== null, run.settled ? JSON.stringify(await run.result) : "the owned session never registered a process");
-    await waitWhileRunning(probe.paths.ready, run);
+    const seen = await watchRoster(env, REGISTRATION_MS, undefined, () => run!.ended.aborted);
+    await assertStillHeld(run.ended, [probe], departures);
+    assert.ok(seen.registered !== null && seen.pid !== null, `the owned session did not register a process within ${REGISTRATION_MS}ms`);
+    await waitUntilHeld(probe, departures, 420_000, run.ended);
     const initialGroup = cgroupPath(await readFile(probe.paths.evidence, "utf8"));
     assert.ok(initialGroup.endsWith(".scope") && /\/ensemble-\d+-/.test(initialGroup), "worker shell was not placed");
     const initialSupervisor = await supervisorSnapshot(claude.executable, env);
@@ -210,24 +226,24 @@ test("the built launcher re-places an idle held session after respawn without an
     assert.equal(initialSupervisor.selectedVersion, claude.version);
     assertFixedClaudeVersion(initialSupervisor, initialSupervisor, "held supervisor startup");
     await writeFile(probe.paths.release, "");
-    await waitWhileRunning(idle, run);
-    const first = await waitForRow(env, seen.registered.sessionId, row => row.state === "idle" || row.status === "idle" || row.state === "done", 60_000);
-    assert.ok(first && typeof first.pid === "number", "the completed turn did not leave an owned idle session");
+    await waitForPath(idle, 420_000, run.ended);
+    const first = await waitForRow(env, seen.registered.sessionId, row => row.state === "idle" || row.status === "idle" || row.state === "done", ROSTER_MS);
+    assert.ok(first && typeof first.pid === "number", `the completed turn did not leave an owned idle session within ${ROSTER_MS}ms`);
     assert.equal(typeof first.id, "string", "the owned idle session has no native identifier");
     observations.first = { sessionId: first.sessionId, pid: first.pid, cgroup: initialGroup };
-    assert.equal(run.settled, false, "the launcher ended instead of holding the idle session");
+    run.ended.throwIfAborted();
     // A native respawn, rather than killing a process: killed sessions leave
     // the roster on supported Claude versions and do not supply a replacement.
     const beforeRespawn = await supervisorSnapshot(claude.executable, env);
     observations.beforeRespawn = beforeRespawn;
     observations.beforeRespawnTransition = assertFixedClaudeVersion(initialSupervisor, beforeRespawn, "before native respawn");
     await execFileAsync(claude.executable, ["respawn", first.id as string], { env });
-    const replaced = await waitForRow(env, seen.registered.sessionId, row => typeof row.pid === "number" && row.pid !== first.pid, 60_000);
-    assert.ok(replaced && typeof replaced.pid === "number", "the supervisor never supplied a replacement PID");
+    const replaced = await waitForRow(env, seen.registered.sessionId, row => typeof row.pid === "number" && row.pid !== first.pid, ROSTER_MS);
+    assert.ok(replaced && typeof replaced.pid === "number", `the supervisor did not supply a replacement PID within ${ROSTER_MS}ms`);
     observations.replacement = { pid: replaced.pid, cgroupInitiallyObserved: cgroupPath(await readFile(`/proc/${replaced.pid}/cgroup`, "utf8")) };
     // Only OS observation here: the launcher owns the watch. No poll(),
     // control-plane instance or second worker turn can perform the move.
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + ROSTER_MS;
     let placed: { pid: number; cgroup: string } | null = null;
     while (Date.now() < deadline) {
       const rows = (await roster(env)).rows;
@@ -239,17 +255,17 @@ test("the built launcher re-places an idle held session after respawn without an
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    assert.ok(placed !== null, "idle replacement stayed outside its worker scope without another turn");
+    assert.ok(placed !== null, `idle replacement stayed outside its worker scope for ${ROSTER_MS}ms without another turn`);
     const afterRespawn = await supervisorSnapshot(claude.executable, env);
     observations.afterRespawn = afterRespawn;
     observations.afterRespawnTransition = assertFixedClaudeVersion(beforeRespawn, afterRespawn, "after native respawn");
     observations.replacement = { ...(observations.replacement as object), placed };
-    assert.equal(run.settled, false, "the launcher ended during idle replacement observation");
+    run.ended.throwIfAborted();
     await writeFile(close, "");
     const result = await run.result; observations.result = result;
     assert.equal(result.code, 0, result.stderr);
-    assert.ok(result.stdout.includes(probe.token), "the launcher lost the completed first turn");
     assert.equal((await supervisorLifecycle(env.CLAUDE_CONFIG_DIR!)).filter(row => row.event === "start").length, 1, "the private home had more than one daemon startup");
+    await assertReplied(result.stdout, probe, departures, "the launcher lost the completed first turn");
   } catch (error) {
     testFailed = true;
     throw error;
@@ -269,14 +285,7 @@ test("the built launcher re-places an idle held session after respawn without an
     assert.notEqual(observations.operatorTransition, "unexplained", "the operator's daemon changed without a recorded upgrade");
     if (testFailed && ended) assertWorkersHadCredentials(ended.stderr);
   }
-});
-
-/** Waits for a file the run's worker or script writes, and no longer than the run lasts: a run that has ended writes nothing more. */
-async function waitWhileRunning(target: string, run: ReturnType<typeof launchCliInBox>): Promise<void> {
-  const ended = new AbortController();
-  void run.result.then((result) => ended.abort(new Error(`the launcher ended before ${target} appeared: ${JSON.stringify(result)}`)));
-  await waitForPath(target, 420_000, ended.signal);
-}
+}));
 
 async function ownedSupervisorEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
   const configDir = path.join(root, "claude-config");
@@ -318,7 +327,8 @@ function launchInBox(unit: string, slice: string | null, env: NodeJS.ProcessEnv,
 }
 
 function launchCliInBox(unit: string, slice: string | null, env: NodeJS.ProcessEnv, args: string[]): {
-  settled: boolean;
+  /** Aborted when the launcher ends. */
+  ended: AbortSignal;
   result: Promise<{ code: number | null; stdout: string; stderr: string }>;
 } {
   const child = spawn(
@@ -337,7 +347,8 @@ function launchCliInBox(unit: string, slice: string | null, env: NodeJS.ProcessE
     ],
     { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"] }
   );
-  const run = { settled: false, result: Promise.resolve({ code: null as number | null, stdout: "", stderr: "" }) };
+  const ended = new AbortController();
+  const run = { ended: ended.signal, result: Promise.resolve({ code: null as number | null, stdout: "", stderr: "" }) };
   run.result = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -346,11 +357,14 @@ function launchCliInBox(unit: string, slice: string | null, env: NodeJS.ProcessE
     child.stdout.on("data", (chunk: string) => (stdout += chunk));
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
     child.on("error", (error) => {
-      run.settled = true;
+      ended.abort(error);
       resolve({ code: null, stdout, stderr: `${stderr}\n${error.message}` });
     });
     child.on("close", (code) => {
-      run.settled = true;
+      const account = JSON.stringify({ code, stdout, stderr });
+      ended.abort(credentialRefusal(stderr) ?? (code === 0
+        ? new EndedWhileHeld(`the launcher ended while its worker should have been held: ${account}`)
+        : new Error(`the launcher failed while its worker was held: ${account}`)));
       resolve({ code, stdout, stderr });
     });
   });

@@ -62,6 +62,7 @@ import {
   TallyRejectedError,
   TurnTimeoutError,
   UnknownEngineError,
+  wasUndispatched,
   workerExitStatusOf,
   WorktreeCreationError
 } from "./errors.js";
@@ -3298,7 +3299,7 @@ export class EnsembleRuntime {
       boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
-      attemptRecord(
+      { ...attemptRecord(
         attempt,
         attempts.target,
         "failed",
@@ -3312,7 +3313,7 @@ export class EnsembleRuntime {
         settlement === null ? null : observed,
         classification,
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
-      )
+      ), ...(wasUndispatched(error) ? { dispatched: false as const } : {}) }
     );
     return { refused, failure: observed, settles };
   }

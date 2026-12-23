@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { removeTestDirectory } from "../failure-evidence.js";
 import { archivedAgent, assertEach, runLauncher } from "./launcher.js";
 import { liveZCodeModel } from "./live-models.js";
 
@@ -32,6 +33,7 @@ const recalled = await held.send("What was the code word? Reply with the code wo
 await held.close();
 return { text, shaped, recalled };
 `);
+  let testFailed = false;
   try {
     const result = await runLauncher([script], {
       cwd: directory,
@@ -53,7 +55,10 @@ return { text, shaped, recalled };
       ["spend recorded", () => assert.ok((text.attempts[0]?.token_usage_events[0]?.total?.totalTokens ?? 0) > 0)],
       ["transcript archived", () => assert.match(transcript, /"type":"result"/)]
     ]);
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await removeTestDirectory(directory, testFailed);
   }
 });

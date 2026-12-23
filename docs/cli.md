@@ -161,7 +161,10 @@ out the base again; the diagnostic names that branch and its commit.
 A failed worker exits 1 with the partial-result envelope (below) rather than
 printing a bare `null`. Its `error.kind` and `error.message` carry the last
 attempt's failure, including the engine diagnostic and any recovery step.
-Authentication failures name the engine's sign-in command; Codex
+Authentication failures name the engine's sign-in command, or for zcode say to
+configure the provider's credentials there. A [lean](workflow-scripts.md#lean-workers)
+opencode worker's says to drop `lean` instead, since that start withholds
+credentials a sign-in would not restore. Codex
 `modelNotFound` errors explain how to choose an available model. If the schema accepts JSON `null`
 and the worker returns it, the command exits 0 and prints `null`.
 
@@ -399,7 +402,8 @@ code. Other stdout errors remain failures.
   stop and record the run are out of a terminal Ctrl-C's reach, so the run
   still ends `interrupted` with exit code 130 (143 when the first signal was
   SIGTERM). Each of those commands has a time limit, and one that passes it is
-  killed and counts as failed, so a stalled one cannot hold the run open.
+  stopped and counts as failed. One that outlives even SIGKILL is left behind,
+  so a stalled one cannot hold the run open.
   SIGKILL remains the way to end the process sooner, at the cost of the
   sentinel, and of an opencode 2 worker's session that opencode may later
   resume (see

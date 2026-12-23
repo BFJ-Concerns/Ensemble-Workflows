@@ -59,6 +59,7 @@ version-bump version:
 # opencode_models) and skip while it is unset. Every skip states its reason
 # in TAP. Partial-output failure-evidence legs also require
 # ENSEMBLE_LIVE_FAILURE_EVIDENCE=1: they terminate their own real workers.
+# The same setting keeps what a failed test leaves, and the runner says where.
 # Run them with: ENSEMBLE_LIVE_FAILURE_EVIDENCE=1 just test-live
 test-live:
     npm run test:live

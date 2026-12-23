@@ -184,38 +184,46 @@ test("a configuration-log command that cannot be run leaves the passed-over file
 
 test("an opencode worker failed by a configuration file that cannot be parsed is told of the file, and of nothing in it", async () => {
   let worker = "";
-  const attempt = async (version: string, cases: string, strip: StrippableCapability[] = []): Promise<string> => {
+  const [unparsed, ordinary] = ["opencode-configuration-error", "opencode-run-error"];
+  const attempt = async (version: string, cases: string, kind: string, strip: StrippableCapability[] = []): Promise<string> => {
     let message = "";
     await withOpenCode(version, cases, async (runner, cwd) => {
       const { attemptFailure } = await new OpenCodeEngineInvocation({
         prompt: "fixture", cwd, providerModel, modelKey: "proof", options: { strip }, runner
       }).runAttempt({ attempt: 1 });
       worker = cwd;
-      assert.equal(attemptFailure?.kind, "opencode-run-error");
+      assert.equal(attemptFailure?.kind, kind);
       message = attemptFailure.message;
     });
     return message;
   };
   // opencode 1 stops at the file and prints it whole.
-  assert.equal(await attempt("1.19.6", `run*) printf 'Error: Config file at /home/a/opencode.json is not valid JSON(C): \n--- JSONC Input ---\n{ "apiKey": "${key}" "x" }\n' >&2; exit 1;;`),
-    "opencode run failed: Config file at /home/a/opencode.json is not valid JSON(C)");
+  const stopped = (ending: string) =>
+    `run*) printf 'Error: Config file at /home/a/opencode.json is not valid JSON(C): \n--- JSONC Input ---\n{ "apiKey": "${key}" "x" }\n' >&2; ${ending};;`;
+  const fault = "Config file at /home/a/opencode.json is not valid JSON(C)";
+  assert.equal(await attempt("1.19.6", stopped("exit 1"), unparsed), `opencode run failed: ${fault}`);
+  assert.equal(await attempt("1.19.6", `run*) echo 'Error: Configuration is invalid at /home/a/opencode.json: got "${key}"' >&2; exit 1;;`, unparsed),
+    "opencode run failed: Configuration is invalid at /home/a/opencode.json");
+  assert.equal(await attempt("1.19.6", stopped("kill -KILL $$"), "opencode-worker-lost"),
+    `the worker was lost: its opencode process was ended by signal SIGKILL before its turn completed. It wrote on standard error: ${fault}`);
   // opencode 2 carries on without the file, and names it only in its log.
-  const failing = (type: string) => `run*) echo '{"type":"error","sessionID":"","error":{"type":"${type}","message":"Model unavailable: ${providerModel}"}}'; exit 1;;`;
+  const failing = (type: string, words = `Model unavailable: ${providerModel}`) => `run*) echo '{"type":"error","sessionID":"","error":{"type":"${type}","message":"${words}"}}'; exit 1;;`;
   const log = (lines: string) => `"--print-logs api get"*) echo '${lines}' >&2; echo '[]';;`;
-  assert.match(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(rejected("/home/a/opencode.json"))}`),
+  assert.match(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(rejected("/home/a/opencode.json"))}`, unparsed),
     /^opencode run failed: Model unavailable: gateway\/proof\. opencode could not parse \/home\/a\/opencode\.json and carried on without/);
   const plain = `opencode run failed: Model unavailable: ${providerModel}`;
-  assert.equal(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(skipped)}`), plain, "every file was parsed");
-  assert.equal(await attempt("v2.6.7", `${failing("provider.internal")}\n${log(rejected("/home/a/opencode.json"))}`), plain, "the model was reached");
+  assert.equal(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(skipped)}`, ordinary), plain, "every file was parsed");
+  assert.equal(await attempt("v2.6.7", `${failing("provider.internal")}\n${log(rejected("/home/a/opencode.json"))}`, ordinary), plain, "the model was reached");
+  assert.match(await attempt("v2.6.7", `${failing("provider.no-route", `Variant unavailable for ${providerModel}: bogus`)}\n${log(rejected("/home/a/opencode.json"))}`, ordinary),
+    /^opencode run failed: Variant unavailable for /, "the model is there, and lacks the variant");
   for (const [behaviour, ending, withheld] of failedLogs) {
     const cases = `${failing("provider.no-route")}
 "debug agents") echo '[{"id":"build","permissions":[{"action":"skill","resource":"*","effect":"deny"}]}]';;
 "api get"*) echo '[]';;
 "--print-logs api get"*) ${behaviour};;`;
-    const ordinary = await attempt("v2.6.7", cases);
-    assert.equal(ordinary, `${plain}. ${unknownPassedOver(worker, ending, withheld)}`);
+    assert.equal(await attempt("v2.6.7", cases, ordinary), `${plain}. ${unknownPassedOver(worker, ending, withheld)}`);
     // By hand the command would not read a stripped worker's configuration.
-    const stripped = await attempt("v2.6.7", cases, ["skills"]);
+    const stripped = await attempt("v2.6.7", cases, ordinary, ["skills"]);
     assert.equal(stripped, `${plain}. ${unknownPassedOver(worker, ending, withheld).replace(/; run the command in .*/, "")}`);
   }
 });

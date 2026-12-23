@@ -181,8 +181,9 @@ ensemble holds [--json] [--scope <scope> | --all]
 ensemble holds answer <hold-id> --verdict <verdict> [--note <note>]
 ```
 
-`ensemble holds` lists open decision holds as prose on stdout; `--json` prints
-the full records as JSON instead. Without options it shows the inherited
+`ensemble holds` lists open decision holds as prose on stdout, each with the
+`holds answer` command for every verdict, ready to run; `--json` prints the
+full records as JSON instead. Without options it shows the inherited
 scope's holds (`ENSEMBLE_HOLD_SCOPE`), or every scope when none is set.
 `--scope` names a scope explicitly, and `--all` shows every scope, including
 the default shared one.

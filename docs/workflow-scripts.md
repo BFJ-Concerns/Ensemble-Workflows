@@ -762,15 +762,16 @@ lift a run-wide one.
   either setting still leaves it the agent tools, and refuses the call where
   one does. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
-  then disables bundled skills and denies each discovered skill by name. That
-  wait is paid once per working directory in a run. Each later stripped
-  worker there lists the skills again as it starts, so a skill added during
-  the run is denied too. If discovery errors or never settles, the attempt
-  fails before the worker is given its task rather than run unstripped. Codex
-  has no skill tool: the strip removes the skill listing from the worker's
-  context and stops a `$name` mention loading a skill, and the worker keeps
-  every tool. Codex does not report which skills a thread has, so a `skills`
-  strip is set and not read back.
+  then disables bundled skills and denies each discovered skill by name. The
+  first stripped worker in a working directory pays that wait. Each later
+  stripped worker there lists the skills again as it starts, so a skill added
+  during the run is denied too. Where its listing shows a new skill, it waits
+  and samples again, to the same limits. If discovery errors or never
+  settles, the attempt fails before the worker is given its task rather than
+  run unstripped. Codex has no skill tool: the strip removes the skill
+  listing from the worker's context and stops a `$name` mention loading a
+  skill, and the worker keeps every tool. Codex does not report which skills
+  a thread has, so a `skills` strip is set and not read back.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble
@@ -937,10 +938,12 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   over a configuration file it cannot parse, and any provider in it.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
-  deadline. Of what the command wrote on standard error it shows only an
-  opening known to hold nothing from your configuration, such as the file
-  that is not valid JSON; opencode can print a configuration whole, keys
-  included, so the rest is withheld and the refusal says so.
+  deadline. Where the command's standard error begins with an opening known to
+  hold nothing from your configuration, such as the file that is not valid
+  JSON, the refusal shows that opening and does not mention any text after it.
+  Any other text there is withheld whole, since opencode can print a
+  configuration, keys included. The refusal then says so, and names the
+  directory to run the command in where that would meet the same configuration.
   The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
   worker's would, so `git`, `gh` and the like find your settings and sign-ins.
   A lean worker reaches its provider with the credential an ordinary worker
@@ -1121,15 +1124,16 @@ take the prompt to its own editor. Ensemble sees that its copy helper was not
 the editor opened, whether the other one is still open, has already exited or
 could not be started. It closes one that is still open and attaches once more,
 which delivers the message. An editor already open on the prompt before the
-delivery is left alone. If the second attachment goes the same way, the
-opening fails as `claude-prompt-editor`, an availability failure, without
-waiting out the thirty-second bound on the copy. The message names the command
-of an editor that was still open. For one that had exited or never started it
-says that Claude Code came back without Ensemble's helper having run, and
-quotes the reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`,
-where it showed one. Otherwise it says that Claude Code found no editor to
-open. A follow-up, correction or nudge fails as `claude-valve-error` with the
-same account.
+delivery is left alone. If the second attachment goes the same way, or Ensemble
+cannot close the other editor and so does not attach again, the opening fails
+as `claude-prompt-editor`, an availability failure, without waiting out the
+thirty-second bound on the copy. The message names the command of an editor
+that was still open. For one that had exited or never started it says that
+Claude Code came back without Ensemble's helper having run, and quotes the
+reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`, where it
+showed one. Otherwise it says that Claude Code found no editor to open. A
+follow-up, correction or nudge fails as `claude-valve-error` with the same
+account.
 
 If no other terminal is attached to the session, restart Claude Code's daemon:
 that cleared the fault when it was last seen. A restart ends every background
@@ -1372,8 +1376,10 @@ are told apart:
   message; where the follow-up opens with a skill's command, that note reaches
   the skill at the end of its arguments. A correction or a nudge goes
   unchanged, so a correction still describes the failure it was written for,
-  not the valve error. A one-shot call redispatches
-  its task if the old session is gone or the valve is unavailable; a held
+  not the valve error. Where the worker has finished its turn since a
+  correction or nudge was refused, the retry sends nothing and collects that
+  turn's answer or failure. A one-shot call redispatches its task if the old
+  session is gone or the valve is unavailable; a held
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript
   shows the worker received different text, or shows no trace of it within
@@ -1991,10 +1997,11 @@ Each entry shows the hold's id, state, scope, verdicts, a ready
 `holds answer` command for each verdict, the JSON and decision path for
 answering by hand, content, the latest rejection's reason and time, and the
 raising run's workflow name, phase, archive path, and agent counts as of the
-raise. A listed hold is `open` or `bounced`
-(a rejected answer is waiting to be corrected). A hold whose raiser is
-provably dead is retired by whichever listing or run observes it and reported
-as `retired`, so the listing only shows holds that can still be answered.
+raise. The archive path is left out where the run has none, as with recording
+off. A listed hold is `open` or `bounced` (a rejected answer is waiting to be
+corrected). A hold whose raiser is provably dead is retired by whichever
+listing or run observes it and reported as `retired`, so the listing only
+shows holds that can still be answered.
 
 Every raise, answer, rejected answer, and timeout is recorded in the raising
 run's `hold_events`, including who answered; accepted answers also carry their note. A retirement is

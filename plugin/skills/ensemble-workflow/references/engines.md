@@ -55,11 +55,15 @@ Workers are threads of one Codex app-server that the run starts and shares.
 - **Schema:** Codex's backend accepts only a subset of JSON Schema. A
   schema outside it returns `null` at once, with no retry. The form that
   every engine accepts is in [script-api.md](script-api.md).
-- **`strip`:** an `agents` strip is read back from the started thread, and
-  the call is refused where an administrator's managed Codex configuration
-  keeps the agent tools on. A `skills` strip denies every skill installed as
-  the worker starts. Codex does not report which skills a worker has, so that
-  strip is set and not read back.
+- **`strip`:** an `agents` strip turns off two Codex settings for the
+  worker's thread. Once the thread has started, the runtime reads
+  `multi_agent_v2` back from it. It reads `agents.enabled` from the
+  configuration of the worker's directory, with the layer that set it, and
+  judges whether that layer outranks the thread's own settings. The call is
+  refused where an administrator's managed Codex configuration keeps the
+  agent tools on. A `skills` strip denies every skill installed as the worker
+  starts. Codex does not report which skills a worker has, so that strip is
+  set and not read back.
 - **One process for the run.** If the app-server dies, the runtime does not
   restart it: every open Codex session is lost, and a later Codex entry in
   a fallback chain cannot answer. Recover from that with an entry on
@@ -119,14 +123,20 @@ Workers are Claude Code background sessions.
   stay open, exit at once or fail to start, and Claude Code can also find
   no editor to open at all. When the runtime sees any of these, it closes
   an editor that is still open and attaches once more, which normally
-  delivers the message.
-  When the second attachment fails as well, an opening prompt fails as
-  `claude-prompt-editor`, an availability failure: nothing was submitted,
-  and the session has been stopped. A later message into a live session
-  fails as `claude-valve-error` with the same account in its message. That
-  covers a follow-up turn, the correction a retry sends, and the runtime's
-  own nudge to a worker blocked on input. It is unclassified, and is
-  retried in the same session.
+  delivers the message. It does not attach again where it cannot close
+  that editor.
+  When the second attachment fails as well, or there was none, an opening
+  prompt fails as `claude-prompt-editor`, an availability failure: nothing
+  was submitted, and the session has been stopped. A later message into a
+  live session fails as `claude-valve-error` with the same account in its
+  message. That covers a follow-up turn, the correction a retry sends, and
+  the runtime's own nudge to a worker blocked on input. It is
+  unclassified. The retry sends the refused message again in the same
+  session while that session and `tmux` remain available. The
+  exception is a correction or a nudge where the worker has finished its
+  turn since: the retry then takes that turn's answer or failure and
+  sends nothing. Without the session or `tmux` a one-shot call dispatches its task afresh, and a held session, which is
+  never restarted, fails the turn.
   The message gives one of three accounts. For an editor that was still
   open, it names the command Claude Code ran. For one that had already
   exited or could not be started, it says that Claude Code came back from
@@ -235,7 +245,7 @@ Each attempt is one run of the opencode CLI.
   none that only the project's opencode configuration or an external
   plugin supplies.
 
-  A lean call has three failures of its own:
+  A lean call can fail in ways an ordinary call does not:
 
   - **opencode does not list the model for the lean worker.** The call
     is refused before the worker spawns, as a `LeanStartUnsupportedError`
@@ -264,22 +274,32 @@ Each attempt is one run of the opencode CLI.
     configuration reaches the model is a different one: opencode's model
     listing failed. Read *A refused start that names an opencode
     command* below.
+  - **On opencode 1, the operator's configuration cannot be read, or a
+    key in it is masked.** opencode 1 masks keys in the configuration it
+    prints, so the runtime reads the operator's from an opencode server
+    it starts for that one read. The call is refused before the worker
+    spawns, as a `LeanStartUnsupportedError`, where that read fails or
+    where a key in the provider settings it returns is still masked.
+  - **opencode still loads instructions, skills or MCP servers in the
+    isolated configuration**, as an organisation's managed settings can
+    make it. The call is refused before the worker spawns, as a
+    `LeanStartUnsupportedError` that says so.
   - **The system has no Linux `/proc`, as macOS has none, and the
-    operator's opencode configuration has provider settings.** The call
-    is refused before the worker spawns, as a `LeanStartUnsupportedError`
-    that names `/proc`. Provider settings can hold a key, and without
-    `/proc` the runtime cannot pass them to the worker without leaving
-    the key on disk if the runtime is killed. Where that configuration
-    has no provider settings, a lean worker starts there as it does on
-    Linux.
+    operator's opencode configuration has provider settings or, on
+    opencode 2, `identities`.** The call is refused before the worker
+    spawns, as a `LeanStartUnsupportedError` that names `/proc`. Either
+    can hold a key, and without `/proc` the runtime cannot pass them to
+    the worker without leaving the key on disk if the runtime is killed.
+    Where that configuration has neither, a lean worker starts there as
+    it does on Linux.
   - **The provider needs a credential the lean worker was not given.**
     The worker starts, and the provider refuses its request. A refusal
     that reads as a credential failure (HTTP 401, 403 or 407, or words
     about a key, a credential or authentication) fails the attempt as
     `authentication-failure`, with a message that says to drop `lean`. A
-    provider can word a missing credential in any way, so every other
-    failure of a lean worker's run keeps its own kind, such as
-    `opencode-run-error`, and its message ends with the same advice
+    provider can word a missing credential in any way, so most other
+    failures of a lean worker's run keep their own kind, such as
+    `opencode-run-error`, and their messages end with the same advice
     under a condition: drop `lean` if the provider needs a credential
     that only the project's opencode configuration or an external plugin
     supplies. Act on that ending only where the provider's credential
@@ -287,35 +307,39 @@ Each attempt is one run of the opencode CLI.
     and the provider's words say, and dropping `lean` repairs nothing. A
     failure of one of the worker's own tools carries no such ending,
     whatever it says of a key: a tool's credentials are not the
-    provider's.
+    provider's. Nor does a refused variant (`effort-rejected`), a stream
+    of nothing but whitespace, or an answer that is empty or fails its
+    schema.
 
-  The remedy for the second and third, and for the first where the
-  lean start left the model out, is to drop `lean` from the call, which
-  under a run-wide `--lean` means running without the flag. An ordinary
-  worker reads the operator's and the project's configuration itself and
-  loads the operator's plugins, as opencode does when the user runs it,
-  and signing in supplies nothing the lean start withheld. A lean worker's
-  failed run names `lean` whatever made the provider refuse, so a call
-  that fails the same way without `lean` was not failing for want of it:
-  handle that failure as its own message says, which for an
-  `authentication-failure` is then the sign-in step.
+  The remedy for each of these is to drop `lean` from the call, which
+  under a run-wide `--lean` means running without the flag. Two can
+  outlast it: a model no opencode worker can reach, and an opencode 1
+  configuration that could not be read. An ordinary worker reads the
+  operator's and the project's configuration itself and loads the operator's
+  plugins, as opencode does when the user runs it, and signing in supplies
+  nothing the lean start withheld. A lean worker's failed run can name `lean`
+  whatever made the provider refuse, so a call that fails the same way
+  without `lean` was not failing for want of it: handle that failure as its
+  own message says, which for an `authentication-failure` is then the sign-in
+  step.
 
   Where the leg has to stay lean, its provider, its model and that
   provider's credential have to come from the operator's own
   configuration, sign-in or environment, and on a system without `/proc`
   it cannot start on `opencode` while the operator's configuration has
-  provider settings. Those are the operator's to change: ask the user,
-  or put the leg on `claude`, the other engine that starts a worker lean.
+  provider settings or, on opencode 2, `identities`. Those are the operator's
+  to change: ask the user, or put the leg on `claude`, the other engine that
+  starts a worker lean.
 - **A refused start that names an opencode command:** before a worker
   with a `strip` or `lean` starts, the runtime asks opencode itself for
-  its configuration, its agents and its models. Where one of those
-  commands fails, the call is refused before the worker spawns, as a
-  `LeanStartUnsupportedError` for a lean worker and a
+  its configuration and its agents, and for a lean start its models too.
+  Where one of those commands fails, the call is refused before the worker
+  spawns, as a `LeanStartUnsupportedError` for a lean worker and a
   `CapabilityStripUnsupportedError` for any other. The refusal names the
-  command and how it ended: its exit code, the signal that ended it, or
-  the deadline it was stopped at. A refusal that says what was wrong
-  with a command's answer, and gives no ending, is the other case:
-  opencode ran, and the runtime could not use what it answered.
+  command and how it ended: its exit code, the signal that ended it, or the
+  deadline it was stopped at. A refusal that says what was wrong with a
+  command's answer, and gives no ending, is the other case: opencode ran, and
+  the runtime could not use what it answered.
 
   Either way it is opencode or its configuration that failed, and no
   fault in the call. The refusal ends, as every refused `strip` or
@@ -325,21 +349,24 @@ Each attempt is one run of the opencode CLI.
   the user the refusal as it reads. To carry on meanwhile, put the leg
   on another engine.
 
-  Of what the command wrote on standard error, the refusal shows only an
-  opening known to hold nothing from the configuration, such as the path
-  of a file that is not valid JSON. Anything else it withholds, and says
-  so, because opencode can quote a configuration there, keys included.
-  Where running the command by hand would meet the same configuration,
-  the refusal names the directory to run it in. Give the user that
-  command and directory. Do not run it yourself: its output can hold the
-  operator's keys, and anything you run is read into your context.
+  Where the command's standard error begins with an opening known to hold
+  nothing from the configuration, such as the path of a file that is not
+  valid JSON, the refusal shows that opening and does not mention any
+  text after it. Any other text there it withholds whole, and says so,
+  because opencode can quote a configuration there, keys included. It
+  then also names the directory to run the command in, where running it
+  by hand would meet the same configuration. Give the user the command,
+  and the directory where one is named. Do not run it yourself: its output
+  can hold the operator's keys, and anything you run is read into your
+  context.
 - **The answer** is the text of the message that ended the worker's
   turn. What it wrote beside its tool calls is narration. A worker whose
   final message has no text gave no answer: the attempt fails as
-  `empty-output` and is retried like any other bad answer. An attempt
-  that ends without an answer, that way or stopped part-way, keeps in
-  its `raw_output` all the text the worker had written, narration
-  included.
+  `empty-output` and is retried like any other bad answer. The exception
+  is an empty message after a finished answer, which leaves that answer
+  standing. An attempt that ends without an answer, that way or stopped
+  part-way, keeps in its `raw_output` all the text the worker had written,
+  narration included.
 - **Budget:** each step of an opencode worker is one call to its
   provider, charged for its own input, and spend counts the input of
   every step. A worker that makes many tool calls spends far more than
@@ -371,8 +398,8 @@ Each worker is one session of Google's Antigravity CLI.
   check could not be completed as a turn started, a remaining fallback entry
   takes the call. A held session is lost after a turn that ran without the check, so
   open a new one; only where that was its first message does the session go
-  on, with a new worker. An `agents` strip also takes away the skills `agy`
-  itself ships.
+  on, with a new worker. A record that cannot be read costs that answer
+  alone. An `agents` strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …
   Resets in 3h12m5s.` The runtime fails the attempt for availability as
@@ -439,15 +466,15 @@ Each turn is one headless run of the ZCode CLI.
 
 | What the failure says | What to do |
 |---|---|
-| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker it is a sign-in step: give it to the user, because signing in is the user's to do |
+| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker give the step to the user, because credentials are the user's to mend: it is a sign-in, on `codex` a sign-in or a check of the model provider's credentials, and on `zcode` the provider's credentials in ZCode's own configuration |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |
 | A lean `opencode` call is refused because the isolated configuration cannot reach the registered model | Make a short call to the same model without `lean`. Where it answers, drop `lean` from the call. Where it fails too, no opencode worker reaches the model: ask the user, or use another declared model. See `lean` under `opencode` |
-| A `strip` or `lean` call on `opencode` is refused, and the refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the refusal, with the command and directory it names. Do not run that command yourself. See *A refused start that names an opencode command* under `opencode` |
+| A `strip` or `lean` call on `opencode` is refused, and the refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the refusal, with the command it names, and the directory where it names one. Do not run that command yourself. See *A refused start that names an opencode command* under `opencode` |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |
-| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again, closing another editor that was still open, and that failed too. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
+| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again and failed again, or could not close another editor that was still open; the message says which. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
 
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.

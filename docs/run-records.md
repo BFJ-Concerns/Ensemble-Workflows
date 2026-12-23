@@ -882,7 +882,9 @@ The fields present throughout a record's lifetime are:
   effort: its configured model was not served. That attempt books under
   `unresolved` in the cost roll-up.
   opencode reports no served identity, so its `resolved_model` is the
-  configured `provider_model` the worker was launched with. zcode reports the
+  configured `provider_model` the worker was launched with, and its
+  `resolved_effort` is `null`: the model and variant in an opencode session's
+  export are the ones it was asked for. zcode reports the
   provider and model each model request went to, recorded as
   `provider/model`, and the reasoning level a request reports as effective,
   which stands until a request of the same model reports another; it is
@@ -963,6 +965,8 @@ The fields present throughout a record's lifetime are:
 - `strip`: requested capability names and how each was enforced. For an
   engine that prepares a live strip, `enforcement` is empty until preparation
   succeeds; a refused preparation claims no enforcement or live inventory.
+  `enforcement` is also empty where the engine refused the strip as the
+  worker started or while it ran.
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
   agy's `agents` detail names the built-in tools the worker kept, and its
@@ -981,7 +985,9 @@ The fields present throughout a record's lifetime are:
 - `decode_failure`: `{ byte_length, line_prefix }` or `null`.
 - `raw_output`: final raw model text, or the latest raw failed output. `null`
   means no output was produced; `""` means the worker answered with empty
-  text. Attempt records use the same convention.
+  text. Attempt records use the same convention. An opencode attempt that
+  failed holds all the text its worker had written, so an `empty-output`
+  there can carry the worker's narration.
 - `validated_output`: the validated object or text, or `null` on failure.
 - `usage`: `{ summary }` holding a usage summary (see below), or
   `{ unavailable }` with a reason: `"record-unsettled"` (the writer never settled the record — it is
@@ -1058,8 +1064,10 @@ The fields present throughout a record's lifetime are:
     earlier work twice.
     An opencode attempt whose command ended by itself supplies
     `diagnostics.opencode`: `session_export`, whose `status` is `available`,
-    `no-session-id`, `command-failed` (with the command's `exit_code`, `signal`
-    and `stderr`), `parse-failed` or `unusable` (each with an `error`), and on
+    `no-session-id`, `command-failed` (with the `exit_code`, `signal` and
+    `stderr` of the command that failed, which can be the version check
+    before the export; the first two are `null` where opencode could not be
+    started), `parse-failed` or `unusable` (each with an `error`), and on
     a failure the provider's `http_status` and opencode 2's `error_type` (such
     as `provider.quota`) where the error carried them. An attempt stopped by
     its deadline, for streaming only whitespace or by cancellation supplies
@@ -1103,7 +1111,10 @@ The fields present throughout a record's lifetime are:
     manager did not report the scope's processes; the process group's
     membership could not be read; or the command was cut short where no
     scope held it, so a process it had started outside its process group
-    was never visible. `reason` is a description, not a fixed vocabulary.
+    was never visible. An opencode 2 session whose turn was cut off, and
+    which could not be deleted, is listed here too, even when the run's own
+    ending cut it short: `owner` names the session and `reason` gives the
+    command that clears it. `reason` is a description, not a fixed vocabulary.
     The key is absent when the attempt has
     no such stop. It does not change the attempt's `status` or the run's
     outcome. A command the run's own ending cut short is reported by the
@@ -1145,7 +1156,12 @@ The fields present throughout a record's lifetime are:
   `<engine>.model-not-found`. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`. An explicit
   provider HTTP 401 remains `authentication-failure` when the
-  retry-promise bound of Codex or opencode wraps that diagnostic. `rule` names
+  retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
+  opencode worker, whose credential may have been withheld, an HTTP 403 or 407
+  is one too, and so is any other refusal that speaks of a credential, save an
+  exhausted allowance or a rate limit. Every other failure of a lean opencode run,
+  its deadline included, keeps its kind and rule and ends with the advice to
+  drop `lean`, save a failed tool, a refused variant and a whitespace stream. `rule` names
   the classifier rule that matched (see
   [Failure classification rules](#failure-classification-rules)) and is `null`
   only when no rule recognised the diagnostic — a sign that an engine's error wording is not
@@ -1332,13 +1348,14 @@ as the baseline. For example, consecutive turns with cumulative totals of
 
 The Claude adapter deduplicates transcript rows by assistant message id
 before aggregating API calls. When a session export is available, the
-opencode adapter uses its assistant-message token snapshots, falling back
-to `info.tokens` if those contain no usable usage. Only when no export is
-available does it use streamed `step_finish` events' `part.tokens`. Across
-those snapshots it takes input/cache once from the last usable snapshot
-and sums output/reasoning increments. A
-snapshot carrying only `total` contributes that figure as unclassified
-spend. In an opencode breakdown, `cacheCreationInputTokens` is the write
+opencode adapter uses opencode's own total for the session, `info.tokens`,
+or the sum of its assistant messages' `tokens` where that is more. Only when
+no export is available does it sum the streamed `step_finish` events'
+`part.tokens`. Each step is one call to the provider and is charged for its
+own input, so input, cached input, output and reasoning are each summed over
+every step. A step carrying only `total` contributes that figure as
+unclassified spend. opencode keeps a subagent's calls on the subagent's own
+session, and they are not in the attempt's usage. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
 unclassified spend. The opencode adapter fills an omitted native reasoning
 count with `0`.

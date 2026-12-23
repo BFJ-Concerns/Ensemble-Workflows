@@ -233,6 +233,9 @@ Logs and diagnostics go to stderr. These lines are written there:
 
 - `[sentinel] will write <path> when the run ends` — where the completion
   sentinel will appear (see [Run records](run-records.md#completion-sentinel)).
+- `[configuration] <path> holds what looks like a credential in <entries>, …` —
+  the machine configuration has a key written inline; see
+  [Keep a key in a file of its own](configuration.md#keep-a-key-in-a-file-of-its-own).
 - `[status-file] {"run_id":…,"status_path":…}` — the exact live status path,
   announced after initial publication and before workflow execution. Creates
   `$XDG_DATA_HOME/ensemble/status/` (normally
@@ -389,7 +392,10 @@ code. Other stdout errors remain failures.
   stop and record the run are out of a terminal Ctrl-C's reach, so the run
   still ends `interrupted` with exit code 130 (143 when the first signal was
   SIGTERM). SIGKILL remains the way to end the process sooner, at the cost of the
-  sentinel. A signal that arrives after the script has returned changes
+  sentinel, and of an opencode 2 worker's session that opencode may later
+  resume (see
+  [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
+  A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.
 - **`process.exit` in a script.** The script runs in the launcher's own
   process, so a `process.exit` call — direct, or from a timer or callback — is

@@ -13,6 +13,7 @@ import {
   WORKER_MARKER_VARIABLE
 } from "../../src/claude-control-plane.js";
 import { boundedEvidence } from "../../src/operator-diagnosis.js";
+import { HOLD_SCOPE_ENV } from "../../src/holds.js";
 import { SANDBOXED_WORKSPACE_VARIABLE } from "../../src/engine-environment.js";
 import { ClaudeDispatchError, ClaudeRegistrationTimeoutError, failedTurnResultOf } from "../../src/errors.js";
 import { SystemdWorkerScopes, containingSlice, type ScopePlacement, type WorkerScopes } from "../../src/worker-scopes.js";
@@ -22,6 +23,9 @@ import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.j
 import type { RuntimeEvent } from "../../src/types.js";
 import { writeProcStat } from "../fixtures/proc-stat.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
+
+// A scope the launching shell exports would join every worker's settings file.
+delete process.env[HOLD_SCOPE_ENV];
 
 // These fixtures exercise registration, placement and settings; editor transport
 // is exercised with executable terminal stubs below.
@@ -662,7 +666,8 @@ test("stop reaps a surviving process tagged with the dispatch's marker", async (
   try {
     const stubPath = path.join(dir, "claude-stub.mjs");
     const sessionId = "00000000-0000-4000-8000-000000000006";
-    const name = "reap-probe";
+    // stop() looks for the tag across the whole machine, so it is this run's alone.
+    const name = path.basename(dir);
     await writeFile(
       stubPath,
       `#!/usr/bin/env node
@@ -1421,7 +1426,7 @@ test("a dispatch Claude Code refuses is a ClaudeDispatchError naming the directo
         const args = process.argv.slice(2);
         if (args[0] === "--bg") {
           // Two lines and a colour reset, as a CLI's stderr may well carry.
-          process.stderr.write("Workspace not trusted.\\nRun \`claude\` in " + ${JSON.stringify(dir)} + " once and accept the trust prompt, then retry.\\u001b[0m\\n");
+          process.stderr.write("Workspace not trusted.\\nRun \`claude\` in /declared/project once and accept the trust prompt, then retry.\\u001b[0m\\n");
           process.exit(1);
         }
         if (args[0] === "agents" && args[1] === "--json") {
@@ -1443,7 +1448,7 @@ test("a dispatch Claude Code refuses is a ClaudeDispatchError naming the directo
         assert.match(error.message, new RegExp(`declared sandboxed via ${SANDBOXED_WORKSPACE_VARIABLE}`));
         // Engine-controlled text on a one-line operator surface: flattened,
         // control-stripped, bounded — so the run's failure is one clean line.
-        assert.match(error.message, /Workspace not trusted\. Run `claude` in .* once and accept the trust prompt, then retry\./);
+        assert.match(error.message, /Workspace not trusted\. Run `claude` in \/declared\/project once and accept the trust prompt, then retry\./);
         assert.match(error.message, /dispatch exit 1/);
         assert.equal((failedTurnResultOf(error)?.diagnostics?.claudeLaunch as { command: { exitCode: number } }).command.exitCode, 1);
         assert.ok(!error.message.includes("\n") && !error.message.includes("\u001b"), "the refusal must be one clean line");

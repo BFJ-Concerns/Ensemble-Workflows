@@ -154,7 +154,9 @@ out the base again; the diagnostic names that branch and its commit.
 A failed worker exits 1 with the partial-result envelope (below) rather than
 printing a bare `null`. Its `error.kind` and `error.message` carry the last
 attempt's failure, including the engine diagnostic and any recovery step.
-Authentication failures name the engine's sign-in command; Codex
+Authentication failures name the
+[credential the machine configuration declares](configuration.md#when-a-declared-key-is-refused)
+for the engine's workers, or else the engine's sign-in command; Codex
 `modelNotFound` errors explain how to choose an available model. If the schema accepts JSON `null`
 and the worker returns it, the command exits 0 and prints `null`.
 

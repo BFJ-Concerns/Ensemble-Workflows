@@ -12,7 +12,7 @@ import { SubstrateRefusedError } from "../../src/errors.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
 import { createRuntime } from "../../src/runtime.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
-import { inlineCredentialEntries, readWorkerVariables, valueFilePath } from "../../src/worker-variables.js";
+import { declaredCredentials, inlineCredentialEntries, readWorkerVariables, valueFilePath } from "../../src/worker-variables.js";
 import { ZCodeCliRunner } from "../../src/zcode-engine.js";
 
 const scriptedAgent = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../test/fixtures/acp/scripted-agent.mjs");
@@ -74,6 +74,22 @@ test("an inline value looks like a credential by its variable's name and its len
     claude: { ANTHROPIC_AUTH_TOKEN: long, ANTHROPIC_API_KEY: "unused", ANTHROPIC_BASE_URL: `https://${long}` },
     codex: { OPENAI_API_KEY: { file: "/keys/openai" }, db_password: long, TLS_KEY: `/keys/${long}`, MAX_TOKENS: long }
   }), ["worker_environment.claude.ANTHROPIC_AUTH_TOKEN", "worker_environment.codex.db_password"]);
+});
+
+test("a declared credential is told by the engine's own variable names, or by its name where the provider chooses it", () => {
+  const variables = {
+    ANTHROPIC_AUTH_TOKEN: { file: "~/keys/gateway" }, ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "short",
+    GITHUB_TOKEN: "for-a-tool", ANTHROPIC_BASE_URL: "https://gateway"
+  };
+  assert.deepEqual(declaredCredentials("claude", variables), [
+    { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway" },
+    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null }
+  ]);
+  for (const engine of ["codex", "opencode", "zcode", "agy"] as const) {
+    assert.deepEqual(declaredCredentials(engine, { GATEWAY_KEY: { file: "/keys/gateway" }, BASE_URL: "https://gateway", UNSET_KEY: "" }),
+      [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file: "/keys/gateway" }]);
+  }
+  assert.deepEqual(declaredCredentials("claude", undefined), []);
 });
 
 test("each opencode and zcode worker is launched with what its key file then holds", async (t) => {

@@ -1156,7 +1156,10 @@ The fields present throughout a record's lifetime are:
   `unknown provider for model` and zcode's `Unknown model` or `Unknown
   provider` diagnostics use kind `model-not-found` and rule
   `<engine>.model-not-found`. Both keep the engine's
-  diagnostic and add a recovery step to `failure.message`. An explicit
+  diagnostic and add a recovery step to `failure.message`, which for a
+  refused credential names any
+  [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
+  first. An explicit
   provider HTTP 401 remains `authentication-failure` when the
   retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407

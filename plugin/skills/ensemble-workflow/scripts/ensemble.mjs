@@ -15922,8 +15922,22 @@ function valueFilePath(file) {
   if (file.startsWith("~/")) return path4.join(homedir2(), file.slice(2));
   return path4.isAbsolute(file) ? file : null;
 }
+var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD)$/i;
+var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "AWS_BEARER_TOKEN_BEDROCK"
+]);
+function declaredCredentials(engine, declared) {
+  return Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? CLAUDE_CREDENTIALS.has(name) : CREDENTIAL_NAME.test(name))).map(([name, value]) => ({
+    entry: `worker_environment.${engine}.${name}`,
+    file: typeof value === "string" ? null : value.file
+  }));
+}
 function inlineCredentialEntries(environment) {
-  return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
+  return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && CREDENTIAL_NAME.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
 }
 function readValueFile(entry, file) {
   const refuse = (reason, cause) => new SubstrateRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
@@ -20007,15 +20021,22 @@ function diagnosedCause(evidence) {
   }
   return failure;
 }
-function authenticationFailure({ engine, failure: { message: diagnostic }, lean }) {
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
+  if (credentials.length > 0) {
+    const declared = credentials.map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    const step = engine === "claude" ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.` : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
+    return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
+  }
   if (engine === "opencode" && lean === true) {
     return {
       kind: "authentication-failure",
       message: `opencode authentication failed for a lean worker, which is given no credential that the project's opencode configuration or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
     };
   }
-  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
-  return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
+  return { kind: "authentication-failure", message: `${engine} authentication failed. ${signInStep(engine)} Engine diagnostic: ${diagnostic}` };
+}
+function signInStep(engine) {
+  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
 }
 var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "empty-output",
@@ -31874,6 +31895,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
   #effortPolicy;
   /** The machine's model family assignments, outranking the harness's grouping of model names. */
   #modelFamilies;
+  #workerEnvironment;
   /** Every agent record the run has opened, in dispatch order, for the single-family judgement at its end. */
   #openedAgentRecords = [];
   #eventListeners = /* @__PURE__ */ new Set();
@@ -31949,6 +31971,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#dispatchRemap = options.dispatchRemap;
     this.#effortPolicy = options.effortPolicy ?? null;
     this.#modelFamilies = options.modelFamilies ?? {};
+    this.#workerEnvironment = options.workerEnvironment ?? {};
     if (this.#effortPolicy !== null) {
       assertEffortSection(this.#effortPolicy.section, (key, detail) => {
         throw new InvalidAgentOptionValueError(`effort.${key}`, null, detail);
@@ -32070,6 +32093,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.dispatchRemap !== void 0 ? { dispatchRemap: options.dispatchRemap } : {},
       ...options.effortPolicy !== void 0 ? { effortPolicy: options.effortPolicy } : {},
       ...options.modelFamilies !== void 0 ? { modelFamilies: options.modelFamilies } : {},
+      ...options.workerEnvironment !== void 0 ? { workerEnvironment: options.workerEnvironment } : {},
       ...options.claudeSessionStaleAfterMs !== void 0 ? { claudeSessionStaleAfterMs: options.claudeSessionStaleAfterMs } : {},
       ...options.codexSessionStaleAfterMs !== void 0 ? { codexSessionStaleAfterMs: options.codexSessionStaleAfterMs } : {},
       ...options.agySessionStaleAfterMs !== void 0 ? { agySessionStaleAfterMs: options.agySessionStaleAfterMs } : {},
@@ -33896,7 +33920,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -33942,7 +33967,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {

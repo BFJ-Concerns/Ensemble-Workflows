@@ -1,4 +1,5 @@
 import type { EngineName, JsonObject } from "./types.js";
+import type { DeclaredCredential } from "./worker-variables.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -40,6 +41,8 @@ export interface AttemptFailureEvidence {
   diagnostics: JsonObject | undefined;
   /** The worker was started lean. */
   lean?: boolean;
+  /** The credentials the machine declares for this engine's workers (`declaredCredentials`). */
+  credentials?: readonly DeclaredCredential[];
 }
 
 /**
@@ -154,7 +157,24 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   return failure;
 }
 
-function authenticationFailure({ engine, failure: { message: diagnostic }, lean }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+/**
+ * An authentication failure with the step that mends it. A credential the
+ * machine declares is put in the worker's environment whatever account the
+ * engine is signed in to, so where there is one it is named first.
+ */
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+  if (credentials.length > 0) {
+    const declared = credentials.map(({ entry, file }) =>
+      file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    // Only Claude Code fixes the names of the variables it signs with.
+    const step = engine === "claude"
+      ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.`
+      : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, ` +
+        `correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true
+          ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies."
+          : signInStep(engine)}`;
+    return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
+  }
   if (engine === "opencode" && lean === true) {
     // A good key can be missing here, so signing in is not the first remedy.
     return {
@@ -163,12 +183,16 @@ function authenticationFailure({ engine, failure: { message: diagnostic }, lean 
         `or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
     };
   }
-  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
+  return { kind: "authentication-failure", message: `${engine} authentication failed. ${signInStep(engine)} Engine diagnostic: ${diagnostic}` };
+}
+
+/** How the operator gives an engine a credential of its own. */
+function signInStep(engine: EngineName): string {
+  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
       : engine === "agy" ? "Run `agy` and sign in."
       : "Run `opencode auth login` for the provider you selected.";
-  return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
 
 const OUTPUT_FAILURE_KINDS = new Set([

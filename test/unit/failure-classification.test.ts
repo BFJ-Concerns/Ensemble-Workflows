@@ -281,6 +281,28 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
   assert.equal(diagnoseAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-worker-diagnostic", message: "denied" }, diagnostics: { apiError: { status: 401, code: "authentication_error" } } })).kind, "authentication-failure");
 });
 
+test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {
+  const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, lean = false) => diagnoseAttemptFailure(evidence({
+    engine, lean, failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" },
+    credentials: [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file }]
+  }));
+  for (const file of ["~/keys/gateway", null]) {
+    for (const [engine, step] of [["codex", "codex login"], ["opencode", "opencode auth login"], ["zcode", "in ZCode"], ["agy", "Run `agy`"]] as const) {
+      const { kind, message } = refusal(engine, file);
+      assert.equal(kind, "authentication-failure");
+      const named = message.indexOf(`worker_environment.${engine}.GATEWAY_KEY (${file === null ? "written inline" : `read from ${file}`})`);
+      assert.ok(named > 0 && named < message.indexOf(step), message);
+      assert.ok(message.endsWith("HTTP 401: invalid credentials"));
+    }
+    const { message } = refusal("claude", file);
+    assert.ok(message.includes(`worker_environment.claude.GATEWAY_KEY (${file === null ? "written inline" : `read from ${file}`})`));
+    assert.doesNotMatch(message, /auth login/);
+  }
+  const lean = refusal("opencode", null, true).message;
+  assert.match(lean, /worker_environment\.opencode\.GATEWAY_KEY.*Otherwise: Drop `lean` from the call/);
+  assert.doesNotMatch(lean, /auth login/);
+});
+
 test("a lean opencode worker's credential failure names lean, and not a sign-in, as the thing to change", () => {
   const lean = (message: string, opencode: JsonObject | undefined, kind = "opencode-run-error") => evidence({
     engine: "opencode", failure: { kind, message }, diagnostics: opencode === undefined ? undefined : { opencode }, lean: true

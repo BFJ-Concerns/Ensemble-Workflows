@@ -36,6 +36,46 @@ export function valueFilePath(file: string): string | null {
   return path.isAbsolute(file) ? file : null;
 }
 
+/** The names a credential's variable goes by, on any engine. */
+const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD)$/i;
+
+/** The variables Claude Code signs its model requests with. Any other credential a Claude worker is given is for its tools. */
+const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "AWS_BEARER_TOKEN_BEDROCK"
+]);
+
+/** A credential declared for an engine's workers: where it is kept, and never its value. */
+export interface DeclaredCredential {
+  /** The declaration, as a `worker_environment` key. */
+  entry: string;
+  /** The file the value is read from, as declared; null for a value written inline. */
+  file: string | null;
+}
+
+/**
+ * The declarations that may be the credential an engine's workers sign their
+ * model requests with. Claude Code fixes those variables' names. On the other
+ * engines the model provider's own configuration chooses the name, so every
+ * variable named like a credential is returned, and one of them may serve a
+ * worker's tools instead. A variable declared empty supplies nothing.
+ */
+export function declaredCredentials(
+  engine: EngineName,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined
+): DeclaredCredential[] {
+  return Object.entries(declared ?? {})
+    .filter(([name, value]) => value !== "" &&
+      (engine === "claude" ? CLAUDE_CREDENTIALS.has(name) : CREDENTIAL_NAME.test(name)))
+    .map(([name, value]) => ({
+      entry: `worker_environment.${engine}.${name}`,
+      file: typeof value === "string" ? null : value.file
+    }));
+}
+
 /**
  * The entries, as `worker_environment` keys, whose inline value looks like a
  * credential. Judged by the variable's name, and by a value long enough to
@@ -46,7 +86,7 @@ export function inlineCredentialEntries(environment: EngineWorkerEnvironment): s
   return Object.entries(environment).flatMap(([engine, variables]) =>
     Object.entries(variables)
       .filter(([name, value]) => typeof value === "string" &&
-        /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value))
+        CREDENTIAL_NAME.test(name) && /^[^\s/~]\S{15,}$/.test(value))
       .map(([name]) => `worker_environment.${engine}.${name}`));
 }
 

@@ -205,6 +205,26 @@ An entry is taken for a credential when its name ends in `KEY`, `TOKEN`,
 `SECRET` or `PASSWORD` and its value is at least 16 characters with no space,
 and does not start like a path.
 
+#### When a declared key is refused
+
+A declared key is given to the worker whatever account the engine is signed in
+to, so signing in does not mend a wrong one. Where the provider refuses a
+worker's credentials and the engine has a credential declared here, the
+`authentication-failure` names the entry first, with the file for a value kept
+in one, and never the value:
+
+```text
+claude authentication failed. Its workers are given the credential declared in Ensemble's configuration as worker_environment.claude.ANTHROPIC_AUTH_TOKEN (read from ~/.config/ensemble/keys/gateway). Correct it there: signing in does not change it. …
+```
+
+For Claude these variables count as its credential: `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY` and
+`AWS_BEARER_TOKEN_BEDROCK`. On the other engines the model provider's
+configuration chooses the variable, so every declared name ending in `KEY`,
+`TOKEN`, `SECRET` or `PASSWORD` is named, and the engine's sign-in step follows
+in case the provider reads none of them. A variable declared as an empty string
+does not count.
+
 #### How the values reach a worker
 
 Claude workers are served by Claude Code's per-user background daemon, whose

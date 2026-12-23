@@ -7,6 +7,8 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { finalAssistantText, parseTranscriptText, type TranscriptEntry } from "../../src/claude-transcript.js";
+import { selectLastValidJsonFromText } from "../../src/schema.js";
+import type { JsonSchema } from "../../src/types.js";
 import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import { findOnlyFile, runNode } from "../integration/estate-process.js";
 import { suiteClaudeDaemon } from "./suite-claude-daemon.js";
@@ -17,11 +19,11 @@ const worker = { engine: "claude", model: "claude-haiku-5-5", effort: "low", tim
 
 /*
  * These tests judge what the product did: what each session was sent, what
- * Claude Code made of it, and that the reply came back as the call's answer
- * in one attempt. They read that from the run record and the session's
+ * Claude Code made of it, and that the call settled in one attempt on what
+ * that reply calls for. They read that from the run record and the session's
  * transcript. What a small model wrote in its reply is printed for a reader
  * and never asserted: a worker given everything correctly can still drop
- * part of an answer.
+ * part of an answer, or leave out the JSON it was asked for.
  */
 
 const skillRule = "The harbour signal for a ship is `SIGNAL-`, then the ship name given as the arguments in upper case, then `-KESTREL`.";
@@ -84,59 +86,63 @@ async function runWorkflow(dir: string, body: string): Promise<{ output: unknown
   return { output: JSON.parse(result.stdout), calls };
 }
 
-/** The call was delivered and answered in one attempt. */
-function assertAnsweredOnce(call: Call | undefined): asserts call is Call {
-  assert.ok(call, "the run recorded the call");
-  assert.deepEqual(call.record.attempts.map(attempt => attempt.failure), [null], "the message is delivered and answered in one attempt");
-  assert.equal(call.record.status, "complete");
-}
-
-/** Where the session recorded its latest message from its submitter, and that message. */
-function lastSubmission(entries: TranscriptEntry[]): { index: number; text: string } {
-  const index = entries.findLastIndex(entry => entry.type === "user" && !entry.isMeta && typeof entry.message?.content === "string");
-  assert.ok(index >= 0, "the transcript records the submitted message");
-  return { index, text: entries[index]?.message?.content as string };
+/** What a call settles on, in its one attempt, when its worker's reply is `reply`. */
+function outcomeOf(reply: string, schema: JsonSchema | undefined): { failure: string | null; answer: unknown } {
+  if (reply.trim() === "") return { failure: "empty-output", answer: null };
+  if (schema === undefined) return { failure: null, answer: reply.trim() };
+  const selection = selectLastValidJsonFromText(reply, schema);
+  return selection.kind === "valid" ? { failure: null, answer: selection.parsed.value } : { failure: selection.kind, answer: null };
 }
 
 /**
- * The message reached the session as plain text, exactly, and `answer` is
- * the reply that followed it. `afterPanel` is for a turn sent while a panel
- * stood open: Ensemble closes the panel and says so ahead of the message.
+ * The session received the call's message, its worker's turn ran to its
+ * end, and the call settled in one attempt on the reply that turn left.
+ * `isMessage` recognises the message among the session's submissions, which
+ * can also hold earlier turns and a nudge to a worker that stopped to ask.
+ * Returns the message as recorded and the entries after it.
+ */
+function assertTurn(call: Call | undefined, isMessage: (text: string) => boolean, answer: unknown, schema?: JsonSchema): { text: string; after: TranscriptEntry[] } {
+  assert.ok(call, "the run recorded the call");
+  const failures = call.record.attempts.map(attempt => attempt.failure);
+  const submissions = call.transcript.map(entry =>
+    entry.type === "user" && !entry.isMeta && typeof entry.message?.content === "string" ? entry.message.content : null);
+  const index = submissions.findLastIndex(text => text !== null && isMessage(text));
+  assert.ok(index >= 0, `the session did not record the message as expected: ${JSON.stringify({ failures, submissions: submissions.filter(text => text !== null) }).slice(0, 2_000)}`);
+  const after = call.transcript.slice(index + 1);
+  assert.ok(after.some(entry => entry.type === "assistant" && entry.message?.stop_reason === "end_turn"), `the worker's turn did not end: ${JSON.stringify(failures)}`);
+  const outcome = outcomeOf(finalAssistantText(after) ?? "", schema);
+  assert.deepEqual(failures.map(failure => failure?.kind ?? null), [outcome.failure], `one attempt settles on the worker's reply: ${JSON.stringify(failures)}`);
+  assert.equal(call.record.status, outcome.failure === null ? "complete" : "failed");
+  assert.deepEqual(answer, outcome.answer, "the call returns what its own worker replied");
+  return { text: submissions[index] ?? "", after };
+}
+
+/**
+ * The message reached the session as plain text, exactly. `afterPanel` is
+ * for a turn sent while a panel stood open: Ensemble closes the panel and
+ * says so ahead of the message.
  */
 function assertPlainTurn(call: Call | undefined, message: string, answer: unknown, afterPanel = false): void {
-  assertAnsweredOnce(call);
-  const submission = lastSubmission(call.transcript);
-  const account = afterPanel ? /^Ensemble closed a prompt you were waiting on [^\n]*\n\n/.exec(submission.text)?.[0] ?? "" : "";
-  assert.equal(submission.text.slice(account.length), message);
-  assert.equal(answer, finalAssistantText(call.transcript, submission.index), "the call returns the reply to its own message");
+  assertTurn(call, text => text === message ||
+    (afterPanel && text.replace(/^Ensemble closed a prompt you were waiting on [^\n]*\n\n/, "") === message), answer);
 }
+
+const skillCommand = /^<command-message>[^]*?<\/command-message>\n<command-name>\/harbour-signal<\/command-name>\n<command-args>([^]*)<\/command-args>$/;
 
 /**
  * Claude Code ran the skill natively for the call's message: the message is
  * recorded as the command, and the skill's body follows it with the same
- * arguments in place. Returns those arguments and the reply that followed.
+ * arguments in place. Returns those arguments.
  */
-function assertSkillRan(call: Call | undefined): { args: string; reply: string } {
-  assertAnsweredOnce(call);
-  const { index, text } = lastSubmission(call.transcript);
-  const command = /^<command-message>[^]*?<\/command-message>\n<command-name>\/harbour-signal<\/command-name>\n<command-args>([^]*)<\/command-args>$/.exec(text);
-  assert.ok(command, `Claude Code did not expand the skill natively: ${text.slice(0, 400)}`);
-  const args = command[1] ?? "";
-  const body = call.transcript.slice(index + 1).flatMap(entry =>
+function assertSkillRan(call: Call | undefined, answer: unknown, schema?: JsonSchema): string {
+  const { text, after } = assertTurn(call, candidate => skillCommand.test(candidate), answer, schema);
+  const args = skillCommand.exec(text)?.[1] ?? "";
+  const body = after.flatMap(entry =>
     entry.type === "user" && entry.isMeta && Array.isArray(entry.message?.content) ? entry.message.content as Array<{ text?: unknown }> : [])
     .map(block => block.text).find((block): block is string => typeof block === "string" && block.includes(skillRule));
   assert.ok(body, "the skill's body did not reach the worker");
   assert.ok(body.includes(`\nArguments: ${args}`), `the skill's body does not hold its arguments: ${body}`);
-  const reply = finalAssistantText(call.transcript, index);
-  assert.ok(reply, "the transcript holds no reply to the skill");
-  return { args, reply };
-}
-
-/** The call returned the signal held in the worker's own JSON reply, whatever signal that is. */
-function assertSignalReturned(output: unknown, reply: string): void {
-  const signal = (output as { signal?: unknown } | null)?.signal;
-  assert.equal(typeof signal, "string", "the call returns the worker's JSON value");
-  assert.ok(reply.includes(JSON.stringify(signal)), `the reply does not hold the returned signal ${JSON.stringify(signal)}: ${reply}`);
+  return args;
 }
 
 function ship(): string {
@@ -158,11 +164,10 @@ test("a one-shot Claude worker runs a project skill named at the head of its tas
       return answers;
     `);
     assert.equal(calls.length, 2);
-    const runs = calls.map(assertSkillRan);
-    assert.equal(runs[0]?.args, names[0]);
-    assert.ok(runs[1]?.args.startsWith(`${names[1]}\n`), "the task's trailing newline arrives with its argument");
-    for (const { args } of runs) assert.equal(args.includes("automated worker dispatched"), false);
-    assert.deepEqual(output, runs.map(run => run.reply), "each call returns its own worker's reply");
+    const args = calls.map((call, index) => assertSkillRan(call, (output as unknown[])[index]));
+    assert.equal(args[0], names[0]);
+    assert.ok(args[1]?.startsWith(`${names[1]}\n`), "the task's trailing newline arrives with its argument");
+    for (const each of args) assert.equal(each.includes("automated worker dispatched"), false);
     console.log(JSON.stringify({ case: "one-shot", asked: names.map(name => `SIGNAL-${name.toUpperCase()}-KESTREL`), answer: output }));
   } catch (error) {
     testFailed = true;
@@ -183,10 +188,9 @@ test("a held Claude session's first turn runs a skill named at its head, its sch
         return await held.send(${JSON.stringify(`/harbour-signal ${name}`)}, { schema: ${JSON.stringify(schema)} });
       } finally { await held.close(); }
     `);
-    const { args, reply } = assertSkillRan(calls[0]);
+    const args = assertSkillRan(calls[0], output, schema);
     assert.ok(args.startsWith(`${name}\n\nWhen finished`), `the schema contract follows the task: ${args}`);
     assert.ok(args.includes(JSON.stringify(schema)), "the contract carries the schema");
-    assertSignalReturned(output, reply);
     console.log(JSON.stringify({ case: "session-first-turn", asked: `SIGNAL-${name.toUpperCase()}-KESTREL`, answer: output }));
   } catch (error) {
     testFailed = true;
@@ -201,14 +205,13 @@ test("a one-shot Claude worker runs a skill named with no arguments, its schema 
     const project = await projectWithSkill(dir);
     const schema = { type: "object", additionalProperties: false, required: ["signal"], properties: { signal: { type: "string" } } };
     // Claude records no separator between a bare command and the contract
-    // after it; the engine's exact receipt is what an answered attempt shows.
+    // after it; the engine requires its exact receipt before it reads a reply.
     const { output, calls } = await runWorkflow(dir, `
       return await agent("/harbour-signal", ${JSON.stringify({ ...worker, cwd: project, schema })});
     `);
-    const { args, reply } = assertSkillRan(calls[0]);
+    const args = assertSkillRan(calls[0], output, schema);
     assert.ok(args.startsWith("When finished"), `the schema contract follows the command: ${args}`);
     assert.ok(args.includes(JSON.stringify(schema)), "the contract carries the schema");
-    assertSignalReturned(output, reply);
     console.log(JSON.stringify({ case: "bare-command-schema", asked: "SIGNAL-HARBOUR-KESTREL", answer: output }));
   } catch (error) {
     testFailed = true;
@@ -256,15 +259,16 @@ test("a Claude task opening with an unknown /word fails at once naming it, unret
     const project = await projectWithSkill(dir);
     const name = ship();
     const pathTask = "/etc/hostname is a file on this machine. Reply with exactly the word OK and nothing else.";
-    // maxAttempts above one: the record must still hold one attempt. The
-    // lean worker loads no installed skills, the project's included.
+    // maxAttempts above one where a command fails: its record must still
+    // hold one attempt. The lean worker loads no installed skills, the
+    // project's included.
     const { output, calls } = await runWorkflow(dir, `
       const options = ${JSON.stringify({ ...worker, cwd: project, maxAttempts: 3 })};
       const started = Date.now();
       const unknown = await agent("/frobnicate-xyz is not a command. Reply with exactly the word OK.", options);
       const unknownMs = Date.now() - started;
       const lean = await agent(${JSON.stringify(`/harbour-signal ${name}`)}, { ...options, lean: true });
-      const path = await agent(${JSON.stringify(pathTask)}, options);
+      const path = await agent(${JSON.stringify(pathTask)}, { ...options, maxAttempts: 1 });
       const panelStarted = Date.now();
       const panel = await agent("/help please. Reply with exactly the word OK.", options);
       const panelMs = Date.now() - panelStarted;

@@ -1022,6 +1022,25 @@ processes have been removed. If cleanup cannot be confirmed, dispatch keeps
 the session owned rather than rejecting it, with the original failure under
 `diagnostics.claudeLaunch` when the engine reports its outcome.
 
+Claude Code opens the prompt in the editor named by the terminal that
+attached to the session last. When that terminal names none, the worker's own
+`VISUAL` or `EDITOR` decides, and then an editor Claude Code finds installed.
+Another terminal that attaches while Ensemble is delivering a message can
+therefore take the prompt to its own editor. Ensemble sees that its copy
+helper was not the editor opened, closes the one that was, and attaches once
+more, which delivers the message. An editor already open on the prompt before
+the delivery is left alone. If the second attachment goes the same way, the
+opening fails as `claude-prompt-editor`, an availability failure, without
+waiting out the thirty-second bound on the copy. The message names the command
+Claude Code ran, or says that it found no editor to open. A follow-up,
+correction or nudge fails as `claude-valve-error` with the same account.
+
+If no other terminal is attached to the session, restart Claude Code's
+daemon: that cleared the fault when it was last seen. A restart ends every
+background session the daemon serves. Seeing another editor needs a readable
+`/proc`; without one, the delivery waits out its bound and an opening fails as
+`claude-registration-timeout`.
+
 Once the opening has been submitted, the engine checks its receipt at the
 session's first transcript. A missing or differing receipt is
 `claude-delivery-error`, so it retries on the same target and never advances

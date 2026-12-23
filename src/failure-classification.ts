@@ -238,6 +238,9 @@ const CLAUDE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // The daemon took the dispatch but the session never registered within
   // the bound: the substrate lost the worker before it could answer.
   ["claude-registration-timeout", { class: "availability", rule: "claude.no-registration" }],
+  // Claude Code opened some other prompt editor, so the opening was never
+  // submitted: the session is stopped without having held the prompt.
+  ["claude-prompt-editor", { class: "availability", rule: "claude.prompt-editor" }],
   // The session registered but never produced a transcript: a dead worker.
   ["claude-first-life-timeout", { class: "availability", rule: "claude.no-first-life" }],
   ["claude-worker-lost", { class: "availability", rule: "claude.worker-lost" }],

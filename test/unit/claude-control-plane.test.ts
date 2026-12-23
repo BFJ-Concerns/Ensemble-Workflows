@@ -870,7 +870,10 @@ async function installValveStubs(dir: string, mode = "exact") {
   await writeFile(transcript, JSON.stringify({ type: "user", message: { content: "old" } }) + "\n");
   const dialog = path.join(dir, "dialog-open");
   if (mode.startsWith("blocked")) await writeFile(dialog, "");
-  const handle = { id: "valve-1", sessionId: "valve-session", name: "valve-probe", cwd: dir };
+  // The name tags the session's processes, so one test's are never another's.
+  const handleName = path.basename(dir);
+  const handle = { id: "valve-1", sessionId: "valve-session", name: handleName, cwd: dir };
+  await writeFile(path.join(dir, "vi"), `#!/bin/sh\n${mode === "other-editor" ? "trap '' TERM\n" : ""}while :; do sleep 0.1; done\n`, { mode: 0o755 });
   await writeFile(claude, `#!/usr/bin/env node
     import { existsSync } from "node:fs";
     if (process.argv[2] === "agents") process.stdout.write(JSON.stringify([
@@ -882,7 +885,7 @@ async function installValveStubs(dir: string, mode = "exact") {
   `, { mode: 0o755 });
   await writeFile(tmux, `#!/usr/bin/env node
     import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync, statSync } from "node:fs";
-    import { execFileSync } from "node:child_process";
+    import { execFileSync, spawn } from "node:child_process";
     import path from "node:path";
     ${TMUX_STUB_COMMAND}
     const root = path.dirname(process.argv[3]);
@@ -898,14 +901,25 @@ async function installValveStubs(dir: string, mode = "exact") {
     const step = command[0] === "new-session" ? "attach" : command.at(-1);
     if (mode === step) { console.error("delivery refused"); process.exit(1); }
     if (command[0] === "new-session") {
-      writeFileSync(state, JSON.stringify({ editor: process.env.VISUAL }));
+      const attachments = (existsSync(state) ? JSON.parse(readFileSync(state, "utf8")).attachments : 0) + 1;
+      writeFileSync(state, JSON.stringify({ editor: process.env.VISUAL, attachments }));
     }
     if (command[0] === "capture-pane") {
       if (mode === "editor-missing-pane-gone") {
         console.error("no server running");
         process.exit(1);
       }
-      console.log("Input needed");
+      console.log(mode === "no-editor" ? "                 No editor is configured. Set $EDITOR or $VISUAL.\\n> " : "Input needed");
+    }
+    // Claude Code taking its prompt somewhere other than the valve's helper.
+    const launch = ${JSON.stringify(path.join(dir, "launch.json"))};
+    const launched = existsSync(launch) ? JSON.parse(readFileSync(launch, "utf8")) : null;
+    if (step === "C-g" && launched?.model !== "fallback" && (mode === "no-editor" || mode === "other-editor" ||
+      (mode === "other-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
+      if (mode !== "no-editor") spawn(${JSON.stringify(path.join(dir, "vi"))}, ["+1", ${JSON.stringify(path.join(dir, "claude-prompt-0b1c-2d.md"))}], {
+        detached: true, stdio: "ignore", env: { ...process.env, [${JSON.stringify(WORKER_MARKER_VARIABLE)}]: launched?.name ?? ${JSON.stringify(handleName)} }
+      }).unref();
+      process.exit(0);
     }
     if ((step === "Escape" && mode !== "blocked-late") || (step === "kill-server" && mode === "blocked-late")) rmSync(${JSON.stringify(dialog)}, { force: true });
     if (step === "C-g" && mode !== "editor-missing-pane-gone" && !existsSync(${JSON.stringify(dialog)})) {
@@ -983,6 +997,59 @@ for (const mode of ["attach", "C-g", "Enter", "editor-missing-pane-gone"] as con
         .map(line => JSON.parse(line) as { argv: string[] });
       assert.equal(calls.at(-1)?.argv.at(-1), "kill-server");
       await assert.rejects(access(path.dirname(calls[0]!.argv[1]!)));
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("a prompt Claude Code opens in another editor is taken back by attaching again, and an earlier draft is left open", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-other-editor-"));
+  let draft: ReturnType<typeof spawn> | undefined;
+  try {
+    const stub = await installValveStubs(dir, "other-editor-once");
+    draft = spawn(path.join(dir, "vi"), ["+1", path.join(dir, "claude-prompt-draft.md")], {
+      stdio: "ignore", env: { ...process.env, [WORKER_MARKER_VARIABLE]: stub.handle.name }
+    });
+    const drafting = draft;
+    await waitForCondition(async () => (await processesNaming(path.join(dir, "claude-prompt-draft.md"))).length > 0, "the draft's editor did not start");
+    const control = new ClaudeCliControlPlane({
+      claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0
+    });
+    const started = Date.now();
+    assert.deepEqual(await control.steer(stub.handle, "whole turn"), { submitted: true });
+    assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+    const rows = (await readFile(stub.transcript, "utf8")).trim().split("\n");
+    assert.equal(JSON.parse(rows.at(-1)!).message.content, "whole turn");
+    const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
+      .map(line => (JSON.parse(line) as { argv: string[] }).argv);
+    assert.deepEqual(calls.map(argv => argv.includes("new-session") ? "attach" : argv.at(-1)),
+      ["attach", "C-g", "kill-server", "attach", "C-g", "Enter", "kill-server"]);
+    assert.deepEqual(await processesNaming(path.join(dir, "claude-prompt-0b1c-2d.md")), [], "the other editor was left running");
+    assert.equal(drafting.exitCode ?? drafting.signalCode, null, "an editor open before the delivery was closed");
+  } finally {
+    draft?.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [mode, account] of [
+  ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\/vi \+1 .*\), and did so again .*restarting Claude Code's daemon cleared it/],
+  ["no-editor", /^Claude Code found no prompt editor to open, although Ensemble had set one, and did so again .*restarting Claude Code's daemon cleared it/]
+] as const) {
+  test(`a prompt that never reaches the copy helper is refused as such before the delivery bound: ${mode}`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-no-helper-"));
+    try {
+      const stub = await installValveStubs(dir, mode);
+      const control = new ClaudeCliControlPlane({
+        claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, reapGraceMs: 200
+      });
+      const started = Date.now();
+      const result = await control.steer(stub.handle, "never submitted");
+      assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+      assert.ok(!result.submitted);
+      assert.equal(result.otherEditor, true);
+      assert.match(result.reason, account);
+      assert.deepEqual(await processesNaming(path.join(dir, "claude-prompt-0b1c-2d.md")), [], "the other editor was left running");
+      assert.doesNotMatch(await readFile(stub.transcript, "utf8"), /never submitted/);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 }
@@ -1786,6 +1853,50 @@ test("a PID-less launch advances the declared fallback once and archives its lau
     assert.equal(record.attempts[0]?.failure?.kind, "claude-registration-timeout");
     assert.match(JSON.stringify(record.attempts[0]?.diagnostics), /cold spawn E2BIG/);
     assert.equal(record.attempts[0]?.workerExit, null, "the dispatch command is distinct from the native worker process");
+  } finally {
+    await runtime?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an opening Claude Code took to another editor fails under its own kind and advances the fallback chain", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-other-editor-fallback-"));
+  let runtime: EnsembleRuntime | undefined;
+  try {
+    const stub = await installValveStubs(dir, "other-editor");
+    await writeFile(stub.transcript, "");
+    const state = path.join(dir, "launch.json");
+    await writeFile(stub.claude, `#!/usr/bin/env node
+      import { readFile, unlink, writeFile } from "node:fs/promises";
+      const args = process.argv.slice(2);
+      if (args[0] === "--bg") await writeFile(${JSON.stringify(state)}, JSON.stringify({ name: args[args.indexOf("--name") + 1], model: args[args.indexOf("--model") + 1] }));
+      if (args[0] === "agents") {
+        const state = await readFile(${JSON.stringify(state)}, "utf8").then(JSON.parse).catch(() => null);
+        console.log(JSON.stringify(state === null ? [] : [{
+          ...${JSON.stringify({ ...stub.handle, kind: "background", status: "idle", state: "done" })}, name: state.name, pid: process.pid
+        }]));
+      }
+      if (args[0] === "rm") await unlink(${JSON.stringify(state)});
+    `);
+    await appendFile(stub.tmux, `
+      if (step === "Enter") appendFileSync(${JSON.stringify(stub.transcript)}, JSON.stringify({
+        type: "assistant", message: { content: [{ type: "text", text: "answer" }], stop_reason: "end_turn", model: "fallback" }
+      }) + "\\n");
+    `);
+    const plane = new ClaudeCliControlPlane({ claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, reapGraceMs: 200 });
+    const records: RuntimeAgentRecord[] = [];
+    runtime = new EnsembleRuntime({ cwd: dir, defaultMaxAttempts: 1, engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: plane, config: { pollIntervalMs: 1 } })]) });
+    runtime.setRunRecorder({
+      recordAttemptStart: async () => {}, recordAttemptEnd: async () => {},
+      recordAgent: async (record: RuntimeAgentRecord) => { records.push(structuredClone(record)); }
+    } as unknown as RunRecordWriter);
+    assert.equal(await runtime.agent("payload", { engine: "claude", model: "primary", fallback: [{ engine: "claude", model: "fallback" }], maxAttempts: 1 }), "answer");
+    const [first, second] = records.at(-1)!.attempts;
+    assert.equal(first?.failure?.kind, "claude-prompt-editor");
+    assert.match(first?.failure?.message ?? "", /Claude Code opened an editor other than the one Ensemble set/);
+    assert.deepEqual(first?.classification, { class: "availability", rule: "claude.prompt-editor" });
+    assert.equal(first?.chainDecision, "advanced");
+    assert.equal(second?.failure ?? null, null);
   } finally {
     await runtime?.close();
     await rm(dir, { recursive: true, force: true });

@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { removeTestDirectory } from "../failure-evidence.js";
+import { waitForCondition } from "../wait-for-condition.js";
+import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
+import { parseTranscriptText } from "../../src/claude-transcript.js";
+import { ClaudePromptEditorError } from "../../src/errors.js";
+
+// No model answers here: the private home's provider address refuses every
+// connection, and what is observed is the user row Claude Code writes when
+// it accepts the prompt.
+for (const { every, name } of [
+  { every: false, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
+  { every: true, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" }
+]) {
+  test(name, {
+    skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 120_000
+  }, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-prompt-editor-live-"));
+    const configDir = path.join(dir, "config");
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+    const rivals = path.join(dir, "rivals.sock");
+    let testFailed = false;
+    let plane: ClaudeCliControlPlane | undefined;
+    try {
+      await mkdir(configDir);
+      await writeFile(path.join(configDir, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
+      await writeFile(path.join(configDir, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }));
+      const rivalEditor = path.join(dir, "rival-editor");
+      await writeFile(rivalEditor, "#!/bin/sh\nwhile :; do sleep 0.1; done\n", { mode: 0o755 });
+      const tmux = execFileSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+      const wrapper = path.join(dir, "tmux.mjs");
+      // Just before the valve's Ctrl+G, a second terminal attaches to the
+      // same session with an editor of its own and is given time to settle.
+      await writeFile(wrapper, `#!/usr/bin/env node
+        import { existsSync, writeFileSync } from "node:fs";
+        import { spawnSync } from "node:child_process";
+        const args = process.argv.slice(2);
+        const attached = ${JSON.stringify(path.join(dir, "attached"))};
+        if (args.at(-1) === "C-g" && (${JSON.stringify(every)} || !existsSync(attached))) {
+          writeFileSync(attached, "");
+          const id = args[args.indexOf("-t") + 1].replace(/^ensemble-valve-(.*)-\\d+$/, "$1");
+          spawnSync(${JSON.stringify(tmux)}, ["-S", ${JSON.stringify(rivals)}, "-f", "/dev/null", "new-session", "-d", "--", "claude", "attach", id], {
+            stdio: "inherit", env: { ...process.env, VISUAL: ${JSON.stringify(rivalEditor)}, EDITOR: ${JSON.stringify(rivalEditor)} }
+          });
+          await new Promise(resolve => setTimeout(resolve, 4_000));
+        }
+        const result = spawnSync(${JSON.stringify(tmux)}, args, { stdio: "inherit" });
+        process.exit(result.status ?? 1);
+      `, { mode: 0o755 });
+      const control = new ClaudeCliControlPlane({
+        tmuxBin: wrapper,
+        workerEnv: {
+          CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN: "fixture-only",
+          CLAUDE_CODE_USE_BEDROCK: "0", CLAUDE_CODE_USE_VERTEX: "0", CLAUDE_CODE_USE_FOUNDRY: "0"
+        }
+      });
+      plane = control;
+      const prompt = "é😀\nthe whole opening";
+      const started = Date.now();
+      const opening = control.dispatch({ name: path.basename(dir), prompt, cwd: dir, model: "claude-haiku-5-5" });
+      if (every) {
+        await assert.rejects(opening, (error: unknown) => {
+          assert.ok(error instanceof ClaudePromptEditorError, String(error));
+          assert.match(error.message, /rival-editor .*claude-prompt-.*restarting Claude Code's daemon/);
+          return true;
+        });
+        assert.deepEqual(JSON.parse(execFileSync("claude", ["agents", "--json"], { env, encoding: "utf8" })), [], "the refused session was left behind");
+      } else {
+        const handle = await opening;
+        await waitForCondition(async () => {
+          const transcript = await control.transcriptPath(handle);
+          return transcript !== null && parseTranscriptText(await readFile(transcript, "utf8"))
+            .some(entry => entry.type === "user" && entry.message?.content === prompt);
+        }, "Claude Code to record the opening", 30_000);
+        await control.stop(handle);
+      }
+      console.log(JSON.stringify({ cli: execFileSync("claude", ["--version"], { encoding: "utf8" }).trim(), every, milliseconds: Date.now() - started }));
+    } catch (error) {
+      testFailed = true;
+      throw error;
+    } finally {
+      await plane?.close();
+      try { execFileSync("tmux", ["-S", rivals, "kill-server"], { stdio: "ignore" }); } catch { /* Its clients left with the session. */ }
+      // This configuration directory owns its daemon; the operator's is separate.
+      try { execFileSync("claude", ["daemon", "stop", "--any"], { env, stdio: "ignore", timeout: 10_000 }); }
+      catch { /* The daemon can already have stopped after its last session. */ }
+      await removeTestDirectory(dir, testFailed);
+    }
+  });
+}

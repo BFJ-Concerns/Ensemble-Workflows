@@ -10,6 +10,7 @@ import {
   ClaudeFirstLifeTimeoutError,
   ClaudeHeldWhitespaceStreamError,
   ClaudePollTimeoutError,
+  ClaudePromptEditorError,
   ClaudeRegistrationTimeoutError,
   ClaudeTranscriptError,
   ClaudeValveError,
@@ -1624,6 +1625,9 @@ function claudeAttemptFailure(error: ClaudeWorkerError | WhitespaceStreamError):
   }
   if (error instanceof ClaudeRegistrationTimeoutError) {
     return { kind: "claude-registration-timeout", message: error.message };
+  }
+  if (error instanceof ClaudePromptEditorError) {
+    return { kind: "claude-prompt-editor", message: error.message };
   }
   if (error instanceof ClaudeBlockedError) {
     return { kind: "claude-blocked", message: error.message };

@@ -947,8 +947,8 @@ The fields present throughout a record's lifetime are:
   first-output or transport-request deadline ended its final attempt. The
   Antigravity background-silence bound also settles the agent `"timed-out"`
   when it ends the final attempt.
-  Claude registration and first-life failures, a worker lost from the
-  roster and the whitespace-stream bound settle the agent `"failed"` when
+  Claude registration, prompt-editor and first-life failures, a worker lost
+  from the roster and the whitespace-stream bound settle the agent `"failed"` when
   they end its final attempt.
 - `termination_cause`: the `{ kind, message }` that settled the agent at that
   status when the runtime decided it — a run that ended under the worker, or a
@@ -1228,6 +1228,7 @@ on the same target.
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
+| `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, or found none to open, on two attachments, so the opening was never submitted (kind `claude-prompt-editor`) |
 | `claude.no-first-life` | `availability` | The session registered but never wrote a transcript |
 | `claude.api-refusal` | `unclassified` | The API refused the turn with any other status or code |
 | `claude.client-diagnostic` | `unclassified` | Claude Code reported an error with no API status behind it |

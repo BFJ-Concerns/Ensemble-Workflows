@@ -31,9 +31,9 @@ so a test that needs one declares it.
 Each result line names the test's file and when the test started. After a failure
 the runner says on stderr, for each failed test, where its evidence is. It
 keeps evidence only under `ENSEMBLE_LIVE_FAILURE_EVIDENCE=1`: the whole error,
-what the test's file printed, the run archives the test made (each test writes
-to a run-record store of its own), and what its `removeTestDirectory()` call
-kept (`test/failure-evidence.ts`). A test whose engine can fail before any run
+its diagnostics, what its file printed, the run archives the test made (each
+test and subtest writes to a run-record store of its own), and what its
+`removeTestDirectory()` call kept (`test/failure-evidence.ts`). A test whose engine can fail before any run
 starts names what the engine left with `declareFailureEvidence()`. Declared
 files are kept whole, so they must hold no real credential.
 

@@ -9,21 +9,41 @@ export const failureEvidenceMarker = ".ensemble-retained-failure-evidence";
 export const suiteEvidenceVariable = "ENSEMBLE_SUITE_EVIDENCE_DIRECTORY";
 
 /**
- * One running test's place under the suite's evidence directory: `test.json`
- * says which test it is, `run-records/` is the store its runs write to, and
- * `retained.jsonl` names the private directories it left after failing.
- * `starts/` holds, for each test file, when each of its tests began.
+ * Each test and subtest that starts has a directory of its own under
+ * `tests/`: `test.json` is its `TestIdentity`, `run-records/` is the store
+ * its runs write to, and `retained.jsonl` names the private directories it
+ * left after failing.
  */
 export const testEvidenceLayout = {
   tests: "tests",
-  starts: "starts",
   identity: "test.json",
   runRecords: "run-records",
   retained: "retained.jsonl"
 } as const;
 
-/** The test a process is running. Files run their tests one at a time, so one is enough. */
-let currentTest: { fullName: string; directory: string } | undefined;
+export interface TestIdentity {
+  file: string;
+  /** The evidence directory of the test this one is a subtest of. */
+  parent: string | null;
+}
+
+/** Opens the diagnostic that ties a test's result to its `TestStart`; the reporter takes it out of the output. */
+export const testStartMarker = "[test-start] ";
+
+export interface TestStart {
+  at: string;
+  directory: string;
+}
+
+interface RunningTest {
+  fullName: string;
+  directory: string;
+  /** The run-record store in force when the test started. */
+  outerStore: string | undefined;
+}
+
+/** The test this process is running, last, after the tests it is a subtest of. Files run their tests one at a time. */
+const running: RunningTest[] = [];
 let testsBegun = 0;
 let assignedRecordStore = process.env.ENSEMBLE_RUN_RECORD_DIR;
 const declaredEvidence = new Set<string>();
@@ -32,46 +52,42 @@ export function keepsFailureEvidence(env: NodeJS.ProcessEnv = process.env): bool
   return env.ENSEMBLE_LIVE_FAILURE_EVIDENCE === "1";
 }
 
-/** The file under `kind` in the evidence directory that belongs to one test file. */
-export function perFilePath(root: string, kind: string, file: string): string {
-  return path.join(root, kind, file.replaceAll(/[^\w.-]+/g, "_").slice(-200));
-}
-
 /**
- * Note when a test or subtest began. Only its own process knows: Node hands
- * the reporter a file's events late, once the files before it are done.
+ * Give the test or subtest that is starting its own directory and its own
+ * run-record store, so what it leaves is known to be its own. A test file
+ * that has chosen a store for its whole process keeps it. Undefined outside
+ * a run the suite runner started.
  */
-export function recordTestStart(fullName: string, env: NodeJS.ProcessEnv = process.env): void {
+export function beginTestEvidence(fullName: string, env: NodeJS.ProcessEnv = process.env): TestStart | undefined {
   const root = env[suiteEvidenceVariable];
-  if (root === undefined) return;
-  mkdirSync(path.join(root, testEvidenceLayout.starts), { recursive: true });
-  appendFileSync(
-    perFilePath(root, testEvidenceLayout.starts, process.argv[1]!),
-    `${JSON.stringify({ test: fullName, at: new Date().toISOString() })}\n`
-  );
-}
-
-/**
- * Give the test that is starting its own run-record store, so its archives
- * are known to be its own. A subtest shares its parent's. A test file that
- * has chosen a store for its whole process keeps it.
- */
-export function beginTestEvidence(fullName: string, env: NodeJS.ProcessEnv = process.env): void {
-  const root = env[suiteEvidenceVariable];
-  if (root === undefined || (currentTest !== undefined && isSameTestOrSubtest(fullName, currentTest.fullName))) return;
+  if (root === undefined) return undefined;
+  // Node 24 runs no closing hook for a test that skips itself part-way.
+  // Node joins a subtest's name to its parent's with " > ".
+  while (running.length > 0 && !fullName.startsWith(`${running.at(-1)!.fullName} > `)) endTestEvidence(running.at(-1)!.directory, env);
   const directory = path.join(root, testEvidenceLayout.tests, `${process.pid}-${++testsBegun}`);
   const recordStore = path.join(directory, testEvidenceLayout.runRecords);
   mkdirSync(recordStore, { recursive: true });
-  writeFileSync(path.join(directory, testEvidenceLayout.identity), JSON.stringify({ file: process.argv[1], test: fullName }));
-  currentTest = { fullName, directory };
-  if (env.ENSEMBLE_RUN_RECORD_DIR === assignedRecordStore) {
-    env.ENSEMBLE_RUN_RECORD_DIR = assignedRecordStore = recordStore;
-  }
+  const identity: TestIdentity = { file: process.argv[1]!, parent: running.at(-1)?.directory ?? null };
+  writeFileSync(path.join(directory, testEvidenceLayout.identity), JSON.stringify(identity));
+  running.push({ fullName, directory, outerStore: assignedRecordStore });
+  assignRecordStore(recordStore, env);
+  return { at: new Date().toISOString(), directory };
 }
 
-/** Node joins a subtest's name to its parent's with " > ". */
-export function isSameTestOrSubtest(fullName: string, parent: string): boolean {
-  return fullName === parent || fullName.startsWith(`${parent} > `);
+/** Give the parent of a subtest that has ended its own directory and store back. */
+export function endTestEvidence(directory: string, env: NodeJS.ProcessEnv = process.env): void {
+  const index = running.findIndex((test) => test.directory === directory);
+  if (index < 0) return;
+  const [ended] = running.splice(index);
+  assignRecordStore(ended!.outerStore, env);
+}
+
+function assignRecordStore(store: string | undefined, env: NodeJS.ProcessEnv): void {
+  if (env.ENSEMBLE_RUN_RECORD_DIR === assignedRecordStore) {
+    if (store === undefined) delete env.ENSEMBLE_RUN_RECORD_DIR;
+    else env.ENSEMBLE_RUN_RECORD_DIR = store;
+  }
+  assignedRecordStore = store;
 }
 
 /**
@@ -91,8 +107,9 @@ export async function removeTestDirectory(directory: string, failed: boolean, en
   }
   if (await retainEvidence(path.resolve(directory))) {
     await writeFile(path.join(directory, failureEvidenceMarker), "Evidence retained after a test failure. Remove this directory after inspection.\n");
-    if (currentTest !== undefined) {
-      appendFileSync(path.join(currentTest.directory, testEvidenceLayout.retained), `${JSON.stringify(path.resolve(directory))}\n`);
+    const test = running.at(-1);
+    if (test !== undefined) {
+      appendFileSync(path.join(test.directory, testEvidenceLayout.retained), `${JSON.stringify(path.resolve(directory))}\n`);
     }
     process.stderr.write(`[test-failure-evidence] retained evidence under ${directory}\n`);
   }

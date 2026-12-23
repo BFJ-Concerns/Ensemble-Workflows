@@ -25,13 +25,14 @@ const archive = async (name) => {
   await writeFile(path.join(directory, "manifest.json"), "{}");
 };
 test("a passing neighbour archives a run", async () => { await delay(1_000); await archive("passing-run"); });
-test("a probe fails before any run", async () => {
+test("a probe fails before any run", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "probe-"));
   const printed = path.join(directory, "engine.txt");
   declareFailureEvidence(printed);
   await writeFile(printed, "engine pane");
   await writeFile(path.join(directory, "settings.json"), "private");
   process.stderr.write("the probe said this\\n");
+  t.diagnostic("engine stderr from the probe");
   try {
     throw new Error("probe did not answer", { cause: Object.assign(new Error("inner"), { screen: "sign in first" }) });
   } finally { await removeTestDirectory(directory, true); }
@@ -63,14 +64,48 @@ async function runSuite(files: Record<string, string>, env: NodeJS.ProcessEnv, i
   }
 }
 
+const relatedFile = `
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
+import { describe, test } from "node:test";
+
+const archive = async (name) => {
+  const directory = path.join(process.env.ENSEMBLE_RUN_RECORD_DIR, name);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "manifest.json"), "{}");
+};
+test("parent", async (t) => {
+  await archive("parent-run");
+  t.diagnostic("parent account");
+  await t.test("passes", () => archive("passing-subtest-run"));
+  await t.test("fails before a run", () => { throw new Error("early"); });
+  await t.test("fails after a run", async (u) => {
+    u.after(() => archive("after-hook-run"));
+    await archive("failing-subtest-run");
+    throw new Error("late");
+  });
+  await archive("parent-tail-run");
+});
+test("same", { skip: "never starts" }, () => {});
+test("same", () => archive("first-same-run"));
+test("same", async () => { await archive("second-same-run"); throw new Error("second same"); });
+test("same", () => archive("third-same-run"));
+test("skips itself", async (t) => { await archive("skipping-run"); t.skip("part-way"); });
+describe("suite", () => {
+  test("same", () => archive("suite-passing-run"));
+  test("same", () => { throw new Error("in a suite"); });
+});
+`;
+
 /** The runner's report on one failed test: its lines, by what each names. */
-function reportOn(result: ProcessResult, title: string): { error: string; output: string | undefined; left: string[] } {
+function reportOn(result: ProcessResult, title: string): { error: string; output: string | undefined; left: string[]; parentLeft: string[] } {
   const start = result.stderr.indexOf(`[test-failure-evidence] ${title}:\n`);
   assert.ok(start >= 0, `no report on ${title}:\n${result.stderr}`);
   const lines = result.stderr.slice(start).split("\n").slice(1);
   const own = lines.slice(0, lines.findIndex((line) => !line.startsWith("  ")));
   const after = (prefix: string): string[] => own.filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
-  return { error: after("  error: ")[0]!, output: after("  its file's output: ")[0], left: after("  it left: ") };
+  return { error: after("  error: ")[0]!, output: after("  its file's output: ")[0], left: after("  it left: "), parentLeft: after("  the test it is part of left: ") };
 }
 
 test("each result names its file and when the test started, and each failure its own evidence", { timeout: 30_000 }, async () => {
@@ -95,7 +130,9 @@ test("each result names its file and when the test started, and each failure its
     const slow = path.join(directory, "slow.test.js");
     const probe = reportOn(result, `"a probe fails before any run" (${slow})`);
     assert.match(await readFile(probe.error, "utf8"), /probe did not answer[^]*screen: 'sign in first'/);
-    assert.match(await readFile(probe.output!, "utf8"), /the probe said this/);
+    assert.match(await readFile(probe.error, "utf8"), /^diagnostic: engine stderr from the probe$/m);
+    assert.match(await readFile(probe.output!, "utf8"), /the probe said this[^]*engine stderr from the probe/);
+    assert.doesNotMatch(result.stdout, /test-start/);
     assert.equal(probe.left.length, 1);
     assert.equal(await readFile(path.join(probe.left[0]!, "engine.txt"), "utf8"), "engine pane");
     await assert.rejects(access(path.join(probe.left[0]!, "settings.json")), { code: "ENOENT" });
@@ -110,6 +147,31 @@ test("each result names its file and when the test started, and each failure its
     assert.doesNotMatch(result.stderr, /passing-run|not traced to a failed test/);
     const kept = await readdir(directory, { recursive: true });
     assert.ok(!kept.some((entry) => entry.includes("passing-run")), "a passing test's archive was kept as evidence");
+  });
+});
+
+test("subtests and tests that share a name are each given only their own evidence", { timeout: 30_000 }, async () => {
+  await runSuite({ "related.test.js": relatedFile }, { ENSEMBLE_LIVE_FAILURE_EVIDENCE: "1" }, async (result, directory) => {
+    assert.equal(result.code, 1, result.stderr);
+    const file = path.join(directory, "related.test.js");
+    const names = (paths: string[]): string[] => paths.map((left) => path.basename(left)).sort();
+    const parentRuns = ["parent-run", "parent-tail-run"];
+
+    const early = reportOn(result, `"parent > fails before a run" (${file})`);
+    assert.deepEqual([names(early.left), names(early.parentLeft)], [[], parentRuns]);
+    const late = reportOn(result, `"parent > fails after a run" (${file})`);
+    assert.deepEqual([names(late.left), names(late.parentLeft)], [["after-hook-run", "failing-subtest-run"], parentRuns]);
+    assert.match(await readFile(late.output!, "utf8"), /diagnostic of "parent": parent account/);
+    assert.doesNotMatch(await readFile(late.error, "utf8"), /parent account/);
+
+    const same = reportOn(result, `"same" (${file})`);
+    assert.match(await readFile(same.error, "utf8"), /second same/);
+    assert.deepEqual([names(same.left), same.parentLeft], [["second-same-run"], []]);
+    assert.deepEqual(reportOn(result, `"suite > same" (${file})`).left, []);
+
+    const kept = (await readdir(directory, { recursive: true })).map((entry) => path.basename(entry)).filter((name) => name.endsWith("-run"));
+    assert.deepEqual(kept.sort(), ["after-hook-run", "failing-subtest-run", ...parentRuns, "second-same-run"]);
+    assert.doesNotMatch(result.stderr, /not traced to a failed test/);
   });
 });
 

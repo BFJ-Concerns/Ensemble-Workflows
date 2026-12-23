@@ -1,14 +1,27 @@
-import { beforeEach } from "node:test";
+import { afterEach, beforeEach } from "node:test";
 
-import { beginTestEvidence, recordTestStart } from "./failure-evidence.js";
+import { beginTestEvidence, endTestEvidence, testStartMarker } from "./failure-evidence.js";
 
 /**
  * The suite runner loads this module ahead of every test file (`--import`).
- * A hook registered here is on the file's root, so it runs before each test.
+ * Hooks registered here are on the file's root, so they run for each of its
+ * tests and subtests. Suites, whose context has no diagnostics, leave no
+ * evidence of their own.
  */
+const directories = new WeakMap<object, string>();
+
 beforeEach((t) => {
-  // Suites have a context without the test's own fields; only tests leave evidence.
-  if (!("fullName" in t)) return;
-  recordTestStart(t.fullName);
-  beginTestEvidence(t.fullName);
+  if (!("diagnostic" in t)) return;
+  const start = beginTestEvidence(t.fullName);
+  if (start === undefined) return;
+  directories.set(t, start.directory);
+  t.diagnostic(testStartMarker + JSON.stringify(start));
+});
+
+afterEach((t) => {
+  const directory = directories.get(t);
+  if (directory === undefined || !("after" in t)) return;
+  // Node runs a test's own `after` hooks next, in the order they were
+  // registered. This one is last, so theirs still count as the test's.
+  t.after(() => endTestEvidence(directory));
 });

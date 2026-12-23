@@ -272,12 +272,21 @@ test("the turn deadline throws with the turn's evidence attached", async (t) => 
   assert.equal(result.transcripts?.[0]?.partial, true);
 });
 
-test("agy ending a turn as a refusal is a returned failure under its own kind", async (t) => {
-  const { runtime } = await scriptedRuntime(t, { turns: [[{ stop: "refusal" }]] }, 1);
-  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
-  const first = runtime.lastAgentRecord()?.attempts[0];
-  assert.equal(first?.failure?.kind, "agy-stop-reason");
-  assert.deepEqual(first?.classification, { class: "unclassified", rule: "agy.stop-reason" });
+for (const stopReason of ["cancelled", "refusal", "max_tokens", "max_turn_requests"]) {
+  test(`agy ending a turn with stop reason ${stopReason} is a returned failure under its own kind, its transcript partial`, async (t) => {
+    const { runtime } = await scriptedRuntime(t, { turns: [[say("half"), { stop: stopReason }]] }, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    const first = runtime.lastAgentRecord()?.attempts[0];
+    assert.equal(first?.failure?.kind, "agy-stop-reason");
+    assert.deepEqual(first?.classification, { class: "unclassified", rule: "agy.stop-reason" });
+    assert.equal(first?.transcripts[0]?.partial, true);
+  });
+}
+
+test("the transcript of an agy turn that ended on its answer is not partial", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[ECHO]] }, 1);
+  assert.notEqual(await runtime.agent("go", { engine: "agy" }), null);
+  assert.notEqual(runtime.lastAgentRecord()?.attempts[0]?.transcripts[0]?.partial, true);
 });
 
 test("a prompt agy refuses for want of a sign-in is an availability failure", async (t) => {
@@ -379,6 +388,7 @@ for (const text of QUOTA_NOTICES) {
       assert.ok(attempt?.failure?.message.includes(text));
       assert.deepEqual(attempt?.classification, { class: "availability", rule: "agy.quota-reached" });
       assert.equal(attempt?.rawOutput, `${before}\n⚠ ${text}\n`, "what the worker wrote first is kept");
+      assert.equal(attempt?.transcripts[0]?.partial, true);
     }
   });
 }
@@ -1401,7 +1411,9 @@ test("agy's notice in the automatic follow-up ends the attempt, though no usage 
   agent.update(notice(QUOTA_NOTICES[1]!).update);
   await flush();
   t.mock.timers.tick(1_000);
-  assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
+  const result = await pending;
+  assert.equal(result.attemptFailure?.kind, "agy-quota-reached");
+  assert.equal(result.transcripts?.[0]?.partial, true);
 });
 
 test("news of a running command does not put off the check of agy's notice in a follow-up", async (t) => {
@@ -1453,7 +1465,7 @@ for (const after of ["the message", "a follow-up"]) {
       assert.equal(result.attemptFailure?.kind, kind);
       assert.ok(result.attemptFailure?.message.includes(text));
       assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
-      assert.equal(result.transcripts?.[0]?.partial, undefined, "agy ended the turn itself");
+      assert.equal(result.transcripts?.[0]?.partial, true);
 
       const next = session.beginTurn("next", {}).runAttempt({ attempt: 1 });
       await until(() => agent.prompts.length === 2);
@@ -1986,6 +1998,7 @@ test("an agy turn whose message agy's own record shows cut fails and retries wit
     "each retry is judged on its own message");
   const attempt = record?.attempts[0];
   assert.deepEqual(attempt?.classification, { class: "unclassified", rule: "agy.prompt-cut" });
+  assert.notEqual(attempt?.transcripts[0]?.partial, true, "the worker finished its turn, on part of its message");
   const agy = (attempt?.diagnostics as { agy?: { session_id: string; prompt_cut?: unknown } } | undefined)?.agy;
   const agyRecord = path.join(home, ".gemini/antigravity-cli/brain", String(agy?.session_id), ".system_generated/logs/transcript_full.jsonl");
   // The scripted agent wraps a message in 125 bytes, as agy wraps it in its own sections.

@@ -236,6 +236,7 @@ test("an opencode worker's answer is the text of the message that ended its turn
         assert.equal(result.attemptFailure, undefined, name);
         assert.equal(result.text, expected, name);
       }
+      assert.equal(result.transcripts?.[0]?.partial === true, messages.at(-1)?.finish === "tool-calls", name);
     }
   }
 });

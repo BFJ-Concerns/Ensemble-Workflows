@@ -24191,7 +24191,7 @@ var ClaudeEngineInvocation = class {
   #collectAtShutdown(evidence, fromIndex) {
     const handle = this.#handle;
     const entries = evidence.transcript.entries;
-    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null || endsInSyntheticReply(entries, fromIndex)) return null;
+    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
       if (!pending.answersTurn || submissionReceipt(entries, pending.mark, pending.message).state !== "verified") return null;
@@ -24284,7 +24284,7 @@ var ClaudeEngineInvocation = class {
     return {
       handle,
       transcript,
-      completed: turnComplete(transcript.entries, fromIndex) && outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
+      completed: turnComplete(transcript.entries, fromIndex) && !endsInSyntheticReply(transcript.entries, fromIndex) && outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
       resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
       resolvedEffort: effortSince(transcript.entries, fromIndex),
       usage: this.#unaccountedUsage(handle, transcript.entries),
@@ -25494,6 +25494,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         return;
       }
       turn.completedAt = now;
+      turn.endedShort = completionEndsShort(params);
       if (turn.systemErrorDiagnosticGraceDeadline !== void 0) {
         this.#rejectTurn(threadId, turn, turn.systemErrorDiagnosticFallback);
         return;
@@ -25695,7 +25696,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         source: CODEX_TRANSCRIPT.source,
         threadId,
         content: this.#transcriptText(threadId),
-        partial: turn.completedAt === null
+        partial: true
       });
     }
     this.#transcripts.delete(threadId);
@@ -25740,7 +25741,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId)
+          content: this.#transcriptText(threadId),
+          ...turn.endedShort ? { partial: true } : {}
         }
       ]
     };
@@ -25795,6 +25797,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
+      endedShort: false,
       deltaText: "",
       items: /* @__PURE__ */ new Map(),
       tokenUsageEvents: [],
@@ -25984,6 +25987,10 @@ function turnIdFromParams(params) {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : void 0;
+}
+function completionEndsShort(params) {
+  const status = asJsonObject(params.turn)?.status;
+  return status !== void 0 && status !== "completed";
 }
 var MAX_INBOUND_PAYLOAD_DEPTH = 64;
 function payloadContainsInvalidJsonSchema(value, depth = 0) {
@@ -28044,6 +28051,9 @@ var AgyAccount = class {
     return event;
   }
 };
+function turnCompleted({ ending, notice }) {
+  return ending.kind === "replied" && ending.reply.stopReason === "end_turn" && notice === null;
+}
 function turnEvidence(worker, turn, context) {
   const ending = turn.ending;
   const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
@@ -28055,7 +28065,7 @@ function turnEvidence(worker, turn, context) {
     content: `${turn.transcript.join("\n")}
 `,
     sessionId: worker.session.id,
-    ...ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true }
+    ...turnCompleted(turn) ? {} : { partial: true }
   };
   const model = worker.model;
   const { guard } = worker;
@@ -29794,10 +29804,10 @@ var OpenCodeEngineInvocation = class {
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const turnCompleted = reportedFailure === null && (run.exitCode === 0 || turnFinished(messages));
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted);
+    const turnCompleted2 = reportedFailure === null && (modelEndedTurn(messages) ?? run.exitCode === 0);
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted2);
     if (run.exitCode !== 0 || reportedFailure !== null) {
-      const loss = turnCompleted ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
+      const loss = turnCompleted2 ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
       return {
         text: written,
         resolvedModel: this.#providerModel,
@@ -29877,7 +29887,7 @@ var OpenCodeEngineInvocation = class {
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
-  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted) {
+  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted2) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
@@ -29887,7 +29897,7 @@ var OpenCodeEngineInvocation = class {
         format: "jsonl",
         source: OPENCODE_TRANSCRIPT.source,
         content: transcriptContent(events),
-        ...turnCompleted ? {} : { partial: true },
+        ...turnCompleted2 ? {} : { partial: true },
         ...parsedRun.sessionId !== null ? { sessionId: parsedRun.sessionId } : {}
       }]
     };
@@ -30169,9 +30179,9 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     totalTokens
   };
 }
-function turnFinished(messages) {
+function modelEndedTurn(messages) {
   const finish = messages.at(-1)?.finish;
-  return typeof finish === "string" && finish !== "tool-calls" && finish !== "error";
+  return typeof finish === "string" ? finish !== "tool-calls" && finish !== "error" : null;
 }
 function endingSignal({ exitCode, signal }) {
   if (signal !== null || exitCode === null) return signal;

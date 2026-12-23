@@ -1191,9 +1191,11 @@ The fields present throughout a record's lifetime are:
   on every attempt of a call with no chain, and on an attempt cut short by the
   run's own ending.
 - `transcripts`: array; each entry has `attempt`, `path`, `format`, `source`,
-  `session_id`, `thread_id`, and `partial` (`true` when the turn ended before
-  completion, always on an abandoned attempt's transcript, and on a live
-  file kept because the attempt settled without a captured transcript).
+  `session_id`, `thread_id`, and `partial` (`true` when the turn was stopped,
+  timed out or failed before it completed, always on an abandoned attempt's
+  transcript, and on a live file kept because the attempt settled without a
+  captured transcript). It is `false` for a turn the model finished, even
+  where Ensemble then failed the attempt over its answer.
   Empty when none were archived.
 - `transcripts_unavailable`: `null` when `transcripts` has entries, otherwise
   why it is empty: `"record-unsettled"`, `"no-attempt-ran"`,
@@ -1205,18 +1207,22 @@ The fields present throughout a record's lifetime are:
 Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
-notification still links its captured request with `partial: true`. Claude
-transcripts are copied from the background session's JSONL before the session
-is removed. opencode transcripts keep the `opencode run --format json` event
-stream plus the session export when available, and are marked `partial: true`
-where the turn failed, was lost, was stopped or timed out. agy transcripts
-(`transcript.agy.jsonl`) hold, for each attempt, each message sent, every
-`session/update` the turn produced and each `session/prompt` reply, one JSON
-value per line; a turn that did not end on its own reply is marked
-`partial: true`. zcode transcripts keep the run's `--output-format stream-json` event
-lines, its closing `result` line included, and are marked `partial: true`
-unless that line says the turn finished; a held session's transcripts are per
-turn, each naming the zcode session id it resumed.
+notification still links its captured request with `partial: true`, as does
+one whose completion notice says it failed or was interrupted. Claude
+transcripts are copied from the background session's JSONL before the
+session is removed; one whose last reply Claude Code wrote itself, such as
+an API refusal, is marked `partial: true`. opencode transcripts keep the
+`opencode run --format json` event stream plus the session export when
+available, and are marked `partial: true` where the turn failed, was lost,
+was stopped, timed out or ended on a tool call the model never answered. agy
+transcripts (`transcript.agy.jsonl`) hold, for each attempt, each message
+sent, every `session/update` the turn produced and each `session/prompt`
+reply, one JSON value per line; a turn is marked `partial: true` unless agy
+ended it with stop reason `end_turn` and an answer, not a notice that the
+model's request failed. zcode transcripts keep the run's `--output-format
+stream-json` event lines, its closing `result` line included, and are marked
+`partial: true` unless that line says the turn finished; a held session's
+transcripts are per turn, each naming the zcode session id it resumed.
 
 #### Failure classification rules
 

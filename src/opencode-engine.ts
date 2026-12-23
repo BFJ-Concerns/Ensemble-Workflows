@@ -699,7 +699,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     reportUsage(sessionId, usage);
 
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const turnCompleted = reportedFailure === null && (run.exitCode === 0 || turnFinished(messages));
+    const turnCompleted = reportedFailure === null && (modelEndedTurn(messages) ?? run.exitCode === 0);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, turnCompleted);
     if (run.exitCode !== 0 || reportedFailure !== null) {
       const loss = turnCompleted ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
@@ -1203,10 +1203,13 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
   };
 }
 
-/** Whether the model ended the last of a worker's messages itself, with no tool call to answer. */
-function turnFinished(messages: AnswerCandidate[]): boolean {
+/**
+ * Whether the model ended the last of a worker's messages itself, with no tool
+ * call to answer; null where that message does not say how it ended.
+ */
+function modelEndedTurn(messages: AnswerCandidate[]): boolean | null {
   const finish = messages.at(-1)?.finish;
-  return typeof finish === "string" && finish !== "tool-calls" && finish !== "error";
+  return typeof finish === "string" ? finish !== "tool-calls" && finish !== "error" : null;
 }
 
 /**

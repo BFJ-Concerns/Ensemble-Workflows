@@ -1259,6 +1259,10 @@ for (const refusal of [
         }
         assert.deepEqual(attempt?.diagnostics?.apiError, { status: refusal.status ?? null, code: refusal.code });
         assert.equal(attempt?.rawOutput, null);
+        assert.equal(attempt?.transcripts[0]?.partial, true);
+        if (arrival === "follow-up") {
+          assert.notEqual(records[0]?.attempts[0]?.transcripts[0]?.partial, true, "the answered turn before it was whole");
+        }
         assert.equal(plane.steerCount, arrival === "follow-up" ? 1 : 0);
         assert.ok(plane.handle);
         const file = await plane.transcriptPath();
@@ -2476,7 +2480,7 @@ test("a client diagnostic in place of a model reply still keeps the transcript a
         // make the archive report that the engine produced none.
         assert.equal(attempt?.transcripts.length, 1);
         assert.match(attempt?.transcripts[0]?.content ?? "", /unknown provider/);
-        assert.equal(attempt?.transcripts[0]?.partial, false);
+        assert.equal(attempt?.transcripts[0]?.partial, true, "no model ended the turn");
         // The diagnostic stays a failure and the placeholder stays no model:
         // retaining the evidence reclassifies nothing.
         assert.equal(records.at(-1)?.resolvedModel, null);

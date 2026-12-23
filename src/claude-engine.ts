@@ -1218,8 +1218,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #collectAtShutdown(evidence: FailureEvidence, fromIndex: number): TurnResult | null {
     const handle = this.#handle;
     const entries = evidence.transcript.entries;
-    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null ||
-        endsInSyntheticReply(entries, fromIndex)) return null;
+    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
       // Dispatch or valve delivery can return after close started. Text is
@@ -1334,6 +1333,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       handle,
       transcript,
       completed: turnComplete(transcript.entries, fromIndex) &&
+        !endsInSyntheticReply(transcript.entries, fromIndex) &&
         outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
       resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
       resolvedEffort: effortSince(transcript.entries, fromIndex),
@@ -1622,6 +1622,7 @@ function failedTurnResult(
 interface FailureEvidence {
   handle: Pick<ClaudeSessionHandle, "sessionId">;
   transcript: Pick<TranscriptFile, "text" | "entries">;
+  /** Whether the model ended the turn itself: a reply Claude Code wrote in its place does not. */
   completed: boolean;
   resolvedModel: string | null;
   resolvedEffort: string | null;

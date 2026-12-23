@@ -303,7 +303,12 @@ Each attempt is one run of the opencode CLI.
     The worker starts, and the provider refuses its request. A refusal
     that reads as a credential failure (HTTP 401, 403 or 407, or words
     about a key, a credential or authentication) fails the attempt as
-    `authentication-failure`, with a message that says to drop `lean`. A
+    `authentication-failure`, with a message that says to drop `lean`.
+    Where the machine configuration declares a key for `opencode`
+    workers and the provider says that a key itself is refused, the
+    message names that entry first: see *When a declared
+    key is refused* in
+    [machine-configuration.md](machine-configuration.md). A
     provider can word a missing credential in any way, so most other
     failures of a lean worker's run keep their own kind, such as
     `opencode-run-error`, and their messages end with the same advice
@@ -328,7 +333,7 @@ Each attempt is one run of the opencode CLI.
   whatever made the provider refuse, so a call that fails the same way
   without `lean` was not failing for want of it: handle that failure as its
   own message says, which for an `authentication-failure` is then the sign-in
-  step.
+  step, after any `worker_environment` entry the message names.
 
   Where the leg has to stay lean, its provider, its model and that
   provider's credential have to come from the operator's own
@@ -505,7 +510,8 @@ Each turn is one headless run of the ZCode CLI.
 
 | What the failure says | What to do |
 |---|---|
-| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker give the step to the user, because credentials are the user's to mend: it is a sign-in, on `codex` a sign-in or a check of the model provider's credentials, and on `zcode` the provider's credentials in ZCode's own configuration |
+| `authentication-failure` whose message names a `worker_environment` entry | The provider refused the worker's credentials, and the machine configuration declares that entry for the engine's workers as its key or as what could be one. Signing in does not change a declared key. Give the user each entry the message names, with the file it is read from or the fact that it is written inline. Whatever the message says after `Otherwise:` comes second. See *When a declared key is refused* in [machine-configuration.md](machine-configuration.md) |
+| Any other `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker give the step to the user, because credentials are the user's to mend: it is a sign-in, on `codex` a sign-in or a check of the model provider's credentials, or a key variable to set where the message says one is unset, and on `zcode` the provider's credentials in ZCode's own configuration |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |

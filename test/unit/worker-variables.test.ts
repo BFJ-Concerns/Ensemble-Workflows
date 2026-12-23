@@ -12,8 +12,10 @@ import { SubstrateRefusedError } from "../../src/errors.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
 import { createRuntime } from "../../src/runtime.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
-import { inlineCredentialEntries, readWorkerVariables, valueFilePath } from "../../src/worker-variables.js";
+import { declaredCredentials, inlineCredentialEntries, readWorkerVariables, valueFilePath } from "../../src/worker-variables.js";
 import { ZCodeCliRunner } from "../../src/zcode-engine.js";
+
+import type { WorkerVariable } from "../../src/types.js";
 
 const scriptedAgent = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../test/fixtures/acp/scripted-agent.mjs");
 
@@ -74,6 +76,41 @@ test("an inline value looks like a credential by its variable's name and its len
     claude: { ANTHROPIC_AUTH_TOKEN: long, ANTHROPIC_API_KEY: "unused", ANTHROPIC_BASE_URL: `https://${long}` },
     codex: { OPENAI_API_KEY: { file: "/keys/openai" }, db_password: long, TLS_KEY: `/keys/${long}`, MAX_TOKENS: long }
   }), ["worker_environment.claude.ANTHROPIC_AUTH_TOKEN", "worker_environment.codex.db_password"]);
+});
+
+test("a declared credential is told by the engine's own variable names, or taken from all that could be one", () => {
+  const variables = {
+    ANTHROPIC_AUTH_TOKEN: { file: "~/keys/gateway" }, ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "short",
+    GITHUB_TOKEN: "for-a-tool", ANTHROPIC_BASE_URL: "https://gateway", ANTHROPIC_CUSTOM_HEADERS: "X-Team: core"
+  };
+  assert.deepEqual(declaredCredentials("claude", variables), [
+    { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway", certain: true },
+    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null, certain: true },
+    { entry: "worker_environment.claude.ANTHROPIC_CUSTOM_HEADERS", file: null, certain: false }
+  ]);
+  for (const engine of ["codex", "opencode", "zcode", "agy"] as const) {
+    assert.deepEqual(declaredCredentials(engine, { GATEWAY: "local-demo-12", DEMO_KEY: { file: "/keys/demo" }, BASE_URL: "https://gateway", UNSET_KEY: "" }), [
+      { entry: `worker_environment.${engine}.DEMO_KEY`, file: "/keys/demo", certain: false },
+      { entry: `worker_environment.${engine}.GATEWAY`, file: null, certain: false }
+    ]);
+  }
+  assert.deepEqual(declaredCredentials("claude", undefined), []);
+});
+
+test("any entry could be the credential but one that is plainly another setting", () => {
+  const named = (name: string, value: WorkerVariable) => declaredCredentials("codex", { [name]: value }).length === 1;
+  for (const [name, value] of [
+    ["GATEWAY_AUTH", "short"], ["OPENAI_KEY_2", "short"], ["AWS_ACCESS_KEY_ID", "short"], ["PROXY_AUTHORIZATION", "true"], ["GATEWAY", { file: "~/keys/gateway" }],
+    ["GATEWAY", "local-demo-12"], ["GATEWAY", "abc1234"], ["GATEWAY", "/esHmltKP1KFX37nQa4nZg=="], ["GATEWAY", "12345678"], ["GATEWAY", "17329"], ["GATEWAY", "dev"],
+    ["GATEWAY", "https://user:pass@gateway.example"], ["GATEWAY", "https://gateway.example?api_key=abc"]
+  ] as const) {
+    assert.ok(named(name, value), JSON.stringify(value));
+  }
+  for (const [name, value] of [
+    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", tmpdir()], ["CONFIG", "~/somewhere/else"], ["VERBOSE", "true"]
+  ] as const) {
+    assert.ok(!named(name, value), name);
+  }
 });
 
 test("each opencode and zcode worker is launched with what its key file then holds", async (t) => {

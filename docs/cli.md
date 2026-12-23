@@ -161,10 +161,13 @@ out the base again; the diagnostic names that branch and its commit.
 A failed worker exits 1 with the partial-result envelope (below) rather than
 printing a bare `null`. Its `error.kind` and `error.message` carry the last
 attempt's failure, including the engine diagnostic and any recovery step.
-Authentication failures name the engine's sign-in command, or for zcode say to
-configure the provider's credentials there. A [lean](workflow-scripts.md#lean-workers)
-opencode worker's says to drop `lean` instead, since that start withholds
-credentials a sign-in would not restore. Codex
+Authentication failures name the
+[credential the machine configuration declares](configuration.md#when-a-declared-key-is-refused)
+for the engine's workers, where there is one, and otherwise the engine's
+sign-in command; for zcode they say to configure the provider's credentials
+there. A [lean](workflow-scripts.md#lean-workers) opencode worker's says to drop
+`lean` in place of any sign-in, since that start withholds credentials a sign-in
+would not restore. Codex
 `modelNotFound` errors explain how to choose an available model. If the schema accepts JSON `null`
 and the worker returns it, the command exits 0 and prints `null`.
 

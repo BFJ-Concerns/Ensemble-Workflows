@@ -1091,8 +1091,10 @@ The fields present throughout a record's lifetime are:
     started, `stderr` is Ensemble's own sentence about the command, and the
     first two are `null` where opencode could not be started),
     `parse-failed` or `unusable` (each with an `error`), and on a failure
-    the provider's `http_status` and opencode 2's `error_type` (such
-    as `provider.quota`) where the error carried them. `subagent_sessions`
+    the provider's `http_status`, opencode 2's `error_type` (such
+    as `provider.quota`) and `provider_codes`, the names the provider's own
+    response gives the error (such as `invalid_api_key`), where the error
+    carried them. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1108,7 +1110,7 @@ The fields present throughout a record's lifetime are:
     attempt stopped in any of these ways, or for a broken retry promise; what
     it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
-    `session_export`; its `http_status` and `error_type` are those of the
+    `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
     error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
@@ -1189,8 +1191,16 @@ The fields present throughout a record's lifetime are:
   `unknown provider for model` and zcode's `Unknown model` or `Unknown
   provider` diagnostics use kind `model-not-found` and rule
   `<engine>.model-not-found`. Both keep the engine's
-  diagnostic and add a recovery step to `failure.message`. An explicit
-  provider HTTP 401 remains `authentication-failure` when the
+  diagnostic and add a recovery step to `failure.message`, which for a
+  refused credential names any
+  [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
+  first. An explicit
+  provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
+  422 is one where the provider's words or error code say that the credential
+  itself is refused, as in `Invalid API key`. A credential that lacks a
+  permission, and a refusal that quotes such words from the prompt, are not.
+  Codex hands on a 400's body, JSON or plain text, without its status, and it
+  is read the same way. An authentication failure is still one when the
   retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407
   is one too, and so is any other refusal that speaks of a credential, save an

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:os";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
+import { providerErrorCodes } from "./credential-refusal.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
@@ -1469,13 +1470,16 @@ interface OpenCodeReportedFailure {
   status?: number;
   /** opencode 2's name for the condition, such as `provider.quota`. */
   type?: string;
+  /** The names the provider's own response gives the error, such as `invalid_api_key`, which its message need not repeat. */
+  providerCodes?: string[];
 }
 
 /** What an attempt records of the condition a failure names, which decides how it is classed. */
-function conditionDiagnostics({ status, type }: OpenCodeReportedFailure): { http_status?: number; error_type?: string } {
+function conditionDiagnostics({ status, type, providerCodes }: OpenCodeReportedFailure): { http_status?: number; error_type?: string; provider_codes?: string[] } {
   return {
     ...(status === undefined ? {} : { http_status: status }),
-    ...(type === undefined ? {} : { error_type: type })
+    ...(type === undefined ? {} : { error_type: type }),
+    ...(providerCodes === undefined ? {} : { provider_codes: providerCodes })
   };
 }
 
@@ -1575,9 +1579,11 @@ function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
   if (isRecord(error)) {
     const data = error.data;
     if (isRecord(data) && typeof data.message === "string") {
+      const providerCodes = error.name === "APIError" ? providerErrorCodes(data.responseBody) : [];
       return {
         message: data.message,
-        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {})
+        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {}),
+        ...(providerCodes.length === 0 ? {} : { providerCodes })
       };
     }
     if (typeof error.message === "string") {

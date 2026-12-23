@@ -94,6 +94,7 @@ import type {
   EngineBudgetCeilings,
   EngineConcurrencyCaps,
   EngineName,
+  EngineWorkerEnvironment,
   FallbackTarget,
   IdentifiedAgentResult,
   JsonObject,
@@ -132,6 +133,7 @@ import type {
 import { unknownWorktreeRecord } from "./worktree-isolation.js";
 import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
+import { declaredCredentials } from "./worker-variables.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
 
@@ -597,6 +599,7 @@ export class EnsembleRuntime {
   #effortPolicy: EffortPolicy | null;
   /** The machine's model family assignments, outranking the harness's grouping of model names. */
   #modelFamilies: ModelFamilyAssignments;
+  #workerEnvironment: EngineWorkerEnvironment;
   /** Every agent record the run has opened, in dispatch order, for the single-family judgement at its end. */
   #openedAgentRecords: RuntimeAgentRecord[] = [];
   #eventListeners = new Set<RuntimeEventListener>();
@@ -673,6 +676,8 @@ export class EnsembleRuntime {
     dispatchRemap?: DispatchRemap;
     effortPolicy?: EffortPolicy;
     modelFamilies?: ModelFamilyAssignments;
+    /** What the injected engines were built with, read here only to name a declared credential in a failure. */
+    workerEnvironment?: EngineWorkerEnvironment;
     claudeSessionStaleAfterMs?: number;
     codexSessionStaleAfterMs?: number;
     agySessionStaleAfterMs?: number;
@@ -705,6 +710,7 @@ export class EnsembleRuntime {
     this.#dispatchRemap = options.dispatchRemap;
     this.#effortPolicy = options.effortPolicy ?? null;
     this.#modelFamilies = options.modelFamilies ?? {};
+    this.#workerEnvironment = options.workerEnvironment ?? {};
     if (this.#effortPolicy !== null) {
       assertEffortSection(this.#effortPolicy.section, (key, detail) => {
         throw new InvalidAgentOptionValueError(`effort.${key}`, null, detail);
@@ -844,6 +850,7 @@ export class EnsembleRuntime {
       ...(options.dispatchRemap !== undefined ? { dispatchRemap: options.dispatchRemap } : {}),
       ...(options.effortPolicy !== undefined ? { effortPolicy: options.effortPolicy } : {}),
       ...(options.modelFamilies !== undefined ? { modelFamilies: options.modelFamilies } : {}),
+      ...(options.workerEnvironment !== undefined ? { workerEnvironment: options.workerEnvironment } : {}),
       ...(options.claudeSessionStaleAfterMs !== undefined
         ? { claudeSessionStaleAfterMs: options.claudeSessionStaleAfterMs }
         : {}),
@@ -3226,7 +3233,8 @@ export class EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -3281,7 +3289,8 @@ export class EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {

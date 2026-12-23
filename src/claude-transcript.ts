@@ -57,6 +57,7 @@ export interface TranscriptEntry {
    */
   isApiErrorMessage?: unknown;
   apiErrorStatus?: unknown;
+  apiErrorType?: unknown;
   error?: unknown;
 }
 
@@ -64,6 +65,8 @@ export interface TranscriptEntry {
 export interface TranscriptApiError {
   status: number | null;
   code: string | null;
+  /** The type the provider's response gave the error, absent where Claude Code recorded none. `code` is Claude Code's own, and the same for every 401 and 403. */
+  type?: string;
 }
 
 export interface TranscriptFile {
@@ -379,7 +382,8 @@ export function endsInSyntheticReply(entries: TranscriptEntry[], fromIndex = 0):
 
 /**
  * The API refusal behind the turn's last synthetic reply, when the entry
- * annotates one: `{ status, code }` from Claude Code's own fields, or null
+ * annotates one: `{ status, code }` from Claude Code's own fields, with the
+ * `type` the provider's response gave where it is recorded, or null
  * where the last assistant entry is not synthetic or carries no
  * annotation. A synthetic reply for an unknown model name arrives without
  * these fields; one for a 429 arrives with both.
@@ -395,7 +399,8 @@ export function apiErrorSince(entries: TranscriptEntry[], fromIndex = 0): Transc
     }
     return {
       status: typeof entry.apiErrorStatus === "number" ? entry.apiErrorStatus : null,
-      code: typeof entry.error === "string" ? entry.error : null
+      code: typeof entry.error === "string" ? entry.error : null,
+      ...(typeof entry.apiErrorType === "string" ? { type: entry.apiErrorType } : {})
     };
   }
   return null;

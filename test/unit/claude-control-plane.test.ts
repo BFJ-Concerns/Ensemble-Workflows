@@ -902,7 +902,12 @@ async function installValveStubs(dir: string, mode = "exact") {
       process.exit(0);
     }
     const draw = text => execFileSync("sh", ["-c", readFileSync(recorder, "utf8")], { input: text });
-    const handover = "\\x1b[3mSave and close the editor to continue\u2026\\x1b[23m";
+    // The line as Claude Code 2.1.357 draws it on lending the terminal, and
+    // as it draws it on taking the terminal back with colour and without.
+    const lent = "                     Save and close the editor to continue\u2026\\x1b[K";
+    const cleared = "\\x1b[?1049h\\x1b[2J\\x1b[H";
+    const back = cleared + "\\x1b[21C\\x1b[1B\\x1b[38;5;248m\\x1b[3mSave and close the editor to continue\u2026";
+    const colourlessBack = cleared + "\\x1b[21C\\x1b[1BSave\\x1b[27Gand\\x1b[31Gclose\\x1b[37Gthe\\x1b[41Geditor\\x1b[48Gto\\x1b[51Gcontinue\u2026";
     appendFileSync(${JSON.stringify(path.join(dir, "calls.jsonl"))}, JSON.stringify({
       argv: process.argv.slice(2), env: {
         base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN,
@@ -925,11 +930,11 @@ async function installValveStubs(dir: string, mode = "exact") {
     }
     // Claude Code taking its prompt somewhere other than the valve's helper.
     if (step === "C-g" && (mode === "editor-unstartable" || (mode === "brief-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
-      draw(handover + handover);
+      draw(lent + (mode === "brief-editor-once" ? colourlessBack : back));
       process.exit(0);
     }
     if (step === "C-g" && mode === "wrapped-editor") {
-      draw(handover);
+      draw(lent);
       writeFileSync(${JSON.stringify(path.join(dir, "open-editor"))}, "");
       process.exit(0);
     }
@@ -947,7 +952,7 @@ async function installValveStubs(dir: string, mode = "exact") {
       const { editor } = JSON.parse(readFileSync(state, "utf8"));
       const [file, ...args] = editor.split(" ");
       execFileSync(file, [...args, target]);
-      draw(handover + handover);
+      draw(lent + back);
       appendFileSync(${JSON.stringify(path.join(dir, "copied.jsonl"))}, JSON.stringify({
         text: readFileSync(target, "utf8"), mode: statSync(path.join(root, "prompt.txt")).mode & 0o777,
         editorMode: statSync(path.join(root, "editor.cjs")).mode & 0o777, root

@@ -21687,6 +21687,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, readlink, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
 import path17 from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
@@ -21948,7 +21949,7 @@ var VALVE_PANE_CAPTURE_TIMEOUT_MS = 2e3;
 var VALVE_ATTACHMENTS = 2;
 var PROMPT_EDITOR_CHECK_MS = 500;
 var PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
-var PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+var PROMPT_EDITOR_OPEN = /Saveandclosetheeditortocontinue/g;
 var PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
 var PROMPT_EDITOR_NOTICE_WAIT_MS = 4e3;
 var NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL\.\s*$/m;
@@ -22582,7 +22583,8 @@ var ClaudeCliControlPlane = class {
         }
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
         const drawn = await readFile9(delivery.screen, "utf8").catch(() => "");
-        editorEnded = (drawn.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        const letters = stripVTControlCharacters(drawn).replace(/\s+/g, "");
+        editorEnded = (letters.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
         if (editorEnded) continue;
       }
       await delay(50, signal);

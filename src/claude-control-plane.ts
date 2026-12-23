@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { access, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { claudeConfigDirectory, claudeValveDirectory, temporaryDirectory } from "./engine-resources.js";
 import { launchEnvironment, SANDBOXED_WORKSPACE_VARIABLE } from "./engine-environment.js";
@@ -57,8 +58,10 @@ const PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
  * What Claude Code draws when it hands its terminal to a prompt editor, and
  * draws once more as it takes the terminal back (measured on 2.1.357, for
  * editors that stay open, that exit at once and that cannot be started).
+ * Spacing is left out: on a cleared screen without colour, Claude Code steps
+ * the cursor over a blank instead of writing it.
  */
-const PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+const PROMPT_EDITOR_OPEN = /Saveandclosetheeditortocontinue/g;
 /** What Claude Code says, on a line of its own, about an editor that would not start or that failed. */
 const PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
 /**
@@ -1238,7 +1241,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         }
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
         const drawn = await readFile(delivery.screen, "utf8").catch(() => "");
-        editorEnded = (drawn.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        const letters = stripVTControlCharacters(drawn).replace(/\s+/g, "");
+        editorEnded = (letters.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
         if (editorEnded) continue;
       }
       await delay(50, signal);

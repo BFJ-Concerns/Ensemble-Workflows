@@ -17,13 +17,17 @@ import { ClaudePromptEditorError } from "../../src/errors.js";
 const LASTING = "#!/bin/sh\nwhile :; do sleep 0.1; done\n";
 const BRIEF = "#!/bin/sh\nexit 0\n";
 const WRAPPER = "#!/bin/sh\nexec sleep 90\n";
-for (const { every, rival, refusal, name } of [
+// Without colour Claude Code draws a cleared screen by other means, and the
+// recording of it is what tells that an editor has gone.
+for (const { every, rival, refusal, colourless, name } of [
   { every: false, rival: LASTING, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
   { every: false, rival: BRIEF, name: "a client whose editor exits at once does not cost a Claude opening" },
+  { every: false, rival: BRIEF, colourless: true, name: "a client whose editor exits at once does not cost a Claude opening without colour" },
   { every: true, rival: LASTING, refusal: /\(.*rival-editor .*claude-prompt-.*restarting Claude Code's daemon/, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" },
   { every: true, rival: WRAPPER, refusal: /\(sleep 90\).*restarting Claude Code's daemon/, name: "an editor that hides the prompt file fails a Claude opening as the prompt editor" },
   { every: true, rival: BRIEF, refusal: /came back from its prompt editor .*\(it gave no reason\).*restarting Claude Code's daemon/, name: "an editor that exits at once every time fails a Claude opening as the prompt editor" },
-  { every: true, rival: null, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started fails a Claude opening with Claude Code's own account of it" }
+  { every: true, rival: null, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started fails a Claude opening with Claude Code's own account of it" },
+  { every: true, rival: null, colourless: true, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started without colour fails a Claude opening with Claude Code's own account of it" }
 ]) {
   test(name, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 120_000
@@ -64,6 +68,7 @@ for (const { every, rival, refusal, name } of [
         tmuxBin: wrapper,
         workerEnv: {
           CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN: "fixture-only",
+          ...(colourless ? { NO_COLOR: "1" } : {}),
           CLAUDE_CODE_USE_BEDROCK: "0", CLAUDE_CODE_USE_VERTEX: "0", CLAUDE_CODE_USE_FOUNDRY: "0"
         }
       });

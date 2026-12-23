@@ -194,7 +194,9 @@ const review = await agent(prompt, { target: "reviewer", effort: "high" });
 Ensemble resolves the name before any worker spawns. The call runs on the
 binding's engine, with the binding's model where it names one; a binding
 without a model takes the script's `defaults` model for that engine, else the
-engine's own default. The `defaults` block for the bound engine supplies
+engine's own default on Codex, Claude and agy (opencode and zcode have no
+default model and refuse the call before it spawns). The `defaults` block for
+the bound engine supplies
 `effort` and `fallback` where the call leaves them unset, exactly as for a
 call naming that engine. See [Fallback chains](#fallback-chains) for the
 full order.
@@ -240,7 +242,9 @@ and `?` matches one character. Quote glob rules on the shell command line.
 
 A rule's destination is an `engine:model` pair or an `engine` alone. A
 destination without a model takes that engine's model from the script's
-`defaults`, or uses the engine's own default if the script has none. The
+`defaults`, or uses the engine's own default on Codex, Claude and agy if the
+script has none (opencode and zcode require a model and refuse the call before
+it spawns when neither the rule nor `defaults` gives one). The
 requested canonical effort carries over and is resolved under the
 destination's effort policy. If an opencode call requests a raw variant as
 its effort and a rule moves the call to another engine, Ensemble rejects the
@@ -1167,8 +1171,9 @@ fails the run. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
-`authentication-failure`, the engine's diagnostic and a sign-in step
-(`codex login`, `claude auth login`, `opencode auth login`, or configuring
+`authentication-failure`, the engine's diagnostic and a recovery step
+(`codex login` or checking the credentials configured for the model provider
+on Codex, `claude auth login`, `opencode auth login`, or configuring
 the provider's credentials in ZCode). Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current

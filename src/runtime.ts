@@ -2843,7 +2843,8 @@ export class EnsembleRuntime {
 
   /**
    * Open a call's or session's placement. A worktree that could not be made
-   * and could not all be taken away again is published as one left behind.
+   * and could not all be taken away again, or may be written back, is
+   * published as one left behind.
    */
   async #openPlacement(options: Partial<AgentOptions>, agentId: number, agentRecord: RuntimeAgentRecord): Promise<AgentPlacement> {
     try {
@@ -2858,7 +2859,7 @@ export class EnsembleRuntime {
         this.#publishWorktree(agentRecord, worktree);
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains },
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
           receivedAt: Date.now()
         });
       }

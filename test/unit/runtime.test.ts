@@ -5660,7 +5660,7 @@ for (const held of [false, true]) {
       worktreeManager: {
         create: (_cwd, { signal } = {}) => new Promise((_resolve, reject) => {
           signal?.addEventListener("abort", () =>
-            reject(new WorktreeCreationError("git worktree add failed", { worktree: left, remains: "the directory /fake/half-made" })));
+            reject(new WorktreeCreationError("git worktree add failed", { worktree: left, remains: "the directory /fake/half-made", unseen: null })));
           markOpening?.();
         }),
         finish: async () => { throw new Error("no worktree was created"); }
@@ -5688,7 +5688,7 @@ for (const held of [false, true]) {
     });
     assert.deepEqual(runtime.worktrees.map((worktree) => worktree.path), [left.path]);
     assert.deepEqual(events.filter((event) => event.method === "worktree/leftBehind").map((event) => event.params), [
-      { agentId: record.id, path: left.path, branch: left.branch, remains: "the directory /fake/half-made" }
+      { agentId: record.id, path: left.path, branch: left.branch, remains: "the directory /fake/half-made", unseen: null }
     ]);
   });
 }

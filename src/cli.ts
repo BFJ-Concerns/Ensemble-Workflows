@@ -731,9 +731,14 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         return;
       }
       if (event.method === "worktree/leftBehind") {
-        const { path: worktreePath, branch, remains } = event.params;
+        const { path: worktreePath, branch, remains, unseen } = event.params;
+        const accounts = [
+          ...(typeof remains === "string" ? [`this could not be removed: ${remains}`] : ["it was removed"]),
+          ...(typeof unseen === "string" ? [unseen] : [])
+        ];
         stderr.write(
-          `[worktree] left behind ${String(worktreePath)} (${String(branch)}): its making did not finish, and this could not be removed: ${String(remains)}\n`
+          `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath)} (${String(branch)}): ` +
+            `its making did not finish, and ${accounts.join("; ")}\n`
         );
         return;
       }

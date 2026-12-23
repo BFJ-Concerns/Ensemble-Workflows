@@ -362,7 +362,7 @@ export class CommandContainment {
 }
 
 /** Why a placement left a command without a scope. */
-function withoutScope(placement: Exclude<ScopePlacement, { kind: "placed" }>): string {
+export function withoutScope(placement: Exclude<ScopePlacement, { kind: "placed" }>): string {
   return placement.kind === "unavailable" ? "no systemd user manager is reachable" : `the manager gave the command no scope: ${placement.reason}`;
 }
 

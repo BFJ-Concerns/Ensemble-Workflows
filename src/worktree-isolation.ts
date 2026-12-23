@@ -120,11 +120,6 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
 
     await mkdir(repoRoots.container, { recursive: true });
     const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name), scopes);
-    // Without a scope, the checkout's processes are looked up before git is
-    // stopped, while each can still be traced to it through its parents.
-    const stop = new AbortController();
-    const onAbort = (): void => void processes.running().finally(() => stop.abort());
-    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       // A checkout can be long, and can prompt through a filter or hook of
       // the user's, so it stays within a terminal Ctrl-C's reach.
@@ -132,9 +127,9 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
         timeoutMs: this.#limits.checkoutMs,
         endsWithTerminalInterrupt: true,
         env: CheckoutProcesses.environment(name),
-        signal: stop.signal,
+        ...(signal === undefined ? {} : { signal }),
         beforeStart: (pid) => processes.own(pid)
-      }).finally(() => processes.unfollow());
+      });
       if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
       // Read in the worktree: a hook may have committed there, and those
       // commits are the worker's starting point, not its work.
@@ -148,13 +143,13 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
       }
       const worktree = { path: worktreePath, branch, baseCommit: startCommit };
       const remains = await this.#discard(repoRoots, worktree, processes);
+      const unseen = processes.unseen === null ? null
+        : `${processes.unseen}, so a process that one of git's hooks or filters started may still be running unseen and write ${worktreePath} back`;
       throw new WorktreeCreationError(
         error instanceof Error ? error.message : String(error),
-        remains === null ? null : { worktree, remains },
+        remains === null && unseen === null ? null : { worktree, remains, unseen },
         { cause: error }
       );
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
     }
   }
 

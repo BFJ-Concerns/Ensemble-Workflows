@@ -1022,8 +1022,8 @@ opening or cleaning up a worktree, and an hour to write out the checkout; a
 step that takes longer is ended and counts as failed. A worktree that could not
 be made, whether git or a `post-checkout` hook failed or the run ended first,
 is removed whatever a hook put in it, with its branch. Where part of it cannot
-be removed, or a hook committed to the branch, stderr says what was left
-behind, and the worktree is recorded with the state `"unknown"`. A linked
+be removed, a hook committed to the branch, or a process a hook started may
+still write it back, stderr says so, and the worktree is recorded with the state `"unknown"`. A linked
 worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 

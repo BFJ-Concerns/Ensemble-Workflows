@@ -14580,10 +14580,16 @@ var WorktreePlacementRejectedError = class extends AgentOptionRejectedError {
 var WorktreeCreationError = class extends EnsembleError {
   left;
   remains;
+  unseen;
   constructor(account, leftover, options) {
-    super(leftover === null ? account : `${account}; left behind: ${leftover.remains}`, options);
+    super([
+      account,
+      ...leftover?.remains == null ? [] : [`left behind: ${leftover.remains}`],
+      ...leftover?.unseen == null ? [] : [leftover.unseen]
+    ].join("; "), options);
     this.left = leftover?.worktree ?? null;
     this.remains = leftover?.remains ?? null;
+    this.unseen = leftover?.unseen ?? null;
   }
 };
 var TurnTimeoutError = class extends EnsembleError {
@@ -16648,6 +16654,7 @@ function harnessVersion(fromUrl = import.meta.url) {
 import { spawn } from "node:child_process";
 import path7 from "node:path";
 var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
+var INHERITED_MARK = 4;
 var LauncherCommandError = class extends Error {
   /** The spawn failure's code (`ENOENT`), where the command never started. */
   code;
@@ -16689,10 +16696,11 @@ function runLauncherCommand(file, args, options) {
     };
     const child = beforeStart === void 0 ? spawn(file, [...args], { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] }) : spawn("/bin/sh", ["-c", START_GATE, "ensemble-gate", file, ...args], {
       ...spawnOptions,
-      stdio: ["ignore", "pipe", "pipe", "pipe"]
+      stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"]
     });
     if (beforeStart !== void 0 && child.pid !== void 0) {
       const gate = child.stdio[3];
+      child.stdio[INHERITED_MARK]?.destroy();
       gate.on("error", () => void 0);
       void beforeStart(child.pid).then(() => gate.end("go\n"));
     }
@@ -18621,16 +18629,28 @@ import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
-import { stat as stat4 } from "node:fs/promises";
-import path13 from "node:path";
+import { stat as stat5 } from "node:fs/promises";
+import path15 from "node:path";
 
 // src/worktree-isolation.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { lstat, mkdir as mkdir5, realpath as realpath2, rm as rm4, rmdir, stat as stat3 } from "node:fs/promises";
-import path12 from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { lstat, mkdir as mkdir6, realpath as realpath2, rm as rm4, rmdir as rmdir2, stat as stat4 } from "node:fs/promises";
+import path14 from "node:path";
 
 // src/checkout-processes.ts
-import { readdir as readdir5, readFile as readFile6, readlink } from "node:fs/promises";
+import { readdir as readdir7, readFile as readFile8, readlink } from "node:fs/promises";
+import path13 from "node:path";
+
+// src/contained-command.ts
+import { spawn as spawn3 } from "node:child_process";
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { constants as constants2 } from "node:fs";
+import { access, readFile as readFile7, readdir as readdir6, stat as stat3 } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
+import path12 from "node:path";
+
+// src/scope-subgroup.ts
+import { mkdir as mkdir5, readFile as readFile6, readdir as readdir5, rmdir, writeFile as writeFile5 } from "node:fs/promises";
 import path11 from "node:path";
 
 // src/worker-scopes.ts
@@ -19096,632 +19116,7 @@ function unitSafe(text) {
   return text.replace(/[^A-Za-z0-9:_.-]/g, "_").slice(0, 64);
 }
 
-// src/checkout-processes.ts
-var CHECKOUT_MARKER_VARIABLE = "ENSEMBLE_WORKTREE_CHECKOUT";
-var STOP_GRACE_MS2 = 2e3;
-var KILL_CONFIRM_MS2 = 1e3;
-var RESCAN_MS = 25;
-var FOLLOW_MS = 50;
-function createCheckoutScopes() {
-  return createWorkerScopes({ label: `${process.pid}-checkout` });
-}
-var CheckoutProcesses = class {
-  #marker;
-  #directory;
-  #known = /* @__PURE__ */ new Set();
-  #name;
-  #scopes;
-  #following;
-  #gitEnded = false;
-  /** `directory` is the worktree's physical path, as the kernel names a working directory. */
-  constructor(name, directory, scopes) {
-    this.#name = name;
-    this.#scopes = scopes;
-    this.#marker = `${CHECKOUT_MARKER_VARIABLE}=${name}`;
-    this.#directory = directory;
-  }
-  /** The environment that marks a command, and all it starts, as this checkout's. */
-  static environment(name) {
-    return { ...process.env, [CHECKOUT_MARKER_VARIABLE]: name };
-  }
-  /** Take charge of a git that has not started yet: `runLauncherCommand`'s `beforeStart`. */
-  async own(pid) {
-    if ((await this.#scopes.place(this.#name, [pid])).kind === "placed" || this.#gitEnded) return;
-    const read = async () => {
-      for (const member of await processTree(pid)) {
-        const ticks = await readProcessStartTicks("/proc", member);
-        if (ticks !== null) this.#known.add(`${member} ${ticks}`);
-      }
-      this.#following?.refresh();
-    };
-    this.#following = setTimeout(() => void read(), FOLLOW_MS);
-  }
-  /** Stop reading git's tree: git has ended. */
-  unfollow() {
-    this.#gitEnded = true;
-    clearTimeout(this.#following);
-    this.#following = void 0;
-  }
-  /** The checkout's processes still running, as far as they can be told outside its scope. Each one found is known from here on, whatever it does next. */
-  async running() {
-    const names = await readdir5("/proc").catch(() => []);
-    const processes = (await Promise.all(names.filter((name) => /^\d+$/.test(name)).map((name) => this.#read(name)))).filter((found) => found !== null);
-    const children = /* @__PURE__ */ new Map();
-    for (const found of processes) children.set(found.parent, [...children.get(found.parent) ?? [], found]);
-    const belonging = new Set(processes.filter((found) => found.belongs || this.#known.has(found.identity)));
-    for (const found of belonging) {
-      this.#known.add(found.identity);
-      for (const child of children.get(found.pid) ?? []) belonging.add(child);
-    }
-    return [...belonging].map((found) => found.pid);
-  }
-  /** End them all: SIGTERM, then SIGKILL. Resolves within bounds, with an account of any still running, or null. */
-  async end() {
-    const scope = await this.#scopes.stop(this.#name, { stopGraceMs: STOP_GRACE_MS2, confirmMs: KILL_CONFIRM_MS2 });
-    const outside = await this.#endFound();
-    const accounts = [
-      ...scope.kind === "unconfirmed" ? [scope.reason] : [],
-      ...outside.length > 0 ? [`pids ${outside.join(", ")}`] : []
-    ];
-    return accounts.length === 0 ? null : accounts.join("; ");
-  }
-  async #endFound() {
-    const startedAt = Date.now();
-    const signalled = /* @__PURE__ */ new Set();
-    for (; ; ) {
-      const pids = await this.running();
-      const waited = Date.now() - startedAt;
-      if (pids.length === 0 || waited > STOP_GRACE_MS2 + KILL_CONFIRM_MS2) return pids;
-      const signal = waited < STOP_GRACE_MS2 ? "SIGTERM" : "SIGKILL";
-      for (const pid of pids) {
-        if (signalled.has(`${signal} ${pid}`)) continue;
-        signalled.add(`${signal} ${pid}`);
-        try {
-          process.kill(pid, signal);
-        } catch {
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, RESCAN_MS));
-    }
-  }
-  async #read(name) {
-    const pid = Number(name);
-    const stat10 = await readFile6(`/proc/${name}/stat`, "utf8").catch(() => null);
-    if (pid === process.pid || stat10 === null) return null;
-    const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
-    if (fields[0] === "Z" || fields[0] === "X") return null;
-    const [environment, cwd] = await Promise.all([
-      readFile6(`/proc/${name}/environ`, "utf8").catch(() => ""),
-      readlink(`/proc/${name}/cwd`).catch(() => "")
-    ]);
-    return {
-      pid,
-      parent: Number(fields[1]),
-      identity: `${name} ${fields[19]}`,
-      belongs: environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path11.sep}`)
-    };
-  }
-};
-
-// src/worktree-isolation.ts
-function unknownWorktreeRecord(worktree) {
-  return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
-}
-var DEFAULT_WORKTREE_GIT_LIMITS = { checkoutMs: 60 * 6e4, commandMs: 2 * 6e4 };
-var GitWorktreeIsolationManager = class {
-  #limits;
-  #counter = 0;
-  #repoRoots = /* @__PURE__ */ new Map();
-  #worktreeRoots = /* @__PURE__ */ new Map();
-  #scopes;
-  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
-  constructor(limits = {}, scopes) {
-    if (scopes !== void 0) this.#scopes = Promise.resolve(scopes);
-    this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
-  }
-  #git(cwd, args) {
-    return git2(cwd, args, { timeoutMs: this.#limits.commandMs });
-  }
-  async create(baseCwd, options = {}) {
-    const { signal } = options;
-    const repoRoots = await this.#gitRepoRoots(baseCwd);
-    const name = this.#uniqueName();
-    const branch = `ensemble-workflows/${name}`;
-    const worktreePath = path12.join(repoRoots.container, name);
-    const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
-    const scopes = await (this.#scopes ??= createCheckoutScopes());
-    if (signal?.aborted) {
-      throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
-    }
-    await mkdir5(repoRoots.container, { recursive: true });
-    const processes = new CheckoutProcesses(name, path12.join(await realpath2(repoRoots.container), name), scopes);
-    const stop = new AbortController();
-    const onAbort = () => void processes.running().finally(() => stop.abort());
-    signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
-        timeoutMs: this.#limits.checkoutMs,
-        endsWithTerminalInterrupt: true,
-        env: CheckoutProcesses.environment(name),
-        signal: stop.signal,
-        beforeStart: (pid) => processes.own(pid)
-      }).finally(() => processes.unfollow());
-      if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
-      const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
-      this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
-      return { path: worktreePath, branch, baseCommit };
-    } catch (error) {
-      if (error instanceof WorktreeGitUnavailableError) {
-        await removeEmptyContainer(repoRoots.container);
-        throw error;
-      }
-      const worktree = { path: worktreePath, branch, baseCommit: startCommit };
-      const remains = await this.#discard(repoRoots, worktree, processes);
-      throw new WorktreeCreationError(
-        error instanceof Error ? error.message : String(error),
-        remains === null ? null : { worktree, remains },
-        { cause: error }
-      );
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-    }
-  }
-  /**
-   * Take away a worktree no worker was given: its directory whatever it
-   * holds, its registration, and its branch unless something moved that.
-   * git keeps all three when it is stopped, or its `post-checkout` hook
-   * fails, after the files are written out. Resolves null once none is
-   * there and nothing the checkout started is known to be running, and
-   * otherwise with what remains and why.
-   */
-  async #discard({ checkout, container }, { path: directory, branch, baseCommit }, processes) {
-    const ref2 = `refs/heads/${branch}`;
-    const failures = [];
-    const attempt = async (step) => {
-      await step.catch((error) => failures.push(error instanceof Error ? error.message : String(error)));
-    };
-    const running = await processes.end();
-    await attempt(rm4(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-    await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
-    await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
-    const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
-    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path12.basename(line) === path12.basename(directory)), () => true);
-    const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
-    await removeEmptyContainer(container);
-    const remains = [
-      ...directoryThere ? [`the directory ${directory}`] : [],
-      ...registered ? [`git's registration of the worktree ${directory}`] : [],
-      ...branchThere ? [`the branch ${branch}`] : [],
-      ...running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : []
-    ];
-    if (remains.length === 0) return null;
-    return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
-  }
-  async finish(worktree) {
-    const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
-    const tip = (await this.#git(worktree.path, ["rev-parse", "HEAD"])).trim();
-    const branch = (await this.#git(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
-    const finalBranch = branch === "HEAD" ? null : branch;
-    const state = inspectedState({
-      committed: tip !== worktree.baseCommit,
-      uncommitted: status.trim().length > 0
-    });
-    if (state !== "unchanged") {
-      this.#worktreeRoots.delete(worktree.path);
-      return {
-        ...worktree,
-        branch: finalBranch,
-        state,
-        tipCommit: tip,
-        changed: true,
-        removed: false
-      };
-    }
-    const repoRoot = this.#worktreeRoots.get(worktree.path);
-    if (repoRoot === void 0) {
-      throw new Error(`worktree was not created by this manager: ${worktree.path}`);
-    }
-    const createdRef = `refs/heads/${worktree.branch}`;
-    const createdTip = (await this.#git(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
-    const extraCommits = (await this.#git(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
-    if (extraCommits !== "0") {
-      throw new Error(`retaining worktree ${worktree.path}: branch ${worktree.branch} at ${createdTip} holds commits absent from base ${worktree.baseCommit}`);
-    }
-    await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
-    await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
-    this.#worktreeRoots.delete(worktree.path);
-    await removeEmptyContainer(path12.dirname(worktree.path));
-    return {
-      ...worktree,
-      state,
-      tipCommit: tip,
-      changed: false,
-      removed: true
-    };
-  }
-  async #gitRepoRoots(baseCwd) {
-    const resolvedCwd = path12.resolve(baseCwd);
-    let repoRoots = this.#repoRoots.get(resolvedCwd);
-    if (repoRoots === void 0) {
-      repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
-        if (error instanceof WorktreeGitUnavailableError) throw error;
-        if (error instanceof Error && error.cause instanceof LauncherCommandError && error.cause.cutShort) throw error;
-        throw new WorktreePlacementRejectedError(resolvedCwd, {
-          cause: error
-        });
-      });
-      this.#repoRoots.set(resolvedCwd, repoRoots);
-    }
-    try {
-      return await repoRoots;
-    } catch (error) {
-      this.#repoRoots.delete(resolvedCwd);
-      throw error;
-    }
-  }
-  async #resolveRepoRoots(cwd) {
-    const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
-    const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
-    const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
-    const root = worktree.length > 0 ? path12.resolve(common, worktree) : path12.basename(common) === ".git" ? path12.dirname(common) : common;
-    const container = path12.join(path12.dirname(root), `${path12.basename(root)}.ensemble-workflows-worktrees`);
-    return { checkout, container };
-  }
-  #uniqueName() {
-    this.#counter += 1;
-    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID2().slice(0, 8)}`;
-  }
-};
-async function removeEmptyContainer(container) {
-  try {
-    await rmdir(container);
-  } catch {
-  }
-}
-function inspectedState(observed2) {
-  if (observed2.committed) {
-    return observed2.uncommitted ? "committed-and-uncommitted" : "committed";
-  }
-  return observed2.uncommitted ? "uncommitted" : "unchanged";
-}
-async function git2(cwd, args, options) {
-  try {
-    const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
-    return stdout;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT" && await stat3(cwd).then((info) => info.isDirectory(), () => false)) {
-      throw new WorktreeGitUnavailableError({ cause: error });
-    }
-    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${formatExecError(error)}`, {
-      cause: error
-    });
-  }
-}
-function formatExecError(error) {
-  if (error instanceof LauncherCommandError) return error.account;
-  return error instanceof Error ? error.message : String(error);
-}
-
-// src/agent-placement.ts
-var AgentPlacementManager = class {
-  baseCwd;
-  #worktreeManager;
-  constructor(options) {
-    this.baseCwd = path13.resolve(options.baseCwd);
-    this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
-  }
-  async assertUsableCwd(options) {
-    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
-    await assertDirectory(requestedCwd, () => stat4(requestedCwd));
-  }
-  assertUsableCwdSync(options) {
-    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
-    assertDirectory(requestedCwd, () => statSync3(requestedCwd));
-  }
-  async open(options, signal) {
-    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
-    if (options.isolation !== "worktree") {
-      return { cwd: requestedCwd };
-    }
-    const worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
-    return { cwd: worktree.path, worktree };
-  }
-  async close(placement) {
-    if (placement.worktree === void 0) {
-      return null;
-    }
-    return this.#worktreeManager.finish(placement.worktree);
-  }
-};
-function resolveAgentCwd(baseCwd, requestedCwd) {
-  return path13.resolve(baseCwd, requestedCwd ?? ".");
-}
-function assertDirectory(requestedCwd, read) {
-  const reject = (cause) => {
-    throw new AgentCwdRejectedError(`agent() cwd must be an existing directory: ${requestedCwd}`, { cause });
-  };
-  const check = (stats) => {
-    if (!stats.isDirectory()) reject();
-  };
-  let result;
-  try {
-    result = read();
-  } catch (error) {
-    return reject(error);
-  }
-  if (result instanceof Promise) {
-    return result.then(check, reject);
-  }
-  check(result);
-}
-
-// src/admission.ts
-var AdmissionController = class {
-  ceiling;
-  #caps;
-  #ceilingActive = 0;
-  #engineActive = /* @__PURE__ */ new Map();
-  #waiting = [];
-  #onAdmission;
-  #onChange;
-  #now;
-  #eventSeq = 0;
-  #closed = false;
-  constructor(options) {
-    if (options.ceiling !== null && (!Number.isInteger(options.ceiling) || options.ceiling < 1)) {
-      throw new Error(`Agent ceiling must be a positive integer, got ${options.ceiling}`);
-    }
-    for (const [engine, cap] of options.caps) {
-      if (!Number.isInteger(cap) || cap < 1) {
-        throw new Error(`Concurrency cap for ${engine} must be a positive integer, got ${cap}`);
-      }
-    }
-    this.ceiling = options.ceiling;
-    this.#caps = options.caps;
-    this.#onAdmission = options.onAdmission;
-    this.#onChange = options.onChange;
-    this.#now = options.now ?? (() => Date.now());
-  }
-  admit(engine, agentId, task) {
-    if (this.#closed) {
-      throw new EngineShutdownError(engine);
-    }
-    if (!this.#caps.has(engine)) {
-      throw new Error(`No concurrency cap registered for engine ${engine}`);
-    }
-    return new Promise((resolve, reject) => {
-      this.#waiting.push({
-        engine,
-        agentId,
-        queuedAtMs: this.#now(),
-        task: async () => task(),
-        resolve: (value) => resolve(value),
-        reject,
-        skipReported: false
-      });
-      this.#emit("queued", engine, agentId);
-      this.#drain();
-      this.#onChange?.();
-    });
-  }
-  /**
-   * Settles every promise already accepted by the runtime. Waiting tasks are
-   * rejected without ever acquiring a slot — shutdown is a cancellation, not
-   * a dispatch, and starting them with gates bypassed was observed pushing
-   * the ceiling past its limit. Tasks already admitted keep their slots and
-   * release them through #start's finally as they settle.
-   */
-  close() {
-    if (this.#closed) {
-      return;
-    }
-    this.#closed = true;
-    const waiting = this.#waiting.splice(0);
-    for (const entry of waiting) {
-      entry.reject(new EngineShutdownError(entry.engine));
-    }
-    this.#onChange?.();
-  }
-  /**
-   * The account as it stands. Every figure is admission's own counter or
-   * queue entry, so a reader never has to infer a held slot from how far a
-   * worker has got: a slot is taken before its worker starts executing and
-   * given back only after the worker has settled.
-   */
-  snapshot() {
-    const waiting = /* @__PURE__ */ new Map();
-    for (const entry of this.#waiting) {
-      waiting.set(entry.agentId, {
-        kind: "admission",
-        gate: this.#gateFor(entry.engine),
-        sinceMs: entry.queuedAtMs
-      });
-    }
-    return {
-      ceilingActive: this.#ceilingActive,
-      engineActive: new Map(this.#engineActive),
-      waiting
-    };
-  }
-  /**
-   * The gate holding a waiting worker on `engine`. Once the queue has been
-   * drained, every worker still in it is held by its engine's cap, the
-   * ceiling, or both, so one whose engine has a free slot is held by the
-   * ceiling alone. The engine's cap is named when both hold it.
-   */
-  #gateFor(engine) {
-    return this.#activeFor(engine) >= this.#capFor(engine) ? "engine-cap" : "agent-ceiling";
-  }
-  #drain() {
-    let index = 0;
-    const bypassed = [];
-    while (index < this.#waiting.length) {
-      if (this.ceiling !== null && this.#ceilingActive >= this.ceiling) {
-        return;
-      }
-      const entry = this.#waiting[index];
-      if (entry === void 0) {
-        return;
-      }
-      if (this.#activeFor(entry.engine) >= this.#capFor(entry.engine)) {
-        bypassed.push(entry);
-        index += 1;
-        continue;
-      }
-      for (const skipped of bypassed) {
-        if (!skipped.skipReported) {
-          skipped.skipReported = true;
-          this.#emit("skipped", skipped.engine, skipped.agentId, "engine-cap");
-        }
-      }
-      bypassed.length = 0;
-      this.#waiting.splice(index, 1);
-      this.#start(entry);
-    }
-  }
-  #start(entry) {
-    this.#ceilingActive += 1;
-    this.#engineActive.set(entry.engine, this.#activeFor(entry.engine) + 1);
-    this.#emit("admitted", entry.engine, entry.agentId);
-    Promise.resolve().then(entry.task).then(entry.resolve, entry.reject).finally(() => {
-      this.#ceilingActive -= 1;
-      this.#engineActive.set(entry.engine, this.#activeFor(entry.engine) - 1);
-      this.#emit("released", entry.engine, entry.agentId);
-      if (!this.#closed) {
-        this.#drain();
-      }
-      this.#onChange?.();
-    });
-  }
-  #capFor(engine) {
-    const cap = this.#caps.get(engine);
-    if (cap === void 0) {
-      throw new Error(`No concurrency cap registered for engine ${engine}`);
-    }
-    return cap;
-  }
-  #activeFor(engine) {
-    return this.#engineActive.get(engine) ?? 0;
-  }
-  #emit(kind, engine, agentId, reason) {
-    this.#eventSeq += 1;
-    this.#onAdmission?.({
-      seq: this.#eventSeq,
-      engine,
-      agentId,
-      kind,
-      ceilingHeld: this.#ceilingActive,
-      engineHeld: this.#activeFor(engine),
-      ...reason === void 0 ? {} : { reason }
-    });
-  }
-};
-
-// src/budget.ts
-var TokenBudget = class {
-  ceilings;
-  accountingMode = "last-delta";
-  events = [];
-  #spent = {};
-  constructor(ceilings = {}) {
-    this.ceilings = {
-      codex: ceilings.codex ?? null,
-      claude: ceilings.claude ?? null,
-      opencode: ceilings.opencode ?? null,
-      agy: ceilings.agy ?? null,
-      zcode: ceilings.zcode ?? null,
-      ...ceilings
-    };
-  }
-  spent(engine) {
-    return this.#spent[engine] ?? 0;
-  }
-  remaining(engine) {
-    const ceiling = this.ceilings[engine] ?? null;
-    if (ceiling === null) {
-      return Number.POSITIVE_INFINITY;
-    }
-    return Math.max(0, ceiling - this.spent(engine));
-  }
-  assertCanStart(engine, admission = "dispatch") {
-    const ceiling = this.ceilings[engine] ?? null;
-    const spent = this.spent(engine);
-    if (ceiling !== null && spent >= ceiling) {
-      throw new BudgetExceededError(engine, ceiling, spent, admission);
-    }
-  }
-  record(engine, event) {
-    this.events.push({ engine, event });
-    this.#spent[engine] = this.spent(engine) + event.last.totalTokens;
-  }
-};
-function tokenUsageEventFromParams(params) {
-  const threadId = params.threadId;
-  const turnId = params.turnId;
-  const tokenUsage = params.tokenUsage;
-  if (typeof threadId !== "string" || typeof turnId !== "string" || !isJsonObject(tokenUsage)) {
-    return null;
-  }
-  const last = breakdownFromUnknown(tokenUsage.last);
-  const total = breakdownFromUnknown(tokenUsage.total);
-  if (last === null || total === null) {
-    return null;
-  }
-  return { threadId, turnId, last, total, raw: params };
-}
-function breakdownFromUnknown(value) {
-  if (!isJsonObject(value)) {
-    return null;
-  }
-  const cachedInputTokens = numericField(value, "cachedInputTokens");
-  const inputTokens = numericField(value, "inputTokens");
-  const outputTokens = numericField(value, "outputTokens");
-  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
-  const totalTokens = numericField(value, "totalTokens");
-  if (cachedInputTokens === null || inputTokens === null || outputTokens === null || reasoningOutputTokens === null || totalTokens === null) {
-    return null;
-  }
-  return {
-    cachedInputTokens,
-    inputTokens,
-    outputTokens,
-    ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    totalTokens
-  };
-}
-function numericField(source, key) {
-  const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-function optionalNumericField(source, key) {
-  return source[key] === void 0 ? void 0 : numericField(source, key);
-}
-function isJsonObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-// src/lean-start.ts
-function effectiveLean(runWide, perCall) {
-  return runWide === true || perCall === true;
-}
-function resolveLeanStart(engine, support) {
-  if (support === void 0 || support.route === "unsupported") {
-    throw new LeanStartUnsupportedError(engine, support?.detail ?? "the engine declares no lean-start route");
-  }
-  return { route: support.route, detail: support.detail };
-}
-
-// src/contained-command.ts
-import { spawn as spawn3 } from "node:child_process";
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { constants as constants2 } from "node:fs";
-import { access, readFile as readFile8, readdir as readdir7, stat as stat5 } from "node:fs/promises";
-import { constants as osConstants } from "node:os";
-import path15 from "node:path";
-
 // src/scope-subgroup.ts
-import { mkdir as mkdir6, readFile as readFile7, readdir as readdir6, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
-import path14 from "node:path";
 async function enterScopeSubgroup(unit, name, pid, options = {}) {
   const procDir = options.procDir ?? "/proc";
   const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
@@ -19729,20 +19124,20 @@ async function enterScopeSubgroup(unit, name, pid, options = {}) {
   if (scope === null || !scope.endsWith(`/${unit}`)) {
     return { kind: "refused", reason: `process ${pid} is not in ${unit}${scope === null ? "" : `: it is in ${scope}`}` };
   }
-  const directory = path14.join(cgroupRoot, scope, name);
+  const directory = path11.join(cgroupRoot, scope, name);
   try {
-    await mkdir6(directory);
+    await mkdir5(directory);
   } catch (error) {
     return { kind: "refused", reason: `${unit} could not be divided: ${messageOf(error)}` };
   }
   try {
-    await writeFile5(path14.join(directory, "cgroup.procs"), String(pid));
+    await writeFile5(path11.join(directory, "cgroup.procs"), String(pid));
   } catch (error) {
-    await rmdir2(directory).catch(() => void 0);
+    await rmdir(directory).catch(() => void 0);
     return { kind: "refused", reason: `process ${pid} could not be moved into ${name} of ${unit}: ${messageOf(error)}` };
   }
   if (await cgroupOf(pid, procDir) !== `${scope}/${name}`) {
-    await rmdir2(directory).catch(() => void 0);
+    await rmdir(directory).catch(() => void 0);
     return { kind: "refused", reason: `process ${pid} did not stay in ${name} of ${unit}` };
   }
   return { kind: "entered", subgroup: new CgroupSubgroup(name, directory) };
@@ -19770,7 +19165,7 @@ var CgroupSubgroup = class {
           }
         }
       }
-      await rmdir2(this.#directory).catch(() => void 0);
+      await rmdir(this.#directory).catch(() => void 0);
       return { kind: "stopped" };
     } catch (error) {
       return { kind: "unconfirmed", reason: `could not stop ${this.name}: ${messageOf(error)}` };
@@ -19778,18 +19173,18 @@ var CgroupSubgroup = class {
   }
 };
 async function cgroupOf(pid, procDir) {
-  const file = await readFile7(path14.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
+  const file = await readFile6(path11.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
   const line = file.split("\n").find((entry) => entry.startsWith("0::"));
   return line === void 0 ? null : line.slice("0::".length);
 }
 async function members(directory) {
-  const entries = await readdir6(directory, { withFileTypes: true }).catch((error) => {
+  const entries = await readdir5(directory, { withFileTypes: true }).catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
   if (entries === null) return [];
-  const own = (await readFile7(path14.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
-  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path14.join(directory, entry.name))));
+  const own = (await readFile6(path11.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path11.join(directory, entry.name))));
   return [...own, ...below.flat()];
 }
 async function signalMembers(directory, signal) {
@@ -19802,7 +19197,7 @@ async function signalMembers(directory, signal) {
 }
 async function killMembers(directory) {
   try {
-    await writeFile5(path14.join(directory, "cgroup.kill"), "1");
+    await writeFile5(path11.join(directory, "cgroup.kill"), "1");
   } catch {
     await signalMembers(directory, "SIGKILL");
   }
@@ -19832,7 +19227,7 @@ var CommandContainment = class {
   #stopBounds;
   #grouping;
   /** Distinguishes this run's command groups on a manager another run may share. */
-  #label = randomUUID3().slice(0, 8);
+  #label = randomUUID2().slice(0, 8);
   #count = 0;
   /** Commands the run's close still answers for: not yet stopped, or stopped with their end unestablished on the run's account. */
   #owned = /* @__PURE__ */ new Set();
@@ -20111,10 +19506,10 @@ async function spawnGated(file, args, options) {
 async function resolveExecutable(file, args, options) {
   const cwd = options.cwd ?? process.cwd();
   const searchPath = (options.env ?? process.env).PATH ?? "";
-  const candidates = file.includes("/") ? [path15.resolve(cwd, file)] : searchPath.split(":").map((directory) => path15.resolve(cwd, directory.length > 0 ? directory : ".", file));
+  const candidates = file.includes("/") ? [path12.resolve(cwd, file)] : searchPath.split(":").map((directory) => path12.resolve(cwd, directory.length > 0 ? directory : ".", file));
   let code = "ENOENT";
   for (const candidate of candidates) {
-    const isFile = await stat5(candidate).then(
+    const isFile = await stat3(candidate).then(
       (found) => found.isFile(),
       () => false
     );
@@ -20188,9 +19583,9 @@ function groupExists(pgid) {
 async function groupLive(pgid) {
   if (!groupExists(pgid)) return false;
   let sawMember = false;
-  for (const name of await readdir7("/proc")) {
+  for (const name of await readdir6("/proc")) {
     if (!/^\d+$/.test(name)) continue;
-    const info = await readFile8(`/proc/${name}/stat`, "utf8").catch((error) => {
+    const info = await readFile7(`/proc/${name}/stat`, "utf8").catch((error) => {
       if (error.code === "ENOENT" || error.code === "ESRCH") return null;
       throw error;
     });
@@ -20214,6 +19609,616 @@ function signalGroup(pgid, signal) {
 function worstOf(outcomes) {
   const reasons = outcomes.flatMap((outcome) => outcome.kind === "unconfirmed" ? [outcome.reason] : []);
   return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
+}
+
+// src/checkout-processes.ts
+var CHECKOUT_MARKER_VARIABLE = "ENSEMBLE_WORKTREE_CHECKOUT";
+var STOP_GRACE_MS2 = 2e3;
+var KILL_CONFIRM_MS2 = 1e3;
+var RESCAN_MS = 25;
+function createCheckoutScopes() {
+  return createWorkerScopes({ label: `${process.pid}-checkout` });
+}
+var CheckoutProcesses = class {
+  #marker;
+  #directory;
+  #known = /* @__PURE__ */ new Set();
+  #name;
+  #scopes;
+  #socket = null;
+  #unscoped = null;
+  /** `directory` is the worktree's physical path, as the kernel names a working directory. */
+  constructor(name, directory, scopes) {
+    this.#name = name;
+    this.#scopes = scopes;
+    this.#marker = `${CHECKOUT_MARKER_VARIABLE}=${name}`;
+    this.#directory = directory;
+  }
+  /** The environment that marks a command, and all it starts, as this checkout's. */
+  static environment(name) {
+    return { ...process.env, [CHECKOUT_MARKER_VARIABLE]: name };
+  }
+  /** Take charge of a git that has not started yet: `runLauncherCommand`'s `beforeStart`. */
+  async own(pid) {
+    const placement = await this.#scopes.place(this.#name, [pid]);
+    if (placement.kind === "placed") return;
+    this.#unscoped = withoutScope(placement);
+    this.#socket = await readlink(`/proc/${pid}/fd/${INHERITED_MARK}`).catch(() => null);
+  }
+  /** Why a process of the checkout may be running where nothing here can see it; null where git had a scope, or never started. */
+  get unseen() {
+    return this.#unscoped;
+  }
+  /** The checkout's processes still running, as far as they can be told outside its scope. Each one found is known from here on, whatever it does next. */
+  async #running() {
+    const names = await readdir7("/proc").catch(() => []);
+    const processes = (await Promise.all(names.filter((name) => /^\d+$/.test(name)).map((name) => this.#read(name)))).filter((found) => found !== null);
+    const children = /* @__PURE__ */ new Map();
+    for (const found of processes) children.set(found.parent, [...children.get(found.parent) ?? [], found]);
+    const belonging = new Set(processes.filter((found) => found.belongs || this.#known.has(found.identity)));
+    for (const found of belonging) {
+      this.#known.add(found.identity);
+      for (const child of children.get(found.pid) ?? []) belonging.add(child);
+    }
+    return [...belonging].map((found) => found.pid);
+  }
+  /** End them all: SIGTERM, then SIGKILL. Resolves within bounds, with an account of any still running, or null. */
+  async end() {
+    const scope = await this.#scopes.stop(this.#name, { stopGraceMs: STOP_GRACE_MS2, confirmMs: KILL_CONFIRM_MS2 });
+    const outside = await this.#endFound();
+    const accounts = [
+      ...scope.kind === "unconfirmed" ? [scope.reason] : [],
+      ...outside.length > 0 ? [`pids ${outside.join(", ")}`] : []
+    ];
+    return accounts.length === 0 ? null : accounts.join("; ");
+  }
+  async #endFound() {
+    const startedAt = Date.now();
+    const signalled = /* @__PURE__ */ new Set();
+    for (; ; ) {
+      const pids = await this.#running();
+      const waited = Date.now() - startedAt;
+      if (pids.length === 0 || waited > STOP_GRACE_MS2 + KILL_CONFIRM_MS2) return pids;
+      const signal = waited < STOP_GRACE_MS2 ? "SIGTERM" : "SIGKILL";
+      for (const pid of pids) {
+        if (signalled.has(`${signal} ${pid}`)) continue;
+        signalled.add(`${signal} ${pid}`);
+        try {
+          process.kill(pid, signal);
+        } catch {
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, RESCAN_MS));
+    }
+  }
+  async #read(name) {
+    const pid = Number(name);
+    const stat10 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
+    if (pid === process.pid || stat10 === null) return null;
+    const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
+    if (fields[0] === "Z" || fields[0] === "X") return null;
+    const [environment, cwd, holdsSocket] = await Promise.all([
+      readFile8(`/proc/${name}/environ`, "utf8").catch(() => ""),
+      readlink(`/proc/${name}/cwd`).catch(() => ""),
+      this.#holdsSocket(name)
+    ]);
+    return {
+      pid,
+      parent: Number(fields[1]),
+      identity: `${name} ${fields[19]}`,
+      belongs: holdsSocket || environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path13.sep}`)
+    };
+  }
+  async #holdsSocket(name) {
+    if (this.#socket === null) return false;
+    const descriptors = await readdir7(`/proc/${name}/fd`).catch(() => []);
+    const held = await Promise.all(descriptors.map((descriptor) => readlink(`/proc/${name}/fd/${descriptor}`).catch(() => null)));
+    return held.includes(this.#socket);
+  }
+};
+
+// src/worktree-isolation.ts
+function unknownWorktreeRecord(worktree) {
+  return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
+}
+var DEFAULT_WORKTREE_GIT_LIMITS = { checkoutMs: 60 * 6e4, commandMs: 2 * 6e4 };
+var GitWorktreeIsolationManager = class {
+  #limits;
+  #counter = 0;
+  #repoRoots = /* @__PURE__ */ new Map();
+  #worktreeRoots = /* @__PURE__ */ new Map();
+  #scopes;
+  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
+  constructor(limits = {}, scopes) {
+    if (scopes !== void 0) this.#scopes = Promise.resolve(scopes);
+    this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
+  }
+  #git(cwd, args) {
+    return git2(cwd, args, { timeoutMs: this.#limits.commandMs });
+  }
+  async create(baseCwd, options = {}) {
+    const { signal } = options;
+    const repoRoots = await this.#gitRepoRoots(baseCwd);
+    const name = this.#uniqueName();
+    const branch = `ensemble-workflows/${name}`;
+    const worktreePath = path14.join(repoRoots.container, name);
+    const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const scopes = await (this.#scopes ??= createCheckoutScopes());
+    if (signal?.aborted) {
+      throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
+    }
+    await mkdir6(repoRoots.container, { recursive: true });
+    const processes = new CheckoutProcesses(name, path14.join(await realpath2(repoRoots.container), name), scopes);
+    try {
+      await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
+        timeoutMs: this.#limits.checkoutMs,
+        endsWithTerminalInterrupt: true,
+        env: CheckoutProcesses.environment(name),
+        ...signal === void 0 ? {} : { signal },
+        beforeStart: (pid) => processes.own(pid)
+      });
+      if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
+      const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
+      this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
+      return { path: worktreePath, branch, baseCommit };
+    } catch (error) {
+      if (error instanceof WorktreeGitUnavailableError) {
+        await removeEmptyContainer(repoRoots.container);
+        throw error;
+      }
+      const worktree = { path: worktreePath, branch, baseCommit: startCommit };
+      const remains = await this.#discard(repoRoots, worktree, processes);
+      const unseen = processes.unseen === null ? null : `${processes.unseen}, so a process that one of git's hooks or filters started may still be running unseen and write ${worktreePath} back`;
+      throw new WorktreeCreationError(
+        error instanceof Error ? error.message : String(error),
+        remains === null && unseen === null ? null : { worktree, remains, unseen },
+        { cause: error }
+      );
+    }
+  }
+  /**
+   * Take away a worktree no worker was given: its directory whatever it
+   * holds, its registration, and its branch unless something moved that.
+   * git keeps all three when it is stopped, or its `post-checkout` hook
+   * fails, after the files are written out. Resolves null once none is
+   * there and nothing the checkout started is known to be running, and
+   * otherwise with what remains and why.
+   */
+  async #discard({ checkout, container }, { path: directory, branch, baseCommit }, processes) {
+    const ref2 = `refs/heads/${branch}`;
+    const failures = [];
+    const attempt = async (step) => {
+      await step.catch((error) => failures.push(error instanceof Error ? error.message : String(error)));
+    };
+    const running = await processes.end();
+    await attempt(rm4(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
+    await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
+    const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path14.basename(line) === path14.basename(directory)), () => true);
+    const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
+    await removeEmptyContainer(container);
+    const remains = [
+      ...directoryThere ? [`the directory ${directory}`] : [],
+      ...registered ? [`git's registration of the worktree ${directory}`] : [],
+      ...branchThere ? [`the branch ${branch}`] : [],
+      ...running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : []
+    ];
+    if (remains.length === 0) return null;
+    return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
+  }
+  async finish(worktree) {
+    const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    const tip = (await this.#git(worktree.path, ["rev-parse", "HEAD"])).trim();
+    const branch = (await this.#git(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    const finalBranch = branch === "HEAD" ? null : branch;
+    const state = inspectedState({
+      committed: tip !== worktree.baseCommit,
+      uncommitted: status.trim().length > 0
+    });
+    if (state !== "unchanged") {
+      this.#worktreeRoots.delete(worktree.path);
+      return {
+        ...worktree,
+        branch: finalBranch,
+        state,
+        tipCommit: tip,
+        changed: true,
+        removed: false
+      };
+    }
+    const repoRoot = this.#worktreeRoots.get(worktree.path);
+    if (repoRoot === void 0) {
+      throw new Error(`worktree was not created by this manager: ${worktree.path}`);
+    }
+    const createdRef = `refs/heads/${worktree.branch}`;
+    const createdTip = (await this.#git(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
+    const extraCommits = (await this.#git(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
+    if (extraCommits !== "0") {
+      throw new Error(`retaining worktree ${worktree.path}: branch ${worktree.branch} at ${createdTip} holds commits absent from base ${worktree.baseCommit}`);
+    }
+    await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
+    await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
+    this.#worktreeRoots.delete(worktree.path);
+    await removeEmptyContainer(path14.dirname(worktree.path));
+    return {
+      ...worktree,
+      state,
+      tipCommit: tip,
+      changed: false,
+      removed: true
+    };
+  }
+  async #gitRepoRoots(baseCwd) {
+    const resolvedCwd = path14.resolve(baseCwd);
+    let repoRoots = this.#repoRoots.get(resolvedCwd);
+    if (repoRoots === void 0) {
+      repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
+        if (error instanceof WorktreeGitUnavailableError) throw error;
+        if (error instanceof Error && error.cause instanceof LauncherCommandError && error.cause.cutShort) throw error;
+        throw new WorktreePlacementRejectedError(resolvedCwd, {
+          cause: error
+        });
+      });
+      this.#repoRoots.set(resolvedCwd, repoRoots);
+    }
+    try {
+      return await repoRoots;
+    } catch (error) {
+      this.#repoRoots.delete(resolvedCwd);
+      throw error;
+    }
+  }
+  async #resolveRepoRoots(cwd) {
+    const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
+    const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+    const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
+    const root = worktree.length > 0 ? path14.resolve(common, worktree) : path14.basename(common) === ".git" ? path14.dirname(common) : common;
+    const container = path14.join(path14.dirname(root), `${path14.basename(root)}.ensemble-workflows-worktrees`);
+    return { checkout, container };
+  }
+  #uniqueName() {
+    this.#counter += 1;
+    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID3().slice(0, 8)}`;
+  }
+};
+async function removeEmptyContainer(container) {
+  try {
+    await rmdir2(container);
+  } catch {
+  }
+}
+function inspectedState(observed2) {
+  if (observed2.committed) {
+    return observed2.uncommitted ? "committed-and-uncommitted" : "committed";
+  }
+  return observed2.uncommitted ? "uncommitted" : "unchanged";
+}
+async function git2(cwd, args, options) {
+  try {
+    const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
+    return stdout;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT" && await stat4(cwd).then((info) => info.isDirectory(), () => false)) {
+      throw new WorktreeGitUnavailableError({ cause: error });
+    }
+    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${formatExecError(error)}`, {
+      cause: error
+    });
+  }
+}
+function formatExecError(error) {
+  if (error instanceof LauncherCommandError) return error.account;
+  return error instanceof Error ? error.message : String(error);
+}
+
+// src/agent-placement.ts
+var AgentPlacementManager = class {
+  baseCwd;
+  #worktreeManager;
+  constructor(options) {
+    this.baseCwd = path15.resolve(options.baseCwd);
+    this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
+  }
+  async assertUsableCwd(options) {
+    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
+    await assertDirectory(requestedCwd, () => stat5(requestedCwd));
+  }
+  assertUsableCwdSync(options) {
+    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
+    assertDirectory(requestedCwd, () => statSync3(requestedCwd));
+  }
+  async open(options, signal) {
+    const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
+    if (options.isolation !== "worktree") {
+      return { cwd: requestedCwd };
+    }
+    const worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
+    return { cwd: worktree.path, worktree };
+  }
+  async close(placement) {
+    if (placement.worktree === void 0) {
+      return null;
+    }
+    return this.#worktreeManager.finish(placement.worktree);
+  }
+};
+function resolveAgentCwd(baseCwd, requestedCwd) {
+  return path15.resolve(baseCwd, requestedCwd ?? ".");
+}
+function assertDirectory(requestedCwd, read) {
+  const reject = (cause) => {
+    throw new AgentCwdRejectedError(`agent() cwd must be an existing directory: ${requestedCwd}`, { cause });
+  };
+  const check = (stats) => {
+    if (!stats.isDirectory()) reject();
+  };
+  let result;
+  try {
+    result = read();
+  } catch (error) {
+    return reject(error);
+  }
+  if (result instanceof Promise) {
+    return result.then(check, reject);
+  }
+  check(result);
+}
+
+// src/admission.ts
+var AdmissionController = class {
+  ceiling;
+  #caps;
+  #ceilingActive = 0;
+  #engineActive = /* @__PURE__ */ new Map();
+  #waiting = [];
+  #onAdmission;
+  #onChange;
+  #now;
+  #eventSeq = 0;
+  #closed = false;
+  constructor(options) {
+    if (options.ceiling !== null && (!Number.isInteger(options.ceiling) || options.ceiling < 1)) {
+      throw new Error(`Agent ceiling must be a positive integer, got ${options.ceiling}`);
+    }
+    for (const [engine, cap] of options.caps) {
+      if (!Number.isInteger(cap) || cap < 1) {
+        throw new Error(`Concurrency cap for ${engine} must be a positive integer, got ${cap}`);
+      }
+    }
+    this.ceiling = options.ceiling;
+    this.#caps = options.caps;
+    this.#onAdmission = options.onAdmission;
+    this.#onChange = options.onChange;
+    this.#now = options.now ?? (() => Date.now());
+  }
+  admit(engine, agentId, task) {
+    if (this.#closed) {
+      throw new EngineShutdownError(engine);
+    }
+    if (!this.#caps.has(engine)) {
+      throw new Error(`No concurrency cap registered for engine ${engine}`);
+    }
+    return new Promise((resolve, reject) => {
+      this.#waiting.push({
+        engine,
+        agentId,
+        queuedAtMs: this.#now(),
+        task: async () => task(),
+        resolve: (value) => resolve(value),
+        reject,
+        skipReported: false
+      });
+      this.#emit("queued", engine, agentId);
+      this.#drain();
+      this.#onChange?.();
+    });
+  }
+  /**
+   * Settles every promise already accepted by the runtime. Waiting tasks are
+   * rejected without ever acquiring a slot — shutdown is a cancellation, not
+   * a dispatch, and starting them with gates bypassed was observed pushing
+   * the ceiling past its limit. Tasks already admitted keep their slots and
+   * release them through #start's finally as they settle.
+   */
+  close() {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    const waiting = this.#waiting.splice(0);
+    for (const entry of waiting) {
+      entry.reject(new EngineShutdownError(entry.engine));
+    }
+    this.#onChange?.();
+  }
+  /**
+   * The account as it stands. Every figure is admission's own counter or
+   * queue entry, so a reader never has to infer a held slot from how far a
+   * worker has got: a slot is taken before its worker starts executing and
+   * given back only after the worker has settled.
+   */
+  snapshot() {
+    const waiting = /* @__PURE__ */ new Map();
+    for (const entry of this.#waiting) {
+      waiting.set(entry.agentId, {
+        kind: "admission",
+        gate: this.#gateFor(entry.engine),
+        sinceMs: entry.queuedAtMs
+      });
+    }
+    return {
+      ceilingActive: this.#ceilingActive,
+      engineActive: new Map(this.#engineActive),
+      waiting
+    };
+  }
+  /**
+   * The gate holding a waiting worker on `engine`. Once the queue has been
+   * drained, every worker still in it is held by its engine's cap, the
+   * ceiling, or both, so one whose engine has a free slot is held by the
+   * ceiling alone. The engine's cap is named when both hold it.
+   */
+  #gateFor(engine) {
+    return this.#activeFor(engine) >= this.#capFor(engine) ? "engine-cap" : "agent-ceiling";
+  }
+  #drain() {
+    let index = 0;
+    const bypassed = [];
+    while (index < this.#waiting.length) {
+      if (this.ceiling !== null && this.#ceilingActive >= this.ceiling) {
+        return;
+      }
+      const entry = this.#waiting[index];
+      if (entry === void 0) {
+        return;
+      }
+      if (this.#activeFor(entry.engine) >= this.#capFor(entry.engine)) {
+        bypassed.push(entry);
+        index += 1;
+        continue;
+      }
+      for (const skipped of bypassed) {
+        if (!skipped.skipReported) {
+          skipped.skipReported = true;
+          this.#emit("skipped", skipped.engine, skipped.agentId, "engine-cap");
+        }
+      }
+      bypassed.length = 0;
+      this.#waiting.splice(index, 1);
+      this.#start(entry);
+    }
+  }
+  #start(entry) {
+    this.#ceilingActive += 1;
+    this.#engineActive.set(entry.engine, this.#activeFor(entry.engine) + 1);
+    this.#emit("admitted", entry.engine, entry.agentId);
+    Promise.resolve().then(entry.task).then(entry.resolve, entry.reject).finally(() => {
+      this.#ceilingActive -= 1;
+      this.#engineActive.set(entry.engine, this.#activeFor(entry.engine) - 1);
+      this.#emit("released", entry.engine, entry.agentId);
+      if (!this.#closed) {
+        this.#drain();
+      }
+      this.#onChange?.();
+    });
+  }
+  #capFor(engine) {
+    const cap = this.#caps.get(engine);
+    if (cap === void 0) {
+      throw new Error(`No concurrency cap registered for engine ${engine}`);
+    }
+    return cap;
+  }
+  #activeFor(engine) {
+    return this.#engineActive.get(engine) ?? 0;
+  }
+  #emit(kind, engine, agentId, reason) {
+    this.#eventSeq += 1;
+    this.#onAdmission?.({
+      seq: this.#eventSeq,
+      engine,
+      agentId,
+      kind,
+      ceilingHeld: this.#ceilingActive,
+      engineHeld: this.#activeFor(engine),
+      ...reason === void 0 ? {} : { reason }
+    });
+  }
+};
+
+// src/budget.ts
+var TokenBudget = class {
+  ceilings;
+  accountingMode = "last-delta";
+  events = [];
+  #spent = {};
+  constructor(ceilings = {}) {
+    this.ceilings = {
+      codex: ceilings.codex ?? null,
+      claude: ceilings.claude ?? null,
+      opencode: ceilings.opencode ?? null,
+      agy: ceilings.agy ?? null,
+      zcode: ceilings.zcode ?? null,
+      ...ceilings
+    };
+  }
+  spent(engine) {
+    return this.#spent[engine] ?? 0;
+  }
+  remaining(engine) {
+    const ceiling = this.ceilings[engine] ?? null;
+    if (ceiling === null) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return Math.max(0, ceiling - this.spent(engine));
+  }
+  assertCanStart(engine, admission = "dispatch") {
+    const ceiling = this.ceilings[engine] ?? null;
+    const spent = this.spent(engine);
+    if (ceiling !== null && spent >= ceiling) {
+      throw new BudgetExceededError(engine, ceiling, spent, admission);
+    }
+  }
+  record(engine, event) {
+    this.events.push({ engine, event });
+    this.#spent[engine] = this.spent(engine) + event.last.totalTokens;
+  }
+};
+function tokenUsageEventFromParams(params) {
+  const threadId = params.threadId;
+  const turnId = params.turnId;
+  const tokenUsage = params.tokenUsage;
+  if (typeof threadId !== "string" || typeof turnId !== "string" || !isJsonObject(tokenUsage)) {
+    return null;
+  }
+  const last = breakdownFromUnknown(tokenUsage.last);
+  const total = breakdownFromUnknown(tokenUsage.total);
+  if (last === null || total === null) {
+    return null;
+  }
+  return { threadId, turnId, last, total, raw: params };
+}
+function breakdownFromUnknown(value) {
+  if (!isJsonObject(value)) {
+    return null;
+  }
+  const cachedInputTokens = numericField(value, "cachedInputTokens");
+  const inputTokens = numericField(value, "inputTokens");
+  const outputTokens = numericField(value, "outputTokens");
+  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
+  const totalTokens = numericField(value, "totalTokens");
+  if (cachedInputTokens === null || inputTokens === null || outputTokens === null || reasoningOutputTokens === null || totalTokens === null) {
+    return null;
+  }
+  return {
+    cachedInputTokens,
+    inputTokens,
+    outputTokens,
+    ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
+    totalTokens
+  };
+}
+function numericField(source, key) {
+  const value = source[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function optionalNumericField(source, key) {
+  return source[key] === void 0 ? void 0 : numericField(source, key);
+}
+function isJsonObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// src/lean-start.ts
+function effectiveLean(runWide, perCall) {
+  return runWide === true || perCall === true;
+}
+function resolveLeanStart(engine, support) {
+  if (support === void 0 || support.route === "unsupported") {
+    throw new LeanStartUnsupportedError(engine, support?.detail ?? "the engine declares no lean-start route");
+  }
+  return { route: support.route, detail: support.detail };
 }
 
 // src/failure-classification.ts
@@ -34221,7 +34226,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   }
   /**
    * Open a call's or session's placement. A worktree that could not be made
-   * and could not all be taken away again is published as one left behind.
+   * and could not all be taken away again, or may be written back, is
+   * published as one left behind.
    */
   async #openPlacement(options, agentId, agentRecord) {
     try {
@@ -34236,7 +34242,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         this.#publishWorktree(agentRecord, worktree);
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains },
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
           receivedAt: Date.now()
         });
       }
@@ -42726,9 +42732,13 @@ async function runEnsembleCli(argv, options = {}) {
         return;
       }
       if (event.method === "worktree/leftBehind") {
-        const { path: worktreePath2, branch: branch2, remains } = event.params;
+        const { path: worktreePath2, branch: branch2, remains, unseen } = event.params;
+        const accounts = [
+          ...typeof remains === "string" ? [`this could not be removed: ${remains}`] : ["it was removed"],
+          ...typeof unseen === "string" ? [unseen] : []
+        ];
         stderr.write(
-          `[worktree] left behind ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and this could not be removed: ${String(remains)}
+          `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and ${accounts.join("; ")}
 `
         );
         return;

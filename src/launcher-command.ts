@@ -11,6 +11,9 @@ import type { Readable, Writable } from "node:stream";
  */
 export const START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 
+/** The descriptor of the unused socket a gated launcher command is given: its inode, one for every holder, tells whose they are. */
+export const INHERITED_MARK = 4;
+
 export interface LauncherCommandOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -29,7 +32,9 @@ export interface LauncherCommandOptions {
   /**
    * Called with the command's pid while it waits at `START_GATE`, before its
    * first instruction, and waited for: the moment to put it, and so all it
-   * will ever start, in a cgroup. Must not reject.
+   * will ever start, in a cgroup. Must not reject. The command also holds a
+   * socket at `INHERITED_MARK`, which what it starts holds too unless it
+   * closes it.
    */
   beforeStart?: (pid: number) => Promise<void>;
 }
@@ -113,10 +118,13 @@ export function runLauncherCommand(
     const child = beforeStart === undefined
       ? spawn(file, [...args], { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] })
       : spawn("/bin/sh", ["-c", START_GATE, "ensemble-gate", file, ...args], {
-        ...spawnOptions, stdio: ["ignore", "pipe", "pipe", "pipe"]
+        ...spawnOptions, stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"]
       }) as ChildProcessByStdio<null, Readable, Readable>;
     if (beforeStart !== undefined && child.pid !== undefined) {
       const gate = child.stdio[3] as Writable;
+      // Only the command's end of the mark matters. This one, left open, would
+      // hold back `close` until every process holding the other had ended.
+      child.stdio[INHERITED_MARK]?.destroy();
       // A command ended at the gate closes its end; its exit is the account.
       gate.on("error", () => undefined);
       void beforeStart(child.pid).then(() => gate.end("go\n"));

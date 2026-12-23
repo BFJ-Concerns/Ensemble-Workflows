@@ -539,6 +539,7 @@ const LATE_WRITERS: Array<{ name: string; hook: (writer: string) => string[]; li
   { name: "a child working in the worktree through a linked container", hook: (writer) => [`sh ${writer}`], linked: true },
   { name: "a child in the background that ignores the signals", hook: (writer) => [`(trap '' INT TERM; cd /; . ${writer}) &`, "wait"] },
   { name: "a child in a session of its own", hook: (writer) => ["cd /", `setsid sh ${writer} &`, "wait"] },
+  { name: "an orphan with an empty environment", hook: (writer) => ["cd /", `(env -i PATH="$PATH" wd="$wd" sh ${writer} >/dev/null 2>&1 &)`, "sleep 10"] },
   { name: "a child with an empty environment", hook: (writer) => ["cd /", `env -i PATH="$PATH" wd="$wd" sh ${writer} &`, "wait"] }
 ];
 for (const manager of ["the machine's scope manager", "no scope manager"]) for (const { name, hook, linked } of LATE_WRITERS) {
@@ -564,7 +565,14 @@ for (const manager of ["the machine's scope manager", "no scope manager"]) for (
       await until(() => access(ready).then(() => true, () => false));
       const readyAt = Date.now();
       ending.abort();
-      await assert.rejects(creating, (error: unknown) => error instanceof WorktreeCreationError && error.left === null);
+      await assert.rejects(creating, (error: unknown) => {
+        assert.ok(error instanceof WorktreeCreationError);
+        assert.equal(error.remains, null);
+        // Only a scope makes its end certain.
+        if (scopes === undefined) assert.equal(error.left, null);
+        else assert.match(error.unseen ?? "", /^no systemd user manager is reachable, so a process .* may still be running unseen and write .* back$/);
+        return true;
+      });
       // Past when the writer would have written.
       await new Promise((resolve) => setTimeout(resolve, readyAt + 3_500 - Date.now()));
       await assert.rejects(access(written), { code: "ENOENT" });

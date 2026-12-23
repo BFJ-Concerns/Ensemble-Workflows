@@ -150,7 +150,11 @@ reports `[worktree] finalisation failed for <path> (<branch>): <message>`;
 the retained result's state is `unknown`. A worktree whose making failed or was
 interrupted is removed with its branch; where part of it could not be, stderr
 reports `[worktree] left behind <path> (<branch>): <what remains and why>`, and
-the worker's result state is `unknown`. Cleanup also retains a created
+the worker's result state is `unknown`. On a machine where git could not be
+given a systemd scope, a process one of its hooks or filters started may be
+running unseen, so stderr reports
+`[worktree] not certainly gone: <path> (<branch>): <why>` with the same state,
+though nothing is there: look again before relying on it. Cleanup also retains a created
 branch holding commits absent from its base, even when the worker checked
 out the base again; the diagnostic names that branch and its commit.
 

@@ -22,7 +22,7 @@ const SESSION = "ses_open";
  */
 async function withOpenCode2(body: (opencode: {
   directory: string; bin: string; turn(): Promise<string>; commands(): Promise<string[]>;
-}) => Promise<void>, { stuck = false, output = "" } = {}): Promise<void> {
+}) => Promise<void>, { stuck = false, undeletable = false, output = "" } = {}): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-open-turn-"));
   const bin = path.join(directory, "opencode");
   const read = (name: string) => readFile(path.join(directory, name), "utf8").catch(() => "");
@@ -34,7 +34,8 @@ process.chdir(${JSON.stringify(directory)});
 const args = process.argv.slice(2);
 if (args[0] !== "run") {
   appendFileSync("commands", args.join(" ") + "\\n");
-  process.exit(0);
+  if (${undeletable}) console.error("the store is locked");
+  process.exit(${undeletable ? 1 : 0});
 }
 const server = spawn("sleep", ["infinity"], { detached: true, stdio: "ignore" });
 process.on("SIGTERM", () => setTimeout(() => {
@@ -84,12 +85,14 @@ for (const [ending, output] of [
   });
 }
 
-test("an opencode 2 worker that does not cancel its turn in time has its session deleted", async () => {
+for (const undeletable of [false, true]) test(`an opencode 2 worker that does not cancel its turn in time has its session deleted${undeletable ? ", or disclosed where opencode cannot" : ""}`, async () => {
   await withOpenCode2(async ({ directory, bin, turn, commands }) => {
     const release: OpenCodeRelease = { ...OPENCODE_2, openTurns: { ...OPENCODE_2.openTurns!, cancelMs: 300 } };
     const invocation = invocationOf(new OpenCodeCliRunner(bin, { release, killGraceMs: 100 }), directory);
     const attempt = assert.rejects(invocation.runAttempt({ attempt: 1 }), (error: unknown) => {
-      assert.equal(failedTurnResultOf(error), null, "nothing is left to disclose");
+      const stops = unestablishedStopsOf(failedTurnResultOf(error)?.diagnostics);
+      assert.equal(stops.length, undeletable ? 1 : 0);
+      if (undeletable) assert.match(stops[0]!.reason, /could not be deleted: the store is locked\./);
       return true;
     });
     await waitForCondition(async () => await turn() === "open", "the turn to start");
@@ -97,7 +100,7 @@ test("an opencode 2 worker that does not cancel its turn in time has its session
     await attempt;
     assert.equal(await turn(), "open");
     assert.deepEqual(await commands(), [`--standalone session delete ${SESSION}`]);
-  }, { stuck: true });
+  }, { stuck: true, undeletable });
 });
 
 test("only a stopped or killed opencode 2 run that did not cancel its turn leaves it open", async () => {

@@ -143,7 +143,8 @@ else if (command === "serve") {
       directory,
       log: () => readFile(path.join(directory, "log"), "utf8"),
       run: async () => {
-        const result = await new OpenCodeCliRunner(bin).run({ cwd: directory, providerModel, prompt: "fixture", lean: true });
+        const result = await new OpenCodeCliRunner(bin, { workerEnv: { OPENCODE_CONFIG_DIR: "" } })
+          .run({ cwd: directory, providerModel, prompt: "fixture", lean: true });
         assert.equal(result.exitCode, 0, result.stderr);
         return result.stdout.trim();
       }

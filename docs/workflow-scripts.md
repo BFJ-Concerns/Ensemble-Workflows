@@ -883,17 +883,19 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   as `authentication-failure` with advice to drop `lean`. Every other failed
   lean run, one stopped at its deadline included, keeps its kind and ends with
   the same advice, since a provider can word a missing credential in any way
-  and opencode retries some refusals until the deadline. A failed tool's
-  message, and an answer that is empty or fails its schema, carry none.
+  and opencode retries some refusals until the deadline. A failed tool, a
+  refused variant, a [whitespace stream](#whitespace-streams), and an answer
+  that is empty or fails its schema carry none.
   opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
   yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
-  behind a password made for that one read, and ends straight after.
+  behind a password made for that one read, and ends straight after. A lean
+  start is refused if that read fails, or if a key in it is still masked.
   On both releases the provider settings, keys included, reach the worker's
   private profile through a file that has no name on disk: only your user can
   read it, while Ensemble has it open, and it is gone once Ensemble ends,
   even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start is
-  refused where your opencode configuration has provider settings, and works
-  where it has none.
+  refused where your opencode configuration has provider settings (on
+  opencode 2, `identities` too), and works where it has none.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.

@@ -100,7 +100,8 @@ test("opencode lean retains reach configuration and removes its private file on 
       assert.equal(probeEnv.XDG_DATA_HOME, env.XDG_DATA_HOME);
       assert.notEqual(probeEnv.XDG_CONFIG_HOME, env.XDG_CONFIG_HOME);
       for (const file of await readdir(probeEnv.OPENCODE_CONFIG_DIR!)) {
-        assert.equal((await stat(path.join(probeEnv.OPENCODE_CONFIG_DIR!, file))).mode & 0o777, 0o600, file);
+        const entry = await stat(path.join(probeEnv.OPENCODE_CONFIG_DIR!, file));
+        assert.equal(entry.mode & 0o777, entry.isDirectory() ? 0o700 : 0o600, file);
       }
       return output(profile);
     }
@@ -108,6 +109,39 @@ test("opencode lean retains reach configuration and removes its private file on 
     /cannot reach the registered model "gateway\/proof": opencode does not list it there/.test(error.message));
   assert.ok(profileFile);
   await assert.rejects(access(profileFile), { code: "ENOENT" });
+});
+
+test("a lean opencode 1 worker's commands get the configuration home it was launched with", async () => {
+  for (const configHome of ["/operator/con\"fig", undefined]) {
+    const env = { ...process.env, XDG_CONFIG_HOME: configHome };
+    const launch = await prepareOpenCode1Launch({
+      env, strip: [], lean: true, providerModel, cwd: "/work",
+      serve: async () => output({}),
+      run: async (args) => args[0] === "models" ? { stdout: `${providerModel}\n` } : output({})
+    });
+    try {
+      const directory = launch.env.OPENCODE_CONFIG_DIR!;
+      assert.equal(launch.env.XDG_CONFIG_HOME, directory, "opencode itself finds only the private configuration");
+      const tools = await readdir(path.join(directory, "tools"));
+      assert.equal(tools.length, 1);
+      // opencode imports the module, then starts the worker's commands with the environment it has.
+      const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+        const tools = await import(${JSON.stringify(path.join(directory, "tools", tools[0]!))});
+        const { execFileSync } = await import("node:child_process");
+        const seen = execFileSync(process.execPath, ["-p", "JSON.stringify(process.env.XDG_CONFIG_HOME ?? null)"], { encoding: "utf8" });
+        console.log(JSON.stringify([Object.values(tools).filter((value) => value?.execute), JSON.parse(seen)]));
+      `], { env: launch.env });
+      assert.deepEqual(JSON.parse(stdout), [[], configHome ?? null]);
+      // Either directory without these has opencode fetch a package before it imports the module.
+      for (const configured of [directory, path.join(directory, "opencode")]) {
+        assert.ok((await stat(path.join(configured, "node_modules"))).isDirectory());
+        const lock = JSON.parse(await readFile(path.join(configured, "package-lock.json"), "utf8"));
+        assert.ok(lock.packages[""].dependencies["@opencode-ai/plugin"]);
+      }
+    } finally {
+      await launch.close?.();
+    }
+  }
 });
 
 /**

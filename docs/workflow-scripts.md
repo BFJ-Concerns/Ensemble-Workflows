@@ -911,6 +911,8 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   opening known to hold nothing from your configuration, such as the file
   that is not valid JSON; opencode can print a configuration whole, keys
   included, so the rest is withheld and the refusal says so.
+  The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
+  worker's would, so `git`, `gh` and the like find your settings and sign-ins.
   A lean worker reaches its provider with the credential an ordinary worker
   would use: a key in your opencode configuration, one kept by
   `opencode auth login`, or one the provider finds in your environment or home

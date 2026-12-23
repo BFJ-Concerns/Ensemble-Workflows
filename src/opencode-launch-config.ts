@@ -1,3 +1,6 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError, LeanStartUnsupportedError } from "./errors.js";
 import { list, object, parseObject } from "./opencode-json.js";
@@ -114,6 +117,7 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
       $schema: "https://opencode.ai/config.json",
       provider: operator.provider
     });
+    await restoreCommandConfigHome(directory, env.XDG_CONFIG_HOME);
     const isolated = {
       ...env,
       XDG_CONFIG_HOME: directory,
@@ -142,6 +146,32 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   } catch (error) {
     await close();
     throw error;
+  }
+}
+
+/**
+ * Gives the commands an opencode 1 worker runs the configuration home it was
+ * launched with, where `git`, `gh` and others keep their settings. opencode 1
+ * finds the operator's own configuration through `XDG_CONFIG_HOME` alone, reads
+ * the variable once as it starts, and hands its commands its environment as it
+ * then stands. It imports a configuration directory's `tools` modules before
+ * the model can call a tool, `OPENCODE_PURE` or not, so a module there that
+ * defines no tool can put the variable back.
+ */
+async function restoreCommandConfigHome(directory: string, configHome: string | undefined): Promise<void> {
+  const tools = path.join(directory, "tools");
+  await mkdir(tools, { mode: 0o700 });
+  await writeFile(path.join(tools, "command-config-home.js"), configHome === undefined
+    ? "delete process.env.XDG_CONFIG_HOME;\n"
+    : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};\n`, { mode: 0o600 });
+  // Before it imports them, opencode installs its plugin package from the npm
+  // registry into each of its configuration directories (this one, and the one
+  // it makes under XDG_CONFIG_HOME) whose lockfile does not already list it.
+  // The module needs no package, and a worker must not wait on the registry.
+  for (const configured of [directory, path.join(directory, "opencode")]) {
+    await mkdir(path.join(configured, "node_modules"), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(configured, "package-lock.json"),
+      JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }), { mode: 0o600 });
   }
 }
 

@@ -199,6 +199,8 @@ interface Submission {
   what: string;
   /** Whether the message carries the turn's prompt, so that its receipt moves `TurnDelivery`. */
   carriesTurn: boolean;
+  /** Set on a recovery nudge: it resumes work already being collected, so its receipt never moves `#answerMark`. */
+  resumes?: true;
   /**
    * The text the valve submits instead when it closes a native input
    * request first (`SteerOptions`). Unset, the message goes behind an
@@ -301,6 +303,15 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #deliveryFailure: ClaudeDeliveryError | null = null;
   /** Start of the current answer's work; recovery-nudge receipts never move it. */
   #collectionMark = 0;
+  /**
+   * Where the message this attempt is collecting an answer to reached the
+   * model, once its receipt is verified. A worker still on earlier work can
+   * finish it between the submission and that point, and what it says there
+   * answers the earlier work, never this message. 0 until then.
+   */
+  #answerMark = 0;
+  /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
+  #queued: Submission[] = [];
 
   #pollIntervalMs: number;
   #receiptTimeoutMs: number;
@@ -394,6 +405,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#usageAtSettlement = null;
     this.#waits = [];
     this.#nudges = 0;
+    this.#queued = [];
     // An existing held session has no evidence window for this attempt
     // until it starts collecting a pending turn or reads a new input mark.
     let fromIndex: number | null = this.#multiTurn && this.#handle !== null ? null : 0;
@@ -429,8 +441,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         // A turn can settle while the valve is refusing its recovery nudge.
         // Collect that answer or diagnostic before attempting more input.
-        const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) ||
-          (turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0));
+        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -681,7 +692,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     fromIndex: number,
     observers: AttemptObservers
   ): Promise<TurnResult> {
-    this.#collectionMark = fromIndex;
+    this.#collectFrom(fromIndex);
     this.#deliveryFailure = null;
     const message = inSessionCorrection(previousFailure);
     await this.#deliver(handle, { message, mark: fromIndex, what: "the correction", carriesTurn: false }, observers);
@@ -691,14 +702,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
   /**
    * The one way a message enters a live session: submit it through the
-   * valve, then require its receipt. Returns only when the transcript shows
-   * the session holding the message exactly as sent. The valve did not
+   * valve, then require its receipt (`#requireReceipt`). The valve did not
    * submit → `ClaudeValveError`: nothing reached the session and nothing is
    * pending.
    */
   async #deliver(handle: ClaudeSessionHandle, submission: Submission, observers: AttemptObservers): Promise<void> {
     if (this.#lost !== null) throw new ClaudeWorkerLostError(this.#lost.reason);
-    if (submission.carriesTurn) this.#collectionMark = submission.mark;
+    if (submission.carriesTurn) this.#collectFrom(submission.mark);
     // A message the valve reaches by closing a native prompt says so, since
     // Claude Code answers a tool call held there as though a person had
     // refused it. A leading command cannot take the account in front of it
@@ -738,14 +748,35 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
-      this.#collectionMark = submission.mark;
+      this.#collectFrom(submission.mark);
     }
+  }
+
+  /** Open the window an answer is collected from; the message it answers has yet to reach the model. */
+  #collectFrom(mark: number): void {
+    this.#collectionMark = mark;
+    this.#answerMark = 0;
+  }
+
+  /** Where the answer itself can start in a window opened at `fromIndex`. */
+  #answerFrom(fromIndex: number): number {
+    return Math.max(fromIndex, this.#answerMark);
+  }
+
+  /** Whether the transcript holds a settled answer, with no message still waiting to be taken in and no background task outstanding. */
+  #answered(entries: TranscriptEntry[], fromIndex: number): boolean {
+    const answerFrom = this.#answerFrom(fromIndex);
+    return this.#queued.length === 0 && (endsInSyntheticReply(entries, answerFrom) ||
+      (turnComplete(entries, answerFrom) && outstandingBackgroundTasks(entries, fromIndex).length === 0));
   }
 
   /**
    * Require an accepted submission's receipt, whichever of the launch and
-   * the valve submitted it. Returns only when the transcript shows the
-   * session holding the message exactly as sent.
+   * the valve submitted it. Returns when the transcript shows the session
+   * holding the message exactly as sent, or shows Claude Code keeping it for
+   * the running turn to take in. A queued message is not lost, and only the
+   * turn's own limits bound the wait for it, so `#runToCompletion` watches
+   * for the rest of its receipt (`#settleQueued`).
    *
    * - The receipt differs → `ClaudeDeliveryError`. The session took a turn
    *   on text nobody sent. In a held session that turn is followed to its
@@ -763,13 +794,67 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    */
   async #requireReceipt(handle: ClaudeSessionHandle, submission: Submission, observers: AttemptObservers): Promise<void> {
     const receipt = await this.#awaitReceipt(handle, submission, observers);
+    if (receipt.state === "queued") {
+      this.#queued.push(submission);
+      return;
+    }
+    await this.#settleReceipt(handle, submission, receipt, observers);
+  }
+
+  /**
+   * Read the receipts of the queued messages again, oldest first, as Claude
+   * Code takes them in that order. One it took off the queue without giving
+   * it to the model fails the attempt, and may be sent again.
+   */
+  async #settleQueued(handle: ClaudeSessionHandle, entries: TranscriptEntry[], observers: AttemptObservers): Promise<void> {
+    for (let next = this.#queued[0]; next !== undefined; next = this.#queued[0]) {
+      const receipt = this.#receiptOf(entries, next);
+      if (receipt.state === "queued") return;
+      this.#queued.shift();
+      if (receipt.state === "missing") throw this.#untakenFailure(next, "Claude Code dropped it from its queue");
+      await this.#settleReceipt(handle, next, receipt, observers);
+    }
+  }
+
+  /** The failure of a queued message the model never saw. Nothing is left pending, so the next attempt sends it again. */
+  #untakenFailure(submission: Submission, how: string): ClaudeDeliveryError {
+    if (this.#isPending(submission)) this.#pending = null;
+    return new ClaudeDeliveryError(
+      `${submission.what} was submitted and queued behind the running turn, but ${how} before the worker received it: sent ${textIdentity(submission.message)}`);
+  }
+
+  /** Whether `submission` is the one `#pending` holds; a nudge can be queued behind it. */
+  #isPending(submission: Submission): boolean {
+    return this.#pending !== null && this.#pending.mark === submission.mark && this.#pending.message === submission.message;
+  }
+
+  /** The transcript's word on a submission: its receipt, or that the command its turn opens with ran no skill. */
+  #receiptOf(entries: TranscriptEntry[], submission: Submission): SubmissionReceipt | CommandNotSkill {
+    const ahead = this.#queued.filter(queued => queued !== submission).map(queued => queued.message);
+    const receipt = submissionReceipt(entries, submission.mark, submission.message, ahead);
+    const command = submission.carriesTurn ? openingCommand(submission.message) : null;
+    const ran = receipt.state === "verified" || command === null ? null : unrunCommand(entries, submission.mark, command);
+    return ran !== null && command !== null ? { state: "command-not-skill", command, ran } : receipt;
+  }
+
+  /** Act on a receipt that has said all it will: return where the message arrived as sent, and throw otherwise. */
+  async #settleReceipt(
+    handle: ClaudeSessionHandle,
+    submission: Submission,
+    receipt: Exclude<SubmissionReceipt, { state: "queued" }> | CommandNotSkill,
+    observers: AttemptObservers
+  ): Promise<void> {
     if (receipt.state === "command-not-skill") {
       this.#pending = null;
       throw new ClaudeCommandNotSkillError(commandNotSkillAccount(submission.what, receipt.command, receipt.ran));
     }
     if (receipt.state === "verified") {
-      this.#pending = null;
-      if (submission.carriesTurn) {
+      // A submission of an earlier turn stays pending until its own work has
+      // been followed to its end (`#accountForPending`).
+      const answersTurn = !this.#isPending(submission) || this.#pending?.answersTurn === true;
+      if (this.#isPending(submission) && answersTurn) this.#pending = null;
+      if (submission.resumes !== true) this.#answerMark = receipt.at;
+      if (submission.carriesTurn && answersTurn) {
         this.#turn = "verified";
         this.#deliveryFailure = null;
       }
@@ -805,15 +890,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     for (;;) {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      const receipt: SubmissionReceipt =
-        transcript === null
-          ? { state: "missing" }
-          : submissionReceipt(transcript.entries, submission.mark, submission.message);
-      const ran = receipt.state === "verified" || transcript === null || command === null
-        ? null : unrunCommand(transcript.entries, submission.mark, command);
-      if (ran !== null && command !== null) {
-        return { state: "command-not-skill", command, ran };
-      }
+      const receipt: SubmissionReceipt | CommandNotSkill =
+        transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
       let status: ClaudeSessionStatus | null = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -888,6 +966,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * - Verified, and it answers the turn in progress → it was delivered
    *   after all, only late. Its reply is this attempt's result, and nothing
    *   is sent.
+   * - Queued → Claude Code still has it for the running turn to take in. It
+   *   is waited for, and then judged as a verified one is.
    * - Anything else — it arrived as different text, or it belongs to a turn
    *   that has already settled — is a turn nobody is waiting on. It is
    *   followed to its end and the attempt fails with its text and spend, so
@@ -907,6 +987,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       this.#pending = null;
       return null;
     }
+    if (receipt.state === "queued") this.#queued.unshift(pending);
+    if (receipt.state === "verified" && pending.resumes !== true) this.#answerMark = receipt.at;
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
         // Preserve this task receipt before following work that may itself
@@ -921,7 +1003,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     }
     const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
     this.#pending = null;
-    if (receipt.state === "verified" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
+    if (receipt.state !== "differing" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
       return this.#buildResult(handle, transcript, this.#collectionMark);
     }
     if (pending.answersTurn && this.#deliveryFailure !== null) throw this.#deliveryFailure;
@@ -1048,9 +1130,11 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             // Liveness reporting must never take the turn down with it.
           }
         }
+        await this.#settleQueued(handle, transcript.entries, observers);
+        const answerFrom = this.#answerFrom(fromIndex);
         // A client rejection ends this request even if background work is
         // still listed. Its diagnostic is collected by #buildResult.
-        if (endsInSyntheticReply(transcript.entries, fromIndex)) return transcript;
+        if (this.#queued.length === 0 && endsInSyntheticReply(transcript.entries, answerFrom)) return transcript;
         const outstanding = outstandingBackgroundTasks(transcript.entries, fromIndex);
         const current = this.#noteWaits(outstanding);
         awaitingTask = current !== null;
@@ -1062,7 +1146,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             // Same contract as liveness: reporting never affects the turn.
           }
         }
-        if (turnComplete(transcript.entries, fromIndex) && !awaitingTask) {
+        if (this.#queued.length === 0 && turnComplete(transcript.entries, answerFrom) && !awaitingTask) {
           return transcript;
         }
         for (const output of streamOutputSince(transcript.entries, observedEntries)) {
@@ -1139,18 +1223,22 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (endsInSyntheticReply(latest.entries, fromIndex) ||
-          (turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0)) {
-          return latest;
-        }
+        if (this.#answered(latest.entries, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
         const mark = latest.entries.length;
-        await this.#deliver(handle, {
-          message: BLOCKED_NUDGE, onInputClosed: closedPromptNudge, mark, what: "the blocked-worker nudge", carriesTurn: false
-        }, observers);
+        // A message queued behind the blocked turn is still the one to
+        // account for, whatever becomes of the nudge that unblocks it.
+        const waiting = this.#queued.length > 0 ? this.#pending : null;
+        try {
+          await this.#deliver(handle, {
+            message: BLOCKED_NUDGE, onInputClosed: closedPromptNudge, mark, what: "the blocked-worker nudge", carriesTurn: false, resumes: true
+          }, observers);
+        } finally {
+          if (waiting !== null) this.#pending = waiting;
+        }
         continue;
       }
 
@@ -1159,9 +1247,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       // "busy" both reset the window rather than feed it. A worker with no
       // transcript at all is the first-life guard's diagnosis, not this
       // one's — collection presumes there is something to collect from.
-      if (sawLife && !awaitingTask && (status.state === "done" || status.status === "idle")) {
+      // A session at rest takes a queued message at once, so one still
+      // waiting there is never taken, whatever else the session waits for.
+      const queued = this.#queued[0];
+      if (sawLife && (!awaitingTask || queued !== undefined) && (status.state === "done" || status.status === "idle")) {
         settledPolls += 1;
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
+          if (queued !== undefined) throw this.#untakenFailure(queued, "the session settled");
           throw new ClaudeCollectionError(
             "session settled but its transcript never proved the turn complete"
           );
@@ -1171,7 +1263,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       }
 
       if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
+        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` +
+          (queued === undefined ? "" : `, and ${queued.what} was still queued behind its running turn`));
       }
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
@@ -1218,17 +1311,20 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #collectAtShutdown(evidence: FailureEvidence, fromIndex: number): TurnResult | null {
     const handle = this.#handle;
     const entries = evidence.transcript.entries;
-    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null ||
-        endsInSyntheticReply(entries, fromIndex)) return null;
+    if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
       // Dispatch or valve delivery can return after close started. Text is
       // this turn's only if the native receipt proves the submission arrived
       // as sent, including a recovery nudge still pending at cancellation.
-      if (!pending.answersTurn || submissionReceipt(entries, pending.mark, pending.message).state !== "verified") return null;
+      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
+      if (pending.resumes !== true) this.#answerMark = receipt.at;
+      this.#queued = [];
     }
-    if (this.#turn !== "verified") return null;
+    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) ||
+        endsInSyntheticReply(entries, this.#answerFrom(fromIndex))) return null;
     this.#noteWaits(outstandingBackgroundTasks(entries, fromIndex));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
@@ -1240,8 +1336,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
 
-  #buildResult(handle: ClaudeSessionHandle, transcript: Pick<TranscriptFile, "entries" | "text">, fromIndex: number): TurnResult {
+  #buildResult(handle: ClaudeSessionHandle, transcript: Pick<TranscriptFile, "entries" | "text">, collectionMark: number): TurnResult {
     const entries = transcript.entries;
+    const fromIndex = this.#answerFrom(collectionMark);
     const text = finalAssistantText(entries, fromIndex) ?? "";
     if (endsInSyntheticReply(entries, fromIndex)) {
       // Claude Code answered in place of a model (an unknown model id, a
@@ -1316,7 +1413,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(fromIndex: number, error?: Error): Promise<FailureEvidence | null> {
+  async #tryFailureEvidence(collectionMark: number, error?: Error): Promise<FailureEvidence | null> {
+    const fromIndex = this.#answerFrom(collectionMark);
     let handle: Pick<ClaudeSessionHandle, "sessionId"> | null = this.#handle;
     let transcript: Pick<TranscriptFile, "text" | "entries"> | null;
     if (this.#handle === null) {
@@ -1351,7 +1449,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     return this.#usageEvent(evidence.handle, evidence.usage, evidence.usage);
   }
 
-  #attachWorkerText(error: Error, evidence: FailureEvidence, fromIndex: number): void {
+  #attachWorkerText(error: Error, evidence: FailureEvidence, collectionMark: number): void {
+    const fromIndex = this.#answerFrom(collectionMark);
     const transcript = evidence.transcript;
     if (endsInSyntheticReply(transcript.entries, fromIndex)) {
       // Claude Code composed the last reply itself, so the text on the
@@ -1440,7 +1539,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#refused = null;
     this.#turn = "unsent";
     this.#deliveryFailure = null;
-    this.#collectionMark = 0;
+    this.#queued = [];
+    this.#collectFrom(0);
     if (handle === null) {
       return;
     }

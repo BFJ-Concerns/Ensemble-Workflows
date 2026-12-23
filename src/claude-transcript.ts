@@ -24,16 +24,20 @@ export interface TranscriptEntry {
   isCompactSummary?: boolean;
   origin?: { kind?: unknown };
   message?: TranscriptMessage;
-  /** A `system` row's own text, such as Claude Code's notice of an unknown command. Read by `unrunCommand`. */
+  /** A `system` row's own text, such as Claude Code's notice of an unknown command (`unrunCommand`), or the prompt a `queue-operation` row is about. */
   content?: unknown;
+  /** What a `queue-operation` row did with its prompt: `enqueue`, `dequeue` or `remove`. Read by `submissionReceipt`. */
+  operation?: unknown;
+  /** Why a `remove` took a prompt off the queue: `absorbed_mid_turn` where the running turn took it in. */
+  reason?: unknown;
   /** Claude Code's persisted EnterWorktree state, or null after exiting it. */
   worktreeSession?: unknown;
   /**
    * Claude Code's record of a queued prompt absorbed into a turn already
    * in flight (`attachment.type === "queued_command"`, the prompt in
-   * `attachment.prompt`): a task notification that lands mid-turn reaches
-   * the model this way rather than as a `user` row. Read by
-   * `outstandingBackgroundTasks`.
+   * `attachment.prompt`): a message or a task notification that lands
+   * mid-turn reaches the model this way rather than as a `user` row. Read
+   * by `submittedUserText` and `outstandingBackgroundTasks`.
    */
   attachment?: unknown;
   /**
@@ -98,9 +102,16 @@ function expandedCommand(content: string): ExpandedCommand | null {
  * Claude records an expanded slash command as command-name/command-args;
  * reconstruct that submission, its name and arguments joined by one space,
  * so its arguments receive the same equality check as plain text.
- * Ordinary submissions remain unwrapped strings.
+ * Ordinary submissions remain unwrapped strings. One the session took in
+ * during a running turn is an `attachment` row, whose `commandMode` tells
+ * it from a task notification.
  */
 export function submittedUserText(entry: TranscriptEntry): string | null {
+  if (entry.type === "attachment") {
+    const attachment = asRecord(entry.attachment);
+    return attachment?.type === "queued_command" && attachment.commandMode === "prompt" && typeof attachment.prompt === "string"
+      ? attachment.prompt : null;
+  }
   if (entry.type !== "user" || entry.isMeta || entry.isCompactSummary || entry.origin?.kind === "task-notification") return null;
   const content = entry.message?.content;
   if (typeof content !== "string") return null;
@@ -129,7 +140,11 @@ function commandReceives(content: string, message: string): boolean {
  * What the transcript shows the session received for one submitted message
  * — the only evidence that a submission was delivered.
  *
- * - `verified` — the session holds the message exactly as sent.
+ * - `verified` — the session holds the message exactly as sent, in the
+ *   entry at `at`. What the model writes after that entry can answer it.
+ * - `queued` — Claude Code has the message exactly as sent, and is keeping
+ *   it until the running turn can take it in or ends. The model has not
+ *   seen it yet.
  * - `differing` — the session took a submission in its place whose text is
  *   not the message (`received`). A turn is running, or ran, on text nobody
  *   sent; its reply answers that text and is never the message's answer.
@@ -137,7 +152,8 @@ function commandReceives(content: string, message: string): boolean {
  *   none will land: a later read from the same mark may find one.
  */
 export type SubmissionReceipt =
-  | { state: "verified" }
+  | { state: "verified"; at: number }
+  | { state: "queued" }
   | { state: "differing"; received: string }
   | { state: "missing" };
 
@@ -145,11 +161,17 @@ export type SubmissionReceipt =
  * Read the receipt for `message`, submitted when the transcript held `mark`
  * entries: the first submission recorded at or after the mark, compared
  * with the message for equality and nothing looser, save the unrecorded
- * separator of an expanded command (`commandReceives`). Pure, so the same
- * submission can be judged again from the same mark for as long as its
- * receipt is missing.
+ * separator of an expanded command (`commandReceives`). A message Claude
+ * Code queued is already known to have arrived as sent, so a different
+ * submission ahead of it is another message's and is passed over, as are
+ * the messages the caller names as still queued `ahead` of it. Pure, so
+ * the same submission can be judged again from the same mark for as long as
+ * its receipt is missing or queued.
  */
-export function submissionReceipt(entries: TranscriptEntry[], mark: number, message: string): SubmissionReceipt {
+export function submissionReceipt(
+  entries: TranscriptEntry[], mark: number, message: string, ahead: readonly string[] = []
+): SubmissionReceipt {
+  const queued = isQueued(entries, mark, message);
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const received = entry === undefined ? null : submittedUserText(entry);
@@ -157,10 +179,29 @@ export function submissionReceipt(entries: TranscriptEntry[], mark: number, mess
       continue;
     }
     const content = entry?.message?.content;
-    return received === message || content === message || (typeof content === "string" && commandReceives(content, message))
-      ? { state: "verified" } : { state: "differing", received };
+    if (received === message || content === message || (typeof content === "string" && commandReceives(content, message))) {
+      return { state: "verified", at: index };
+    }
+    if (!queued && !ahead.includes(received)) return { state: "differing", received };
   }
-  return { state: "missing" };
+  return { state: queued ? "queued" : "missing" };
+}
+
+/**
+ * Whether Claude Code queued `message` at or after `mark` and has not
+ * dropped it since (rows measured on Claude Code 2.1.341 and 2.1.357). It
+ * leaves the queue for the model by a `dequeue`, which names no prompt, or
+ * by a `remove` with the reason `absorbed_mid_turn`; the row that delivers
+ * it follows either.
+ */
+function isQueued(entries: TranscriptEntry[], mark: number, message: string): boolean {
+  let queued = false;
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.operation === "enqueue") queued = true;
+    if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
+  }
+  return queued;
 }
 
 /**

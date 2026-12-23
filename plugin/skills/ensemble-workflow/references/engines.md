@@ -137,7 +137,10 @@ Workers are Claude Code background sessions.
   turn since: the retry then takes that turn's answer or failure and
   sends nothing. Without the session or `tmux` a one-shot call dispatches its task afresh, and a held session, which is
   never restarted, fails the turn.
-  The message gives one of three accounts. For an editor that was still
+  The message gives one of four accounts. For an editor already open on the
+  prompt before the delivery, which the runtime leaves open, it names the
+  editor's command and says that closing it lets the message through. For
+  one that opened during the delivery and was still
   open, it names the command Claude Code ran. For one that had already
   exited or could not be started, it says that Claude Code came back from
   its prompt editor without the one Ensemble set having run, and quotes the

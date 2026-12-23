@@ -152,13 +152,38 @@ test("submissionReceipt judges the first submission after the mark by equality, 
   assert.deepEqual(read([]), { state: "missing" });
   // Rows no submission wrote are passed over, on the way to one or to none.
   assert.deepEqual(read([toolResult, assistant([textBlock("working")])]), { state: "missing" });
-  assert.deepEqual(read([toolResult, submitted("now fix the tests")]), { state: "verified" });
+  assert.deepEqual(read([toolResult, submitted("now fix the tests")]), { state: "verified", at: mark + 1 });
   // Equality and nothing looser: one trimmed character is a different text,
   // and the first submission decides even when an exact copy follows it.
   assert.deepEqual(read([submitted("now fix the tests "), submitted("now fix the tests")]), {
     state: "differing",
     received: "now fix the tests "
   });
+});
+
+test("submissionReceipt follows a message Claude Code queued until the model has it", () => {
+  // Rows as Claude Code 2.1.357 writes them for a message sent to a busy session.
+  const operation = (fields: object): string => JSON.stringify({ type: "queue-operation", ...fields });
+  const attached = (prompt: string, commandMode = "prompt"): string => JSON.stringify({
+    type: "attachment", attachment: { type: "queued_command", prompt, commandMode, delivery_id: "d1" }
+  });
+  const submitted = (content: string): string => JSON.stringify({ type: "user", message: { role: "user", content } });
+  const message = "look again";
+  const enqueued = operation({ operation: "enqueue", content: message });
+  const absorbed = operation({ operation: "remove", reason: "absorbed_mid_turn", content: message });
+  const read = (rows: string[], ahead?: string[]) => submissionReceipt(parseTranscriptText(rows.join("\n")), 0, message, ahead);
+
+  assert.deepEqual(read([enqueued, assistant([textBlock("earlier work")])]), { state: "queued" });
+  assert.deepEqual(read([enqueued, absorbed]), { state: "queued" }, "the row that delivers it is still to come");
+  assert.deepEqual(read([enqueued, absorbed, attached(message)]), { state: "verified", at: 2 });
+  assert.deepEqual(read([enqueued, operation({ operation: "dequeue" }), submitted(message)]), { state: "verified", at: 2 });
+  // A task notification reaches the model by the same row and is nobody's message.
+  assert.deepEqual(read([attached(message, "task-notification")]), { state: "missing" });
+  assert.deepEqual(read([enqueued, operation({ operation: "remove", content: message })]), { state: "missing" });
+  // Claude Code has the queued message as sent, so another one taken in first is not a garbled copy of it.
+  assert.deepEqual(read([enqueued, attached("an older message")]), { state: "queued" });
+  assert.deepEqual(read([attached("an older message")]), { state: "differing", received: "an older message" });
+  assert.deepEqual(read([attached("an older message")], ["an older message"]), { state: "missing" });
 });
 
 test("submissionReceipt verifies an expanded command whatever whitespace separated its name from its arguments", () => {

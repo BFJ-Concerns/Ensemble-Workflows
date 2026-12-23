@@ -21220,6 +21220,10 @@ function expandedCommand(content) {
   return command === null ? null : { name: command[1] ?? "", args: command[2] ?? "" };
 }
 function submittedUserText(entry) {
+  if (entry.type === "attachment") {
+    const attachment = asRecord(entry.attachment);
+    return attachment?.type === "queued_command" && attachment.commandMode === "prompt" && typeof attachment.prompt === "string" ? attachment.prompt : null;
+  }
   if (entry.type !== "user" || entry.isMeta || entry.isCompactSummary || entry.origin?.kind === "task-notification") return null;
   const content = entry.message?.content;
   if (typeof content !== "string") return null;
@@ -21234,7 +21238,8 @@ function commandReceives(content, message) {
   const separator = message.length - command.name.length - command.args.length;
   return separator > 0 && message.startsWith(command.name) && message.endsWith(command.args) && /^\s+$/.test(message.slice(command.name.length, command.name.length + separator));
 }
-function submissionReceipt(entries, mark, message) {
+function submissionReceipt(entries, mark, message, ahead = []) {
+  const queued = isQueued(entries, mark, message);
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const received = entry === void 0 ? null : submittedUserText(entry);
@@ -21242,9 +21247,21 @@ function submissionReceipt(entries, mark, message) {
       continue;
     }
     const content = entry?.message?.content;
-    return received === message || content === message || typeof content === "string" && commandReceives(content, message) ? { state: "verified" } : { state: "differing", received };
+    if (received === message || content === message || typeof content === "string" && commandReceives(content, message)) {
+      return { state: "verified", at: index };
+    }
+    if (!queued && !ahead.includes(received)) return { state: "differing", received };
   }
-  return { state: "missing" };
+  return { state: queued ? "queued" : "missing" };
+}
+function isQueued(entries, mark, message) {
+  let queued = false;
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.operation === "enqueue") queued = true;
+    if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
+  }
+  return queued;
 }
 function openingCommand(message) {
   const command = /^(\/[a-zA-Z0-9_][a-zA-Z0-9:_-]*)(?:\s|$)/.exec(message);
@@ -22740,6 +22757,8 @@ var ClaudeCliControlPlane = class {
         fs.copyFileSync(${JSON.stringify(payload)}, process.argv.at(-1));
         fs.writeFileSync(${JSON.stringify(copied)}, "complete", { mode: 0o600 });
       `, { mode: 448 });
+      const drafting = await this.#editorOnTerminal(handle, editor, signal);
+      if (drafting !== null) return { submitted: false, otherEditor: true, reason: openEditorAccount(drafting) };
       for (let attachment = 1; ; attachment += 1) {
         const created = await this.#launch(this.#tmuxBin, [
           ...server,
@@ -22759,6 +22778,10 @@ var ClaudeCliControlPlane = class {
         await delay(this.#valveAttachSettleMs, signal);
         const copyDeadline = Date.now() + this.#valveDeliveryTimeoutMs;
         if (attachment === 1) {
+          const windowed = (await this.#otherPromptEditors(handle, editor))[0];
+          if (windowed !== void 0 && await this.#promptLent(server, valve, signal)) {
+            return { submitted: false, otherEditor: true, reason: openEditorAccount(windowed.command) };
+          }
           const awaiting = status.waitingFor !== void 0 ? (await this.poll(handle)).waitingFor : void 0;
           if (awaiting !== void 0) {
             const cancelled = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "Escape"]);
@@ -22867,9 +22890,34 @@ var ClaudeCliControlPlane = class {
     for (const pid of /* @__PURE__ */ new Set([...await this.#findTaggedProcesses(handle.name), ...onTerminal])) {
       const command = await commandOf(pid);
       if (command === "" || command === own || command.includes(helper)) continue;
-      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command });
+      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command, onTerminal: onTerminal.has(pid) });
     }
     return editors;
+  }
+  /**
+   * The command of an editor that holds the session's terminal, or null. It
+   * takes every key typed at the session, so no message can reach the
+   * prompt while it is open. Two looks must find the same process, since an
+   * editor on its way out is no obstacle.
+   */
+  async #editorOnTerminal(handle, helper, signal) {
+    const look = async () => (await this.#otherPromptEditors(handle, helper)).filter(({ onTerminal }) => onTerminal);
+    const first = await look();
+    if (first.length === 0) return null;
+    await delay(PROMPT_EDITOR_CHECK_MS, signal);
+    const pids = new Set(first.map(({ pid }) => pid));
+    const holding = (await look()).filter(({ pid }) => pids.has(pid));
+    return (holding.find(({ command }) => PROMPT_EDITOR_FILE.test(command)) ?? holding[0])?.command ?? null;
+  }
+  /** Whether the attached session shows that it is waiting for an editor with a window of its own to close. */
+  async #promptLent(server, valve, signal) {
+    const timeout = AbortSignal.timeout(VALVE_PANE_CAPTURE_TIMEOUT_MS);
+    const capture = await this.#run(
+      this.#tmuxBin,
+      [...server, "capture-pane", "-p", "-t", valve],
+      signal === void 0 ? timeout : AbortSignal.any([signal, timeout])
+    );
+    return capture.ok && capture.stdout.search(PROMPT_EDITOR_OPEN) !== -1;
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
@@ -23346,6 +23394,9 @@ async function promptEditorNotice(screen, signal) {
     signal?.throwIfAborted();
   }
 }
+function openEditorAccount(command) {
+  return `an editor is already open on the session's prompt (${boundedEvidence(command, 200)}); Ensemble left it open and typed nothing. Closing it lets the message through`;
+}
 function otherEditorAccount(miss, notice, closed) {
   const opened = miss.kind === "none" ? "Claude Code found no prompt editor to open, although Ensemble had set one" : miss.kind === "open" ? `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(miss.command, 200)})` : "Claude Code came back from its prompt editor without the one Ensemble set having run " + (notice === null ? "(it gave no reason)" : `(it said: ${boundedEvidence(notice, 200)})`);
   const tried = closed ? "and did so again when Ensemble attached to the session afresh" : "and Ensemble could not close it";
@@ -23443,6 +23494,15 @@ var ClaudeEngineInvocation = class {
   #deliveryFailure = null;
   /** Start of the current answer's work; recovery-nudge receipts never move it. */
   #collectionMark = 0;
+  /**
+   * Where the message this attempt is collecting an answer to reached the
+   * model, once its receipt is verified. A worker still on earlier work can
+   * finish it between the submission and that point, and what it says there
+   * answers the earlier work, never this message. 0 until then.
+   */
+  #answerMark = 0;
+  /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
+  #queued = [];
   #pollIntervalMs;
   #receiptTimeoutMs;
   #firstLifeTimeoutMs;
@@ -23524,6 +23584,7 @@ var ClaudeEngineInvocation = class {
     this.#usageAtSettlement = null;
     this.#waits = [];
     this.#nudges = 0;
+    this.#queued = [];
     let fromIndex = this.#multiTurn && this.#handle !== null ? null : 0;
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
@@ -23551,7 +23612,7 @@ var ClaudeEngineInvocation = class {
         const mark = latest.entries.length;
         const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
-        const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0);
+        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -23748,7 +23809,7 @@ var ClaudeEngineInvocation = class {
     }
   }
   async #correctInSession(handle, previousFailure, fromIndex, observers) {
-    this.#collectionMark = fromIndex;
+    this.#collectFrom(fromIndex);
     this.#deliveryFailure = null;
     const message = inSessionCorrection(previousFailure);
     await this.#deliver(handle, { message, mark: fromIndex, what: "the correction", carriesTurn: false }, observers);
@@ -23757,14 +23818,13 @@ var ClaudeEngineInvocation = class {
   }
   /**
    * The one way a message enters a live session: submit it through the
-   * valve, then require its receipt. Returns only when the transcript shows
-   * the session holding the message exactly as sent. The valve did not
+   * valve, then require its receipt (`#requireReceipt`). The valve did not
    * submit → `ClaudeValveError`: nothing reached the session and nothing is
    * pending.
    */
   async #deliver(handle, submission, observers) {
     if (this.#lost !== null) throw new ClaudeWorkerLostError(this.#lost.reason);
-    if (submission.carriesTurn) this.#collectionMark = submission.mark;
+    if (submission.carriesTurn) this.#collectFrom(submission.mark);
     const onInputClosed = submission.onInputClosed ?? (openingCommand(submission.message) === null ? (closed) => closedPromptPreface(closed, submission.message) : void 0);
     const textFor = (closed) => closed !== void 0 && onInputClosed !== void 0 ? onInputClosed(closed) : submission.message;
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== void 0 ? { onInputClosed } : {});
@@ -23792,13 +23852,30 @@ var ClaudeEngineInvocation = class {
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
-      this.#collectionMark = submission.mark;
+      this.#collectFrom(submission.mark);
     }
+  }
+  /** Open the window an answer is collected from; the message it answers has yet to reach the model. */
+  #collectFrom(mark) {
+    this.#collectionMark = mark;
+    this.#answerMark = 0;
+  }
+  /** Where the answer itself can start in a window opened at `fromIndex`. */
+  #answerFrom(fromIndex) {
+    return Math.max(fromIndex, this.#answerMark);
+  }
+  /** Whether the transcript holds a settled answer, with no message still waiting to be taken in and no background task outstanding. */
+  #answered(entries, fromIndex) {
+    const answerFrom = this.#answerFrom(fromIndex);
+    return this.#queued.length === 0 && (endsInSyntheticReply(entries, answerFrom) || turnComplete(entries, answerFrom) && outstandingBackgroundTasks(entries, fromIndex).length === 0);
   }
   /**
    * Require an accepted submission's receipt, whichever of the launch and
-   * the valve submitted it. Returns only when the transcript shows the
-   * session holding the message exactly as sent.
+   * the valve submitted it. Returns when the transcript shows the session
+   * holding the message exactly as sent, or shows Claude Code keeping it for
+   * the running turn to take in. A queued message is not lost, and only the
+   * turn's own limits bound the wait for it, so `#runToCompletion` watches
+   * for the rest of its receipt (`#settleQueued`).
    *
    * - The receipt differs → `ClaudeDeliveryError`. The session took a turn
    *   on text nobody sent. In a held session that turn is followed to its
@@ -23816,13 +23893,56 @@ var ClaudeEngineInvocation = class {
    */
   async #requireReceipt(handle, submission, observers) {
     const receipt = await this.#awaitReceipt(handle, submission, observers);
+    if (receipt.state === "queued") {
+      this.#queued.push(submission);
+      return;
+    }
+    await this.#settleReceipt(handle, submission, receipt, observers);
+  }
+  /**
+   * Read the receipts of the queued messages again, oldest first, as Claude
+   * Code takes them in that order. One it took off the queue without giving
+   * it to the model fails the attempt, and may be sent again.
+   */
+  async #settleQueued(handle, entries, observers) {
+    for (let next = this.#queued[0]; next !== void 0; next = this.#queued[0]) {
+      const receipt = this.#receiptOf(entries, next);
+      if (receipt.state === "queued") return;
+      this.#queued.shift();
+      if (receipt.state === "missing") throw this.#untakenFailure(next, "Claude Code dropped it from its queue");
+      await this.#settleReceipt(handle, next, receipt, observers);
+    }
+  }
+  /** The failure of a queued message the model never saw. Nothing is left pending, so the next attempt sends it again. */
+  #untakenFailure(submission, how) {
+    if (this.#isPending(submission)) this.#pending = null;
+    return new ClaudeDeliveryError(
+      `${submission.what} was submitted and queued behind the running turn, but ${how} before the worker received it: sent ${textIdentity(submission.message)}`
+    );
+  }
+  /** Whether `submission` is the one `#pending` holds; a nudge can be queued behind it. */
+  #isPending(submission) {
+    return this.#pending !== null && this.#pending.mark === submission.mark && this.#pending.message === submission.message;
+  }
+  /** The transcript's word on a submission: its receipt, or that the command its turn opens with ran no skill. */
+  #receiptOf(entries, submission) {
+    const ahead = this.#queued.filter((queued) => queued !== submission).map((queued) => queued.message);
+    const receipt = submissionReceipt(entries, submission.mark, submission.message, ahead);
+    const command = submission.carriesTurn ? openingCommand(submission.message) : null;
+    const ran = receipt.state === "verified" || command === null ? null : unrunCommand(entries, submission.mark, command);
+    return ran !== null && command !== null ? { state: "command-not-skill", command, ran } : receipt;
+  }
+  /** Act on a receipt that has said all it will: return where the message arrived as sent, and throw otherwise. */
+  async #settleReceipt(handle, submission, receipt, observers) {
     if (receipt.state === "command-not-skill") {
       this.#pending = null;
       throw new ClaudeCommandNotSkillError(commandNotSkillAccount(submission.what, receipt.command, receipt.ran));
     }
     if (receipt.state === "verified") {
-      this.#pending = null;
-      if (submission.carriesTurn) {
+      const answersTurn = !this.#isPending(submission) || this.#pending?.answersTurn === true;
+      if (this.#isPending(submission) && answersTurn) this.#pending = null;
+      if (submission.resumes !== true) this.#answerMark = receipt.at;
+      if (submission.carriesTurn && answersTurn) {
         this.#turn = "verified";
         this.#deliveryFailure = null;
       }
@@ -23851,11 +23971,7 @@ var ClaudeEngineInvocation = class {
     for (; ; ) {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      const receipt = transcript === null ? { state: "missing" } : submissionReceipt(transcript.entries, submission.mark, submission.message);
-      const ran = receipt.state === "verified" || transcript === null || command === null ? null : unrunCommand(transcript.entries, submission.mark, command);
-      if (ran !== null && command !== null) {
-        return { state: "command-not-skill", command, ran };
-      }
+      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
       let status = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -23920,6 +24036,8 @@ var ClaudeEngineInvocation = class {
    * - Verified, and it answers the turn in progress → it was delivered
    *   after all, only late. Its reply is this attempt's result, and nothing
    *   is sent.
+   * - Queued → Claude Code still has it for the running turn to take in. It
+   *   is waited for, and then judged as a verified one is.
    * - Anything else — it arrived as different text, or it belongs to a turn
    *   that has already settled — is a turn nobody is waiting on. It is
    *   followed to its end and the attempt fails with its text and spend, so
@@ -23935,6 +24053,8 @@ var ClaudeEngineInvocation = class {
       this.#pending = null;
       return null;
     }
+    if (receipt.state === "queued") this.#queued.unshift(pending);
+    if (receipt.state === "verified" && pending.resumes !== true) this.#answerMark = receipt.at;
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
         this.#turn = "verified";
@@ -23947,7 +24067,7 @@ var ClaudeEngineInvocation = class {
     }
     const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
     this.#pending = null;
-    if (receipt.state === "verified" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
+    if (receipt.state !== "differing" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
       return this.#buildResult(handle, transcript, this.#collectionMark);
     }
     if (pending.answersTurn && this.#deliveryFailure !== null) throw this.#deliveryFailure;
@@ -24042,7 +24162,9 @@ var ClaudeEngineInvocation = class {
           } catch {
           }
         }
-        if (endsInSyntheticReply(transcript.entries, fromIndex)) return transcript;
+        await this.#settleQueued(handle, transcript.entries, observers);
+        const answerFrom = this.#answerFrom(fromIndex);
+        if (this.#queued.length === 0 && endsInSyntheticReply(transcript.entries, answerFrom)) return transcript;
         const outstanding = outstandingBackgroundTasks(transcript.entries, fromIndex);
         const current2 = this.#noteWaits(outstanding);
         awaitingTask = current2 !== null;
@@ -24053,7 +24175,7 @@ var ClaudeEngineInvocation = class {
           } catch {
           }
         }
-        if (turnComplete(transcript.entries, fromIndex) && !awaitingTask) {
+        if (this.#queued.length === 0 && turnComplete(transcript.entries, answerFrom) && !awaitingTask) {
           return transcript;
         }
         for (const output of streamOutputSince(transcript.entries, observedEntries)) {
@@ -24121,26 +24243,32 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0) {
-          return latest;
-        }
+        if (this.#answered(latest.entries, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
         const mark = latest.entries.length;
-        await this.#deliver(handle, {
-          message: BLOCKED_NUDGE,
-          onInputClosed: closedPromptNudge,
-          mark,
-          what: "the blocked-worker nudge",
-          carriesTurn: false
-        }, observers);
+        const waiting = this.#queued.length > 0 ? this.#pending : null;
+        try {
+          await this.#deliver(handle, {
+            message: BLOCKED_NUDGE,
+            onInputClosed: closedPromptNudge,
+            mark,
+            what: "the blocked-worker nudge",
+            carriesTurn: false,
+            resumes: true
+          }, observers);
+        } finally {
+          if (waiting !== null) this.#pending = waiting;
+        }
         continue;
       }
-      if (sawLife && !awaitingTask && (status.state === "done" || status.status === "idle")) {
+      const queued = this.#queued[0];
+      if (sawLife && (!awaitingTask || queued !== void 0) && (status.state === "done" || status.status === "idle")) {
         settledPolls += 1;
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
+          if (queued !== void 0) throw this.#untakenFailure(queued, "the session settled");
           throw new ClaudeCollectionError(
             "session settled but its transcript never proved the turn complete"
           );
@@ -24149,7 +24277,7 @@ var ClaudeEngineInvocation = class {
         settledPolls = 0;
       }
       if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
+        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` + (queued === void 0 ? "" : `, and ${queued.what} was still queued behind its running turn`));
       }
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
@@ -24193,13 +24321,16 @@ var ClaudeEngineInvocation = class {
   #collectAtShutdown(evidence, fromIndex) {
     const handle = this.#handle;
     const entries = evidence.transcript.entries;
-    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null || endsInSyntheticReply(entries, fromIndex)) return null;
+    if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
-      if (!pending.answersTurn || submissionReceipt(entries, pending.mark, pending.message).state !== "verified") return null;
+      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
+      if (pending.resumes !== true) this.#answerMark = receipt.at;
+      this.#queued = [];
     }
-    if (this.#turn !== "verified") return null;
+    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(entries, this.#answerFrom(fromIndex))) return null;
     this.#noteWaits(outstandingBackgroundTasks(entries, fromIndex));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
@@ -24207,8 +24338,9 @@ var ClaudeEngineInvocation = class {
   #firstLifeFailure(handle, message) {
     return handle.launchFailure === void 0 ? new ClaudeFirstLifeTimeoutError(message) : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
-  #buildResult(handle, transcript, fromIndex) {
+  #buildResult(handle, transcript, collectionMark) {
     const entries = transcript.entries;
+    const fromIndex = this.#answerFrom(collectionMark);
     const text = finalAssistantText(entries, fromIndex) ?? "";
     if (endsInSyntheticReply(entries, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
@@ -24271,7 +24403,8 @@ var ClaudeEngineInvocation = class {
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(fromIndex, error) {
+  async #tryFailureEvidence(collectionMark, error) {
+    const fromIndex = this.#answerFrom(collectionMark);
     let handle = this.#handle;
     let transcript;
     if (this.#handle === null) {
@@ -24301,7 +24434,8 @@ var ClaudeEngineInvocation = class {
     }
     return this.#usageEvent(evidence.handle, evidence.usage, evidence.usage);
   }
-  #attachWorkerText(error, evidence, fromIndex) {
+  #attachWorkerText(error, evidence, collectionMark) {
+    const fromIndex = this.#answerFrom(collectionMark);
     const transcript = evidence.transcript;
     if (endsInSyntheticReply(transcript.entries, fromIndex)) {
       return;
@@ -24379,7 +24513,8 @@ var ClaudeEngineInvocation = class {
     this.#refused = null;
     this.#turn = "unsent";
     this.#deliveryFailure = null;
-    this.#collectionMark = 0;
+    this.#queued = [];
+    this.#collectFrom(0);
     if (handle === null) {
       return;
     }

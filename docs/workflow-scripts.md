@@ -1123,8 +1123,7 @@ terminal that attaches while Ensemble is delivering a message can therefore
 take the prompt to its own editor. Ensemble sees that its copy helper was not
 the editor opened, whether the other one is still open, has already exited or
 could not be started. It closes one that is still open and attaches once more,
-which delivers the message. An editor already open on the prompt before the
-delivery is left alone. If the second attachment goes the same way, or Ensemble
+which delivers the message. If the second attachment goes the same way, or Ensemble
 cannot close the other editor and so does not attach again, the opening fails
 as `claude-prompt-editor`, an availability failure, without waiting out the
 thirty-second bound on the copy. The message names the command of an editor
@@ -1134,6 +1133,17 @@ reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`, where it
 showed one. Otherwise it says that Claude Code found no editor to open. A
 follow-up, correction or nudge fails as `claude-valve-error` with the same
 account.
+
+An editor already open on the prompt before the delivery is somebody's draft,
+and Ensemble never closes it. While it holds the session's terminal, or Claude
+Code shows that it is waiting for it to close, no message can reach the
+prompt. The delivery then fails at once, with nothing typed, as
+`claude-valve-error` on a message into a live session. The failure names the
+editor's command and says that closing it lets the message through. Each retry
+looks again, so the message goes once the editor is closed, but the attempts
+do not wait for that: with the editor still open they are spent within
+seconds, and the call or turn resolves `null`. An editor that names the prompt
+file while the prompt itself is free does not hold a delivery up.
 
 If no other terminal is attached to the session, restart Claude Code's daemon:
 that cleared the fault when it was last seen. A restart ends every background
@@ -1368,8 +1378,19 @@ A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
 session's transcript shows it received exactly the text sent. Each receipt
 is read from the transcript boundary before its own submission; an earlier
-opening, follow-up or nudge cannot acknowledge a later message. Two failures
-are told apart:
+opening, follow-up or nudge cannot acknowledge a later message.
+
+Claude Code queues a message sent while the worker is busy. It hands the
+message to the turn that is running, or opens a turn with it once that one
+ends, and the transcript shows either as a receipt. A queued message has
+arrived, so the receipt deadline does not apply to it: the attempt waits for
+the worker to take it in, bounded by the call's `timeoutMs`. What the worker
+writes before that point answers earlier work, and only what follows is
+collected as this message's answer. An attempt that times out with its
+message still queued says so, and in a session the retry waits for the same
+message rather than sending another.
+
+Two failures are told apart:
 
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
@@ -1386,8 +1407,9 @@ are told apart:
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript
   shows the worker received different text, or shows no trace of it within
-  the receipt deadline. For different text, the message names the UTF-8 size
-  and SHA-256 digest of what was sent and of what arrived; for no trace, of
+  the receipt deadline, or shows it queued and then dropped, or left in the
+  queue of a session that has settled. For different text, the message names the UTF-8 size
+  and SHA-256 digest of what was sent and of what arrived; for the others, of
   what was sent alone. A submission that turns up after its turn has
   settled fails the attempt with a message saying so: one that arrived as
   sent names neither text, and one that arrived as different text names the

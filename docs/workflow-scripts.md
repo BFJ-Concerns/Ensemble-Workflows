@@ -730,12 +730,19 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
 `strip` combine; a call can add strips but never lift a run-wide one.
 
 - **Codex** applies both through a per-thread configuration overlay when the
-  thread starts. For `skills`, Ensemble first discovers the installed skills,
+  thread starts. For `agents`, the overlay sets `agents.enabled` to `false`
+  and turns off the `multi_agent_v2` feature, which would otherwise override
+  that setting when the operator's configuration enables it. Codex then
+  withholds the tools that spawn, message and manage agents, and
+  `list_agent_models`, which only lists the models a spawned agent can use.
+  Every other tool stays. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
   then disables bundled skills and denies each discovered skill by name. The
   result is cached per working directory for the run. If discovery errors or
   never settles, the call fails before the worker spawns rather than run
-  unstripped.
+  unstripped. Codex has no skill tool: the strip removes the skill listing
+  from the worker's context and stops a `$name` mention loading a skill, and
+  the worker keeps every tool.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble
@@ -1745,11 +1752,22 @@ beside the hold's `decision_path`, then rename it into place:
 A stale nonce, an unlisted verdict, or a malformed file is rejected: the file
 is consumed, the hold record gains the rejection reason (and the verdict, if
 one could be read), and the hold keeps waiting. An invalid answer never
-reaches the script. Feedback appears only after the raiser's next poll, so an
-open hold with no rejection fields means the answer has not been judged yet,
-not that it was accepted. An accepted answer removes the hold. A hold can
-also vanish because its raiser was found dead and the hold retired; where the
-difference matters, check the run's archive or live status file.
+reaches the script.
+
+Feedback appears only once the raiser has polled and judged the answer. Until
+then the listing is as it was before the answer: `open` with no rejection
+fields for a first answer, and still `bounced` with the earlier rejection for
+one that corrects a rejected answer. Neither says that the new answer was
+accepted or rejected. In `ensemble holds --json`, a rejection belongs to the
+new answer only if its `answer_rejection.rejected_at` is later than the moment
+that answer was put in place. An accepted answer removes the hold. A hold can
+also go because its `timeoutMs` ran out, because the run ended, or because its
+raiser was found dead and the hold retired. Where the difference matters, read
+`hold_events` in the run's archive: an accepted answer has an `answered` entry
+for the hold, with its verdict. The live status file only stops listing a hold
+that has gone, whatever the reason. With recording off, nothing on disk records
+the acceptance, so answer with `ensemble holds answer`, whose exit code reports
+what became of the answer.
 
 ### Listing holds
 

@@ -15343,9 +15343,16 @@ var StatusFileWriter = class {
     this.#heartbeat.unref();
     this.#request();
   }
-  /** Wait until all pending changes have been published before continuing. */
+  /**
+   * Waits until every change made before this call has been published, or
+   * its write has failed. Changes made while it waits are not waited for:
+   * the heartbeat makes them for as long as the run lives, so on a directory
+   * slower than its interval an empty queue never comes.
+   */
   async ready() {
-    while (this.#writing !== null) {
+    const queued = this.#dirty;
+    await this.#writing;
+    if (queued) {
       await this.#writing;
     }
     return this.#published;
@@ -29935,7 +29942,9 @@ async function codexThreadConfig(strip, transport, cwd) {
     return void 0;
   }
   return {
-    ...strippedAgents ? { agents: { enabled: false } } : {},
+    // Codex ignores agents.enabled=false while its multi_agent_v2 feature is
+    // on, so the overlay also turns off a feature the operator may have set.
+    ...strippedAgents ? { agents: { enabled: false }, features: { multi_agent_v2: false } } : {},
     ...strippedSkills ? {
       skills: {
         bundled: { enabled: false },
@@ -29973,14 +29982,17 @@ var CodexEngineAdapter = class {
   name = "codex";
   concurrency;
   /**
-   * Provider-wire boundary coverage on codex-cli 0.160.0 and 0.167.0:
+   * Provider-wire boundary coverage on codex-cli 0.177.1 and 0.179.0:
    * test/integration/codex-strip-boundary-estate.test.ts dispatches real
    * Codex workers against a credential-free capture provider. Unstripped
    * siblings before and after a stripped thread establish the controls;
    * each request is matched to its archived thread and turn.
    *
-   * - `agents`: the per-thread `agents.enabled=false` overlay removes the
-   *   `multi_agent_v1` tool group, including spawn and messaging tools.
+   * - `agents`: the per-thread overlay sets `agents.enabled=false`, and
+   *   `features.multi_agent_v2=false` because that feature overrides it.
+   *   Codex then withholds the tool group holding `spawn_agent`
+   *   (`multi_agent_v1`, or `collaboration` under the feature) and
+   *   `list_agent_models`, which it registers only beside `spawn_agent`.
    * - `skills`: there is no dedicated skill tool on these versions. Skills
    *   appear as an instruction listing; a `$name` mention invokes a skill
    *   by injecting its body. Disabling bundled skills and every discovered
@@ -29996,11 +30008,11 @@ var CodexEngineAdapter = class {
   capabilities = {
     skills: {
       route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.160.0 and 0.167.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade)"
+      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade)"
     },
     agents: {
       route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.160.0 and 0.167.0: thread/start config overlay agents.enabled=false removes the multi_agent_v1 tool group"
+      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models"
     }
   };
   leanStart = {
@@ -41004,6 +41016,7 @@ async function runEnsembleCli(argv, options = {}) {
 `);
       }
     } finally {
+      await statusWriter?.ready();
       const settled = finalRecord ?? { status: "failed", exitCode: 1 };
       teardownError ??= judgeLateEnding();
       const terminal = teardownError === null ? settled : { status: "failed", exitCode: 1 };

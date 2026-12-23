@@ -96,6 +96,31 @@ retries and then `null`.
   the batch results.
 - Say in the result how many pieces were missing.
 
+## Independent attempts, then build from the best
+
+Where the work is open and the answers range widely (a design, an approach,
+a name), whatever is proposed first anchors what follows: a worker shown a
+draft improves that draft, and never reaches the answer it would have found
+alone. Ask for several attempts that do not see each other, have them
+judged, and build from the winner.
+
+- **Attempts.** Dispatch them in one `parallel()`, each told to come at the
+  work from a different angle: the least that would do, the easiest to
+  change later, the one a hard constraint forces. Split them across
+  families, so that no one family's habits fill the pool. One prompt sent
+  several times to one family returns near-copies.
+- **Judging.** Have each attempt judged by a family other than its
+  author's, since a family favours its own way of doing things. With
+  `identity: true` on the attempts, `answeredBy.family` says who wrote
+  each. Give the judges the criteria the result will be held to, and the
+  attempts without their authors' names.
+- **Building.** Build from the winner, and hand the builder what the judges
+  found better in the others, to graft in. A blend of every attempt is an
+  answer nobody proposed and nobody judged.
+
+Return which attempt won, what was taken from the others, and how many
+attempts failed: a choice among two is not a choice among five.
+
 ## Build, then refine, in one session
 
 When later steps build on earlier ones (propose, implement, fix what the

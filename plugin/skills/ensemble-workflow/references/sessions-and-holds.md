@@ -163,15 +163,24 @@ that names a `nonce` and a `decision_path`. Write
 to a temporary file beside `decision_path`, then rename it into place.
 
 Nothing replies to an answer written by hand. The run judges it at its next
-poll, and until then the hold is listed `open` with no rejection on it,
-which says the answer has not been judged yet, not that it was accepted. A
-rejected answer is consumed, and the listing then shows the hold `bounced`
-with the reason. An accepted answer removes the hold, and so does the death
-of the run that raised it, whose holds are retired. So an answer has taken
-effect only once a later listing shows the hold changed, and a hold that
-has gone was not necessarily accepted: where the difference matters, read
-the run's live status file or the `hold_events` in its archive
-([run-evidence.md](run-evidence.md)).
+poll, and until then the listing is as it was before the answer: `open`
+with no rejection for a first answer, and still `bounced` with the earlier
+rejection for an answer that corrects a rejected one. Neither says that the
+new answer was accepted or rejected. A rejected answer is consumed, and the
+hold is then listed `bounced` with the reason. That rejection stays on the
+hold until a later one replaces it, so it is about the answer you wrote
+only if it was made after you put that answer in place. Note the time you
+rename a correction into place and compare it with
+`answer_rejection.rejected_at` in `holds --json`; the plain listing does
+not show that time.
+
+An accepted answer removes the hold. A hold also goes when its `timeoutMs`
+runs out, when its run ends, and when the run that raised it is found dead
+and its holds are retired. So an answer has taken effect only once a later
+listing shows the hold changed: gone, or carrying a rejection made after
+the answer was put in place. A hold that has gone was not necessarily
+accepted. Where the difference matters, read the run's live status file or
+the `hold_events` in its archive ([run-evidence.md](run-evidence.md)).
 
 **Whose answer it is.** A hold exists because the decision is not the
 script's. Answer on your own account only a hold the user has delegated to

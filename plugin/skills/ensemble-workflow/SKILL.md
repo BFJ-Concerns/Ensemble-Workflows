@@ -294,10 +294,17 @@ git worktrees.
 ## Models and effort
 
 Pin a model and an effort for every engine a script uses, in `defaults` or
-on the call, and on every single-worker dispatch. Take the model from the
-user's request, the operator's or the project's own guidance, or a named
-target the machine binds. Where none of them gives one, choose it for the
-work, and pin that.
+on the call, and on every single-worker dispatch. Take each of the two from
+the user's request, or from the operator's or the project's own guidance; a
+named target the machine binds also gives a model. Choose a model or an
+effort for the work only where none of these gives that one, and pin what
+you chose.
+
+A named target never gives an effort: a binding holds an engine, an
+optional model and an optional fallback chain, and nothing else. So a call
+through a target still needs its effort pinned, taken in the same order.
+Pin it on the call: `defaults` reaches such a call only through the block
+for whichever engine the name is bound to at the time.
 
 `codex`, `claude` and `agy` accept a call with no model and run the engine's
 own default, which is whatever that tool is set to at the time and changes
@@ -323,9 +330,12 @@ bound applies, the call runs at the engine's own default, except on `zcode`,
 where it runs at the model's highest listed level. The run record shows the
 level requested and the level served.
 
-Effort buys search. Set it by how much the prompt leaves the worker to
-decide, not by how important or long the task is: a low level for work whose
-route the prompt has settled, more for a real decision or an open approach.
+Effort buys search. Where neither the user's request nor the operator's or
+the project's guidance gives a level, choose one by how much the prompt
+leaves the worker to decide, not by how important or long the task is: a
+low level for work whose route the prompt has settled, more for a real
+decision or an open approach. A level one of them gave stands as given,
+whatever this would have chosen.
 
 ## When a call fails
 

@@ -2765,7 +2765,9 @@ export class EnsembleRuntime {
     // the engine's rejection is legible in the run's own output. The cause
     // is then taken from the account the runtime is holding, never
     // synthesised from the status.
-    record.terminationCause = record.attempts.at(-1)?.status === "complete" || attemptedFailureAccount(record) === null
+    // So does a chain step refused before its first attempt: the last
+    // attempt is then the earlier target's, which the call moved on from.
+    record.terminationCause = lastAttemptLeavesCauseUnsaid(record) || attemptedFailureAccount(record) === null
       ? failedWithoutAttemptCause(error, record.attempts.length > 0)
       : null;
   }
@@ -3993,10 +3995,19 @@ function targetsTriedOf(record: RuntimeAgentRecord): number {
   return advancesOf(record).length + (record.attempts.at(-1)?.chainDecision === "advanced" ? 0 : 1);
 }
 
+/**
+ * Whether a failed call ended on something its last attempt does not tell: a
+ * completed attempt followed by a close failure, or a chain step whose next
+ * target was refused before it had an attempt. The record's own terminal
+ * cause then outranks any attempt's failure.
+ */
+function lastAttemptLeavesCauseUnsaid(record: RuntimeAgentRecord): boolean {
+  const last = record.attempts.at(-1);
+  return last?.status === "complete" || last?.chainDecision === "advanced";
+}
+
 function settledFailureAccount(record: RuntimeAgentRecord): { kind: string; message: string } {
-  // A completed correction can be followed by a close failure. Its own
-  // terminal cause takes precedence over failures from earlier attempts.
-  if (record.attempts.at(-1)?.status === "complete" && record.terminationCause !== null) {
+  if (lastAttemptLeavesCauseUnsaid(record) && record.terminationCause !== null) {
     return record.terminationCause;
   }
   return attemptedFailureAccount(record) ?? record.terminationCause ?? {

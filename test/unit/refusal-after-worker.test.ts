@@ -3,9 +3,10 @@ import test from "node:test";
 
 import { EngineRegistry } from "../../src/engines.js";
 import type { EngineAttemptResult, EngineTurnOptions, EngineWorkerSession, PreviousAttemptFailure } from "../../src/engines.js";
-import { CapabilityStripUnsupportedError, SubstrateRefusedError } from "../../src/errors.js";
+import { CapabilityStripUnsupportedError, SubstrateRefusedError, WorktreeCreationError } from "../../src/errors.js";
 import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
+import type { WorktreeIsolationManager } from "../../src/worktree-isolation.js";
 import { ChainEngine, claudeRefusal } from "./chain-engine-fakes.js";
 
 type Step = () => Promise<EngineAttemptResult>;
@@ -41,8 +42,13 @@ const refuses: Step = async () => { throw new SubstrateRefusedError("no worker c
 const breaks: Step = async () => { throw new Error("the worker broke"); };
 const unenforceable: Step = async () => { throw new CapabilityStripUnsupportedError("claude", "agents", "no such rule"); };
 
-function runtimeOver(engines: ScriptedEngine[], records: RuntimeAgentRecord[] = []): EnsembleRuntime {
-  const runtime = new EnsembleRuntime({ engines: new EngineRegistry(engines), cwd: "/fake/repo", defaultMaxAttempts: 3 });
+function runtimeOver(
+  engines: ScriptedEngine[], records: RuntimeAgentRecord[] = [], worktreeManager?: WorktreeIsolationManager
+): EnsembleRuntime {
+  const runtime = new EnsembleRuntime({
+    engines: new EngineRegistry(engines), cwd: "/fake/repo", defaultMaxAttempts: 3,
+    ...(worktreeManager === undefined ? {} : { worktreeManager })
+  });
   runtime.setRunRecorder({
     recordAttemptStart: async () => {}, recordAttemptEnd: async () => {},
     recordAgent: async (record: RuntimeAgentRecord) => { records.push(structuredClone(record)); }
@@ -120,6 +126,40 @@ test("the last chain entry's refusal is a value once an earlier entry had a work
       const call = runtime.agent("go", { engine: "claude", fallback: [{ engine: "codex", model: "next" }] });
       if (worked) assert.equal(await call, null);
       else await assert.rejects(call, SubstrateRefusedError);
+    } finally { await runtime.close(); }
+  }
+});
+
+test("a fallback entry's worktree that cannot be made throws where no entry had a worker, and is a recorded failure where one did", async () => {
+  for (const worked of [true, false]) {
+    let made = 0;
+    const worktrees: WorktreeIsolationManager = {
+      create: async () => {
+        made += 1;
+        if (made > 1) throw new WorktreeCreationError("the checkout hook failed", null);
+        return { path: "/fake/first", branch: "first", baseCommit: "base" };
+      },
+      finish: async (worktree) => ({ ...worktree, state: "unchanged", tipCommit: "base", changed: false, removed: true })
+    };
+    const claude = new ScriptedEngine("claude", [worked ? claudeRefusal(429, "rate_limit_error") : refuses]);
+    const codex = new ScriptedEngine("codex", []);
+    const records: RuntimeAgentRecord[] = [];
+    const runtime = runtimeOver([claude, codex], records, worktrees);
+    const cause = { kind: "WorktreeCreationError", message: "the checkout hook failed" };
+    try {
+      const call = runtime.agent("go", {
+        engine: "claude", isolation: "worktree", identity: true, fallback: [{ engine: "codex", model: "next" }]
+      });
+      if (worked) {
+        assert.deepEqual((await call).failure, cause);
+        assert.deepEqual(kinds(records.at(-1)!), ["claude-worker-diagnostic", "WorktreeCreationError"]);
+      } else {
+        await assert.rejects(call, WorktreeCreationError);
+        const record = records.at(-1)!;
+        assert.deepEqual(kinds(record), ["SubstrateRefusedError"]);
+        assert.deepEqual(record.terminationCause, cause, "the refusal the call moved on from is not what ended it");
+      }
+      assert.equal(codex.dispatches.length, 0);
     } finally { await runtime.close(); }
   }
 });

@@ -653,40 +653,30 @@ test("an identified held session distinguishes a failed schema turn from a valid
   await runtime.close();
 });
 
-test("identified session setup failures retain their envelope through both combinators", async () => {
-  for (const failureAt of ["placement", "session"]) {
-    for (const nonError of [false, true]) {
-      const transport = new ScriptedTransport([]);
-      const adapter = new CodexEngineAdapter({ transport, concurrency: 1 });
-      const fail = () => { throw nonError ? "setup failed" : new Error("setup failed"); };
-      if (failureAt === "session") adapter.createSession = fail;
-      const runtime = new EnsembleRuntime({
-        engines: new EngineRegistry([adapter]),
-        defaultMaxAttempts: 1,
-        worktreeManager: { create: fail, finish: async () => { throw new Error("no worktree was created"); } }
-      });
-      try {
-        runtime.notePhase("build");
-        for (const identity of [true, false]) {
-          for (const combinator of ["parallel", "pipeline"]) {
-            const session = runtime.createWorkerSession({
-              engine: "codex", identity, label: "held",
-              ...(failureAt === "placement" ? { isolation: "worktree" } : {})
-            });
-            const send = () => session.send("go");
-            const result = combinator === "parallel"
-              ? await parallel([send], () => {})
-              : await pipeline(["go"], [send], () => {});
-            assert.deepEqual(result, [identity ? {
-              label: "held", phase: "build", output: null, failure: { kind: "Error", message: "setup failed" }, answeredBy: null
-            } : null]);
-            assert.equal(runtime.lastAgentRecord()?.attempts.length, 0);
-          }
+test("an identified session whose engine cannot open it retains its envelope through both combinators", async () => {
+  for (const nonError of [false, true]) {
+    const transport = new ScriptedTransport([]);
+    const adapter = new CodexEngineAdapter({ transport, concurrency: 1 });
+    adapter.createSession = () => { throw nonError ? "setup failed" : new Error("setup failed"); };
+    const runtime = new EnsembleRuntime({ engines: new EngineRegistry([adapter]), defaultMaxAttempts: 1 });
+    try {
+      runtime.notePhase("build");
+      for (const identity of [true, false]) {
+        for (const combinator of ["parallel", "pipeline"]) {
+          const session = runtime.createWorkerSession({ engine: "codex", identity, label: "held" });
+          const send = () => session.send("go");
+          const result = combinator === "parallel"
+            ? await parallel([send], () => {})
+            : await pipeline(["go"], [send], () => {});
+          assert.deepEqual(result, [identity ? {
+            label: "held", phase: "build", output: null, failure: { kind: "Error", message: "setup failed" }, answeredBy: null
+          } : null]);
+          assert.equal(runtime.lastAgentRecord()?.attempts.length, 0);
         }
-        assert.equal(transport.openedThreads.length, 0);
-      } finally {
-        await runtime.close();
       }
+      assert.equal(transport.openedThreads.length, 0);
+    } finally {
+      await runtime.close();
     }
   }
 });

@@ -889,7 +889,15 @@ The fields present throughout a record's lifetime are:
   opencode reports no served identity, so its `resolved_model` is the
   configured `provider_model` the worker was launched with, and its
   `resolved_effort` is `null`: the model and variant in an opencode session's
-  export are the ones it was asked for. zcode reports the
+  export are the ones it was asked for. The route is recorded once opencode's
+  output names the worker's session, or once the attempt ends by itself, at
+  its own `timeoutMs` or at a bound on its output or retries. So
+  `resolved_model` is `null` where opencode had named no session when the run's
+  ending (an interrupt or the whole-run timeout) cut the attempt short or its
+  launcher was killed, though the worker may have started, and where the call
+  was refused before a worker was launched. It is `null` too where the run's
+  ending cut an opencode 2 attempt short and its session could not then be
+  deleted. zcode reports the
   provider and model each model request went to, recorded as
   `provider/model`, and the reasoning level a request reports as effective,
   which stands until a request of the same model reports another; it is
@@ -960,7 +968,7 @@ The fields present throughout a record's lifetime are:
 - `termination_cause`: the `{ kind, message }` that settled the agent at that
   status when the runtime decided it — a run that ended under the worker, or a
   deadline or silence bound the runtime enforced — and `null` when the attempts already name the
-  cause. An unsettled dispatch record carries `"record-unsettled"`: the writer has not yet observed an outcome, and a reaped record retains that account. A close failure after a completed attempt carries the close error here. Two deadline kinds are distinguished: `"turn-timeout"` (the per-agent
+  cause. An unsettled dispatch record carries `"record-unsettled"`: the writer has not yet observed an outcome, and a reaped record retains that account. A close failure after a completed attempt carries the close error here, and a call refused on a fallback entry before that entry's first attempt carries that refusal. Two deadline kinds are distinguished: `"turn-timeout"` (the per-agent
   turn deadline expired while the worker was still going) and
   `"request-timeout"` (a transport request deadline expired because the engine
   never answered a request). The first means a slow worker; the second, an
@@ -1060,7 +1068,11 @@ The fields present throughout a record's lifetime are:
   - `raw_output`, `validated_output`, `resolved_model` (including a held
     session's observed model on later turns), and `resolved_effort`. Each is
     `null` where there is none: no text was received, no answer was accepted,
-    or the engine did not report the model or the effort.
+    or the engine did not report the model or the effort. Two differ, as on
+    the agent record: a completed turn that wrote nothing has a `raw_output`
+    of `""`, and the `resolved_model` of an opencode attempt is the route it
+    was launched with, or `null` in the cases given there, some of which had a
+    worker running.
   - `effort_resolution`: the target's harness resolution, with the same shape
     as the agent-level field; `null` for omitted effort or a raw opencode
     variant. An abandoned attempt retains the resolution persisted at start.
@@ -1234,7 +1246,9 @@ The fields present throughout a record's lifetime are:
   short, by an output or context limit or by a filter, did not complete,
   though its text may stand as the answer. It is `false` for a turn the model
   finished, even where the attempt then failed: Ensemble refused the answer,
-  or the worker or its server died with the turn over.
+  or the worker or its server died with the turn over. The exception is a turn
+  opencode itself reported as failed, which is `true` however the model's last
+  message ended.
   Empty when none were archived.
 - `transcripts_unavailable`: `null` when `transcripts` has entries, otherwise
   why it is empty: `"record-unsettled"`, `"no-attempt-ran"`,
@@ -1254,10 +1268,11 @@ the model's own, stopped with `end_turn` or `stop_sequence`, and no
 background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
 run --format json` event stream plus the session export when available, and
-are marked `partial: true` where the turn failed, was cut off before it was
-over or with a call still being retried, or ended on a tool call the model
-never answered or on a reply that finished with `length` or
-`content-filter`. agy transcripts (`transcript.agy.jsonl`) hold, for each
+are marked `partial: true` where opencode reported that the turn failed,
+or its last tool call failed and no answer followed, and where the turn was
+cut off before it was over or with a call still being retried, or ended on a
+tool call the model never answered or on a reply that finished with `length`
+or `content-filter`. agy transcripts (`transcript.agy.jsonl`) hold, for each
 attempt, each message sent, every `session/update` the turn produced and
 each `session/prompt` reply, one JSON value per line; a turn is marked
 `partial: true` unless agy ended it with stop reason `end_turn` and an
@@ -1410,7 +1425,7 @@ the disjoint summary vocabulary above.
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
 | opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
-| zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result, or the sum of its completed model requests where the run ended without one. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
+| zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result or the sum of its completed model requests, whichever tells more: more tokens, or as many with less that could not be read. A run that ended without a closing result has only the sum. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 
 To reproduce an attempt's summary, sum its events' `last` breakdowns and
 apply the engine's inclusion rule. For Codex, never sum `total` across
@@ -1441,7 +1456,7 @@ breakdown, which then has `unreadable`.
 fallback chain crossed engines books each attempt under the engine that ran
 it. The literal `"unresolved"` is used when no served model was ever learned,
 never the requested model; for opencode the served model is the configured
-`provider_model`, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
+`provider_model` once `resolved_model` records it, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
 model its own session ran on, so one attempt can book under several leaves. A run whose agents started no attempt has an empty roll-up.
 Figures are never summed across engines.
 

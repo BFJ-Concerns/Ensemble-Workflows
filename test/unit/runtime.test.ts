@@ -1684,6 +1684,60 @@ test("non-git cwd under isolation fails loudly before spawning and escapes paral
   }
 });
 
+for (const held of [false, true]) {
+  for (const identity of [false, true]) {
+    test(`a worktree that could not be made escapes both combinators and is recorded (${held ? "session" : "agent"}, identity ${identity})`, async () => {
+      const left = { path: "/fake/half-made", branch: "ensemble-workflows/half-made", baseCommit: "base" };
+      const failures: Array<{ thrown: unknown; message: string; left: boolean }> = [
+        {
+          thrown: new WorktreeCreationError("git worktree add failed", { worktree: left, remains: "the branch half-made", unseen: null }),
+          message: "git worktree add failed; left behind: the branch half-made",
+          left: true
+        },
+        { thrown: new Error("the disk is full"), message: "the disk is full", left: false },
+        { thrown: "no reason", message: "no reason", left: false }
+      ];
+      for (const failure of failures) {
+        for (const combinator of ["parallel", "pipeline"]) {
+          const transport = new FakeTransport([]);
+          const runtime = new EnsembleRuntime({
+            transport,
+            defaultMaxAttempts: 2,
+            worktreeManager: {
+              create: async () => { throw failure.thrown; },
+              finish: async () => { throw new Error("no worktree was created"); }
+            }
+          });
+          const call = (): Promise<unknown> => held
+            ? runtime.createWorkerSession({ engine: "codex", isolation: "worktree", identity }).send("work")
+            : runtime.agent("work", { engine: "codex", isolation: "worktree", identity });
+          try {
+            await assert.rejects(
+              combinator === "parallel" ? parallel([call], () => undefined) : pipeline(["item"], [call], () => undefined),
+              (error: unknown) => {
+                assert.ok(error instanceof WorktreeCreationError);
+                assert.equal(error.message, failure.message);
+                return true;
+              }
+            );
+            const record = runtime.lastAgentRecord()!;
+            assert.equal(record.status, "failed");
+            assert.deepEqual(record.terminationCause, { kind: "WorktreeCreationError", message: failure.message });
+            assert.deepEqual(record.attempts, []);
+            assert.deepEqual(record.worktree, failure.left
+              ? { branch: left.branch, baseCommit: "base", state: "unknown", tipCommit: null, changed: true, removed: false }
+              : null);
+            assert.deepEqual(runtime.worktrees.map((worktree) => worktree.path), failure.left ? [left.path] : []);
+            assert.equal(transport.openedThreads.length, 0);
+          } finally {
+            await runtime.close();
+          }
+        }
+      }
+    });
+  }
+}
+
 test("removed and unrecognised options fail before a Codex thread opens", async () => {
   const transport = new FakeTransport([turn("unused")]);
   const runtime = new EnsembleRuntime({

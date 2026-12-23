@@ -843,13 +843,14 @@ export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
 
 /**
  * A worktree that could not be made, or whose making the run's end stopped.
+ * Pre-spawn: a worker is dispatched only into a worktree that was made.
  * What git had made of it was taken away again, and `left` is null where that
  * is certain. Otherwise `left` identifies the worktree, `remains` says what is
  * still in the repository and why, and `unseen` why something may still be
  * running that writes the worktree back; either is null where it does not
  * apply.
  */
-export class WorktreeCreationError extends EnsembleError {
+export class WorktreeCreationError extends PreSpawnAuthorError {
   readonly left: IsolatedWorktree | null;
   readonly remains: string | null;
   readonly unseen: string | null;

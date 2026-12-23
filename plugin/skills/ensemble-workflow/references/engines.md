@@ -257,8 +257,9 @@ Each attempt is one run of the opencode CLI.
     not parse a configuration file, the refusal names the file. opencode 2
     names such a file only in its log. Where the command that shows the log
     failed, the refusal says that whether opencode passed over a file is
-    not known, and names the command and how it ended. Unless it names a
-    file, the refusal cannot tell which of two things it met:
+    not known, and names the command and how it ended. A file it names is
+    not always why the model is missing. The refusal cannot tell which of
+    two things it met:
 
     - The lean start left the model out. Only the project's opencode
       configuration or an external plugin supplies the provider, the
@@ -269,8 +270,11 @@ Each attempt is one run of the opencode CLI.
       opencode's configuration or, on opencode 2, is defined in a
       configuration file opencode cannot read. opencode 2 passes over
       such a file, so what the file defines is missing. The same call
-      without `lean` fails too, and its failure names a file opencode
-      could not parse, or says that whether there is one is not known.
+      without `lean` fails too. On opencode 2 its failure names a file
+      opencode could not parse where the log shows one, and says that
+      whether there is one is not known where the command that shows the
+      log failed. On opencode 1 it says neither. A failure that says
+      neither leaves the other causes.
 
     A short call to the same model without `lean` tells the two apart:
     it answers in the first case and fails in the second. The second is
@@ -400,8 +404,10 @@ Each worker is one session of Google's Antigravity CLI.
   sign-in is repaired by signing in through `agy` itself.
 - **Model:** optional. Give a base name as `agy` lists it; the reasoning
   level is not part of the name, it is the call's `effort`. A model `agy`
-  does not list throws before any prompt is sent, and the error names what
-  `agy` offers.
+  does not list is refused before any prompt is sent, and the error names
+  what `agy` offers. It throws where the call has had no worker. On a
+  fallback entry reached after an earlier entry had one, the call resolves
+  `null`.
 - **No `lean`:** it is refused before the worker spawns.
 - **`strip`:** a `skills` strip is refused where `agy` still lists a skill
   its exclusions do not reach: one in `~/.gemini/antigravity-cli/skills`,
@@ -517,7 +523,7 @@ Each turn is one headless run of the ZCode CLI.
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |
-| A lean `opencode` call is refused because the isolated configuration cannot reach the registered model | Make a short call to the same model without `lean`. Where it answers, drop `lean` from the call. Where it fails too, no opencode worker reaches the model: ask the user, or use another declared model. See `lean` under `opencode` |
+| A lean `opencode` call is refused because the isolated configuration cannot reach the registered model | Make a short call to the same model without `lean`. Where it answers, drop `lean` from the call. Where it fails too, no opencode worker reaches the model: ask the user, or use another declared model. A configuration file the refusal names is one opencode could not parse. It is the user's to correct, and may not be why the model is missing, which the short call still shows. See `lean` under `opencode` |
 | A `strip` or `lean` call on `opencode` is refused, and the refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the refusal, with the command it names, and the directory where it names one. Do not run that command yourself. See *A refused start that names an opencode command* under `opencode` |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |

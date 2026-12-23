@@ -221,6 +221,8 @@ test("an opencode worker's answer is the text of the message that ended its turn
   for (const [name, messages, expected] of [
     ["narration before the answer", [narration, answer], answer.text],
     ["an answer cut at the output limit", [narration, { text: "The ans", finish: "length" }], "The ans"],
+    ["an answer a filter stopped", [narration, { text: "The ans", finish: "content-filter" }], "The ans"],
+    ["an answer whose provider named no reason", [narration, { text: "The answer.", finish: "unknown" }], "The answer."],
     ["a message with nothing to add after the answer", [narration, answer, silence], answer.text],
     ["narration, then a final message with no text", [narration, silence], null],
     ["an answer the worker then went back on with more work", [answer, narration, silence], null],
@@ -236,7 +238,7 @@ test("an opencode worker's answer is the text of the message that ended its turn
         assert.equal(result.attemptFailure, undefined, name);
         assert.equal(result.text, expected, name);
       }
-      assert.equal(result.transcripts?.[0]?.partial === true, messages.at(-1)?.finish === "tool-calls", name);
+      assert.equal(result.transcripts?.[0]?.partial === true, ["tool-calls", "length", "content-filter"].includes(messages.at(-1)!.finish), name);
     }
   }
 });

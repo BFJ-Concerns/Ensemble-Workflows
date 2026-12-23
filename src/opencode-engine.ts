@@ -30,6 +30,7 @@ import { commandEnding, runStreamedCommand, type StreamedCommandResult } from ".
 import { openingPrompt } from "./worker-instructions.js";
 import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 
+import { replyCutShort } from "./reply-ending.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
 
 import type { StrippableCapability } from "./capability-stripping.js";
@@ -577,7 +578,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           threadId: sessionId,
           ...(advice === undefined ? {} : { advice })
         });
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, streamShowsCompletion(parsedRun.events));
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -608,7 +609,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false),
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, streamShowsCompletion(parsedRun.events)),
         ...(retried === null && stoppedUsage.diagnostic === undefined ? {} : {
           diagnostics: {
             opencode: {
@@ -699,10 +700,14 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     reportUsage(sessionId, usage);
 
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const turnCompleted = reportedFailure === null && (modelEndedTurn(messages) ?? run.exitCode === 0);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, turnCompleted);
+    // The loss of the server is reported as the run's failure, and says nothing of a turn that was over by then.
+    const serverLoss = privateServerLoss(parsedRun.events, exportData);
+    const cutOff = serverLoss !== null || (reportedFailure === null && run.exitCode !== 0);
+    const turnOver = cutOff ? workerTurnOver(messages, exportData) : reportedFailure === null && modelEndedTurn(messages) !== false;
+    const { tokenUsageEvents, transcripts } =
+      this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
-      const loss = turnCompleted ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
+      const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events));
       // An operational failure consumes a bounded retry attempt, the
       // contract the usage brief documents for every engine — so it returns
       // as a failed result the shared loop governs (imitating the Claude
@@ -1212,6 +1217,25 @@ function modelEndedTurn(messages: AnswerCandidate[]): boolean | null {
   return typeof finish === "string" ? finish !== "tool-calls" && finish !== "error" : null;
 }
 
+/** Whether the stream of a run Ensemble stopped shows that the worker had finished its turn, with no further call being retried. */
+function streamShowsCompletion(events: unknown[]): boolean {
+  const messages = streamedMessages(events);
+  return modelEndedTurn(messages) === true && !replyCutShort(messages.at(-1)?.finish) && outstandingRetryError(events) === null;
+}
+
+/**
+ * Whether a worker whose run was then cut off had finished its turn. opencode
+ * 2 closes a turn in its session with an `idle` message that gives the turn's
+ * outcome, and background work can open another turn after it. Without that
+ * record, the model's own last message decides.
+ */
+function workerTurnOver(messages: AnswerCandidate[], exportData: OpenCodeExport | null): boolean {
+  const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord).at(-1) : undefined;
+  if (last?.type === "idle") return last.outcome === "succeeded";
+  if (last !== undefined && (isRecord(last.info) ? last.info.role : last.type) !== "assistant") return false;
+  return modelEndedTurn(messages) === true;
+}
+
 /**
  * The signal that ended the worker's process. opencode answers one it handles,
  * such as SIGTERM, by exiting with the code a shell gives for it.
@@ -1230,23 +1254,25 @@ function endingSignal({ exitCode, signal }: OpenCodeRunResult): string | null {
 const SERVER_LOST = /^Transport: /;
 const SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
 
-/** What ended a worker's process or its private server before the turn was over, or null where neither died. */
-function workerLoss(
-  run: OpenCodeRunResult, events: unknown[], exportData: OpenCodeExport | null, reportedFailure: OpenCodeReportedFailure | null
-): string | null {
+/** The death of the private server a worker ran on, as its run printed it, or null where it printed none. */
+function privateServerLoss(events: unknown[], exportData: OpenCodeExport | null): string | null {
   const printed = lastPrintedError(events);
-  if (printed?.type === "unknown" && !turnFailureRecorded(events, exportData)) {
-    // Bun ends a lost connection's account with advice on an option of its own `fetch()`.
-    const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
-    if (SERVER_LOST.test(printed.message)) {
-      return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
-    }
-    if (SERVER_NEVER_READY.test(printed.message)) {
-      return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
-    }
+  if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
+  // Bun ends a lost connection's account with advice on an option of its own `fetch()`.
+  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  if (SERVER_LOST.test(printed.message)) {
+    return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
   }
+  if (SERVER_NEVER_READY.test(printed.message)) {
+    return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
+  }
+  return null;
+}
+
+/** The signal that ended a worker's process before its turn was over, or null where none did. */
+function workerProcessLoss(run: OpenCodeRunResult, events: unknown[]): string | null {
   const signal = endingSignal(run);
-  if (signal === null || reportedFailure !== null) return null;
+  if (signal === null) return null;
   const retried = outstandingRetryError(events);
   const stderr = run.stderr.trim();
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` +

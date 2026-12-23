@@ -21394,6 +21394,11 @@ function turnComplete(entries, fromIndex = 0) {
   }
   return false;
 }
+var FINISHED_REPLY = /* @__PURE__ */ new Set(["end_turn", "stop_sequence"]);
+function finishedReply(entries, fromIndex = 0) {
+  const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
+  return FINISHED_REPLY.has(last?.message?.stop_reason);
+}
 function usageSince(entries, fromIndex = 0) {
   const start = Math.max(0, fromIndex);
   const counted = /* @__PURE__ */ new Set();
@@ -24235,7 +24240,8 @@ var ClaudeEngineInvocation = class {
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text
+          content: transcript.text,
+          ...transcriptPartial(entries, fromIndex) ? { partial: true } : {}
         }
       ]
     };
@@ -24285,6 +24291,7 @@ var ClaudeEngineInvocation = class {
       handle,
       transcript,
       completed: turnComplete(transcript.entries, fromIndex) && !endsInSyntheticReply(transcript.entries, fromIndex) && outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
+      partial: transcriptPartial(transcript.entries, fromIndex),
       resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
       resolvedEffort: effortSince(transcript.entries, fromIndex),
       usage: this.#unaccountedUsage(handle, transcript.entries),
@@ -24493,11 +24500,14 @@ function failedTurnResult(error, evidence, usageEvent) {
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: evidence.handle.sessionId,
           content: evidence.transcript.text,
-          partial: !evidence.completed
+          partial: evidence.partial
         }
       ]
     }
   };
+}
+function transcriptPartial(entries, fromIndex) {
+  return !turnComplete(entries, fromIndex) || !finishedReply(entries, fromIndex) || endsInSyntheticReply(entries, fromIndex) || outstandingBackgroundTasks(entries, fromIndex).length > 0;
 }
 function claudeAttemptFailure(error) {
   if (error instanceof WhitespaceStreamError) {
@@ -29325,6 +29335,12 @@ function openCodeReleaseOf(versionOutput) {
   return major === "1" ? OPENCODE_1 : OPENCODE_2;
 }
 
+// src/reply-ending.ts
+var CUT_SHORT = /* @__PURE__ */ new Set(["length", "content-filter"]);
+function replyCutShort(finish) {
+  return CUT_SHORT.has(finish);
+}
+
 // src/opencode-engine.ts
 var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OPENCODE_COMMAND_TIMEOUT_MS = 3e4;
@@ -29697,7 +29713,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, streamShowsCompletion(parsedRun.events));
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29725,7 +29741,7 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false),
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, streamShowsCompletion(parsedRun.events)),
         ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
           diagnostics: {
             opencode: {
@@ -29804,10 +29820,12 @@ var OpenCodeEngineInvocation = class {
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const turnCompleted2 = reportedFailure === null && (modelEndedTurn(messages) ?? run.exitCode === 0);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted2);
+    const serverLoss = privateServerLoss(parsedRun.events, exportData);
+    const cutOff = serverLoss !== null || reportedFailure === null && run.exitCode !== 0;
+    const turnOver = cutOff ? workerTurnOver(messages, exportData) : reportedFailure === null && modelEndedTurn(messages) !== false;
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
-      const loss = turnCompleted2 ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
+      const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events));
       return {
         text: written,
         resolvedModel: this.#providerModel,
@@ -30183,25 +30201,37 @@ function modelEndedTurn(messages) {
   const finish = messages.at(-1)?.finish;
   return typeof finish === "string" ? finish !== "tool-calls" && finish !== "error" : null;
 }
+function streamShowsCompletion(events) {
+  const messages = streamedMessages(events);
+  return modelEndedTurn(messages) === true && !replyCutShort(messages.at(-1)?.finish) && outstandingRetryError(events) === null;
+}
+function workerTurnOver(messages, exportData) {
+  const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord).at(-1) : void 0;
+  if (last?.type === "idle") return last.outcome === "succeeded";
+  if (last !== void 0 && (isRecord(last.info) ? last.info.role : last.type) !== "assistant") return false;
+  return modelEndedTurn(messages) === true;
+}
 function endingSignal({ exitCode, signal }) {
   if (signal !== null || exitCode === null) return signal;
   return Object.entries(constants4.signals).find(([, number]) => exitCode === 128 + number)?.[0] ?? null;
 }
 var SERVER_LOST = /^Transport: /;
 var SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
-function workerLoss(run, events, exportData, reportedFailure) {
+function privateServerLoss(events, exportData) {
   const printed = lastPrintedError(events);
-  if (printed?.type === "unknown" && !turnFailureRecorded(events, exportData)) {
-    const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
-    if (SERVER_LOST.test(printed.message)) {
-      return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
-    }
-    if (SERVER_NEVER_READY.test(printed.message)) {
-      return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
-    }
+  if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
+  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  if (SERVER_LOST.test(printed.message)) {
+    return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
   }
+  if (SERVER_NEVER_READY.test(printed.message)) {
+    return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
+  }
+  return null;
+}
+function workerProcessLoss(run, events) {
   const signal = endingSignal(run);
-  if (signal === null || reportedFailure !== null) return null;
+  if (signal === null) return null;
   const retried = outstandingRetryError(events);
   const stderr = run.stderr.trim();
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
@@ -30921,6 +30951,12 @@ var ZCodeStream = class {
   #resolvedModel = null;
   #resolvedEffort = null;
   #turnError = null;
+  /** Why the worker's own last model reply ended (`stop`, `tool-calls`, `length`, `content-filter`). */
+  #lastReplyFinish = null;
+  /** The session the run's turns are in, by the first turn it started. */
+  #turnSession = null;
+  /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
+  #turnSucceeded = false;
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(settings, context, onPromptDelivered, earlier) {
     this.#settings = settings;
@@ -30962,6 +30998,10 @@ var ZCodeStream = class {
     }
     const payload = isRecord2(event.payload) ? event.payload : null;
     if (payload === null) return;
+    if (event.type === "turn.started") this.#turnSession ??= event.sessionId;
+    if ((event.type === "turn.started" || event.type === "turn.completed") && event.sessionId === this.#turnSession) {
+      this.#turnSucceeded = event.type === "turn.completed" && payload.resultType === "success";
+    }
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
       const message = typeof payload.assistantMessageId === "string" ? payload.assistantMessageId : "";
       this.#messageText.set(message, (this.#messageText.get(message) ?? "") + payload.delta);
@@ -30969,6 +31009,8 @@ var ZCodeStream = class {
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord2(payload.error)) {
       this.#turnError = payload.error;
+    } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
+      this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
     }
@@ -31018,6 +31060,15 @@ var ZCodeStream = class {
       raw: { threadId, turnId, model: `${this.#settings.selection.provider}/${this.#settings.selection.model}`, tokenUsage: { last, total } }
     };
   }
+  /**
+   * Whether the worker finished its turn: by the closing result, or by the
+   * turn's own end where the process died waiting for background work. zcode
+   * reports success even where a filter stopped the last reply.
+   */
+  #turnFinished() {
+    const succeeded = this.#result === null ? this.#turnSucceeded : this.#result.outcome === "finished";
+    return succeeded && !replyCutShort(this.#lastReplyFinish);
+  }
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
@@ -31037,7 +31088,7 @@ var ZCodeStream = class {
         format: "jsonl",
         source: ZCODE_TRANSCRIPT.source,
         content,
-        ...result?.outcome === "finished" ? {} : { partial: true },
+        ...this.#turnFinished() ? {} : { partial: true },
         ...this.#sessionId !== null ? { sessionId: this.#sessionId } : {}
       }],
       diagnostics: (run) => ({

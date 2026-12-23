@@ -425,6 +425,15 @@ export function turnComplete(entries: TranscriptEntry[], fromIndex = 0): boolean
   return false;
 }
 
+/** The stop reasons of a reply the model finished. Any other (`max_tokens`, `model_context_window_exceeded`, `refusal`) cut it short. */
+const FINISHED_REPLY = new Set<unknown>(["end_turn", "stop_sequence"]);
+
+/** Whether the model finished the last reply at or after `fromIndex`, rather than being stopped partway through it. */
+export function finishedReply(entries: TranscriptEntry[], fromIndex = 0): boolean {
+  const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
+  return FINISHED_REPLY.has(last?.message?.stop_reason);
+}
+
 /**
  * The turn's token usage, counted once per API call over the assistant
  * entries at or after `fromIndex`.

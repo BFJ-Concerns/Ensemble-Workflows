@@ -25,6 +25,7 @@ const providerGone = { type: "provider.transport", message: `${reset} ${fetchAdv
 const user = { type: "user", text: "work" };
 const assistant = (finish: string, words: string, rest: object = {}) =>
   ({ type: "assistant", finish, content: [{ type: "text", text: words }], ...rest });
+const succeeded = { type: "idle", outcome: "succeeded" };
 const interrupted = assistant("error", "half an ans", { error: { type: "aborted", message: "Step interrupted" } });
 
 interface Ending {
@@ -60,6 +61,22 @@ const endings: Ending[] = [
     kind: "opencode-worker-lost", message: new RegExp(`private opencode server it ran on died before the run ended \\(${reset}\\)$`), kept: "I will look first.", partial: true },
   { how: "lost its server, with no session to read", run: failed, events: [text("so far"), event("error", { error: serverGone })],
     kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "so far", partial: true },
+  { how: "lost its server once its turn was over", run: failed, events: [...step("stop", "Done."), event("error", { error: serverGone })],
+    messages: [user, assistant("stop", "Done."), succeeded],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "Done.", partial: false },
+  { how: "lost its server once its turn was over, with no session to read", run: failed,
+    events: [...step("stop", "Done."), event("error", { error: serverGone })],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "Done.", partial: false },
+  { how: "lost its server after its answer was cut at the output limit", run: failed,
+    events: [...step("length", "The ans"), event("error", { error: serverGone })], messages: [user, assistant("length", "The ans"), succeeded],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "The ans", partial: true },
+  { how: "lost its server in a turn that background work had opened", run: failed,
+    events: [...step("stop", "Done."), event("error", { error: serverGone })], messages: [user, assistant("stop", "Done."), succeeded, user],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "Done.", partial: true },
+  { how: "lost its server after its turn had failed", run: failed,
+    events: [text("so far"), event("error", { error: serverGone })],
+    messages: [user, assistant("error", "so far", { error: providerGone }), { type: "idle", outcome: "failed", error: providerGone }],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "so far", partial: true },
   { how: "never had its server ready", run: failed,
     events: [{ type: "error", sessionID: "", error: { type: "unknown", message: "Standalone server exited before reporting readiness" } }],
     kind: "opencode-worker-lost", message: /private opencode server it was to run on ended as it started/, kept: "", partial: true },
@@ -70,7 +87,9 @@ const endings: Ending[] = [
     messages: [user, assistant("stop", "so far"), { type: "idle", outcome: "failed", error: serverGone }],
     kind: "opencode-run-error", message: /^opencode run failed: Transport: /, kept: "so far", partial: true },
   { how: "was killed once its turn was over", run: killed, events: step("stop", "the answer"),
-    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "the answer", partial: false }
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "the answer", partial: false },
+  { how: "was killed once its answer was cut at the output limit", run: killed, events: step("length", "The ans"),
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "The ans", partial: true }
 ];
 
 for (const { how, run, events, messages, kind, message, kept, partial } of endings) {
@@ -128,13 +147,22 @@ for (const { how, run, events, messages, kind, message, kept, partial } of endin
   });
 }
 
-test("an opencode turn stopped at its deadline or for streaming only whitespace leaves a partial transcript", async () => {
-  for (const bound of [{ deadlineExpired: true }, { whitespaceLimitReached: true }, { brokenRetryPromise: "went silent" }]) {
+test("an opencode run Ensemble stops leaves a partial transcript, unless its turn was over by then", async () => {
+  const retrying = event("retry", { attempt: 2, error: { type: "provider.internal", message: "overloaded" } });
+  for (const [bound, events, partial] of [
+    [{ deadlineExpired: true }, [text("so far")], true],
+    [{ whitespaceLimitReached: true }, [text("so far")], true],
+    [{ brokenRetryPromise: "went silent" }, [text("so far")], true],
+    [{ deadlineExpired: true }, step("tool-calls", "I will look first."), true],
+    [{ deadlineExpired: true }, step("length", "The ans"), true],
+    [{ brokenRetryPromise: "went silent" }, [...step("stop", "Done."), retrying], true],
+    [{ deadlineExpired: true }, step("stop", "Done."), false]
+  ] as const) {
     const runtime = new EnsembleRuntime({
       engines: new EngineRegistry([new OpenCodeEngineAdapter({
         modelRegistry: testOpenCodeModelRegistry,
         runner: {
-          run: async () => ({ stdout: `${JSON.stringify(text("so far"))}\n`, stderr: "", durationMs: 1, exitCode: null, signal: "SIGTERM", ...bound }),
+          run: async () => ({ stdout: events.map((line) => `${JSON.stringify(line)}\n`).join(""), stderr: "", durationMs: 1, exitCode: null, signal: "SIGTERM", ...bound }),
           exportSession: async () => assert.fail("a stopped run is not exported"),
           subagentSessions: async () => ({ sessions: [] }),
           deleteSession: async () => null
@@ -146,7 +174,7 @@ test("an opencode turn stopped at its deadline or for streaming only whitespace 
       assert.equal(await runtime.agent("work", { engine: "opencode", model: "glm-5.2", timeoutMs: 1_000 }), null);
       const attempt = runtime.lastAgentRecord()?.attempts[0];
       assert.notEqual(attempt?.failure?.kind, "opencode-worker-lost", "Ensemble stopped it");
-      assert.equal(attempt?.transcripts[0]?.partial, true, JSON.stringify(bound));
+      assert.equal(attempt?.transcripts[0]?.partial === true, partial, JSON.stringify([bound, events]));
     } finally {
       await runtime.close();
     }

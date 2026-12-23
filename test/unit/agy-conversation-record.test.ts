@@ -47,8 +47,10 @@ test("a read judges only the steps past those already judged, and leaves a line 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE) + "not json\n");
   assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, received: false, modelMessage: null }, "an earlier turn's message is not this one's");
 
-  const received = async (judged: number, sent: string): Promise<boolean> => (await readAgyConversationRecord(record, judged, sent)).received;
-  assert.equal(await received(2, "Quote this: \n<truncated 5 bytes>\n and explain it."), true, "the whole message is there");
-  assert.equal(await received(4, "Quote this: \n<truncated 5 bytes>\n and explain it."), false, "it belongs to a turn already judged");
-  assert.equal(await received(0, "Reply with ok.\nBEGIN lorem ipsum dolor"), false, "agy cut it");
+  const received = async (text: string, sends = 1): Promise<boolean> => (await readAgyConversationRecord(record, 2, { text, sends })).received;
+  const whole = "Quote this: \n<truncated 5 bytes>\n and explain it.";
+  assert.equal(await received(whole), true, "the whole message is there");
+  assert.equal(await received("explain it."), false, "part of another message is not this one");
+  assert.equal(await received(whole, 2), false, "one step cannot stand for two sendings of the same text");
+  assert.equal(await received("Reply with ok.\nBEGIN lorem ipsum dolor"), false, "agy cut it");
 });

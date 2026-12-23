@@ -26587,6 +26587,13 @@ function cutOfUserInput(content) {
   if (mark === void 0 || content.lastIndexOf("</") > mark.index) return null;
   return { keptBytes: Buffer.byteLength(content.slice(0, mark.index), "utf8"), cutBytes: Number(mark[1]) };
 }
+var REQUEST_OPENS = "<USER_REQUEST>\n";
+var REQUEST_CLOSES = "\n</USER_REQUEST>";
+function wholeUserInput(content) {
+  const end = content.lastIndexOf(REQUEST_CLOSES);
+  if (!content.startsWith(REQUEST_OPENS) || end < REQUEST_OPENS.length || cutOfUserInput(content) !== null) return null;
+  return content.slice(REQUEST_OPENS.length, end);
+}
 async function readAgyConversationRecord(record, judged, sent = null) {
   let text;
   try {
@@ -26597,9 +26604,10 @@ async function readAgyConversationRecord(record, judged, sent = null) {
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
-  let received = false;
+  let copies = 0;
   let modelMessage = null;
-  for (const line of lines.slice(judged)) {
+  for (const [index, line] of lines.entries()) {
+    if (index < judged && sent === null) continue;
     let step;
     try {
       step = JSON.parse(line);
@@ -26609,14 +26617,14 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
     if (typeof content !== "string") continue;
+    if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
+    if (index < judged) continue;
     if (type === "PLANNER_RESPONSE") modelMessage = content;
-    if (type !== "USER_INPUT") continue;
-    if (sent !== null && content.includes(sent)) received = true;
-    if (cut !== null) continue;
+    if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -27403,9 +27411,11 @@ var AgyWorker = class _AgyWorker {
   /**
    * A turn that ended unjudged, so the record may hold steps past
    * `#judgedSteps` that are not the next turn's. It names the turn's
-   * message, or null where agy rejected it.
+   * message where only the record can show whether the session holds it.
    */
   #unjudged = null;
+  /** How many times each text has been sent into the session. */
+  #sends = /* @__PURE__ */ new Map();
   constructor(client, session, effort, account, recordOf, guard, route) {
     this.client = client;
     this.session = session;
@@ -27483,21 +27493,26 @@ var AgyWorker = class _AgyWorker {
   }
   /**
    * Judges the steps an earlier turn that ended without a reply left in
-   * agy's record: whether they hold its message, and whether whole. Null
-   * where no turn was left. Called before a held session's next message, so
-   * that message is judged on its own, and a retry knows whether the message
-   * it would correct reached the worker whole.
+   * agy's record: any cut they show, and whether the session is shown to hold
+   * the turn's message whole. Null where no turn was left. Called before a
+   * held session's next message, so that message is judged on its own, and a
+   * retry knows whether the message it would correct reached the worker
+   * whole.
    */
   async judgeUnjudged() {
     if (this.#unjudged === null) return null;
     const { message } = this.#unjudged;
     this.#unjudged = null;
     const { cut, received } = await this.judgeTurn(message);
-    return { cut, reached: message !== null && (received || cut !== null) };
+    return { cut, reached: received };
   }
-  /** What agy's record shows of the turn that just ended, whose message was `sent`. */
+  /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
   async judgeTurn(sent) {
-    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps, sent);
+    const reading = await readAgyConversationRecord(
+      this.#record,
+      this.#judgedSteps,
+      sent === null ? null : { text: sent, sends: this.#sends.get(sent) ?? 0 }
+    );
     this.#judgedSteps = reading.steps;
     return reading;
   }
@@ -27513,7 +27528,12 @@ var AgyWorker = class _AgyWorker {
   get #record() {
     return this.#recordOf(this.session.id);
   }
-  /** Notes a turn that ended without a reply to judge, and its message, or null where agy rejected it. */
+  /** Notes that this text is about to be sent into the session. */
+  sending(text) {
+    this.guard?.sending(this.session.id);
+    this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
+  }
+  /** Notes a turn that ended without a reply to judge, and its message where the record is to show whether it arrived. */
   leaveUnjudged(message) {
     this.#unjudged = { message };
   }
@@ -27794,7 +27814,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const converse = async (text) => {
     wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: (/* @__PURE__ */ new Date()).toISOString(), text }));
-    guard?.sending(worker.session.id);
+    worker.sending(text);
     let left = null;
     const reply = await worker.session.prompt(text, (reply2) => {
       turn.replies.push(reply2);
@@ -27851,10 +27871,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
     turn.endedAt = Date.now();
   }
   const ending = turn.ending;
+  const holds = repliesShowMessageHeld(turn);
   if (ending.kind === "replied") {
     const { cut, received, modelMessage } = await worker.judgeTurn(message);
     turn.promptCut = cut;
-    turn.reached = answeredMessage(turn) || ending.reply.stopReason !== "refusal" && (received || cut !== null);
+    turn.reached = holds ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
     const unproven = await worker.unprovenStrip({
@@ -27863,8 +27884,8 @@ async function runTurn(worker, sent, timeoutMs, context) {
     });
     if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
-    turn.reached = answeredMessage(turn);
-    worker.leaveUnjudged(ending.kind === "rejected" ? null : message);
+    turn.reached = holds ?? false;
+    worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   return turn;
@@ -28031,8 +28052,10 @@ function shutdownWithEvidence(turn, evidence) {
   return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
 }
 var WORKED_STOP_REASONS = /* @__PURE__ */ new Set(["end_turn", "max_tokens", "max_turn_requests"]);
-function answeredMessage(turn) {
-  return turn.replies.some((reply) => WORKED_STOP_REASONS.has(reply.stopReason));
+function repliesShowMessageHeld(turn) {
+  if (turn.replies.some((reply) => reply.stopReason === "refusal")) return false;
+  if (turn.replies.some((reply) => WORKED_STOP_REASONS.has(reply.stopReason))) return true;
+  return turn.ending.kind === "rejected" || turn.cancellationError !== void 0 ? false : null;
 }
 function harnessStopped(ending) {
   return ["deadline", "whitespace", "background-silence", "strip-refused", "notice"].includes(ending.kind);
@@ -28149,7 +28172,7 @@ var AgyWorkerSession = class {
           turnDelivered = true;
           this.#opened = true;
         } else {
-          unproven = true;
+          unproven = ran.notice === null;
         }
         if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
         const gone = ran.ending.kind === "lost" || worker.closed;

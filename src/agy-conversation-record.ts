@@ -59,26 +59,49 @@ export function cutOfUserInput(content: string): Omit<AgyRecordedCut, "record"> 
   return { keptBytes: Buffer.byteLength(content.slice(0, mark.index), "utf8"), cutBytes: Number(mark[1]) };
 }
 
+const REQUEST_OPENS = "<USER_REQUEST>\n";
+const REQUEST_CLOSES = "\n</USER_REQUEST>";
+
+/**
+ * The message a `USER_INPUT` step holds, exactly as it was sent, or null
+ * where agy cut it or wrote the step some other way. agy's own closing tag is
+ * the last one, whatever tags the message itself carries.
+ */
+export function wholeUserInput(content: string): string | null {
+  const end = content.lastIndexOf(REQUEST_CLOSES);
+  if (!content.startsWith(REQUEST_OPENS) || end < REQUEST_OPENS.length || cutOfUserInput(content) !== null) return null;
+  return content.slice(REQUEST_OPENS.length, end);
+}
+
+/** A message sent into a conversation, and how many times that same text has been sent there. */
+export interface AgySentMessage {
+  text: string;
+  sends: number;
+}
+
 /** What a read of the record found past the steps already judged. */
 export interface AgyRecordReading {
   /** How many steps the record held when read: the next read judges those after them. */
   steps: number;
   /** The first cut `USER_INPUT` step among those judged, or null. */
   cut: AgyRecordedCut | null;
-  /** Whether one of those steps is a `USER_INPUT` holding the message asked about, whole. */
+  /** Whether the record, judged steps included, holds every sending of the message asked about, whole. */
   received: boolean;
   /** The last message a model gave among those steps, or null. A notice of agy's own is not one. */
   modelMessage: string | null;
 }
 
 /**
- * Reads the record and judges the steps after the first `judged`, looking
- * among them for the message `sent` where one is named. agy keeps a message's
- * text as it was sent, and has written it by the time it answers a cancel
- * (measured on agy 1.6.3). An absent or unreadable record, or a line that is
- * not a step, shows neither a cut, nor a message received, nor a model's.
+ * Reads the record and judges the steps after the first `judged`. Where a
+ * message `sent` is named, it also looks for it: agy keeps a message's text as
+ * it was sent, and has written it by the time it answers a cancel (measured
+ * on agy 1.6.3). A step can still appear late, so a message counts as
+ * received only when the record holds as many steps of exactly that text as
+ * there were sendings of it: no earlier turn's step can then stand for this
+ * one's. An absent or unreadable record, or a line that is not a step, shows
+ * neither a cut, nor a message received, nor a model's.
  */
-export async function readAgyConversationRecord(record: string, judged: number, sent: string | null = null): Promise<AgyRecordReading> {
+export async function readAgyConversationRecord(record: string, judged: number, sent: AgySentMessage | null = null): Promise<AgyRecordReading> {
   let text: string;
   try {
     text = await readFile(record, "utf8");
@@ -89,9 +112,10 @@ export async function readAgyConversationRecord(record: string, judged: number, 
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut: AgyRecordedCut | null = null;
-  let received = false;
+  let copies = 0;
   let modelMessage: string | null = null;
-  for (const line of lines.slice(judged)) {
+  for (const [index, line] of lines.entries()) {
+    if (index < judged && sent === null) continue;
     let step: unknown;
     try {
       step = JSON.parse(line);
@@ -101,14 +125,14 @@ export async function readAgyConversationRecord(record: string, judged: number, 
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step as { type?: unknown; content?: unknown };
     if (typeof content !== "string") continue;
+    if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
+    if (index < judged) continue;
     if (type === "PLANNER_RESPONSE") modelMessage = content;
-    if (type !== "USER_INPUT") continue;
-    if (sent !== null && content.includes(sent)) received = true;
-    if (cut !== null) continue;
+    if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
 }
 
 /** One model response in agy's record of a conversation. */

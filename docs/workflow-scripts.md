@@ -1616,8 +1616,10 @@ signed in to, and the `agy` binary is found on the worker environment's
   while its process lives. It names only the failure where the session is
   known to hold the turn's task: agy answered the turn after working on it,
   or, for a turn stopped before that, agy's own record of the conversation
-  shows the message. Otherwise, as when agy refused the prompt or the record
-  cannot be read, it sends the task again with the failure.
+  shows that very message. Otherwise it sends the task again with the
+  failure, as when the record cannot be read. A prompt agy refused or
+  answered with an error is always sent again, even where the refusal came
+  after the turn's deadline.
 - **The deadline and whitespace bound** apply through the automatic
   follow-up. When either expires, Ensemble cancels the turn. It waits up
   to ten seconds for a prompt reply, or, after the original reply, a failed

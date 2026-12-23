@@ -1,12 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
 import { mkdir, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import { WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
-
-const execFileAsync = promisify(execFile);
+import { runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
 
 export interface IsolatedWorktree {
   path: string;
@@ -80,7 +77,9 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     const worktreePath = path.join(repoRoots.container, name);
 
     await mkdir(path.dirname(worktreePath), { recursive: true });
-    await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+    // A checkout can be long, and can prompt through a filter or hook of the
+    // user's, so Ctrl-C still ends it; git removes what it had made.
+    await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], { endsWithTerminalInterrupt: true });
     const baseCommit = (await git(worktreePath, ["rev-parse", "HEAD"])).trim();
     this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
 
@@ -205,12 +204,13 @@ function inspectedState(observed: { committed: boolean; uncommitted: boolean }):
   return observed.uncommitted ? "uncommitted" : "unchanged";
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
+async function git(
+  cwd: string,
+  args: string[],
+  options: Pick<LauncherCommandOptions, "endsWithTerminalInterrupt"> = {}
+): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
-      cwd,
-      maxBuffer: 10 * 1024 * 1024
-    });
+    const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
     return stdout;
   } catch (error) {
     // ENOENT can also mean the working directory vanished. Only name the

@@ -16497,8 +16497,6 @@ import { createHash as createHash2 } from "node:crypto";
 import { appendFile, mkdir as mkdir3, mkdtemp, readdir as readdir3, readFile as readFile4, realpath, rename as rename3, rm as rm2, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import os from "node:os";
 import path6 from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/node-version.ts
@@ -16581,6 +16579,71 @@ function harnessVersion(fromUrl = import.meta.url) {
   }
   const version2 = readHarnessPackageMetadata(fromUrl).version;
   return typeof version2 === "string" && version2.trim().length > 0 ? version2.trim() : "0.0.0";
+}
+
+// src/launcher-command.ts
+import { spawn } from "node:child_process";
+var LauncherCommandError = class extends Error {
+  /** The spawn failure's code (`ENOENT`), where the command never started. */
+  code;
+  stderr;
+  constructor(message, stderr, cause) {
+    super(message, cause === void 0 ? void 0 : { cause });
+    this.name = new.target.name;
+    this.code = cause?.code;
+    this.stderr = stderr;
+  }
+};
+var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+function runLauncherCommand(file, args, options = {}) {
+  const { cwd, env, timeoutMs = 0, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, [...args], {
+      ...cwd !== void 0 ? { cwd } : {},
+      ...env !== void 0 ? { env } : {},
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: !endsWithTerminalInterrupt
+    });
+    const stdout = [];
+    const stderr = [];
+    let cutShort = null;
+    const errorText = () => Buffer.concat(stderr).toString("utf8");
+    const command = [file, ...args].join(" ");
+    const cut = (reason) => {
+      if (cutShort !== null) return;
+      cutShort = reason;
+      child.kill("SIGTERM");
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs) : void 0;
+    const collect = (into) => {
+      let bytes = 0;
+      return (chunk) => {
+        bytes += chunk.length;
+        if (bytes > maxOutputBytes) {
+          cut(`wrote more than ${maxOutputBytes} bytes`);
+        } else {
+          into.push(chunk);
+        }
+      };
+    };
+    child.stdout.on("data", collect(stdout));
+    child.stderr.on("data", collect(stderr));
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(new LauncherCommandError(error.message, errorText(), error));
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (cutShort === null && code === 0) {
+        resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
+        return;
+      }
+      const ending = cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`);
+      reject(new LauncherCommandError(`${command} ${ending}`, errorText()));
+    });
+  });
 }
 
 // src/live-transcript.ts
@@ -16866,7 +16929,6 @@ function addProviderCost(target, event) {
 }
 
 // src/run-record.ts
-var execFileAsync = promisify(execFile);
 var SCHEMA_VERSION = 7;
 var MANIFEST_PATH = "manifest.json";
 function namedTargetsRecord(targets) {
@@ -17989,7 +18051,7 @@ async function queryOpenCodeVersion(archiveDir) {
 }
 async function commandVersion(command, args, env) {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, { timeout: 5e3, env });
+    const { stdout, stderr } = await runLauncherCommand(command, args, { timeoutMs: 5e3, ...env !== void 0 ? { env } : {} });
     return (stdout || stderr).trim() || null;
   } catch {
     return null;
@@ -17997,7 +18059,7 @@ async function commandVersion(command, args, env) {
 }
 async function git(args, cwd) {
   try {
-    const { stdout } = await execFileAsync("git", ["--no-optional-locks", ...args], { cwd, timeout: 1e4, maxBuffer: 20 * 1024 * 1024 });
+    const { stdout } = await runLauncherCommand("git", ["--no-optional-locks", ...args], { cwd, timeoutMs: 1e4, maxOutputBytes: 20 * 1024 * 1024 });
     return stdout.trim();
   } catch {
     return null;
@@ -18426,11 +18488,8 @@ import path9 from "node:path";
 
 // src/worktree-isolation.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { execFile as execFile2 } from "node:child_process";
 import { mkdir as mkdir5, rmdir, stat as stat3 } from "node:fs/promises";
 import path8 from "node:path";
-import { promisify as promisify2 } from "node:util";
-var execFileAsync2 = promisify2(execFile2);
 function unknownWorktreeRecord(worktree) {
   return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
 }
@@ -18444,7 +18503,7 @@ var GitWorktreeIsolationManager = class {
     const branch = `ensemble-workflows/${name}`;
     const worktreePath = path8.join(repoRoots.container, name);
     await mkdir5(path8.dirname(worktreePath), { recursive: true });
-    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], { endsWithTerminalInterrupt: true });
     const baseCommit = (await git2(worktreePath, ["rev-parse", "HEAD"])).trim();
     this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
     return {
@@ -18536,12 +18595,9 @@ function inspectedState(observed2) {
   }
   return observed2.uncommitted ? "uncommitted" : "unchanged";
 }
-async function git2(cwd, args) {
+async function git2(cwd, args, options = {}) {
   try {
-    const { stdout } = await execFileAsync2("git", args, {
-      cwd,
-      maxBuffer: 10 * 1024 * 1024
-    });
+    const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
     return stdout;
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT" && await stat3(cwd).then((info) => info.isDirectory(), () => false)) {
@@ -18871,7 +18927,7 @@ function resolveLeanStart(engine, support) {
 }
 
 // src/contained-command.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn3 } from "node:child_process";
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { access, readFile as readFile7, readdir as readdir6, stat as stat5 } from "node:fs/promises";
@@ -18883,7 +18939,7 @@ import { mkdir as mkdir6, readFile as readFile6, readdir as readdir5, rmdir as r
 import path11 from "node:path";
 
 // src/worker-scopes.ts
-import { execFile as execFile3, spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
 import path10 from "node:path";
 var PLACEMENT_ATTEMPTS = 3;
@@ -18990,22 +19046,18 @@ var SystemdWorkerScopes = class {
     return generation === 0 ? unit : `${unit.slice(0, -".scope".length)}:${generation}.scope`;
   }
   /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
-  #activeState(unit) {
-    return new Promise((resolve) => {
-      execFile3(
+  async #activeState(unit) {
+    try {
+      const { stdout, stderr } = await runLauncherCommand(
         this.#busctlBin,
         ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
-        { env: this.#env, timeout: this.#moveTimeoutMs },
-        (error, stdout, stderr) => {
-          const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
-          if (error === null && state !== void 0) {
-            resolve({ kind: "read", state });
-          } else {
-            resolve({ kind: "unreadable", reason: boundedEvidence(stderr.trim() || error?.message || `unexpected answer: ${stdout.trim()}`) });
-          }
-        }
+        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
       );
-    });
+      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
+      return state !== void 0 ? { kind: "read", state } : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
   }
   /**
    * Create the group's scope around these processes. A unit of that name
@@ -19073,7 +19125,7 @@ var SystemdWorkerScopes = class {
   }
   async launch(file, args, options) {
     const slice = this.launchSlice;
-    return spawn(
+    return spawn2(
       this.#systemdRunBin,
       [
         "--user",
@@ -19086,7 +19138,7 @@ var SystemdWorkerScopes = class {
         file,
         ...args
       ],
-      options
+      { ...options, detached: true }
     );
   }
   stop(group, bounds = DEFAULT_STOP_BOUNDS) {
@@ -19164,22 +19216,18 @@ var SystemdWorkerScopes = class {
     };
   }
   /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
-  #controlGroup(unit, timeoutMs) {
-    return new Promise((resolve) => {
-      execFile3(
+  async #controlGroup(unit, timeoutMs) {
+    try {
+      const { stdout } = await runLauncherCommand(
         this.#systemctlBin,
         ["--user", "show", "--property=ControlGroup", "--value", unit],
-        { env: this.#env, timeout: timeoutMs },
-        (error, stdout, stderr) => {
-          if (error !== null) {
-            resolve({ kind: "unreadable", reason: boundedEvidence(stderr.trim() || error.message) });
-            return;
-          }
-          const reported = stdout.trim();
-          resolve(reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" });
-        }
+        { env: this.#env, timeoutMs }
       );
-    });
+      const reported = stdout.trim();
+      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
   }
   close() {
     this.#closing ??= this.#closeOnce();
@@ -19211,9 +19259,9 @@ var SystemdWorkerScopes = class {
    * (0, the default, leaves it unbounded); a call that outlives it is
    * reported as refused.
    */
-  #manager(method, signature, args, timeoutMs = 0) {
-    return new Promise((resolve) => {
-      execFile3(
+  async #manager(method, signature, args, timeoutMs = 0) {
+    try {
+      await runLauncherCommand(
         this.#busctlBin,
         [
           "--user",
@@ -19226,12 +19274,12 @@ var SystemdWorkerScopes = class {
           signature,
           ...args
         ],
-        { env: this.#env, timeout: timeoutMs },
-        (error, _stdout, stderr) => {
-          resolve(error === null ? null : boundedEvidence(stderr.trim() || error.message));
-        }
+        { env: this.#env, timeoutMs }
       );
-    });
+      return null;
+    } catch (error) {
+      return commandRefusal(error);
+    }
   }
 };
 var NoWorkerScopes = class {
@@ -19240,7 +19288,7 @@ var NoWorkerScopes = class {
     return { kind: "unavailable" };
   }
   async launch(file, args, options) {
-    return spawn(file, [...args], options);
+    return spawn2(file, [...args], { ...options, detached: true });
   }
   async stop() {
     return { kind: "stopped" };
@@ -19301,14 +19349,15 @@ async function processTree(pid, procDir = "/proc") {
   return [...seen];
 }
 function userManagerAnswers(busctlBin, env) {
-  return new Promise((resolve) => {
-    execFile3(
-      busctlBin,
-      ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
-      { env, timeout: 5e3 },
-      (error) => resolve(error === null)
-    );
-  });
+  return runLauncherCommand(
+    busctlBin,
+    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
+    { env, timeoutMs: 5e3 }
+  ).then(() => true, () => false);
+}
+function commandRefusal(error) {
+  const said = error instanceof LauncherCommandError ? error.stderr.trim() : "";
+  return boundedEvidence(said || (error instanceof Error ? error.message : String(error)));
 }
 async function cgroupEmpty(directory) {
   try {
@@ -19696,7 +19745,7 @@ var Contained = class {
 var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 async function spawnGated(file, args, options) {
   const executable = await resolveExecutable(file, args, options);
-  const child = spawn2("/bin/sh", ["-c", START_GATE, "ensemble-contained", executable, ...args], {
+  const child = spawn3("/bin/sh", ["-c", START_GATE, "ensemble-contained", executable, ...args], {
     ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
     ...options.env !== void 0 ? { env: options.env } : {},
     stdio: [...options.stdio, "pipe"],
@@ -24172,7 +24221,7 @@ function delay2(ms, signal, abortError) {
 import { randomUUID as randomUUID10 } from "node:crypto";
 
 // src/app-server.ts
-import { spawn as spawn3 } from "node:child_process";
+import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
 // src/retry-promises.ts
@@ -24430,7 +24479,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#skillDiscoveryStabilityIntervalMs = options.skillDiscoveryStabilityIntervalMs ?? SKILL_DISCOVERY_STABILITY_INTERVAL_MS;
     this.#skillDiscoveryDeadlineMs = options.skillDiscoveryDeadlineMs ?? SKILL_DISCOVERY_DEADLINE_MS;
     this.#onEvent = options.onEvent;
-    this.#process = spawn3(options.codexBin, ["app-server"], {
+    this.#process = spawn4(options.codexBin, ["app-server"], {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: launchEnvironment("codex", options.workerEnv)
@@ -40636,7 +40685,7 @@ async function createRuntime2(options = {}) {
 }
 
 // src/workflow-source-reader.ts
-import { spawn as spawn4 } from "node:child_process";
+import { spawn as spawn5 } from "node:child_process";
 var readerSource = String.raw`
   const { lstatSync, readlinkSync, readFileSync, realpathSync } = require("node:fs");
   const { dirname, isAbsolute, join, resolve } = require("node:path");
@@ -40683,7 +40732,7 @@ var readerSource = String.raw`
 async function readWorkflowSource(scriptPath, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn4(process.execPath, ["--input-type=commonjs", "-e", readerSource, scriptPath, String(process.pid)], {
+    const child = spawn5(process.execPath, ["--input-type=commonjs", "-e", readerSource, scriptPath, String(process.pid)], {
       // Paths such as /dev/stdin must refer to the launcher's input.
       stdio: ["inherit", "pipe", "pipe"]
     });

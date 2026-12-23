@@ -391,7 +391,9 @@ code. Other stdout errors remain failures.
   is pressed: the commands the launcher runs to stop its workers, confirm the
   stop and record the run are out of a terminal Ctrl-C's reach, so the run
   still ends `interrupted` with exit code 130 (143 when the first signal was
-  SIGTERM). SIGKILL remains the way to end the process sooner, at the cost of the
+  SIGTERM). Each of those commands has a time limit, and one that passes it is
+  killed and counts as failed, so a stalled one cannot hold the run open.
+  SIGKILL remains the way to end the process sooner, at the cost of the
   sentinel, and of an opencode 2 worker's session that opencode may later
   resume (see
   [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).

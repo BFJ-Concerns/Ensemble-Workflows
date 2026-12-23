@@ -44,6 +44,7 @@ if (first === "--help") {
   console.log(JSON.stringify({ type: "model.streaming", payload: { kind: "text_delta", delta: "   " } }));
   setInterval(() => {}, 1_000);
 } else {
+  console.log(JSON.stringify({ type: "session.updated", sessionId: "fixture-session", payload: { requestId: "r1", providerId: "fixture", modelId: "model" } }));
   console.log(JSON.stringify({
     type: "result", outcome: "finished", sessionId: "fixture-session", response: JSON.stringify(args)
   }));

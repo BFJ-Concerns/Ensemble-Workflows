@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
+import path from "node:path";
 
 export interface LauncherCommandOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
-  /** Ends the command with SIGTERM once passed, and fails the call. Omitted or 0, the command runs unbounded. */
-  timeoutMs?: number;
+  /** How long the command may run. One that outlasts it is ended and the call fails (see `STOP_GRACE_MS`). */
+  timeoutMs: number;
   /** The most bytes either stream may carry; a command that writes more is ended and the call fails. */
   maxOutputBytes?: number;
   /**
@@ -20,16 +21,46 @@ export class LauncherCommandError extends Error {
   /** The spawn failure's code (`ENOENT`), where the command never started. */
   readonly code: string | undefined;
   readonly stderr: string;
+  /**
+   * The command passed its time or output bound and was ended for it. It
+   * never gave its answer, so what it asked for may have been done.
+   */
+  readonly cutShort: boolean;
+  /**
+   * The failure in the command's own words where it ended by itself and said
+   * something, and otherwise the program and how it ended, without the
+   * arguments `message` carries. A command cut short is always reported as
+   * that, with anything it had said after it.
+   */
+  readonly account: string;
 
-  constructor(message: string, stderr: string, cause?: NodeJS.ErrnoException) {
-    super(message, cause === undefined ? undefined : { cause });
+  constructor(
+    message: string,
+    stderr: string,
+    options: { cause?: NodeJS.ErrnoException; cutShort?: boolean; summary?: string } = {}
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = new.target.name;
-    this.code = cause?.code;
+    this.code = options.cause?.code;
     this.stderr = stderr;
+    this.cutShort = options.cutShort ?? false;
+    const summary = options.summary ?? message;
+    const said = stderr.trim();
+    this.account = said.length === 0 ? summary : this.cutShort ? `${summary}: ${said}` : said;
   }
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+/**
+ * How a command that passed a bound is ended: SIGTERM, then SIGKILL
+ * `STOP_GRACE_MS` later, then `KILL_CONFIRM_MS` for its exit to be seen. The
+ * call therefore settles within `timeoutMs + STOP_GRACE_MS + KILL_CONFIRM_MS`
+ * of the command's start, whether or not the command dies: one in an
+ * uninterruptible wait outlives even SIGKILL.
+ */
+const STOP_GRACE_MS = 2_000;
+const KILL_CONFIRM_MS = 1_000;
 
 /**
  * Run a short command of the launcher's own to its end — a question put to
@@ -42,14 +73,18 @@ const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
  * whose stop could not be confirmed, a worktree whose state is unknown.
  * `execFile` has no such option (it drops `detached`), hence this function.
  *
+ * Nothing a person can press ends a stalled command there, so every command
+ * has a time limit and the wait for one that passes it is bounded too. Only
+ * the command's own process is signalled, as in `runOwnedCommand`.
+ *
  * Rejects with `LauncherCommandError` on anything but exit status 0.
  */
 export function runLauncherCommand(
   file: string,
   args: readonly string[],
-  options: LauncherCommandOptions = {}
+  options: LauncherCommandOptions
 ): Promise<{ stdout: string; stderr: string }> {
-  const { cwd, env, timeoutMs = 0, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(file, [...args], {
       ...(cwd !== undefined ? { cwd } : {}),
@@ -63,15 +98,33 @@ export function runLauncherCommand(
     const errorText = (): string => Buffer.concat(stderr).toString("utf8");
     const command = [file, ...args].join(" ");
 
+    // One timer at a time: the time limit, then each step of ending the command.
+    let timer: NodeJS.Timeout;
+    const fail = (ending: string): void => {
+      clearTimeout(timer);
+      reject(new LauncherCommandError(`${command} ${ending}`, errorText(), {
+        cutShort: cutShort !== null,
+        summary: `${path.basename(file)} ${ending}`
+      }));
+    };
     const cut = (reason: string): void => {
       if (cutShort !== null) return;
       cutShort = reason;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        timer = setTimeout(() => {
+          // A process nothing can end must not hold the launcher open either.
+          child.unref();
+          fail(`${reason}, and outlived SIGKILL by ${KILL_CONFIRM_MS}ms`);
+        }, KILL_CONFIRM_MS);
+      }, STOP_GRACE_MS);
       child.kill("SIGTERM");
       // A descendant holding the other ends cannot hold the result back.
       child.stdout.destroy();
       child.stderr.destroy();
     };
-    const timer = timeoutMs > 0 ? setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs) : undefined;
+    timer = setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs);
     const collect = (into: Buffer[]) => {
       let bytes = 0;
       return (chunk: Buffer): void => {
@@ -85,18 +138,20 @@ export function runLauncherCommand(
     };
     child.stdout.on("data", collect(stdout));
     child.stderr.on("data", collect(stderr));
-    child.once("error", (error) => {
+    child.on("error", (error) => {
+      // A signal that could not be sent is reported here too; the timers
+      // above still settle that call.
+      if (child.pid !== undefined) return;
       clearTimeout(timer);
-      reject(new LauncherCommandError(error.message, errorText(), error));
+      reject(new LauncherCommandError(error.message, errorText(), { cause: error }));
     });
     child.once("close", (code, signal) => {
-      clearTimeout(timer);
       if (cutShort === null && code === 0) {
+        clearTimeout(timer);
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
         return;
       }
-      const ending = cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`);
-      reject(new LauncherCommandError(`${command} ${ending}`, errorText()));
+      fail(cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`));
     });
   });
 }

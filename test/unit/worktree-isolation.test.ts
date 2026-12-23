@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -154,6 +154,63 @@ for (const edits of ["staged", "unstaged", "untracked"] as const) {
     }
   });
 }
+
+/**
+ * Run `body` with a `git` first on PATH that stalls, deaf to SIGTERM, on one
+ * subcommand and passes every other on to the real one.
+ */
+async function withStalledGit(directory: string, subcommand: string, body: () => Promise<void>): Promise<void> {
+  const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+  const bin = path.join(directory, "bin");
+  await mkdir(bin);
+  await writeFile(
+    path.join(bin, "git"),
+    `#!/bin/sh\nif [ "$1" = "${subcommand}" ]; then trap "" TERM; while :; do sleep 0.2; done; fi\nexec "${realGit}" "$@"\n`
+  );
+  await chmod(path.join(bin, "git"), 0o755);
+  const ownPath = process.env["PATH"];
+  process.env["PATH"] = `${bin}:${ownPath ?? ""}`;
+  try {
+    await body();
+  } finally {
+    process.env["PATH"] = ownPath;
+  }
+}
+
+test("a finished worktree is kept when a git command stalls while it is inspected", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-stalled-"));
+  const repo = path.join(directory, "repo");
+  await initialiseRepo(repo);
+  try {
+    const worktree = await new GitWorktreeIsolationManager().create(repo);
+    await withStalledGit(directory, "status", async () => {
+      await assert.rejects(new GitWorktreeIsolationManager({ commandMs: 100 }).finish(worktree), /git status .*did not finish within 100ms/);
+    });
+    await access(worktree.path);
+    assert.equal((await git(repo, ["rev-parse", worktree.branch])).trim(), worktree.baseCommit);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a worktree whose checkout or repository read stalls is not opened, and the error says git did not finish", async () => {
+  for (const [subcommand, limits] of [["worktree", { checkoutMs: 100 }], ["rev-parse", { commandMs: 100 }]] as const) {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-stalled-"));
+    const repo = path.join(directory, "repo");
+    await initialiseRepo(repo);
+    try {
+      await withStalledGit(directory, subcommand, async () => {
+        await assert.rejects(new GitWorktreeIsolationManager(limits).create(repo), (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, new RegExp(`git ${subcommand} .*did not finish within 100ms`));
+          return true;
+        });
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+});
 
 test("the container directory goes with its last worktree and survives while siblings remain", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-container-"));

@@ -75,9 +75,10 @@ them.
 without it. A follow-up that begins with `/name` runs as a command, as an
 opening prompt does. A follow-up that fails as `claude-valve-error` was
 never submitted, and is sent again in the same session within the
-attempt bound. One cause is another terminal attaching to the worker's
-session: see *Another terminal on a worker's session* under `claude` in
-[engines.md](engines.md).
+attempt bound, with a note of the failure after it; where the follow-up is
+a command, the note reaches it at the end of its arguments. One cause is
+another terminal attaching to the worker's session: see *Another terminal
+on a worker's session* under `claude` in [engines.md](engines.md).
 
 **Keeping the check.** A session gives one worker a long memory, which is
 also one family's view carried forward. Have a worker of another family

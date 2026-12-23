@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { WorkerScopes } from "./worker-scopes.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -83,6 +84,9 @@ interface TurnState {
   /** Whether the supervisor-facing first-output callback has fired for this turn. */
   firstOutputSeen: boolean;
   onFirstOutput: (() => void) | undefined;
+  onPromptRecorded: TurnStartOptions["onPromptRecorded"];
+  /** The id this turn's prompt was sent under, which Codex repeats on the item recording it. Set where `onPromptRecorded` is. */
+  promptId: string | undefined;
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
   deltaText: string;
@@ -678,6 +682,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       });
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
+    state.onPromptRecorded = options.onPromptRecorded;
+    state.promptId = options.onPromptRecorded === undefined ? undefined : randomUUID();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -703,6 +709,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
       }
       if (options.model !== undefined) {
         params.model = options.model;
+      }
+      if (state.promptId !== undefined) {
+        params.clientUserMessageId = state.promptId;
       }
 
       this.#appendTranscript(threadId, {
@@ -1064,6 +1073,13 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
+      }
+      // Codex emits the prompt as a userMessage item once it has written it
+      // to the thread's history, whatever then becomes of the turn. The
+      // prompt's own id decides whose it is: a turn whose start request timed
+      // out was never named, so its late frames can pass for the live turn's.
+      if (itemType === "userMessage" && turn.promptId !== undefined && item?.clientId === turn.promptId) {
+        try { turn.onPromptRecorded?.(); } catch { /* An observer cannot fail a turn. */ }
       }
       return;
     }
@@ -1454,6 +1470,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       firstOutputSeen: false,
       progress: {},
       onFirstOutput,
+      onPromptRecorded: undefined,
+      promptId: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
       deltaText: "",

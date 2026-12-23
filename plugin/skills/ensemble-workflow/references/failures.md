@@ -5,8 +5,7 @@ classed and retried, and every way a run can end.
 
 ## A failed call is a value
 
-Once a worker has spawned, its call does not throw on the worker's account,
-save for an `agy` `skills` strip found not to hold ([below](#what-throws)). It
+Once a worker has spawned, its call does not throw on the worker's account. It
 resolves the answer, or `null` when the attempts are spent. This covers bad
 output on every attempt, an availability failure no fallback entry answered,
 a transport error, a deadline, and a schema Codex rejected. Stderr carries
@@ -54,13 +53,6 @@ neither can pass unnoticed:
   `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), or a directory
   the engine needs that the launching process cannot use
   (`ResourcePreflightRefusedError`).
-
-One refusal can also come after the worker has started. Where a `skills`
-strip on `agy` is found not to hold while the worker runs, the call throws
-`CapabilityStripUnsupportedError`, whose message says the worker had
-started. Where `agy`'s skills could not be read, a remaining fallback entry
-takes the call, and otherwise it throws `AgySubstrateRefusedError`. The
-worker may have done some work, and its answer is not used.
 
 All of these pass through `parallel()` and `pipeline()`. Uncaught, one fails
 the run: exit code 1, with the partial-result envelope on stdout. A script may
@@ -112,7 +104,10 @@ handle the `null`.
 
 ## Deadlines
 
-Nothing has a deadline unless one is set.
+No call and no run has a deadline unless one is set; only git's work on an
+isolated worktree is limited by itself, to an hour for writing out the
+checkout and two minutes for each other step, and a step that passes its
+limit counts as a git failure.
 
 - `timeoutMs` on a call bounds each attempt. An expired attempt is a failed
   attempt like any other, and is retried. A call whose deadline should end

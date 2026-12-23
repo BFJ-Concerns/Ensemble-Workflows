@@ -3275,8 +3275,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path28) {
-      let input = path28;
+    function removeDotSegments(path29) {
+      let input = path29;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3350,11 +3350,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path28) {
-      if (path28 === "" || path28[0] === "/") {
-        return removeDotSegments(path28);
+    function removeDotSegmentsRelative(path29) {
+      if (path29 === "" || path29[0] === "/") {
+        return removeDotSegments(path29);
       }
-      const segments = path28.split("/");
+      const segments = path29.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3717,8 +3717,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path28 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path28 && path28 !== "/" ? path28 : void 0;
+        const path29 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path29 && path29 !== "/" ? path29 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14174,13 +14174,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path27 from "node:path";
+import path28 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path26 from "node:path";
+import path27 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -14613,9 +14613,9 @@ var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
   }
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, capability, detail, found = "before-dispatch") {
+  constructor(engine, capability, detail) {
     super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` + (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") + "Remove the strip request, or use an engine that can enforce it."
+      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. Remove the strip request, or use an engine that can enforce it.`
     );
     this.engine = engine;
     this.capability = capability;
@@ -16521,7 +16521,7 @@ function parseWorkerScopeGrouping(value, source) {
 
 // src/completion-sentinel.ts
 import { mkdir as mkdir4, rename as rename4, rm as rm3, writeFile as writeFile4 } from "node:fs/promises";
-import path8 from "node:path";
+import path9 from "node:path";
 
 // src/canonical-document.ts
 import { createHash } from "node:crypto";
@@ -16550,7 +16550,7 @@ function sha256(text) {
 import { createHash as createHash2 } from "node:crypto";
 import { appendFile, mkdir as mkdir3, mkdtemp, readdir as readdir3, readFile as readFile4, realpath, rename as rename3, rm as rm2, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import os from "node:os";
-import path7 from "node:path";
+import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/node-version.ts
@@ -16637,20 +16637,39 @@ function harnessVersion(fromUrl = import.meta.url) {
 
 // src/launcher-command.ts
 import { spawn } from "node:child_process";
+import path7 from "node:path";
 var LauncherCommandError = class extends Error {
   /** The spawn failure's code (`ENOENT`), where the command never started. */
   code;
   stderr;
-  constructor(message, stderr, cause) {
-    super(message, cause === void 0 ? void 0 : { cause });
+  /**
+   * The command passed its time or output bound and was ended for it. It
+   * never gave its answer, so what it asked for may have been done.
+   */
+  cutShort;
+  /**
+   * The failure in the command's own words where it ended by itself and said
+   * something, and otherwise the program and how it ended, without the
+   * arguments `message` carries. A command cut short is always reported as
+   * that, with anything it had said after it.
+   */
+  account;
+  constructor(message, stderr, options = {}) {
+    super(message, options.cause === void 0 ? void 0 : { cause: options.cause });
     this.name = new.target.name;
-    this.code = cause?.code;
+    this.code = options.cause?.code;
     this.stderr = stderr;
+    this.cutShort = options.cutShort ?? false;
+    const summary = options.summary ?? message;
+    const said = stderr.trim();
+    this.account = said.length === 0 ? summary : this.cutShort ? `${summary}: ${said}` : said;
   }
 };
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
-function runLauncherCommand(file, args, options = {}) {
-  const { cwd, env, timeoutMs = 0, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+var STOP_GRACE_MS = 2e3;
+var KILL_CONFIRM_MS = 1e3;
+function runLauncherCommand(file, args, options) {
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
   return new Promise((resolve, reject) => {
     const child = spawn(file, [...args], {
       ...cwd !== void 0 ? { cwd } : {},
@@ -16663,14 +16682,30 @@ function runLauncherCommand(file, args, options = {}) {
     let cutShort = null;
     const errorText = () => Buffer.concat(stderr).toString("utf8");
     const command = [file, ...args].join(" ");
+    let timer;
+    const fail = (ending) => {
+      clearTimeout(timer);
+      reject(new LauncherCommandError(`${command} ${ending}`, errorText(), {
+        cutShort: cutShort !== null,
+        summary: `${path7.basename(file)} ${ending}`
+      }));
+    };
     const cut = (reason) => {
       if (cutShort !== null) return;
       cutShort = reason;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        timer = setTimeout(() => {
+          child.unref();
+          fail(`${reason}, and outlived SIGKILL by ${KILL_CONFIRM_MS}ms`);
+        }, KILL_CONFIRM_MS);
+      }, STOP_GRACE_MS);
       child.kill("SIGTERM");
       child.stdout.destroy();
       child.stderr.destroy();
     };
-    const timer = timeoutMs > 0 ? setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs) : void 0;
+    timer = setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs);
     const collect = (into) => {
       let bytes = 0;
       return (chunk) => {
@@ -16684,18 +16719,18 @@ function runLauncherCommand(file, args, options = {}) {
     };
     child.stdout.on("data", collect(stdout));
     child.stderr.on("data", collect(stderr));
-    child.once("error", (error) => {
+    child.on("error", (error) => {
+      if (child.pid !== void 0) return;
       clearTimeout(timer);
-      reject(new LauncherCommandError(error.message, errorText(), error));
+      reject(new LauncherCommandError(error.message, errorText(), { cause: error }));
     });
     child.once("close", (code, signal) => {
-      clearTimeout(timer);
       if (cutShort === null && code === 0) {
+        clearTimeout(timer);
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
         return;
       }
-      const ending = cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`);
-      reject(new LauncherCommandError(`${command} ${ending}`, errorText()));
+      fail(cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`));
     });
   });
 }
@@ -17089,7 +17124,7 @@ var RunRecordWriter = class _RunRecordWriter {
     const archiveDir = runDirectoryFor(options.storeDir, namespace, options.runUuid);
     await mkdir3(archiveDir, { recursive: true });
     const harnessRoot = await findHarnessRoot();
-    const packageInfo = await readPackageInfo(harnessRoot ?? path7.dirname(fileURLToPath2(import.meta.url)));
+    const packageInfo = await readPackageInfo(harnessRoot ?? path8.dirname(fileURLToPath2(import.meta.url)));
     const harnessCommit = harnessRoot === null ? null : await git(["rev-parse", "HEAD"], harnessRoot);
     const gitStart = await readGitState(options.cwd, "git/start.diff", archiveDir);
     const canonicalArgs = canonicalJson(options.args);
@@ -17197,7 +17232,7 @@ var RunRecordWriter = class _RunRecordWriter {
     }
     await writer.#writeManifest();
     await reapAbandonedRuns({
-      namespaceDir: path7.dirname(archiveDir),
+      namespaceDir: path8.dirname(archiveDir),
       skipRunUuid: options.runUuid,
       procDir: options.procDir ?? "/proc",
       observer: { pid: process.pid, runUuid: options.runUuid }
@@ -17428,8 +17463,8 @@ var RunRecordWriter = class _RunRecordWriter {
       const transcript = LIVE_TRANSCRIPTS[current2.target.engine];
       if (transcript?.held !== "archive") return null;
       const relativePath = attemptTranscriptPath(id, attempt, 1, transcript.filename, "jsonl");
-      await mkdir3(path7.dirname(path7.join(this.archiveDir, relativePath)), { recursive: true });
-      await appendFile(path7.join(this.archiveDir, relativePath), content);
+      await mkdir3(path8.dirname(path8.join(this.archiveDir, relativePath)), { recursive: true });
+      await appendFile(path8.join(this.archiveDir, relativePath), content);
       const digest = this.#liveTranscriptHashes.get(relativePath) ?? { hash: createHash2("sha256"), size: 0 };
       digest.hash.update(content);
       digest.size += Buffer.byteLength(content);
@@ -17452,7 +17487,7 @@ var RunRecordWriter = class _RunRecordWriter {
   /** Update live metadata without replaying settled attempt artefact writes. */
   async #publishCurrentAttempt(id) {
     const relativePath = `agents/${padId(id)}/agent.json`;
-    const record = JSON.parse(await readFile4(path7.join(this.archiveDir, relativePath), "utf8"));
+    const record = JSON.parse(await readFile4(path8.join(this.archiveDir, relativePath), "utf8"));
     const current2 = this.#currentAttempts.get(id);
     if (current2 === void 0) {
       delete record.current_attempt;
@@ -17535,7 +17570,7 @@ var RunRecordWriter = class _RunRecordWriter {
         const relativePath = attemptTranscriptPath(record.id, attempt.attempt, index, transcript.filename, transcript.format);
         const liveFile = this.#files.get(relativePath);
         if (live?.path === relativePath) liveSettled = true;
-        const liveMatches = live?.path === relativePath && liveFile?.sha256 === sha256(transcript.content) && (await stat2(path7.join(this.archiveDir, relativePath)).catch(() => null))?.size === liveFile.size;
+        const liveMatches = live?.path === relativePath && liveFile?.sha256 === sha256(transcript.content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === liveFile.size;
         if (liveMatches) {
           await this.#trackFile(relativePath);
         } else {
@@ -17551,7 +17586,7 @@ var RunRecordWriter = class _RunRecordWriter {
           session_id: transcript.sessionId ?? null
         });
       }
-      if (live !== void 0 && !liveSettled && await stat2(path7.join(this.archiveDir, live.path)).catch(() => null) !== null) {
+      if (live !== void 0 && !liveSettled && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
         await this.#trackFile(live.path);
         transcriptRefs.push({
           attempt: attempt.attempt,
@@ -17709,9 +17744,9 @@ var RunRecordWriter = class _RunRecordWriter {
 `);
   }
   async #writeText(relativePath, content) {
-    const destination = path7.join(this.archiveDir, relativePath);
-    await mkdir3(path7.dirname(destination), { recursive: true });
-    const temporary = path7.join(path7.dirname(destination), `.${path7.basename(destination)}${this.#tmpSuffix()}`);
+    const destination = path8.join(this.archiveDir, relativePath);
+    await mkdir3(path8.dirname(destination), { recursive: true });
+    const temporary = path8.join(path8.dirname(destination), `.${path8.basename(destination)}${this.#tmpSuffix()}`);
     await writeAndRename(temporary, destination, content);
     await this.#trackFile(relativePath);
   }
@@ -17719,8 +17754,8 @@ var RunRecordWriter = class _RunRecordWriter {
     this.manifest.files = [...this.#files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
     this.manifest.integrity.manifest_sha256 = null;
     this.manifest.integrity.manifest_sha256 = sha256(canonicalJson(this.manifest));
-    const destination = path7.join(this.archiveDir, MANIFEST_PATH);
-    const temporary = path7.join(this.archiveDir, `.manifest${this.#tmpSuffix()}`);
+    const destination = path8.join(this.archiveDir, MANIFEST_PATH);
+    const temporary = path8.join(this.archiveDir, `.manifest${this.#tmpSuffix()}`);
     await writeAndRename(temporary, destination, `${canonicalJson(this.manifest)}
 `);
   }
@@ -17739,7 +17774,7 @@ var RunRecordWriter = class _RunRecordWriter {
   async #reconcileFiles() {
     const lost = [];
     for (const entry of [...this.#files.values()].sort((a, b) => compareCodeUnits(a.path, b.path))) {
-      const metadata = await stat2(path7.join(this.archiveDir, entry.path)).catch(() => null);
+      const metadata = await stat2(path8.join(this.archiveDir, entry.path)).catch(() => null);
       if (metadata === null) {
         lost.push({ path: entry.path, reason: "missing" });
       } else if (metadata.size !== entry.size) {
@@ -17759,7 +17794,7 @@ var RunRecordWriter = class _RunRecordWriter {
     return this.#sealed ? this.manifest.integrity.manifest_sha256 : null;
   }
   async #trackFile(relativePath) {
-    const absolute = path7.join(this.archiveDir, relativePath);
+    const absolute = path8.join(this.archiveDir, relativePath);
     const [metadata, contentHash] = await Promise.all([stat2(absolute), hashFile(absolute)]);
     this.#files.set(relativePath, {
       path: relativePath,
@@ -17847,7 +17882,7 @@ async function reapAbandonedRuns(options) {
       continue;
     }
     try {
-      const manifestPath = path7.join(options.namespaceDir, entry.name, MANIFEST_PATH);
+      const manifestPath = path8.join(options.namespaceDir, entry.name, MANIFEST_PATH);
       const manifest = JSON.parse(await readFile4(manifestPath, "utf8"));
       if (manifest.status !== "in-progress") {
         continue;
@@ -17865,7 +17900,7 @@ async function reapAbandonedRuns(options) {
         reason,
         observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
       };
-      const rewritten = await resolveAbandonedAgentRecords(path7.join(options.namespaceDir, entry.name), abandonment);
+      const rewritten = await resolveAbandonedAgentRecords(path8.join(options.namespaceDir, entry.name), abandonment);
       if (Array.isArray(fresh.files)) {
         const files = new Map(fresh.files.map((file) => [file.path, file]));
         for (const [relativePath, update] of rewritten) {
@@ -17874,7 +17909,7 @@ async function reapAbandonedRuns(options) {
         fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
       }
       if (fresh.schema_version === SCHEMA_VERSION) {
-        const rollup = await abandonedCostRollup(path7.join(options.namespaceDir, entry.name));
+        const rollup = await abandonedCostRollup(path8.join(options.namespaceDir, entry.name));
         if (rollup !== null) fresh.cost_rollup = rollup;
       }
       fresh.status = "abandoned";
@@ -17893,7 +17928,7 @@ async function reapAbandonedRuns(options) {
 }
 async function resolveAbandonedAgentRecords(runDir, abandonment) {
   const rewritten = /* @__PURE__ */ new Map();
-  const agentsDir = path7.join(runDir, "agents");
+  const agentsDir = path8.join(runDir, "agents");
   const agentEntries = await readdir3(agentsDir, { withFileTypes: true }).catch(() => null);
   if (agentEntries === null) {
     return rewritten;
@@ -17903,7 +17938,7 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
       continue;
     }
     try {
-      const agentJsonPath = path7.join(agentsDir, agentEntry.name, "agent.json");
+      const agentJsonPath = path8.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
       if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject2(agentRecord.abandonment))) {
         continue;
@@ -17942,11 +17977,11 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
     const transcript = LIVE_TRANSCRIPTS[live.target.engine];
     if (live.transcript !== null && transcript !== void 0) {
       const engineHeld = transcript.held === "engine";
-      const source = engineHeld ? live.transcript : path7.join(runDir, live.transcript);
+      const source = engineHeld ? live.transcript : path8.join(runDir, live.transcript);
       const content = await readFile4(source).catch(() => null);
       if (content !== null) {
         const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
-        if (engineHeld) await writeStandaloneText(path7.join(runDir, relativePath), content);
+        if (engineHeld) await writeStandaloneText(path8.join(runDir, relativePath), content);
         files.push({ path: relativePath, size: content.length, sha256: createHash2("sha256").update(content).digest("hex") });
         const transcripts = reconciled.transcripts;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
@@ -17966,7 +18001,7 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
   }
   for (const transcript of reconciled.transcripts) {
     if (typeof transcript.path !== "string" || files.some((file) => file.path === transcript.path)) continue;
-    const absolute = path7.join(runDir, transcript.path);
+    const absolute = path8.join(runDir, transcript.path);
     const metadata = await stat2(absolute).catch(() => null);
     if (metadata !== null) files.push({ path: transcript.path, size: metadata.size, sha256: await hashFile(absolute) });
   }
@@ -17977,11 +18012,11 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
 }
 async function abandonedCostRollup(runDir) {
   try {
-    const entries = await readdir3(path7.join(runDir, "agents"), { withFileTypes: true });
+    const entries = await readdir3(path8.join(runDir, "agents"), { withFileTypes: true });
     const views = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const record = JSON.parse(await readFile4(path7.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
+      const record = JSON.parse(await readFile4(path8.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
       const view = rollupViewOfArchivedRecord(record);
       if (view === null || !isObject2(record) || record.status === "in-progress") return null;
       views.push(view);
@@ -18033,7 +18068,7 @@ function isAgentStatus(value) {
   return value === "in-progress" || value === "complete" || value === "failed" || value === "timed-out" || value === "interrupted" || value === "abandoned";
 }
 function runDirectoryFor(storeDir, namespace, runUuid) {
-  return path7.join(storeDir, "runs", "cwd", namespace.hash.slice(0, 24), runUuid);
+  return path8.join(storeDir, "runs", "cwd", namespace.hash.slice(0, 24), runUuid);
 }
 async function deriveNamespace(cwd) {
   const gitRoot = await git(["rev-parse", "--show-toplevel"], cwd);
@@ -18055,7 +18090,7 @@ async function readGitState(cwd, diffPath, archiveDir) {
   if (dirty === true) {
     const diff = await git(["diff", "HEAD", "--binary"], cwd) ?? await git(["diff", "--binary"], cwd);
     if (diff !== null && diff.length > 0) {
-      await writeStandaloneText(path7.join(archiveDir, diffPath), diff);
+      await writeStandaloneText(path8.join(archiveDir, diffPath), diff);
       archivedDiffPath = diffPath;
     }
   }
@@ -18063,7 +18098,7 @@ async function readGitState(cwd, diffPath, archiveDir) {
 }
 async function readPackageInfo(cwd) {
   try {
-    const text = await readFile4(path7.join(cwd, "package.json"), "utf8");
+    const text = await readFile4(path8.join(cwd, "package.json"), "utf8");
     const parsed = JSON.parse(text);
     return {
       name: typeof parsed.name === "string" ? parsed.name : "ensemble-workflows",
@@ -18074,17 +18109,17 @@ async function readPackageInfo(cwd) {
   }
 }
 async function findHarnessRoot() {
-  let current2 = path7.dirname(fileURLToPath2(import.meta.url));
+  let current2 = path8.dirname(fileURLToPath2(import.meta.url));
   for (; ; ) {
     try {
-      const text = await readFile4(path7.join(current2, "package.json"), "utf8");
+      const text = await readFile4(path8.join(current2, "package.json"), "utf8");
       const parsed = JSON.parse(text);
       if (parsed.name === "ensemble-workflows") {
         return current2;
       }
     } catch {
     }
-    const parent = path7.dirname(current2);
+    const parent = path8.dirname(current2);
     if (parent === current2) {
       return null;
     }
@@ -18103,11 +18138,11 @@ async function toolVersions(archiveDir) {
   return { git: gitVersion, codex: codexVersion, claude: claudeVersion, opencode: openCodeVersion, agy: agyVersion, zcode: zcodeVersion };
 }
 async function queryOpenCodeVersion(archiveDir) {
-  const scratch = await mkdtemp(path7.join(archiveDir, ".opencode-version-"));
+  const scratch = await mkdtemp(path8.join(archiveDir, ".opencode-version-"));
   try {
     const env = { ...process.env };
     for (const key of ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR", "TMP", "TEMP"]) {
-      env[key] = path7.join(scratch, key);
+      env[key] = path8.join(scratch, key);
       await mkdir3(env[key]);
     }
     return await commandVersion("opencode", ["--version"], env);
@@ -18161,8 +18196,8 @@ async function hashFile(filePath) {
   return createHash2("sha256").update(text).digest("hex");
 }
 async function writeStandaloneText(destination, content) {
-  await mkdir3(path7.dirname(destination), { recursive: true });
-  const temporary = path7.join(path7.dirname(destination), `.standalone.${process.pid}.${Date.now()}.tmp`);
+  await mkdir3(path8.dirname(destination), { recursive: true });
+  const temporary = path8.join(path8.dirname(destination), `.standalone.${process.pid}.${Date.now()}.tmp`);
   await writeAndRename(temporary, destination, content);
 }
 async function writeAndRename(temporary, destination, content) {
@@ -18213,7 +18248,7 @@ var CompletionSentinel = class {
       onError(new SentinelUnavailableError(`no sentinel will be written for this run \u2014 cannot create ${sentinelDirectory(options, error)}: ${causeMessage(error)}`, { cause: error }));
       return null;
     }
-    this.#path = path8.join(runDir, SENTINEL_FILENAME);
+    this.#path = path9.join(runDir, SENTINEL_FILENAME);
     return this.#path;
   }
   /**
@@ -18255,7 +18290,7 @@ var CompletionSentinel = class {
     };
     payload.integrity.sentinel_sha256 = sha256(canonicalJson(payload));
     try {
-      await mkdir4(path8.dirname(this.#path), { recursive: true });
+      await mkdir4(path9.dirname(this.#path), { recursive: true });
       const temporary = `${this.#path}.${process.pid}.tmp`;
       try {
         await writeFile4(temporary, `${canonicalJson(payload)}
@@ -18546,32 +18581,43 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
 import { stat as stat4 } from "node:fs/promises";
-import path10 from "node:path";
+import path11 from "node:path";
 
 // src/worktree-isolation.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdir as mkdir5, rmdir, stat as stat3 } from "node:fs/promises";
-import path9 from "node:path";
+import path10 from "node:path";
 function unknownWorktreeRecord(worktree) {
   return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
 }
+var DEFAULT_WORKTREE_GIT_LIMITS = { checkoutMs: 60 * 6e4, commandMs: 2 * 6e4 };
 var GitWorktreeIsolationManager = class {
+  #limits;
   #counter = 0;
   #repoRoots = /* @__PURE__ */ new Map();
   #worktreeRoots = /* @__PURE__ */ new Map();
+  constructor(limits = {}) {
+    this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
+  }
+  #git(cwd, args) {
+    return git2(cwd, args, { timeoutMs: this.#limits.commandMs });
+  }
   async create(baseCwd) {
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
-    const worktreePath = path9.join(repoRoots.container, name);
-    await mkdir5(path9.dirname(worktreePath), { recursive: true });
-    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], { endsWithTerminalInterrupt: true });
-    const baseCommit = (await git2(worktreePath, ["rev-parse", "HEAD"])).trim();
+    const worktreePath = path10.join(repoRoots.container, name);
+    await mkdir5(path10.dirname(worktreePath), { recursive: true });
+    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], {
+      timeoutMs: this.#limits.checkoutMs,
+      endsWithTerminalInterrupt: true
+    });
+    const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
     this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
     return {
       path: worktreePath,
@@ -18580,9 +18626,9 @@ var GitWorktreeIsolationManager = class {
     };
   }
   async finish(worktree) {
-    const status = await git2(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
-    const tip = (await git2(worktree.path, ["rev-parse", "HEAD"])).trim();
-    const branch = (await git2(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    const tip = (await this.#git(worktree.path, ["rev-parse", "HEAD"])).trim();
+    const branch = (await this.#git(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
     const finalBranch = branch === "HEAD" ? null : branch;
     const state = inspectedState({
       committed: tip !== worktree.baseCommit,
@@ -18604,16 +18650,16 @@ var GitWorktreeIsolationManager = class {
       throw new Error(`worktree was not created by this manager: ${worktree.path}`);
     }
     const createdRef = `refs/heads/${worktree.branch}`;
-    const createdTip = (await git2(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
-    const extraCommits = (await git2(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
+    const createdTip = (await this.#git(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
+    const extraCommits = (await this.#git(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
     if (extraCommits !== "0") {
       throw new Error(`retaining worktree ${worktree.path}: branch ${worktree.branch} at ${createdTip} holds commits absent from base ${worktree.baseCommit}`);
     }
-    await git2(repoRoot, ["worktree", "remove", worktree.path]);
-    await git2(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
+    await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
+    await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
     try {
-      await rmdir(path9.dirname(worktree.path));
+      await rmdir(path10.dirname(worktree.path));
     } catch {
     }
     return {
@@ -18625,11 +18671,12 @@ var GitWorktreeIsolationManager = class {
     };
   }
   async #gitRepoRoots(baseCwd) {
-    const resolvedCwd = path9.resolve(baseCwd);
+    const resolvedCwd = path10.resolve(baseCwd);
     let repoRoots = this.#repoRoots.get(resolvedCwd);
     if (repoRoots === void 0) {
       repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
         if (error instanceof WorktreeGitUnavailableError) throw error;
+        if (error instanceof Error && error.cause instanceof LauncherCommandError && error.cause.cutShort) throw error;
         throw new WorktreePlacementRejectedError(resolvedCwd, {
           cause: error
         });
@@ -18644,11 +18691,11 @@ var GitWorktreeIsolationManager = class {
     }
   }
   async #resolveRepoRoots(cwd) {
-    const checkout = (await git2(cwd, ["rev-parse", "--show-toplevel"])).trim();
-    const common = (await git2(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
-    const worktree = (await git2(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
-    const root = worktree.length > 0 ? path9.resolve(common, worktree) : path9.basename(common) === ".git" ? path9.dirname(common) : common;
-    const container = path9.join(path9.dirname(root), `${path9.basename(root)}.ensemble-workflows-worktrees`);
+    const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
+    const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+    const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
+    const root = worktree.length > 0 ? path10.resolve(common, worktree) : path10.basename(common) === ".git" ? path10.dirname(common) : common;
+    const container = path10.join(path10.dirname(root), `${path10.basename(root)}.ensemble-workflows-worktrees`);
     return { checkout, container };
   }
   #uniqueName() {
@@ -18662,7 +18709,7 @@ function inspectedState(observed2) {
   }
   return observed2.uncommitted ? "uncommitted" : "unchanged";
 }
-async function git2(cwd, args, options = {}) {
+async function git2(cwd, args, options) {
   try {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
     return stdout;
@@ -18676,12 +18723,8 @@ async function git2(cwd, args, options = {}) {
   }
 }
 function formatExecError(error) {
-  if (typeof error === "object" && error !== null) {
-    const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
-    const message = "message" in error && typeof error.message === "string" ? error.message : "";
-    return stderr.length > 0 ? stderr : message;
-  }
-  return String(error);
+  if (error instanceof LauncherCommandError) return error.account;
+  return error instanceof Error ? error.message : String(error);
 }
 
 // src/agent-placement.ts
@@ -18689,7 +18732,7 @@ var AgentPlacementManager = class {
   baseCwd;
   #worktreeManager;
   constructor(options) {
-    this.baseCwd = path10.resolve(options.baseCwd);
+    this.baseCwd = path11.resolve(options.baseCwd);
     this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
   }
   async assertUsableCwd(options) {
@@ -18716,7 +18759,7 @@ var AgentPlacementManager = class {
   }
 };
 function resolveAgentCwd(baseCwd, requestedCwd) {
-  return path10.resolve(baseCwd, requestedCwd ?? ".");
+  return path11.resolve(baseCwd, requestedCwd ?? ".");
 }
 function assertDirectory(requestedCwd, read) {
   const reject = (cause) => {
@@ -18999,16 +19042,16 @@ import { randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { access, readFile as readFile7, readdir as readdir6, stat as stat5 } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import path13 from "node:path";
+import path14 from "node:path";
 
 // src/scope-subgroup.ts
 import { mkdir as mkdir6, readFile as readFile6, readdir as readdir5, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
-import path12 from "node:path";
+import path13 from "node:path";
 
 // src/worker-scopes.ts
 import { spawn as spawn2 } from "node:child_process";
 import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
-import path11 from "node:path";
+import path12 from "node:path";
 var PLACEMENT_ATTEMPTS = 3;
 var RUN_SCOPE_GROUP = "run";
 var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
@@ -19026,11 +19069,13 @@ var SystemdWorkerScopes = class {
   /** The unit each group's processes are placed in now, by group. */
   #units = /* @__PURE__ */ new Map();
   /**
-   * Units of each group the manager failed. They stay owned — stopped by
-   * `stop()` and `close()` with the group's current unit — because a
-   * process that never moved on to a replacement is still in one.
+   * Units of each group that no placement joins again: ones the manager
+   * failed, and ones it was asked to create without answering in time. They
+   * stay owned — stopped by `stop()` and `close()` with the group's current
+   * unit — because a process may still be in one, or be moved into one by a
+   * request the manager acts on late.
    */
-  #failedUnits = /* @__PURE__ */ new Map();
+  #abandonedUnits = /* @__PURE__ */ new Map();
   /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
   #generations = /* @__PURE__ */ new Map();
   /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
@@ -19087,17 +19132,24 @@ var SystemdWorkerScopes = class {
           return { kind: "placed", unit, pids };
         }
         this.#units.delete(group);
-        this.#failedUnits.set(group, (this.#failedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
+        this.#abandon(group, unit);
         unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
         continue;
       }
-      if (/No such process/.test(outcome)) {
+      if (held === void 0 && outcome.unanswered) {
+        this.#abandon(group, unit);
+      }
+      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
         unplaced = "the processes to place exited while being placed";
         continue;
       }
-      return { kind: "refused", reason: outcome };
+      return { kind: "refused", reason: outcome.reason };
     }
     return { kind: "refused", reason: unplaced };
+  }
+  /** Keep owning a unit that no later placement joins. */
+  #abandon(group, unit) {
+    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
   }
   /**
    * The unit a group's next scope is created as: `unitFor(group)` the first
@@ -19147,16 +19199,16 @@ var SystemdWorkerScopes = class {
       String(properties.length),
       ...properties.flat(),
       "0"
-    ]);
-    if (started === null || !joinExisting || !/already loaded/.test(started)) {
+    ], this.#moveTimeoutMs);
+    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
       return started;
     }
     return this.#attach(unit, pids, false);
   }
   /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
   async #attach(unit, pids, recreateGone) {
-    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)]);
-    if (attached === null || !recreateGone || !/not loaded/.test(attached)) {
+    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
+    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
       return attached;
     }
     return this.#start(unit, pids, false);
@@ -19166,7 +19218,7 @@ var SystemdWorkerScopes = class {
     const deadline = Date.now() + this.#moveTimeoutMs;
     for (; ; ) {
       const lines = await Promise.all(
-        pids.map((pid) => readFile5(path11.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
+        pids.map((pid) => readFile5(path12.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
       );
       if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
         return true;
@@ -19230,20 +19282,20 @@ var SystemdWorkerScopes = class {
     }
     return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
   }
-  /** Every unit the manager owns for a group: the current one and any the manager failed. */
+  /** Every unit the manager owns for a group: the current one and any abandoned since. */
   #ownedUnits(group) {
     const current2 = this.#units.get(group);
-    return [...current2 !== void 0 ? [current2] : [], ...this.#failedUnits.get(group) ?? []];
+    return [...current2 !== void 0 ? [current2] : [], ...this.#abandonedUnits.get(group) ?? []];
   }
   /** Give up ownership of a unit confirmed empty. */
   #release(group, unit) {
     if (this.#units.get(group) === unit) {
       this.#units.delete(group);
     }
-    const failed = this.#failedUnits.get(group);
-    failed?.delete(unit);
-    if (failed?.size === 0) {
-      this.#failedUnits.delete(group);
+    const abandoned = this.#abandonedUnits.get(group);
+    abandoned?.delete(unit);
+    if (abandoned?.size === 0) {
+      this.#abandonedUnits.delete(group);
     }
   }
   /**
@@ -19263,7 +19315,7 @@ var SystemdWorkerScopes = class {
     if (cgroup.kind === "unloaded") {
       return { kind: "stopped" };
     }
-    const directory = path11.join(this.#cgroupRoot, cgroup.path);
+    const directory = path12.join(this.#cgroupRoot, cgroup.path);
     if (await cgroupEmpty(directory)) {
       return { kind: "stopped" };
     }
@@ -19275,7 +19327,7 @@ var SystemdWorkerScopes = class {
     if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
       return { kind: "stopped" };
     }
-    const procs = await readFile5(path11.join(directory, "cgroup.procs"), "utf8").catch(() => "");
+    const procs = await readFile5(path12.join(directory, "cgroup.procs"), "utf8").catch(() => "");
     const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
     return {
       kind: "unconfirmed",
@@ -19304,7 +19356,7 @@ var SystemdWorkerScopes = class {
     this.#closed = true;
     await Promise.all([...this.#groupTurns.values()]);
     this.#groupTurns.clear();
-    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#failedUnits.keys()])].flatMap(
+    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap(
       (group) => this.#ownedUnits(group).map((unit) => ({ group, unit }))
     );
     const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
@@ -19322,11 +19374,10 @@ var SystemdWorkerScopes = class {
   }
   /**
    * One call on the manager object. Null when it succeeded; otherwise the
-   * bounded text of its refusal. `timeoutMs` bounds a call a stop waits on
-   * (0, the default, leaves it unbounded); a call that outlives it is
-   * reported as refused.
+   * bounded text of its refusal. A call that outlives `timeoutMs` is
+   * reported as refused and unanswered.
    */
-  async #manager(method, signature, args, timeoutMs = 0) {
+  async #manager(method, signature, args, timeoutMs) {
     try {
       await runLauncherCommand(
         this.#busctlBin,
@@ -19345,7 +19396,7 @@ var SystemdWorkerScopes = class {
       );
       return null;
     } catch (error) {
-      return commandRefusal(error);
+      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
     }
   }
 };
@@ -19369,7 +19420,7 @@ async function createWorkerScopes(options = {}) {
   if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
     return new NoWorkerScopes();
   }
-  const cgroup = await readFile5(path11.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
+  const cgroup = await readFile5(path12.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
   return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
 }
 function containingSlice(cgroupFile) {
@@ -19401,10 +19452,10 @@ async function processTree(pid, procDir = "/proc") {
   const queue = [pid];
   while (queue.length > 0) {
     const parent = queue.shift();
-    const taskDir = path11.join(procDir, String(parent), "task");
+    const taskDir = path12.join(procDir, String(parent), "task");
     const tasks = await readdir4(taskDir).catch(() => []);
     for (const task of tasks) {
-      const children = await readFile5(path11.join(taskDir, task, "children"), "utf8").catch(() => "");
+      const children = await readFile5(path12.join(taskDir, task, "children"), "utf8").catch(() => "");
       for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
         if (!seen.has(child)) {
           seen.add(child);
@@ -19423,12 +19474,12 @@ function userManagerAnswers(busctlBin, env) {
   ).then(() => true, () => false);
 }
 function commandRefusal(error) {
-  const said = error instanceof LauncherCommandError ? error.stderr.trim() : "";
-  return boundedEvidence(said || (error instanceof Error ? error.message : String(error)));
+  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
+  return boundedEvidence(error instanceof Error ? error.message : String(error));
 }
 async function cgroupEmpty(directory) {
   try {
-    return /^populated 0$/m.test(await readFile5(path11.join(directory, "cgroup.events"), "utf8"));
+    return /^populated 0$/m.test(await readFile5(path12.join(directory, "cgroup.events"), "utf8"));
   } catch (error) {
     return error.code === "ENOENT";
   }
@@ -19468,14 +19519,14 @@ async function enterScopeSubgroup(unit, name, pid, options = {}) {
   if (scope === null || !scope.endsWith(`/${unit}`)) {
     return { kind: "refused", reason: `process ${pid} is not in ${unit}${scope === null ? "" : `: it is in ${scope}`}` };
   }
-  const directory = path12.join(cgroupRoot, scope, name);
+  const directory = path13.join(cgroupRoot, scope, name);
   try {
     await mkdir6(directory);
   } catch (error) {
     return { kind: "refused", reason: `${unit} could not be divided: ${messageOf(error)}` };
   }
   try {
-    await writeFile5(path12.join(directory, "cgroup.procs"), String(pid));
+    await writeFile5(path13.join(directory, "cgroup.procs"), String(pid));
   } catch (error) {
     await rmdir2(directory).catch(() => void 0);
     return { kind: "refused", reason: `process ${pid} could not be moved into ${name} of ${unit}: ${messageOf(error)}` };
@@ -19517,7 +19568,7 @@ var CgroupSubgroup = class {
   }
 };
 async function cgroupOf(pid, procDir) {
-  const file = await readFile6(path12.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
+  const file = await readFile6(path13.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
   const line = file.split("\n").find((entry) => entry.startsWith("0::"));
   return line === void 0 ? null : line.slice("0::".length);
 }
@@ -19527,8 +19578,8 @@ async function members(directory) {
     throw error;
   });
   if (entries === null) return [];
-  const own = (await readFile6(path12.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
-  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path12.join(directory, entry.name))));
+  const own = (await readFile6(path13.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path13.join(directory, entry.name))));
   return [...own, ...below.flat()];
 }
 async function signalMembers(directory, signal) {
@@ -19541,7 +19592,7 @@ async function signalMembers(directory, signal) {
 }
 async function killMembers(directory) {
   try {
-    await writeFile5(path12.join(directory, "cgroup.kill"), "1");
+    await writeFile5(path13.join(directory, "cgroup.kill"), "1");
   } catch {
     await signalMembers(directory, "SIGKILL");
   }
@@ -19851,7 +19902,7 @@ async function spawnGated(file, args, options) {
 async function resolveExecutable(file, args, options) {
   const cwd = options.cwd ?? process.cwd();
   const searchPath = (options.env ?? process.env).PATH ?? "";
-  const candidates = file.includes("/") ? [path13.resolve(cwd, file)] : searchPath.split(":").map((directory) => path13.resolve(cwd, directory.length > 0 ? directory : ".", file));
+  const candidates = file.includes("/") ? [path14.resolve(cwd, file)] : searchPath.split(":").map((directory) => path14.resolve(cwd, directory.length > 0 ? directory : ".", file));
   let code = "ENOENT";
   for (const candidate of candidates) {
     const isFile = await stat5(candidate).then(
@@ -19958,6 +20009,12 @@ function worstOf(outcomes) {
 
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
+var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
+  SESSION_LOST_KIND,
+  "agy-strip-refused",
+  "agy-strip-unread",
+  "agy-strip-unchecked"
+]);
 var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
   // Codex refused the authored schema before generation, and a retry sends the same schema.
   "CodexSchemaSubsetUnsupportedError",
@@ -19981,7 +20038,7 @@ function diagnoseAttemptFailure(evidence) {
 var LEAN_OPENCODE_ADVICE = "The worker was lean. If its provider needs a credential that only the project's opencode configuration or an external plugin supplies, drop `lean` from the call.";
 function diagnosedCause(evidence) {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
-  if (failure.kind === SESSION_LOST_KIND) {
+  if (HARNESS_OBSERVED_KINDS.has(failure.kind)) {
     return failure;
   }
   if (isOpenCodeToolFailure(evidence)) {
@@ -20191,6 +20248,12 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
+  // agy still offered what the strip removes, such as a skill it cannot hide. Found before a worker starts, that refuses the call outright, so no chain is consulted.
+  ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
+  // The check of what agy offers could not be completed, so the turn was stopped before its model was called.
+  ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],
+  // The worker answered, and nothing shows that each of its turns was checked first.
+  ["agy-strip-unchecked", { class: "unclassified", rule: "agy.strip-unchecked" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 function classifyAttemptFailure(evidence) {
@@ -20631,8 +20694,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path28) {
-    this.#archiveDir = path28;
+  setArchiveDir(path29) {
+    this.#archiveDir = path29;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -20642,16 +20705,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path28) {
+  noteAgentTranscript(id, path29) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path28;
+    record.transcript = path29;
     this.#touch();
   }
-  noteAgentWorktree(id, path28) {
+  noteAgentWorktree(id, path29) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path28;
+    record.worktree = path29;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -20942,21 +21005,21 @@ function rank(state) {
 import { randomBytes } from "node:crypto";
 import { mkdtemp as mkdtemp2, rm as rm4, stat as stat6 } from "node:fs/promises";
 import { createServer } from "node:net";
-import path15 from "node:path";
+import path16 from "node:path";
 
 // src/resource-location.ts
-import path14 from "node:path";
+import path15 from "node:path";
 function readSetting(setting, value, base) {
-  return { setting, value, resolvedAgainst: path14.isAbsolute(value) ? null : base };
+  return { setting, value, resolvedAgainst: path15.isAbsolute(value) ? null : base };
 }
 function declaredDirectory(reading, ...below) {
   return { path: directoryOf(reading, below), location: { kind: "declared", reading } };
 }
 function defaultDirectory(chosen, root, ...below) {
-  return typeof root === "string" ? { path: path14.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
+  return typeof root === "string" ? { path: path15.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
 }
 function fixedDirectory(rule, directory) {
-  return { path: path14.resolve(directory), location: { kind: "fixed", rule } };
+  return { path: path15.resolve(directory), location: { kind: "fixed", rule } };
 }
 function settingToChange(location) {
   switch (location.kind) {
@@ -20970,7 +21033,7 @@ function settingToChange(location) {
 }
 function directoryOf(reading, below) {
   const base = reading.resolvedAgainst === null ? [] : [reading.resolvedAgainst];
-  return path14.resolve(...base, reading.value, ...below);
+  return path15.resolve(...base, reading.value, ...below);
 }
 
 // src/resource-preflight.ts
@@ -21052,7 +21115,7 @@ async function probeResource(requirement) {
 async function probeEntryCreation(requirement, dir) {
   let scratch;
   try {
-    scratch = await mkdtemp2(path15.join(dir, ".ensemble-probe-"));
+    scratch = await mkdtemp2(path16.join(dir, ".ensemble-probe-"));
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
@@ -21060,7 +21123,7 @@ async function probeEntryCreation(requirement, dir) {
   return null;
 }
 async function probeSocketBinding(requirement, dir) {
-  const socketPath = path15.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
+  const socketPath = path16.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
     return {
       requirement,
@@ -21079,7 +21142,7 @@ async function probeSocketBinding(requirement, dir) {
 }
 var MAX_SOCKET_PATH_BYTES = 107;
 async function nearestExistingDirectory(target) {
-  let current2 = path15.resolve(target);
+  let current2 = path16.resolve(target);
   for (; ; ) {
     try {
       const entry = await stat6(current2);
@@ -21089,7 +21152,7 @@ async function nearestExistingDirectory(target) {
       return { path: current2, code: "ENOTDIR", message: `${current2} exists and is not a directory` };
     } catch (error) {
       const code = errnoOf(error);
-      const parent = path15.dirname(current2);
+      const parent = path16.dirname(current2);
       if (code !== "ENOENT" || parent === current2) {
         return { path: current2, code, message: messageOf2(error) };
       }
@@ -21227,14 +21290,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path28) {
+async function readTranscriptFile(path29) {
   let text;
   try {
-    text = await readFile8(path28, "utf8");
+    text = await readFile8(path29, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path28}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path29}`, { cause: error });
   }
-  return { path: path28, text, entries: parseTranscriptText(text) };
+  return { path: path29, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -21848,23 +21911,23 @@ import { randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, readlink, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import path18 from "node:path";
+import path19 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
-import path17 from "node:path";
+import path18 from "node:path";
 
 // src/engine-environment.ts
-import path16 from "node:path";
+import path17 from "node:path";
 var SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
 function launchEnvironment(engine, declared, inherited = process.env) {
   const env = writtenEnvironment(engine, declared, inherited);
   if (engine === "claude") {
     env[SANDBOXED_WORKSPACE_VARIABLE] = "1";
     if (env.CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = path16.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
+      env.CLAUDE_CONFIG_DIR = path17.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
     }
   }
   return env;
@@ -21886,8 +21949,8 @@ function codexResources(env) {
 function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
-  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path17.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path17.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path18.join(env.worker.PREFIX, "tmp") : "/tmp";
+  const daemon = path18.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -21941,10 +22004,10 @@ function zcodeResources(env) {
   ];
 }
 function claudeConfigDirectory(env, cwd) {
-  return path17.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path17.join(homeOf(env), ".claude")).normalize("NFC"));
+  return path18.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path18.join(homeOf(env), ".claude")).normalize("NFC"));
 }
 function claudeValveDirectory(env) {
-  return path17.resolve(env.TMUX_TMPDIR || "/tmp");
+  return path18.resolve(env.TMUX_TMPDIR || "/tmp");
 }
 function temporaryDirectory(env, cwd) {
   return temporaryLocation(env, cwd);
@@ -22221,7 +22284,7 @@ var ClaudeCliControlPlane = class {
     return (this.#launchValues ?? this.#readEnvironment()).env;
   }
   get #projectsDir() {
-    return this.#declaredProjectsDir ?? path18.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
+    return this.#declaredProjectsDir ?? path19.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
   placementOf(handle) {
@@ -22347,7 +22410,7 @@ var ClaudeCliControlPlane = class {
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
     const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
-    args.push("--settings", path18.join(settingsDir, "settings.json"));
+    args.push("--settings", path19.join(settingsDir, "settings.json"));
     let registered = null;
     let candidate = null;
     const dispatch = { result: null };
@@ -22539,10 +22602,10 @@ var ClaudeCliControlPlane = class {
     };
     const owner = `${JSON.stringify(await captureProcessOwner(this.#procDir, hostname3()))}
 `;
-    const dir = await mkdtemp3(path18.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
+    const dir = await mkdtemp3(path19.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
     try {
-      await writeFile6(path18.join(dir, OWNER_FILENAME), owner, { mode: 384 });
-      await writeFile6(path18.join(dir, "settings.json"), `${JSON.stringify(settings)}
+      await writeFile6(path19.join(dir, OWNER_FILENAME), owner, { mode: 384 });
+      await writeFile6(path19.join(dir, "settings.json"), `${JSON.stringify(settings)}
 `, {
         mode: 384
       });
@@ -22581,9 +22644,9 @@ var ClaudeCliControlPlane = class {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
         continue;
       }
-      const dir = path18.join(root, entry.name);
+      const dir = path19.join(root, entry.name);
       try {
-        const owner = JSON.parse(await readFile9(path18.join(dir, OWNER_FILENAME), "utf8"));
+        const owner = JSON.parse(await readFile9(path19.join(dir, OWNER_FILENAME), "utf8"));
         if (owner !== null && typeof owner === "object" && await judgeOwnerGone(owner, this.#procDir, host) !== null) {
           await this.#removeSettingsDir(dir);
         }
@@ -22628,7 +22691,7 @@ var ClaudeCliControlPlane = class {
       return null;
     }
     for (const dir of projectDirs) {
-      const candidate = path18.join(this.#projectsDir, dir, filename);
+      const candidate = path19.join(this.#projectsDir, dir, filename);
       try {
         await access2(candidate);
         return candidate;
@@ -22653,18 +22716,18 @@ var ClaudeCliControlPlane = class {
     const valve = `ensemble-valve-${handle.id}-${this.#valveCounter}`;
     let socketDir;
     try {
-      socketDir = await mkdtemp3(path18.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+      socketDir = await mkdtemp3(path19.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error);
       return { submitted: false, reason: `valve socket directory failed: ${boundedEvidence(said)}` };
     }
-    const server = ["-S", path18.join(socketDir, "tmux.sock")];
+    const server = ["-S", path19.join(socketDir, "tmux.sock")];
     let submitAttempted = false;
     try {
-      const payload = path18.join(socketDir, "prompt.txt");
-      const editor = path18.join(socketDir, "editor.cjs");
-      const copied = path18.join(socketDir, "copied");
-      const screen = path18.join(socketDir, "screen");
+      const payload = path19.join(socketDir, "prompt.txt");
+      const editor = path19.join(socketDir, "editor.cjs");
+      const copied = path19.join(socketDir, "copied");
+      const screen = path19.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
         "pipe-pane",
@@ -22792,7 +22855,7 @@ var ClaudeCliControlPlane = class {
   async #otherPromptEditors(handle, helper) {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === void 0 ? null : await this.#terminalOf(session);
-    const commandOf = async (pid) => (await readFile9(path18.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const commandOf = async (pid) => (await readFile9(path19.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
     const own = session === void 0 ? "" : await commandOf(session);
     const onTerminal = /* @__PURE__ */ new Set();
     if (session !== void 0 && terminal !== null) {
@@ -22810,7 +22873,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink(path18.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink(path19.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -22964,14 +23027,14 @@ var ClaudeCliControlPlane = class {
     let directory = this.#heldAttachments.get(handle.sessionId);
     const name = `ensemble-held-${handle.id}`;
     if (directory !== void 0) {
-      const alive = await this.#run(this.#tmuxBin, ["-S", path18.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
+      const alive = await this.#run(this.#tmuxBin, ["-S", path19.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
       signal?.throwIfAborted();
       if (alive.ok) return;
       await this.#releaseHeldAttachment(handle);
     }
-    directory = await mkdtemp3(path18.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+    directory = await mkdtemp3(path19.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     this.#heldAttachments.set(handle.sessionId, directory);
-    const server = ["-S", path18.join(directory, "tmux.sock")];
+    const server = ["-S", path19.join(directory, "tmux.sock")];
     try {
       const created = await this.#launch(this.#tmuxBin, [
         ...server,
@@ -22996,7 +23059,7 @@ var ClaudeCliControlPlane = class {
     const directory = this.#heldAttachments.get(handle.sessionId);
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
-    await this.#run(this.#tmuxBin, ["-S", path18.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    await this.#run(this.#tmuxBin, ["-S", path19.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
     await rm5(directory, { recursive: true, force: true });
   }
   #operationSignal() {
@@ -23156,7 +23219,7 @@ var ClaudeCliControlPlane = class {
       }
       let environ;
       try {
-        environ = await readFile9(path18.join(this.#procDir, entry, "environ"), "utf8");
+        environ = await readFile9(path19.join(this.#procDir, entry, "environ"), "utf8");
       } catch {
         continue;
       }
@@ -23197,9 +23260,9 @@ var ClaudeCliControlPlane = class {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
   }
   async #dispatchExecutable(cwd) {
-    if (this.#claudeBin.includes(path18.sep)) return path18.resolve(cwd, this.#claudeBin);
-    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path18.delimiter)) {
-      const candidate = path18.resolve(cwd, directory, this.#claudeBin);
+    if (this.#claudeBin.includes(path19.sep)) return path19.resolve(cwd, this.#claudeBin);
+    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path19.delimiter)) {
+      const candidate = path19.resolve(cwd, directory, this.#claudeBin);
       try {
         await access2(candidate);
         return candidate;
@@ -23368,13 +23431,13 @@ var ClaudeEngineInvocation = class {
   /**
    * The turn's prompt as the session first accepted it: the opening prompt
    * its launch carried, preamble included, or the turn message the valve
-   * carried. A redelivery repeats this copy. Read only while `#turn` is
-   * `accepted`.
+   * carried, without any note of an earlier failure. A redelivery repeats
+   * this copy. Read only while `#turn` is `accepted`.
    */
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
-  /** A message the valve refused before submission; the next attempt sends this exact copy. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure = null;
@@ -23485,7 +23548,8 @@ var ClaudeEngineInvocation = class {
         const handle = this.#handle;
         const pending = this.#pending;
         const latest = await this.#readTranscript(handle, context);
-        const submission = { ...this.#refused, mark: latest.entries.length };
+        const mark = latest.entries.length;
+        const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0);
         if (settled) this.#refused = null;
@@ -23514,7 +23578,7 @@ var ClaudeEngineInvocation = class {
           const before = this.#nativeLifeObserved ? await this.#readTranscript(held, context) : await this.#tryReadTranscript(held, context);
           fromIndex = before?.entries.length ?? 0;
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
-          return await this.#sendTurnInSession(held, fromIndex, context);
+          return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
       }
       const correcting = previousFailure !== void 0 && this.#handle !== null;
@@ -23642,7 +23706,13 @@ var ClaudeEngineInvocation = class {
       ...this.#options.lean === true ? { lean: true } : {}
     });
     this.#handle = handle;
-    const opening = { message: prompt, mark: 0, what: "the opening prompt", carriesTurn: true };
+    const opening = {
+      message: prompt,
+      turnMessage: this.#buildDispatchPrompt(void 0),
+      mark: 0,
+      what: "the opening prompt",
+      carriesTurn: true
+    };
     this.#accept(opening);
     this.#assertOpen();
     const transcript = await this.#runToCompletion(handle, 0, observers, opening);
@@ -23651,11 +23721,17 @@ var ClaudeEngineInvocation = class {
   /**
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
-   * accepted without a verified receipt, what goes is the redelivery.
+   * accepted without a verified receipt, what goes is the redelivery. A
+   * retry names the failure it follows after either.
    */
-  async #sendTurnInSession(handle, fromIndex, observers) {
-    const message = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
-    await this.#deliver(handle, { message, mark: fromIndex, what: "the follow-up turn", carriesTurn: true }, observers);
+  async #sendTurnInSession(handle, previousFailure, fromIndex, observers) {
+    const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
+    await this.#deliver(handle, {
+      ...turnMessageAfter(turnMessage, previousFailure),
+      mark: fromIndex,
+      what: "the follow-up turn",
+      carriesTurn: true
+    }, observers);
     const transcript = await this.#runToCompletion(handle, fromIndex, observers);
     return this.#buildResult(handle, transcript, fromIndex);
   }
@@ -23699,7 +23775,7 @@ var ClaudeEngineInvocation = class {
     }
     this.#refused = null;
     const sent = { ...submission, message: textFor(closedInput) };
-    this.#accept(sent, submission.message);
+    this.#accept(sent);
     await this.#requireReceipt(handle, sent, observers);
   }
   /**
@@ -23708,11 +23784,11 @@ var ClaudeEngineInvocation = class {
    * may be running a turn on it, and nothing else is sent until its receipt
    * has been judged.
    */
-  #accept(submission, turnCopy = submission.message) {
+  #accept(submission) {
     this.#pending = { ...submission, answersTurn: true };
     if (submission.carriesTurn) {
       if (this.#turn === "unsent") {
-        this.#acceptedTurnCopy = turnCopy;
+        this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
@@ -24167,13 +24243,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path28 = await this.#controlPlane.transcriptPath(handle);
-    if (path28 === null) {
+    const path29 = await this.#controlPlane.transcriptPath(handle);
+    if (path29 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path28);
+    const transcript = await readTranscriptFile(path29);
     try {
-      observers?.onTranscriptPath?.(path28);
+      observers?.onTranscriptPath?.(path29);
     } catch {
     }
     return transcript;
@@ -24369,6 +24445,11 @@ var ClaudeEngineInvocation = class {
     return `${this.#namePrefix}-${dispatchCounter}-${randomUUID5().slice(0, 8)}`;
   }
 };
+function turnMessageAfter(turnMessage, failure) {
+  return { message: failure === void 0 ? turnMessage : `${turnMessage}
+
+${previousFailureNotice(failure)}`, turnMessage };
+}
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
   return `Ensemble closed a prompt you were waiting on (Claude Code reported it as waiting for: ${closedInput}), because nobody is present to answer prompts in this session. Nobody refused the action: a tool result saying the user doesn't want to proceed came from that close, not from a person.`;
@@ -24501,9 +24582,10 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // src/app-server.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
 import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -25064,6 +25146,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       });
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
+    state.onPromptRecorded = options.onPromptRecorded;
+    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID6();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -25084,6 +25168,9 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }
       if (options.model !== void 0) {
         params.model = options.model;
+      }
+      if (state.promptId !== void 0) {
+        params.clientUserMessageId = state.promptId;
       }
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -25377,6 +25464,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
+      }
+      if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
+        try {
+          turn.onPromptRecorded?.();
+        } catch {
+        }
       }
       return;
     }
@@ -25700,6 +25793,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       firstOutputSeen: false,
       progress: {},
       onFirstOutput,
+      onPromptRecorded: void 0,
+      promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
       deltaText: "",
@@ -26542,24 +26637,24 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
 import { readFile as readFile10 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path19 from "node:path";
+import path20 from "node:path";
 var AGY_USER_REQUEST_BYTES = 192e3;
 function agyHome(env, cwd) {
-  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path19.resolve(cwd, env.HOME) : homedir5();
-  return path19.join(home, ".gemini", "antigravity-cli");
+  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path20.resolve(cwd, env.HOME) : homedir5();
+  return path20.join(home, ".gemini", "antigravity-cli");
 }
 function agyConversationRecordPath(env, cwd, sessionId) {
-  return path19.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path20.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
@@ -26567,18 +26662,27 @@ function cutOfUserInput(content) {
   if (mark === void 0 || content.lastIndexOf("</") > mark.index) return null;
   return { keptBytes: Buffer.byteLength(content.slice(0, mark.index), "utf8"), cutBytes: Number(mark[1]) };
 }
-async function readAgyConversationRecord(record, judged) {
+var REQUEST_OPENS = "<USER_REQUEST>\n";
+var REQUEST_CLOSES = "\n</USER_REQUEST>";
+function wholeUserInput(content) {
+  const end = content.lastIndexOf(REQUEST_CLOSES);
+  if (!content.startsWith(REQUEST_OPENS) || end < REQUEST_OPENS.length || cutOfUserInput(content) !== null) return null;
+  return content.slice(REQUEST_OPENS.length, end);
+}
+async function readAgyConversationRecord(record, judged, sent = null) {
   let text;
   try {
     text = await readFile10(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, modelMessage: null };
+    return { steps: judged, cut: null, received: false, modelMessage: null };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
+  let copies = 0;
   let modelMessage = null;
-  for (const line of lines.slice(judged)) {
+  for (const [index, line] of lines.entries()) {
+    if (index < judged && sent === null) continue;
     let step;
     try {
       step = JSON.parse(line);
@@ -26588,12 +26692,14 @@ async function readAgyConversationRecord(record, judged) {
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
     if (typeof content !== "string") continue;
+    if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
+    if (index < judged) continue;
     if (type === "PLANNER_RESPONSE") modelMessage = content;
     if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -26644,7 +26750,7 @@ async function readAgyModelCalls(record) {
 }
 
 // src/agy-turn-gate.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import net from "node:net";
 var PASS_VARIABLE = "AGY_TURN_GATE";
 var ANSWER_MS = 9e4;
@@ -26684,7 +26790,7 @@ var AgyTurnGate = class {
   #listening = null;
   async admit(judge) {
     const { port } = (await (this.#listening ??= this.#listen())).address();
-    const pass = randomUUID6();
+    const pass = randomUUID7();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
       this.#judges.delete(pass);
@@ -26815,6 +26921,13 @@ var AgyStripGuard = class {
     if (this.#broken) return {};
     return this.#enforcementOf([...this.#excluded].slice(0, this.#ranUnder));
   }
+  /**
+   * Whether a turn is known to have run unchecked. It stays in the worker's
+   * conversation, so no later message of the worker can be answered.
+   */
+  get broken() {
+    return this.#broken;
+  }
   /** Notes that a message is about to be sent. */
   sending(conversation) {
     this.#own = { conversation, lastTurn: "none", from: null };
@@ -26833,6 +26946,10 @@ var AgyStripGuard = class {
   get leftStopped() {
     return this.#own?.lastTurn === "stopped";
   }
+  /** Whether the worker's model has been let see the last message. */
+  get showedMessage() {
+    return this.#own?.from != null;
+  }
   watch(watcher) {
     this.#watcher = watcher;
   }
@@ -26850,7 +26967,7 @@ var AgyStripGuard = class {
     const { conversation, lastTurn } = this.#own;
     const unchecked = () => {
       this.#broken = true;
-      return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
+      return uncheckedAnswer("agy called its model without running the hook that stops a turn listing a skill added during the run");
     };
     if (this.#broken || lastTurn === "none" && (answered || metered)) return unchecked();
     let own;
@@ -26862,7 +26979,7 @@ var AgyStripGuard = class {
     const ended = this.#answerEnd(own);
     const nextLetThrough = (after) => this.#passed.get(conversation)?.some((steps) => steps > after) === true;
     if (answered && (ended === null || own?.followedUp === true && !nextLetThrough(ended))) {
-      return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
+      return uncheckedAnswer(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = /* @__PURE__ */ new Set([conversation, ...this.#passed.keys()]);
     for (const each of conversations) {
@@ -26907,10 +27024,16 @@ var AgyStripGuard = class {
       if (news !== void 0) tell(news);
     };
     tellOwn("checking", (turn) => turn.onTurnStart());
+    const refuse = (failure) => {
+      tell((turn) => turn.onRefused(failure));
+      tellOwn("stopped", (turn) => turn.onTurnStopped());
+      return false;
+    };
     try {
-      await untilGone(this.#confirm(workspaces), gone);
+      const refusal2 = await untilGone(this.#confirm(workspaces), gone);
+      if (refusal2 !== null) return refuse(stillOffered(refusal2));
     } catch (error) {
-      if (!(error instanceof EngineShutdownError)) tell((turn) => turn.onRefused(error));
+      if (!(error instanceof EngineShutdownError)) return refuse(uncompletedCheck(error));
       tellOwn("stopped", (turn) => turn.onTurnStopped());
       return false;
     }
@@ -26937,11 +27060,11 @@ var AgyStripGuard = class {
 };
 async function untilGone(work, gone) {
   const left = Promise.withResolvers();
-  const leave = () => left.resolve();
+  const leave = () => left.resolve(null);
   if (gone.aborted) leave();
   gone.addEventListener("abort", leave, { once: true });
   try {
-    await Promise.race([work, left.promise]);
+    return await Promise.race([work, left.promise]);
   } finally {
     gone.removeEventListener("abort", leave);
   }
@@ -26970,7 +27093,7 @@ var AgyStripPreparer = class {
       strip = await making;
     } else {
       strip = await made;
-      if (strip.excludedSkills !== null) await this.#confirm(strip);
+      if (strip.excludedSkills !== null) throwRefusal(await this.#confirm(strip));
     }
     const { excludedSkills, customisation } = strip;
     return {
@@ -26980,7 +27103,7 @@ var AgyStripPreparer = class {
       customisation,
       guard: async () => excludedSkills === null ? null : new AgyStripGuard(
         excludedSkills,
-        (workspaces) => this.#confirm(strip, workspaces, "while-running"),
+        (workspaces) => this.#confirm(strip, workspaces),
         (excluded) => enforcementOf(customisation, excluded)
       ).open(this.#gate)
     };
@@ -27002,33 +27125,30 @@ var AgyStripPreparer = class {
       customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
       excludedSkills: requested.includes("skills") ? /* @__PURE__ */ new Set() : null
     };
-    await Promise.all([this.#confirm(strip), ...strip.excludedSkills === null ? [] : [this.#proveStop(strip)]]);
+    await Promise.all([this.#confirm(strip).then(throwRefusal), ...strip.excludedSkills === null ? [] : [this.#proveStop(strip)]]);
     return strip;
   }
   /**
    * Looks at what agy sends a model under the strip, excludes each skill it
    * finds and looks again, until nothing was excluded since agy gathered
-   * its skills; then refuses the strip if anything it should have removed is
-   * still there.
+   * its skills; then gives the strip's refusal if anything it should have
+   * removed is still there, or null. Rejects where that could not be told.
    */
-  #confirm(strip, workspaces = [], found = "before-dispatch") {
+  #confirm(strip, workspaces = []) {
     const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
-    return this.#bounded(found, async (signal) => {
+    return this.#bounded(async (signal) => {
       for (; ; ) {
         const before = strip.excludedSkills?.size;
         const surface = await this.#look(strip, further, signal, async () => true);
-        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read", found);
+        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
         if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
-        if (strip.excludedSkills?.size === before) {
-          refuseWhatIsLeft(strip.requested, surface, found);
-          return;
-        }
+        if (strip.excludedSkills?.size === before) return refusalOfWhatIsLeft(strip.requested, surface);
       }
     });
   }
   /** Shows that agy asks before a turn, and calls no model for one it is told to stop; refuses the strip otherwise. */
   #proveStop(strip) {
-    return this.#bounded("before-dispatch", async (signal) => {
+    return this.#bounded(async (signal) => {
       let asked = false;
       const surface = await this.#look(strip, [], signal, async () => {
         asked = true;
@@ -27039,19 +27159,16 @@ var AgyStripPreparer = class {
     });
   }
   /** Runs looks within one bound, and says why where they fail. */
-  async #bounded(found, looks) {
+  async #bounded(looks) {
     const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
     try {
-      await looks(signal);
+      return await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
-      if (error instanceof CapabilityStripUnsupportedError) {
-        throw found === "while-running" ? new CapabilityStripUnsupportedError(error.engine, error.capability, error.detail, found) : error;
-      }
-      if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
+      if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
-      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : void 0);
+      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker: ${reason}`, error instanceof Error ? error : void 0);
     }
   }
   async #look({ cwd, customisation }, workspaces, signal, judge) {
@@ -27071,34 +27188,34 @@ var AgyStripPreparer = class {
    * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
-    const bundled = path20.join(agyHome(this.#options.env, cwd), "builtin", "skills");
+    const bundled = path21.join(agyHome(this.#options.env, cwd), "builtin", "skills");
     const shipped = await readdir8(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const found = [...surface.skillDirectories.map((directory) => path20.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    const found = [...surface.skillDirectories.map((directory) => path21.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
     if (found.length === 0) return;
-    const manifest = path20.join(customisation.directory, ".agents", "skills.json");
+    const manifest = path21.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
-    const directory = await mkdtemp4(path20.join(tmpdir(), "ensemble-agy-strip-"));
+    const directory = await mkdtemp4(path21.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID7().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID8().slice(0, 8)}`;
     const marker = `${name}-loaded`;
-    const root = path20.join(directory, ".agents");
-    const markerDirectory = withoutAgents ? path20.join(directory, marker) : path20.join(root, "skills", marker);
-    await mkdir7(path20.join(root, "agents"), { recursive: true });
+    const root = path21.join(directory, ".agents");
+    const markerDirectory = withoutAgents ? path21.join(directory, marker) : path21.join(root, "skills", marker);
+    await mkdir7(path21.join(root, "agents"), { recursive: true });
     await mkdir7(markerDirectory, { recursive: true });
-    await writeFile7(path20.join(markerDirectory, "SKILL.md"), frontmatter({
+    await writeFile7(path21.join(markerDirectory, "SKILL.md"), frontmatter({
       name: marker,
       description: "Shows that this directory was loaded.",
       "disable-model-invocation": true
     }));
     if (withoutAgents) {
-      await writeFile7(path20.join(root, "agents", `${name}.md`), frontmatter({
+      await writeFile7(path21.join(root, "agents", `${name}.md`), frontmatter({
         name,
         description: "A worker without subagents.",
         tools: KEPT_TOOLS,
@@ -27107,10 +27224,10 @@ var AgyStripPreparer = class {
       }));
     }
     if (withoutSkills) {
-      const scriptPath = path20.join(directory, "turn-gate.mjs");
+      const scriptPath = path21.join(directory, "turn-gate.mjs");
       const { script, hooks } = gateHook(scriptPath);
       await writeFile7(scriptPath, script);
-      await writeFile7(path20.join(root, "hooks.json"), hooks);
+      await writeFile7(path21.join(root, "hooks.json"), hooks);
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
@@ -27133,24 +27250,41 @@ function enforcementOf(customisation, excluded) {
     } : {}
   };
 }
-function refuseWhatIsLeft(strip, surface, found) {
+function throwRefusal(refusal2) {
+  if (refusal2 !== null) throw refusal2;
+}
+function refusalOfWhatIsLeft(strip, surface) {
   const agentTools = surface.tools.filter((tool) => AGENT_TOOLS.includes(tool));
   if (strip.includes("agents") && agentTools.length > 0) {
-    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`, found);
+    return unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
   }
   if (strip.includes("skills") && surface.listsSkills) {
     const left = surface.skillDirectories.length > 0 ? surface.skillDirectories.join(", ") : "skills this version of Ensemble cannot read";
-    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`, found);
+    return unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`);
   }
+  return null;
 }
-function unsupported(strip, detail, found) {
-  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail, found);
+function unsupported(strip, detail) {
+  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
 }
-function refusedWhileRunning(detail) {
-  return unsupported(["skills"], detail, "while-running");
+function stillOffered({ capability, detail }) {
+  return {
+    kind: "agy-strip-refused",
+    message: `the ${JSON.stringify(capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
+  };
+}
+function uncompletedCheck(error) {
+  const reason = error instanceof CapabilityStripUnsupportedError ? error.detail : error instanceof Error ? error.message : String(error);
+  return {
+    kind: "agy-strip-unread",
+    message: "the strip could not be checked as a turn of the agy worker started, so the turn was stopped and no answer was taken from it: " + reason
+  };
+}
+function uncheckedAnswer(detail) {
+  return { kind: "agy-strip-unchecked", message: `the agy worker's answer was set aside, as its "skills" strip is not known to have held: ${detail}` };
 }
 function unreadable(record, error) {
-  return refusedWhileRunning(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` + (error instanceof Error ? error.message : String(error)));
+  return uncheckedAnswer(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` + (error instanceof Error ? error.message : String(error)));
 }
 function frontmatter(fields) {
   return `---
@@ -27160,8 +27294,8 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 }
 async function seal(directory) {
   for (const entry of await readdir8(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await seal(path20.join(directory, entry.name));
-    else await chmod(path20.join(directory, entry.name), 256);
+    if (entry.isDirectory()) await seal(path21.join(directory, entry.name));
+    else await chmod(path21.join(directory, entry.name), 256);
   }
   await chmod(directory, 320);
 }
@@ -27169,7 +27303,7 @@ async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
     for (const entry of await readdir8(at2, { withFileTypes: true })) {
-      if (entry.isDirectory()) await unseal(path20.join(at2, entry.name));
+      if (entry.isDirectory()) await unseal(path21.join(at2, entry.name));
     }
   };
   await unseal(directory);
@@ -27239,7 +27373,7 @@ var Scheduler = class {
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
 import { mkdtemp as mkdtemp5, rm as rm7, writeFile as writeFile8 } from "node:fs/promises";
-import path21 from "node:path";
+import path22 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
 var NAME_DIGEST_CHARACTERS = 16;
@@ -27250,7 +27384,7 @@ function taskFileName(digest) {
   return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
 }
 function taskFilePathOfLength(root = defaultTaskFileRoot()) {
-  return path21.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+  return path22.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
 }
 var TaskFiles = class {
   #root;
@@ -27274,7 +27408,7 @@ var TaskFiles = class {
   }
   async #writeFile(digest, task) {
     const directory = await this.#ensureDirectory();
-    const file = path21.join(directory, taskFileName(digest));
+    const file = path22.join(directory, taskFileName(digest));
     try {
       await writeFile8(file, task, { encoding: "utf8", mode: 384 });
     } catch (error) {
@@ -27286,7 +27420,7 @@ var TaskFiles = class {
     this.#directory ??= (async () => {
       const root = this.#root();
       try {
-        return await mkdtemp5(path21.join(root, DIRECTORY_PREFIX));
+        return await mkdtemp5(path22.join(root, DIRECTORY_PREFIX));
       } catch (error) {
         throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
@@ -27377,8 +27511,14 @@ var AgyWorker = class _AgyWorker {
   #recordOf;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
-  /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
-  #unjudged = false;
+  /**
+   * A turn that ended unjudged, so the record may hold steps past
+   * `#judgedSteps` that are not the next turn's. It names the turn's
+   * message where only the record can show whether the session holds it.
+   */
+  #unjudged = null;
+  /** How many times each text has been sent into the session. */
+  #sends = /* @__PURE__ */ new Map();
   constructor(client, session, effort, account, recordOf, guard, route) {
     this.client = client;
     this.session = session;
@@ -27456,19 +27596,26 @@ var AgyWorker = class _AgyWorker {
   }
   /**
    * Judges the steps an earlier turn that ended without a reply left in
-   * agy's record, and returns the cut they show, or null. Called before a
-   * held session's next message, so that message is judged on its own, and
-   * a retry knows whether the message it would correct reached the worker
+   * agy's record: any cut they show, and whether the session is shown to hold
+   * the turn's message whole. Null where no turn was left. Called before a
+   * held session's next message, so that message is judged on its own, and a
+   * retry knows whether the message it would correct reached the worker
    * whole.
    */
   async judgeUnjudged() {
-    if (!this.#unjudged) return null;
-    this.#unjudged = false;
-    return (await this.judgeTurn()).cut;
+    if (this.#unjudged === null) return null;
+    const { message } = this.#unjudged;
+    this.#unjudged = null;
+    const { cut, received } = await this.judgeTurn(message);
+    return { cut, reached: received };
   }
-  /** What agy's record shows of the turn that just replied. */
-  async judgeTurn() {
-    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
+  /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
+  async judgeTurn(sent) {
+    const reading = await readAgyConversationRecord(
+      this.#record,
+      this.#judgedSteps,
+      sent === null ? null : { text: sent, sends: this.#sends.get(sent) ?? 0 }
+    );
     this.#judgedSteps = reading.steps;
     return reading;
   }
@@ -27484,9 +27631,14 @@ var AgyWorker = class _AgyWorker {
   get #record() {
     return this.#recordOf(this.session.id);
   }
-  /** Notes a turn that ended without a reply to judge. */
-  leaveUnjudged() {
-    this.#unjudged = true;
+  /** Notes that this text is about to be sent into the session. */
+  sending(text) {
+    this.guard?.sending(this.session.id);
+    this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
+  }
+  /** Notes a turn that ended without a reply to judge, and its message where the record is to show whether it arrived. */
+  leaveUnjudged(message) {
+    this.#unjudged = { message };
   }
   /** Stops the process; every call shares the one stop. */
   close() {
@@ -27668,7 +27820,10 @@ async function runTurn(worker, sent, timeoutMs, context) {
     endedAt: startedAt,
     transcript: [],
     stops: [],
+    reached: false,
     promptCut: null,
+    unprovenStrip: null,
+    shown: worker.guard === null,
     taskFile
   };
   let stopping = null;
@@ -27759,12 +27914,12 @@ async function runTurn(worker, sent, timeoutMs, context) {
     onTurnStopped: () => {
       if (wait !== null) awaitRestart(wait);
     },
-    onRefused: (error) => stop({ kind: "strip-refused", error })
+    onRefused: (failure) => stop({ kind: "strip-refused", failure })
   });
   const converse = async (text) => {
     wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: (/* @__PURE__ */ new Date()).toISOString(), text }));
-    guard?.sending(worker.session.id);
+    worker.sending(text);
     let left = null;
     const reply = await worker.session.prompt(text, (reply2) => {
       turn.replies.push(reply2);
@@ -27792,6 +27947,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   try {
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
+      turn.shown ||= guard.showedMessage;
       turn.finalText = "";
       whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
@@ -27818,21 +27974,24 @@ async function runTurn(worker, sent, timeoutMs, context) {
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);
+    turn.shown ||= guard?.showedMessage === true;
     turn.endedAt = Date.now();
   }
   const ending = turn.ending;
+  const holds = repliesShowMessageHeld(turn);
   if (ending.kind === "replied") {
-    const { cut, modelMessage } = await worker.judgeTurn();
+    const { cut, received, modelMessage } = await worker.judgeTurn(message);
     turn.promptCut = cut;
+    turn.reached = holds ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
-    const unproven = await worker.unprovenStrip({
+    turn.unprovenStrip = await worker.unprovenStrip({
       answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
-    if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
-    worker.leaveUnjudged();
+    turn.reached = holds ?? false;
+    worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   return turn;
@@ -27902,9 +28061,11 @@ function turnEvidence(worker, turn, context) {
   };
   const model = worker.model;
   const { guard } = worker;
+  const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
-    text: turn.finalText,
-    ...guard !== null ? { stripEnforcement: ending.kind === "strip-refused" ? {} : guard.enforcement } : {},
+    // What an unchecked worker said is no answer, so all of it is kept.
+    text: stripHeld ? turn.finalText : turn.allText,
+    ...guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {},
     ...model !== null ? { resolvedModel: model } : {},
     ...worker.effort !== null ? { resolvedEffort: worker.effort } : {},
     deltaText: turn.allText,
@@ -27936,6 +28097,8 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
+      } else if (turn.unprovenStrip !== null) {
+        evidence.attemptFailure = turn.unprovenStrip;
       }
       return evidence;
     case "deadline": {
@@ -27949,7 +28112,8 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
-      throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
+      evidence.attemptFailure = ending.failure;
+      return evidence;
     case "background-silence": {
       const waitingFor = ending.commands.length > 0 ? `background tool calls ${ending.commands.join(", ")}` : "the automatic follow-up";
       evidence.attemptFailure = {
@@ -27986,8 +28150,11 @@ function promptCutMessage(cut) {
 function shutdownWithEvidence(turn, evidence) {
   return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
 }
-function delivered(turn) {
-  return turn.ending.kind === "replied" || turn.ending.kind === "invalid-reply" || harnessStopped(turn.ending);
+var WORKED_STOP_REASONS = /* @__PURE__ */ new Set(["end_turn", "max_tokens", "max_turn_requests"]);
+function repliesShowMessageHeld(turn) {
+  if (turn.replies.some((reply) => reply.stopReason === "refusal")) return false;
+  if (turn.replies.some((reply) => WORKED_STOP_REASONS.has(reply.stopReason))) return true;
+  return turn.ending.kind === "rejected" || turn.cancellationError !== void 0 ? false : null;
 }
 function harnessStopped(ending) {
   return ["deadline", "whitespace", "background-silence", "strip-refused", "notice"].includes(ending.kind);
@@ -28064,8 +28231,10 @@ var AgyWorkerSession = class {
   #options;
   #worker = null;
   #opening = null;
-  /** Whether any turn's message has reached the session, so a later turn is not its first. */
+  /** Whether any turn's message is known to have reached the session, so a later turn is not its first. */
   #opened = false;
+  /** Whether the worker's conversation may hold a turn, `#opened` or not: one was sent that agy did not answer with an error. */
+  #mayHoldTurn = false;
   #lost = null;
   #lostExit = null;
   #closed = false;
@@ -28074,12 +28243,14 @@ var AgyWorkerSession = class {
   }
   beginTurn(prompt, turn) {
     let turnDelivered = false;
+    const onlyTurn = !this.#mayHoldTurn;
+    let unproven = false;
     return {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
-        if (!turnDelivered || failure === void 0) {
+        if (this.#worker === null) {
           const unsent2 = unsentOversizedMessage((await this.#turnMessage(prompt, turn.schema, failure)).message);
           if (unsent2 !== null) return unsent2;
           if (this.#closed) throw new EngineShutdownError("agy");
@@ -28087,21 +28258,39 @@ var AgyWorkerSession = class {
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        if (await worker.judgeUnjudged() !== null) turnDelivered = false;
+        const left = await worker.judgeUnjudged();
+        if (left?.reached === true) {
+          this.#opened = true;
+          if (unproven) turnDelivered = true;
+        }
+        if (left !== null && left.cut !== null) turnDelivered = false;
+        unproven = false;
         const sent = turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
-        if (delivered(ran)) {
-          turnDelivered = ran.promptCut === null && ran.notice === null;
+        if (ran.reached) {
+          turnDelivered ||= ran.shown;
           this.#opened = true;
+        } else {
+          unproven = ran.shown && ran.notice === null;
         }
-        const gone = ran.ending.kind === "lost" || worker.closed;
+        if (ran.reached || ran.ending.kind !== "rejected") this.#mayHoldTurn = true;
+        if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
+        const unusable = worker.guard?.broken === true;
+        const gone = ran.ending.kind === "lost" || worker.closed || unusable;
         if (gone) ran.stops.push(await worker.close());
         const evidence = turnEvidence(worker, ran, context);
         if (this.#closed) throw shutdownWithEvidence(ran, evidence);
-        if (gone) {
+        if (unusable && onlyTurn) {
+          this.#worker = null;
+          this.#opened = false;
+          this.#mayHoldTurn = false;
+          turnDelivered = false;
+        } else if (unusable) {
+          this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
+        } else if (gone) {
           const exit = await worker.client.exited;
           this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit);
           const lost = this.#lostResult();
@@ -28311,7 +28500,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -28539,7 +28728,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path22 from "node:path";
+import path23 from "node:path";
 
 // src/opencode-json.ts
 function parseObject(text) {
@@ -28580,11 +28769,11 @@ async function sweepAbandonedOpenCodeProfiles() {
   const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path22.join(root, entry.name);
+    const directory = path23.join(root, entry.name);
     try {
       const profile = await lstat(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path22.join(directory, OWNER_FILENAME2);
+      const recordPath = path23.join(directory, OWNER_FILENAME2);
       if (!(await lstat(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
@@ -28603,8 +28792,8 @@ async function sweepAbandonedOpenCodeProfiles() {
 }
 async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path22.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path22.join(directory, "opencode.json");
+  const directory = await mkdtemp6(path23.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path23.join(directory, "opencode.json");
   let unnamed;
   const close = async () => {
     await unnamed?.close();
@@ -28612,7 +28801,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     await rm8(directory, { recursive: true, force: true });
   };
   try {
-    await writeFile9(path22.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    await writeFile9(path23.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
     await close();
     throw error;
@@ -28623,7 +28812,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
       if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+      unnamed = await writeUnnamed(path23.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -28649,7 +28838,7 @@ function resolvedConfigText(config) {
 
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
-import path23 from "node:path";
+import path24 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
@@ -28744,14 +28933,14 @@ async function prepareOpenCode1Launch(options) {
   }
 }
 async function restoreCommandConfigHome(directory, configHome) {
-  const tools = path23.join(directory, "tools");
+  const tools = path24.join(directory, "tools");
   await mkdir8(tools, { mode: 448 });
-  await writeFile10(path23.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+  await writeFile10(path24.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
 `, { mode: 384 });
-  for (const configured of [directory, path23.join(directory, "opencode")]) {
-    await mkdir8(path23.join(configured, "node_modules"), { recursive: true, mode: 448 });
+  for (const configured of [directory, path24.join(directory, "opencode")]) {
+    await mkdir8(path24.join(configured, "node_modules"), { recursive: true, mode: 448 });
     await writeFile10(
-      path23.join(configured, "package-lock.json"),
+      path24.join(configured, "package-lock.json"),
       JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
       { mode: 384 }
     );
@@ -29155,10 +29344,10 @@ var OpenCodeCliRunner = class {
         const stopped = signal?.aborted === true || wasStopped(result);
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
         const { openTurns } = release;
-        const turnLeftOpen = openTurns !== void 0 && (result.exitCode === null || stopped && result.exitCode !== 0 && result.exitCode !== openTurns.cancelledExitCode);
-        return turnLeftOpen ? { ...result, turnLeftOpen } : result;
+        if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
+        return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
       } finally {
-        await launch.close?.();
+        await launch.close?.().catch(() => void 0);
       }
     } catch (error) {
       if (signal?.aborted) return stoppedBeforeLaunch();
@@ -29489,11 +29678,25 @@ var OpenCodeEngineInvocation = class {
       exportDiagnostic = { status: "no-session-id" };
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
-      let exportResult;
       try {
-        exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-        const exported2 = exportResult.status === "ok" ? parseExport(exportResult.stdout) : null;
-        if (exported2?.ok !== true || startedSubagent(parsedRun.events, exported2.data)) {
+        const exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+        if (exportResult.status === "command-failed") {
+          exportDiagnostic = {
+            status: "command-failed",
+            exit_code: exportResult.exitCode,
+            signal: exportResult.signal,
+            stderr: exportResult.stderr
+          };
+        } else {
+          const parsedExport = parseExport(exportResult.stdout);
+          if (parsedExport.ok) {
+            exportData = parsedExport.data;
+            exportDiagnostic = { status: "available" };
+          } else {
+            exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
+          }
+        }
+        if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
           subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
         }
       } catch (error) {
@@ -29502,22 +29705,8 @@ var OpenCodeEngineInvocation = class {
         }
         throw error;
       } finally {
-        if (!stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
-      }
-      if (exportResult.status === "command-failed") {
-        exportDiagnostic = {
-          status: "command-failed",
-          exit_code: exportResult.exitCode,
-          signal: exportResult.signal,
-          stderr: exportResult.stderr
-        };
-      } else {
-        const parsedExport = parseExport(exportResult.stdout);
-        if (parsedExport.ok) {
-          exportData = parsedExport.data;
-          exportDiagnostic = { status: "available" };
-        } else {
-          exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
+        if (!stopped && (run.turnLeftOpen === true || !turnFailureRecorded(parsedRun.events, exportData))) {
+          await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
         }
       }
     }
@@ -29613,7 +29802,7 @@ var OpenCodeEngineInvocation = class {
    * signal from before it opens a session.
    */
   async #deleteOpenTurn(run, sessionId, onCommandStop) {
-    if (run.turnLeftOpen !== true) return;
+    if (run.turnLeftOpen !== true && (run.turnMayBeOpen !== true || sessionId === null)) return;
     let owner;
     let reason;
     if (sessionId === null) {
@@ -29624,7 +29813,8 @@ var OpenCodeEngineInvocation = class {
       const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
       if (prevented === null) return;
       owner = `opencode session ${sessionId}`;
-      reason = `its turn was cut off and it could not be deleted: ${prevented}. opencode's background service will resume it when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
+      const [state, resumption] = run.turnLeftOpen === true ? ["its turn was cut off", "will resume it"] : ["opencode did not record that its turn ended", "may resume it"];
+      reason = `${state} and it could not be deleted: ${prevented}. opencode's background service ${resumption} when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
@@ -29659,7 +29849,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID8()}`;
+    return `opencode-no-session-${randomUUID9()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -29945,6 +30135,15 @@ function streamedFailure(events) {
 function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
 }
+function turnFailureRecorded(events, exportData) {
+  const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  if (printed === null || !Array.isArray(exportData?.messages)) return false;
+  return exportData.messages.some((message) => {
+    if (!isRecord(message) || message.type !== "idle") return false;
+    const recorded = errorFromEvent(message);
+    return recorded !== null && recorded.type === printed.type && recorded.message === printed.message;
+  });
+}
 function outstandingRetryError(events) {
   return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
 }
@@ -30033,7 +30232,7 @@ function openCodeRetrySign(line) {
 }
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -30570,7 +30769,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID9()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID10()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -30652,9 +30851,6 @@ var ZCodeStream = class {
     observe(() => this.#context.onOutput?.());
     if (!isRecord2(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
-    if (event.type === "turn.started" || event.type === "result" && event.outcome === "finished") {
-      this.#onPromptDelivered?.();
-    }
     if (event.type === "result") {
       this.#result = event;
       const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
@@ -30674,8 +30870,15 @@ var ZCodeStream = class {
       this.#request(payload);
     }
   }
-  /** A model request's start names the served model; its completion carries its usage. */
+  /**
+   * A model request's start names the served model; its completion carries its
+   * usage. A request is also the first sign that the session holds the run's
+   * prompt. `turn.started` comes before zcode runs its prompt hooks and stores
+   * the prompt: a run killed there leaves a session that never saw it, and one
+   * a hook blocks still ends `finished` (zcode 0.17.1).
+   */
   #request(payload) {
+    this.#onPromptDelivered?.();
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
     const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;
@@ -30941,14 +31144,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path28) => {
+  const visit = (value, path29) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path28]);
+      const seenRefs = /* @__PURE__ */ new Set([path29]);
       let current2 = object2;
-      let currentPath = path28;
+      let currentPath = path29;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -30960,7 +31163,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path28}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -30985,14 +31188,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path28) => {
+  const walk = (value, path29) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path28, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path29, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path28);
+    active.set(value, path29);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path28}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -31431,19 +31634,23 @@ var CodexWorkerSession = class {
     });
   }
   beginTurn(prompt, turn) {
+    let promptRecorded = false;
     return {
-      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context)
+      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context, promptRecorded, () => {
+        promptRecorded = true;
+      })
     };
   }
-  async #runTurnAttempt(prompt, schema, context) {
+  async #runTurnAttempt(prompt, schema, context, promptRecorded, onPromptRecorded) {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    const message = context.previousFailure === void 0 ? prompt : previousFailureNotice(context.previousFailure);
+    const message = promptRecorded && context.previousFailure !== void 0 ? previousFailureNotice(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
+        onPromptRecorded,
         ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
         ...schema !== void 0 ? { schema: normaliseForCodexOutputSchema(schema) } : {},
         ...this.#options.model !== void 0 ? { model: this.#options.model } : {},
@@ -31728,7 +31935,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID10()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID11()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -32126,7 +32333,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID11(),
+      runId: options.runId ?? randomUUID12(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}
@@ -33390,21 +33597,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path28 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path28 != null) this.progress.noteAgentTranscript(agentId, path28);
+            const path29 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path29 != null) this.progress.noteAgentTranscript(agentId, path29);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path28) => {
-            if (path28 === transcriptPath || !active) return;
-            transcriptPath = path28;
+          onTranscriptPath: (path29) => {
+            if (path29 === transcriptPath || !active) return;
+            transcriptPath = path29;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path28);
+              this.progress.noteAgentTranscript(agentId, path29);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path28);
-                this.progress.noteAgentTranscript(agentId, path28);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path29);
+                this.progress.noteAgentTranscript(agentId, path29);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -34745,7 +34952,7 @@ import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
 import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path25 from "node:path";
+import path26 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -40445,7 +40652,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 import { constants as constants4 } from "node:fs";
 import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path24 from "node:path";
+import path25 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -40454,10 +40661,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path24.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path25.join(homedir6(), ".local", "share");
   return {
-    project: path24.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path24.join(dataHome2, "ensemble", "workflows")
+    project: path25.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path25.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -40467,7 +40674,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path24.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path25.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants4.R_OK);
   } catch (error) {
@@ -40540,7 +40747,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path24.join(dir, entry.name);
+    const scriptPath = path25.join(dir, entry.name);
     try {
       const source = await readFile12(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -40605,14 +40812,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path28, ancestors, honourToJson) {
+function findUnserialisable(value, path29, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path28} is a function`;
+      return `${path29} is a function`;
     case "symbol":
-      return `${path28} is a symbol`;
+      return `${path29} is a symbol`;
     case "bigint":
-      return `${path28} is a BigInt`;
+      return `${path29} is a BigInt`;
     case "object":
       break;
     default:
@@ -40623,16 +40830,16 @@ function findUnserialisable(value, path28, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path28, ancestors, false);
+    return findUnserialisable(toJson.call(value), path29, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path28} closes a cycle`;
+    return `${path29} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path28}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path29}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -40640,7 +40847,7 @@ function findUnserialisable(value, path28, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path28}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path29}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -40695,8 +40902,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path25.resolve(options.filename);
-  const cwd = options.cwd ?? path25.dirname(resolvedFilename);
+  const resolvedFilename = path26.resolve(options.filename);
+  const cwd = options.cwd ?? path26.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -41908,9 +42115,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path26.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path27.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path26.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path27.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -41918,9 +42125,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path26.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path27.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path26.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path27.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -42007,7 +42214,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path26.resolve(cwd, statusDir),
+        dir: path27.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -42443,7 +42650,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path26.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path27.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat9(requestedCwd)).isDirectory();
@@ -42455,7 +42662,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path26.join(cwd, "<ensemble-agent>"),
+      workflowPath: path27.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -42467,7 +42674,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path26.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path27.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -42483,7 +42690,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path26.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path27.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -42757,7 +42964,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path26.resolve(cwd, "run"));
+      await stat9(path27.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -42852,7 +43059,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path26.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed.values.schema.startsWith("@") ? path27.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -43141,7 +43348,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path26.resolve(cwd, filename);
+    const filePath = path27.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile14(filePath, "utf8");
@@ -43403,7 +43610,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path26.resolve(scriptPath);
+  const absolutePath = path27.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -43535,7 +43742,7 @@ function isError(error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path27.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path28.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

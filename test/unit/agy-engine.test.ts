@@ -35,7 +35,10 @@ interface AgentScript {
   skills?: string[];
   skillsFrom?: string;
   unhideable?: string[];
+  unhideableFrom?: string;
   agentsFail?: true | "signed-in";
+  hooks?: "never" | "unheeded" | "signed-out";
+  addsFirst?: string;
   launches?: string;
 }
 
@@ -457,40 +460,106 @@ test("a stripped agy worker runs as an agent without subagent tools, and with ev
   assert.ok(!existsSync(directory), "the strip's directory goes with the adapter");
 });
 
-test("a skill added during the run is hidden from each later message to a stripped agy worker", async (t) => {
-  const skillsFrom = await mkdtemp(path.join(tmpdir(), "ensemble-agy-skills-"));
-  t.after(() => rm(skillsFrom, { recursive: true, force: true }));
-  const add = (name: string): Promise<unknown> => mkdir(path.join(skillsFrom, name));
-  const LIST = [{ listSkills: true }];
-  for (const strip of [["skills"], ["skills", "agents"]] as const) {
-    const { runtime } = await launchedRuntime(t, { skillsFrom, turns: [LIST, LIST, [say("not json")], LIST, LIST, LIST] });
-    const go = (options = {}): Promise<unknown> => runtime.agent("go", { engine: "agy", strip: [...strip], ...options });
-    await add(`first-${strip.length}`);
-    assert.equal(await go(), "skills:");
-    await add(`later-${strip.length}`);
-    assert.equal(await go(), "skills:");
-    assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", new RegExp(`later-${strip.length}`));
+async function skillsDirectory(t: TestContext): Promise<string> {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-agy-skills-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
 
+const LIST = { listSkills: true };
+const NOTHING_LISTED = "skills:";
+
+for (const strip of [["skills"], ["skills", "agents"]] as const) {
+  test(`a skill added while a worker stripped of ${strip.join(" and ")} runs is hidden from every turn agy starts`, async (t) => {
+    const skillsFrom = await skillsDirectory(t);
+    const add = (name: string): string => path.join(skillsFrom, name);
+    const { runtime } = await launchedRuntime(t, {
+      skillsFrom, addsFirst: add("before-the-first-message"),
+      turns: [
+        [LIST],
+        [LIST, { add: add("during-a-command") }, tool("t1"), { turn: true }, LIST],
+        [{ add: add("one") }, tool("t2"), { turn: true }, { add: add("two") }, tool("t3"), { turn: true }, LIST],
+        [say("first")],
+        [LIST],
+        [{ add: add("held-during") }, tool("t4"), { turn: true }, LIST],
+        [say("last")]
+      ]
+    });
+    const go = (): Promise<unknown> => runtime.agent("go", { engine: "agy", strip: [...strip] });
+    assert.equal(await go(), NOTHING_LISTED, "added between the preparation and the first message");
+    assert.equal(await go(), NOTHING_LISTED, "added before an automatic follow-up");
+    assert.equal(await go(), NOTHING_LISTED, "added before each of two automatic follow-ups");
     const session = runtime.createWorkerSession({ engine: "agy", strip: [...strip] });
     t.after(() => session.close());
-    assert.equal(await session.send("one"), "not json");
-    await add(`held-${strip.length}`);
-    assert.equal(await session.send("two"), "skills:");
-  }
+    assert.equal(await session.send("one"), "first");
+    await mkdir(add("between-messages"));
+    assert.equal(await session.send("two"), NOTHING_LISTED, "added between two messages");
+    assert.equal(await session.send("three"), NOTHING_LISTED, "added during a held worker's turn");
+    assert.equal(await go(), "last");
+    assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", /before-the-first-message.*held-during/);
+  });
+}
+
+test("a turn agy leaves stopped is taken up by a blank message, and the attempt counts what both replies used", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { skillsFrom, turns: [[say("so far"), { add: path.join(skillsFrom, "new") }, { turn: true }, say("the answer")]] });
+  const strip: ("skills" | "agents")[] = ["skills", "agents"];
+  const invocation = adapter.createInvocation("go", { cwd: dir, strip, preparedStrip: await adapter.prepareStrip(strip, { cwd: dir }) });
+  const result = await invocation.runAttempt({ attempt: 1 });
+  assert.equal(result.text, "the answer");
+  assert.equal(result.deltaText, "so farthe answer");
+  assert.deepEqual(result.tokenUsageEvents.map(({ total }) => total.totalTokens), [110, 220]);
+  const prompts = result.transcripts![0]!.content!.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
+  assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
 });
 
-test("a skill agy cannot hide, added during the run, refuses a stripped worker's next message", async (t) => {
-  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("one")], [say("two")]] });
-  const prepared = await adapter.prepareStrip(["skills"], { cwd: dir });
-  const refusal = new CapabilityStripUnsupportedError("agy", "skills", "agy still lists one");
-  let refuse = false;
-  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip: { ...prepared, renew: async () => { if (refuse) throw refusal; } } as typeof prepared });
-  assert.equal((await session.beginTurn("first", {}).runAttempt({ attempt: 1 })).text, "one");
-  refuse = true;
-  await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), refusal);
-  refuse = false;
-  assert.equal((await session.beginTurn("third", {}).runAttempt({ attempt: 1 })).text, "two");
+test("a skill in a subagent's own workspace is hidden from its turn", async (t) => {
+  const workspace = await skillsDirectory(t);
+  const { runtime } = await launchedRuntime(t, {
+    turns: [[{ add: path.join(workspace, ".agents", "skills", "in-the-branch") }, { turn: workspace }, LIST]]
+  });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), NOTHING_LISTED);
+});
+
+test("a skill one stripped worker's look excluded is hidden from a turn another had already started", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { runtime } = await launchedRuntime(t, {
+    skillsFrom, turns: Array.from({ length: 4 }, (_, index) => [{ add: path.join(skillsFrom, `by-${index}`) }, tool("t1"), { turn: true }, LIST])
+  });
+  const answers = await Promise.all([1, 2, 3, 4].map(() => runtime.agent("go", { engine: "agy", strip: ["skills"] })));
+  assert.deepEqual(answers, [NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED]);
+});
+
+test("a skill agy cannot hide, added while a stripped worker runs, ends the turn and refuses the call with what it showed", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { unhideableFrom, turns: [
+    [say("so far"), { add: path.join(unhideableFrom, "pinned") }, { turn: true }, say("listed it")],
+    [say("after")]
+  ] });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
+  await assert.rejects(session.beginTurn("first", {}).runAttempt({ attempt: 1 }), (error: unknown) =>
+    error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message)
+    && failedTurnResultOf(error)?.deltaText === "so far" && failedTurnResultOf(error)?.transcripts?.length === 1);
+  await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError, "while it is there");
+  await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
+  assert.equal((await session.beginTurn("third", {}).runAttempt({ attempt: 1 })).attemptFailure, undefined, "the session takes messages once it is gone");
   await session.close();
+});
+
+test("an agy that does not stop a turn at the hook a skills strip needs is refused, before a worker starts where it can be seen then", async (t) => {
+  const go = async (script: AgentScript): Promise<{ workers: number; message: string }> => {
+    const { runtime, launches } = await launchedRuntime(t, { turns: [[say("unguarded")]], ...script });
+    const error = await runtime.agent("go", { engine: "agy", strip: ["skills"] }).then(() => assert.fail("it answered"), (error: unknown) => error);
+    assert.ok(error instanceof CapabilityStripUnsupportedError);
+    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, message: error.message };
+  };
+  const [never, unheeded, signedOut] = await Promise.all([go({ hooks: "never" }), go({ hooks: "unheeded" }), go({ hooks: "signed-out" })]);
+  assert.deepEqual([never.workers, unheeded.workers], [0, 0]);
+  assert.match(never.message, /did not run the hook/);
+  assert.match(unheeded.message, /did not heed the hook/);
+  assert.equal(signedOut.workers, 1);
+  assert.match(signedOut.message, /called its model without running the hook/);
 });
 
 test("a held agy worker is stripped when it opens", async (t) => {

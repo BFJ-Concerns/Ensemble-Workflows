@@ -15,7 +15,9 @@ import {
   customisationArgs,
   isPreparedAgyStrip,
   type AgyCustomisation,
-  type AgyPromptSurface
+  type AgyPromptSurface,
+  type AgyStripGuard,
+  type AgySurfaceRequest
 } from "./agy-strip-preparation.js";
 import {
   AGY_USER_REQUEST_BYTES,
@@ -123,7 +125,9 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   the same form has answered (`AGY_NOTICE`).
  * - **A strip is loaded from a private directory** prepared and confirmed
  *   before the worker starts (`agy-strip-preparation.ts`), and a worker that
- *   does not show it loaded is stopped before its first prompt.
+ *   does not show it loaded is stopped before its first prompt. While it
+ *   runs, every turn agy starts in it waits for a check that nothing the
+ *   strip removes is back (`AgyStripGuard`).
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -149,6 +153,13 @@ const STRIP_LOAD_MS = 10_000;
  * message as the model's. It does neither for a notice of its own.
  */
 const AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
+
+/**
+ * What takes up a turn that was stopped before its model was called: agy
+ * refuses an empty message, and the conversation already holds what the
+ * turn was to answer.
+ */
+const BLANK_MESSAGE = " ";
 
 /** A model id whose last segment names a canonical level: how a model with a single level spells it (`gpt-oss-120b-medium`). */
 const SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
@@ -249,6 +260,10 @@ interface AgyWorkerSettings {
   effort?: string;
   /** The prepared strip the worker loads. */
   customisation?: AgyCustomisation;
+  /** What keeps the strip true while the worker runs; the worker closes it. */
+  guard?: AgyStripGuard;
+  /** Further directories a stripped session works in. */
+  workspaces?: readonly string[];
 }
 
 /**
@@ -262,6 +277,8 @@ class AgyWorker {
   readonly effort: string | null;
   /** This worker's session usage: a replacement worker starts its own. */
   readonly account: AgyAccount;
+  /** What keeps the worker's strip true while it runs, where that takes any keeping. */
+  readonly guard: AgyStripGuard | null;
   #listener: ((update: AcpSessionUpdate) => void) | null = null;
   #exitListener: ((exit: AcpExit) => void) | undefined;
   #stop: Promise<CommandStop> | null = null;
@@ -274,13 +291,14 @@ class AgyWorker {
 
   private constructor(
     client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, record: string,
-    route: (worker: AgyWorker) => void
+    guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
   ) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
     this.#record = record;
+    this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
   }
@@ -300,9 +318,9 @@ class AgyWorker {
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
-        args: ["acp", ...customisationArgs(settings.customisation)],
+        args: ["acp", ...customisationArgs(settings.customisation, settings.workspaces)],
         cwd: settings.cwd,
-        env: launch.env,
+        env: { ...launch.env, ...settings.guard?.env },
         commands: launch.commands,
         clientInfo: launch.clientInfo,
         permissionPolicy: AGY_PERMISSION_POLICY,
@@ -314,6 +332,7 @@ class AgyWorker {
         ...(launch.requestTimeoutMs !== undefined ? { requestTimeoutMs: launch.requestTimeoutMs } : {})
       });
     } catch (error) {
+      settings.guard?.close();
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
     const loaded = Promise.withResolvers<boolean>();
@@ -325,10 +344,11 @@ class AgyWorker {
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, (worker) => {
+      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
+      settings.guard?.close();
       await client.close();
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
@@ -376,6 +396,7 @@ class AgyWorker {
 
   /** Stops the process; every call shares the one stop. */
   close(): Promise<CommandStop> {
+    this.guard?.close();
     this.#stop ??= this.client.close();
     return this.#stop;
   }
@@ -412,20 +433,20 @@ async function confirmLoaded(client: AcpClient, loaded: PromiseWithResolvers<boo
 }
 
 /**
- * What agy would show a model for a session in `cwd`, read by pointing its
- * model gateway at a stand-in that refuses every request, so no model is
- * called and the operator's sign-in is not used.
+ * What agy would show a model for a session, read by pointing its model
+ * gateway at a stand-in that refuses every request, so no model is called
+ * and the operator's sign-in is not used.
  */
 async function readPromptSurface(
-  launch: AgyLaunch, cwd: string, customisation: AgyCustomisation | undefined, signal: AbortSignal
+  launch: AgyLaunch, { cwd, customisation, workspaces, env, signal }: AgySurfaceRequest
 ): Promise<AgyPromptSurface | null> {
   signal.throwIfAborted();
   const provider = await startCaptureProvider();
   try {
     const worker = await AgyWorker.open({
       ...launch,
-      env: { ...launch.env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
-    }, { cwd, ...(customisation !== undefined ? { customisation } : {}) });
+      env: { ...launch.env, ...env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
+    }, { cwd, customisation, workspaces });
     const abort = (): void => { void worker.close(); };
     signal.addEventListener("abort", abort, { once: true });
     try {
@@ -529,7 +550,8 @@ async function readCatalogue(launch: AgyLaunch, cwd: string): Promise<AgyModelCa
 type AgyTurnStop =
   | { kind: "deadline" }
   | { kind: "whitespace" }
-  | { kind: "background-silence"; commands: string[] };
+  | { kind: "background-silence"; commands: string[] }
+  | { kind: "strip-refused"; error: Error };
 
 /** How one turn ended, with everything it showed on the way. */
 interface AgyTurn {
@@ -539,8 +561,11 @@ interface AgyTurn {
     | { kind: "rejected"; error: AcpRequestError }
     | { kind: "invalid-reply"; error: AcpProtocolError }
     | { kind: "lost"; error: Error };
-  /** The original prompt's reply, which may precede the end of the attempt. */
-  reply: AcpPromptResult | null;
+  /**
+   * The replies to the turn's message and to any blank one that took it up
+   * again. The last may precede the end of the attempt.
+   */
+  replies: AcpPromptResult[];
   /** An RPC error received after cancellation, kept alongside the stop reason. */
   cancellationError?: AcpRequestError;
   /** The message text after the turn's last tool call. */
@@ -575,15 +600,17 @@ function trackCommand(commands: Set<string>, { name, toolCallId, status }: JsonO
 /**
  * Holds the attempt open across agy's out-of-turn command updates and
  * automatic response. The deadline and whitespace bound still apply, and
- * silence after the prompt reply has a bound of its own.
+ * silence after the prompt reply has a bound of its own. A stripped worker
+ * also answers to its guard: a turn it stopped for listing a new skill is
+ * taken up again, and a strip that can no longer be delivered ends the turn.
  */
 async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
   const { message, taskFile } = sent;
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    reply: null, finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
-    transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
+    replies: [], finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
+    transcript: [],
     stops: [],
     promptCut: null,
     taskFile
@@ -608,7 +635,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     clearTimeout(silence);
     silence = setTimeout(() => stop({ kind: "background-silence", commands: [...commands] }), FOLLOW_UP_SILENCE_MS);
   };
-  const followUp = Promise.withResolvers<AcpExit | null>();
+  let followUp = Promise.withResolvers<AcpExit | null>();
   let waiting = false;
   let seen = false;
   let messageId: unknown;
@@ -663,9 +690,17 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (waiting && stopping === null) resetSilence();
     safely(() => context.onOutput?.());
   }, (exit) => followUp.resolve(exit));
-  try {
-    const reply = await worker.session.prompt(message, (reply) => {
-      turn.reply = reply;
+  const { guard } = worker;
+  guard?.watch({
+    // A follow-up starting now has nothing to show until it is answered.
+    onTurnStart: () => clearTimeout(settleFollowUp),
+    onRefused: (error) => stop({ kind: "strip-refused", error })
+  });
+  const converse = async (text: string): Promise<AcpPromptResult> => {
+    turn.transcript.push(JSON.stringify({ type: "prompt", at: new Date().toISOString(), text }));
+    guard?.sending(worker.session.id);
+    const reply = await worker.session.prompt(text, (reply) => {
+      turn.replies.push(reply);
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
       if (stopping === null && reply.stopReason === "end_turn" && commands.size > 0) {
         turn.finalText = "";
@@ -680,6 +715,20 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
         const error = new AcpExitedError(describeExit(exit));
         throw attachWorkerExitStatus(error, { exitCode: exit.exitCode, signal: exit.signal });
       }
+    }
+    return reply;
+  };
+  try {
+    let reply = await converse(message);
+    while (guard?.leftStopped === true && stopping === null) {
+      waiting = false;
+      followUp = Promise.withResolvers();
+      turn.finalText = "";
+      reply = await converse(BLANK_MESSAGE);
+    }
+    if (guard?.unasked === true && reply.usage !== null) {
+      stopping ??= { kind: "strip-refused", error: new CapabilityStripUnsupportedError("agy", "skills",
+        "agy called its model without running the hook that stops a turn listing a skill added during the run") };
     }
     turn.ending = stopping ?? { kind: "replied", reply };
   } catch (error) {
@@ -703,6 +752,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     clearTimeout(silence);
     whitespace.clear();
     worker.listen(null);
+    guard?.watch(null);
     turn.endedAt = Date.now();
   }
   // Only a reply can pass for an answer, so only a replied turn is judged.
@@ -766,8 +816,8 @@ class AgyAccount {
   }
 
   /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker: AgyWorker, reply: AcpPromptResult | null, context: EngineAttemptContext): TokenUsageEvent | null {
-    if (reply?.usage == null) return null;
+  usage(worker: AgyWorker, reply: AcpPromptResult, context: EngineAttemptContext): TokenUsageEvent | null {
+    if (reply.usage === null) return null;
     const last = breakdownOf(reply.usage);
     if (last.totalTokens === 0) return null;
     this.#total = addUsage(this.#total, last);
@@ -791,8 +841,7 @@ class AgyAccount {
  */
 function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptContext): EngineAttemptResult {
   const ending = turn.ending;
-  const reply = turn.reply;
-  const usageEvent = worker.account.usage(worker, reply, context);
+  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript: EngineTranscriptArtifact = {
     filename: "transcript.agy.jsonl",
@@ -811,12 +860,12 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
     durationMs: turn.endedAt - turn.startedAt,
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
-    tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
+    tokenUsageEvents: usageEvents,
     transcripts: [transcript],
     diagnostics: {
       agy: {
         session_id: worker.session.id,
-        stop_reason: reply?.stopReason ?? null,
+        stop_reason: turn.replies.at(-1)?.stopReason ?? null,
         ...(requestError !== undefined ? { error: { code: requestError.code ?? null, message: requestError.message } } : {}),
         ...(turn.promptCut !== null
           ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } }
@@ -831,7 +880,8 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
 /**
  * Settles a turn's evidence as the attempt's outcome: the answer, or a
  * returned failure the runtime's retry rule governs. A deadline and the
- * whitespace bound throw, carrying the evidence, as they do on every engine.
+ * whitespace bound throw, carrying the evidence, as they do on every engine,
+ * and so does a strip that can no longer be delivered.
  */
 function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: string, timeoutMs: number | undefined): EngineAttemptResult {
   const ending = turn.ending;
@@ -851,6 +901,8 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     }
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+    case "strip-refused":
+      throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
     case "background-silence": {
       const waitingFor = ending.commands.length > 0
         ? `background tool calls ${ending.commands.join(", ")}`
@@ -914,7 +966,7 @@ function delivered(turn: AgyTurn): boolean {
 }
 
 function harnessStopped(ending: AgyTurn["ending"]): ending is AgyTurnStop {
-  return ending.kind === "deadline" || ending.kind === "whitespace" || ending.kind === "background-silence";
+  return ending.kind === "deadline" || ending.kind === "whitespace" || ending.kind === "background-silence" || ending.kind === "strip-refused";
 }
 
 interface AgyInvocationOptions {
@@ -961,10 +1013,9 @@ export class AgyEngineInvocation implements EngineInvocation {
     const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
     if (this.#closed) throw new EngineShutdownError("agy");
-    const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
+    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
-      await renewStrip(options);
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
@@ -994,27 +1045,23 @@ export class AgyEngineInvocation implements EngineInvocation {
   }
 }
 
-function workerSettings(cwd: string, options: EngineTurnOptions): AgyWorkerSettings {
+async function workerSettings(cwd: string, options: EngineTurnOptions): Promise<AgyWorkerSettings> {
   return {
     cwd,
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.effort !== undefined ? { effort: options.effort } : {}),
-    ...strippedBy(options)
+    ...await strippedBy(options)
   };
 }
 
 /** The prepared strip a dispatch loads: a strip nobody prepared refuses rather than run unstripped. */
-function strippedBy({ strip = [], preparedStrip }: EngineTurnOptions): Pick<AgyWorkerSettings, "customisation"> {
+async function strippedBy({ strip = [], preparedStrip }: EngineTurnOptions): Promise<Pick<AgyWorkerSettings, "customisation" | "guard">> {
   if (strip.length === 0) return {};
   if (!isPreparedAgyStrip(preparedStrip) || !strip.every((capability) => preparedStrip.requested.includes(capability))) {
     throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
   }
-  return { customisation: preparedStrip.customisation };
-}
-
-/** Hides from a stripped worker, just before it is sent a message, any skill added since its strip was last confirmed. */
-async function renewStrip({ preparedStrip }: EngineTurnOptions): Promise<void> {
-  if (isPreparedAgyStrip(preparedStrip)) await preparedStrip.renew();
+  const guard = await preparedStrip.guard();
+  return { customisation: preparedStrip.customisation, ...(guard !== null ? { guard } : {}) };
 }
 
 interface AgySessionOptions {
@@ -1073,8 +1120,6 @@ class AgyWorkerSession implements EngineWorkerSession {
           : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
-        await renewStrip(this.#options.options);
-        if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
@@ -1134,7 +1179,7 @@ class AgyWorkerSession implements EngineWorkerSession {
     if (this.#worker !== null) return Promise.resolve(this.#worker);
     this.#opening ??= (async () => {
       try {
-        const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, this.#options.options));
+        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options));
         if (this.#closed) {
           await worker.close();
           throw new EngineShutdownError("agy");
@@ -1249,7 +1294,7 @@ export class AgyEngineAdapter implements EngineAdapter {
     };
     this.#strips = new AgyStripPreparer({
       env: this.#launch.env,
-      probe: (cwd, customisation, signal) => readPromptSurface(this.#launch, cwd, customisation, signal)
+      probe: (request) => readPromptSurface(this.#launch, request)
     });
   }
 

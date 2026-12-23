@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { agyHome } from "./agy-conversation-record.js";
+import { AgyTurnGate, gateHook, type AgyGatePass, type AgyTurnJudge, type AgyTurnStart } from "./agy-turn-gate.js";
 import { AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError } from "./errors.js";
 
 import type { DischargedEnforcement, PreparedStrip, StrippableCapability } from "./capability-stripping.js";
@@ -21,7 +22,7 @@ const AGENT_TOOLS = ["invoke_subagent", "define_subagent", "manage_subagents", "
  */
 const KEPT_TOOLS = ["read_file", "run_command", "manage_task", "update_steps", "schedule", "write_file", "edit_file", "search_web", "ask_question"] as const;
 
-/** Decided: 60 seconds to confirm a strip, whose one or two sessions take under a second each. */
+/** Decided: 60 seconds to confirm a strip, whose few sessions take under a second each. The hook that waits on it waits longer (`agy-turn-gate.ts`). */
 const DEFAULT_TIMEOUT_MS = 60_000;
 
 /** A private directory agy loads beside the operator's own configuration (`--add-dir`), holding what a strip needs. */
@@ -37,22 +38,21 @@ export interface AgyCustomisation {
   marker: string;
 }
 
-/** The `agy acp` arguments that load a customisation. */
-export function customisationArgs(customisation: AgyCustomisation | undefined): string[] {
+/** The `agy acp` arguments that load a customisation, and any further workspaces. */
+export function customisationArgs(customisation: AgyCustomisation | undefined, workspaces: readonly string[] = []): string[] {
   if (customisation === undefined) return [];
-  return [...(customisation.agent === null ? [] : ["--agent", customisation.agent]), "--add-dir", customisation.directory];
+  return [
+    ...(customisation.agent === null ? [] : ["--agent", customisation.agent]),
+    ...[customisation.directory, ...workspaces].flatMap((directory) => ["--add-dir", directory])
+  ];
 }
 
 /** An agy strip as prepared: what the dispatch loads, beside the enforcement the record states. */
 export interface PreparedAgyStrip extends PreparedStrip {
   readonly engine: "agy";
   readonly customisation: AgyCustomisation;
-  /**
-   * Brings the strip up to date just before a message is sent. agy reads
-   * its skills and exclusions afresh at every turn, so a skill added since
-   * the last look would be listed. Rejects as a preparation does.
-   */
-  renew(): Promise<void>;
+  /** The guard one worker process runs under; null where nothing the strip removes can come back during a run. */
+  guard(): Promise<AgyStripGuard | null>;
 }
 
 export function isPreparedAgyStrip(prepared: PreparedStrip | undefined): prepared is PreparedAgyStrip {
@@ -92,20 +92,121 @@ export function agyPromptSurface(requests: readonly CapturedProviderRequest[]): 
   return null;
 }
 
+export interface AgySurfaceRequest {
+  cwd: string;
+  customisation: AgyCustomisation;
+  /** Further directories the session works in. */
+  workspaces: readonly string[];
+  /** Variables agy is started with. */
+  env: Record<string, string>;
+  signal: AbortSignal;
+}
+
 /**
- * Opens a session in `cwd` whose model provider is a stand-in on this
- * machine, prompts it once, and returns what agy would have shown a model.
- * No model is called. Rejects when `signal` aborts.
+ * Opens a session whose model provider is a stand-in on this machine, sends
+ * it one message, and returns what agy would have shown a model: null where
+ * it asked none. No model is called. Rejects when `signal` aborts.
  */
-export type AgySurfaceProbe = (cwd: string, customisation: AgyCustomisation | undefined, signal: AbortSignal) => Promise<AgyPromptSurface | null>;
+export type AgySurfaceProbe = (request: AgySurfaceRequest) => Promise<AgyPromptSurface | null>;
 
 /** One working directory's strip, shared by every dispatch there that asks for it. */
 interface AgyStrip {
   requested: readonly StrippableCapability[];
   cwd: string;
   customisation: AgyCustomisation;
-  /** Every skill directory name excluded so far; null where skills are not stripped. */
+  /** Every skill directory name excluded so far, only ever added to; null where skills are not stripped. */
   excludedSkills: Set<string> | null;
+}
+
+/** What a guard tells the turn it watches. */
+export interface AgyStripWatcher {
+  /** agy is about to start a turn in the worker's own conversation, and waits for the guard's answer. */
+  onTurnStart(): void;
+  /** The strip can no longer be delivered: agy lists a skill it cannot hide, or could not be read. */
+  onRefused(error: Error): void;
+}
+
+/**
+ * Keeps one worker's `skills` strip true for as long as it runs. agy
+ * gathers its skills and exclusions as each turn starts, its own automatic
+ * turns included, then asks whether the turn may call its model
+ * (`AgyTurnGate`). The guard looks at what agy lists at that moment and
+ * excludes anything new. The turn goes on only if nothing was excluded
+ * since it gathered; a stopped one starts again without the new skill, by
+ * itself or on the next message (`leftStopped`).
+ */
+export class AgyStripGuard {
+  #excluded: ReadonlySet<string>;
+  #confirm: (workspaces: readonly string[]) => Promise<void>;
+  /** How many names were excluded when the worker started: the fewest any of its turns gathered under. */
+  #excludedAtStart: number;
+  /** The fewest names each conversation's next turn can have gathered under. */
+  #gatheredUnder = new Map<string, number>();
+  #pass: AgyGatePass | null = null;
+  #watcher: AgyStripWatcher | null = null;
+  /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
+  #own: { conversation: string; lastTurn: "none" | "stopped" | "ran" } | null = null;
+
+  constructor(excluded: ReadonlySet<string>, confirm: (workspaces: readonly string[]) => Promise<void>) {
+    this.#excluded = excluded;
+    this.#confirm = confirm;
+    this.#excludedAtStart = excluded.size;
+  }
+
+  async open(gate: AgyTurnGate): Promise<this> {
+    this.#pass = await gate.admit((start) => this.#judge(start));
+    return this;
+  }
+
+  /** The variables the worker's agy is started with. */
+  get env(): Record<string, string> {
+    return this.#pass?.env ?? {};
+  }
+
+  /** Notes that a message is about to be sent. */
+  sending(conversation: string): void {
+    this.#own = { conversation, lastTurn: "none" };
+    this.#gatheredUnder.set(conversation, this.#excluded.size);
+  }
+
+  /**
+   * Whether agy left the conversation at a turn the guard stopped. agy 1.6.2
+   * starts a stopped automatic turn again by itself, except under a custom
+   * agent, and never one that a message began. What the turn would have
+   * answered is still in the conversation, for the next message to bring up.
+   */
+  get leftStopped(): boolean {
+    return this.#own?.lastTurn === "stopped";
+  }
+
+  /** Whether agy started no turn it put to the guard since the last message. */
+  get unasked(): boolean {
+    return this.#own?.lastTurn === "none";
+  }
+
+  watch(watcher: AgyStripWatcher | null): void {
+    this.#watcher = watcher;
+  }
+
+  close(): void {
+    this.#pass?.close();
+  }
+
+  async #judge({ conversation, workspaces }: AgyTurnStart): Promise<boolean> {
+    const own = this.#own?.conversation === conversation ? this.#own : null;
+    if (own !== null) this.#watcher?.onTurnStart();
+    try {
+      await this.#confirm(workspaces);
+    } catch (error) {
+      if (!(error instanceof EngineShutdownError)) this.#watcher?.onRefused(error as Error);
+      throw error;
+    }
+    const excluded = this.#excluded.size;
+    const clean = (this.#gatheredUnder.get(conversation) ?? this.#excludedAtStart) === excluded;
+    this.#gatheredUnder.set(conversation, excluded);
+    if (own !== null) own.lastTurn = clean ? "ran" : "stopped";
+    return clean;
+  }
 }
 
 export interface AgyStripPreparerOptions {
@@ -130,11 +231,11 @@ export interface AgyStripPreparerOptions {
  *
  * Each strip is confirmed on what agy sends a model before any worker
  * starts. The dispatches of one working directory and strip set share its
- * directory, and each confirms a `skills` strip again, for its record and
- * before every message (`PreparedAgyStrip.renew`). Exclusions are only ever
- * added, so workers sharing them cannot undo each other's. agy offers no way
- * to exclude a skill that does not exist yet: one added while a turn runs is
- * listed if agy follows up on a background command in that turn.
+ * directory, and each confirms a `skills` strip again. agy can only exclude
+ * a skill that exists, so the directory also carries a hook that puts every
+ * turn agy starts to the worker's `AgyStripGuard`; a preparation refuses
+ * where agy does not stop a turn as the hook tells it to. Exclusions are
+ * only ever added, so workers sharing them cannot undo each other's.
  *
  * A failed preparation is forgotten, so a later call prepares again.
  * `close()` removes the directories, so it runs once the workers using them
@@ -144,6 +245,9 @@ export class AgyStripPreparer {
   #options: AgyStripPreparerOptions;
   #strips = new Map<string, Promise<AgyStrip>>();
   #directories: string[] = [];
+  #gate = new AgyTurnGate();
+  /** Every look in flight, whose agy reads a strip's directory. */
+  #looks = new Set<Promise<unknown>>();
   #abort = new AbortController();
 
   constructor(options: AgyStripPreparerOptions) {
@@ -163,11 +267,14 @@ export class AgyStripPreparer {
       strip = await making;
     } else {
       strip = await made;
-      await this.#renew(strip);
+      // What a worker can call is fixed by its agent; only the skills agy lists change.
+      if (strip.excludedSkills !== null) await this.#confirm(strip);
     }
+    const { excludedSkills, customisation } = strip;
     return {
-      engine: "agy", requested: requestedOnce, enforcement: enforcementOf(strip), customisation: strip.customisation,
-      renew: () => this.#renew(strip)
+      engine: "agy", requested: requestedOnce, enforcement: enforcementOf(strip), customisation,
+      guard: async () => excludedSkills === null ? null :
+        new AgyStripGuard(excludedSkills, (workspaces) => this.#confirm(strip, workspaces)).open(this.#gate)
     };
   }
 
@@ -178,7 +285,8 @@ export class AgyStripPreparer {
 
   async close(): Promise<void> {
     this.abort();
-    await Promise.allSettled(this.#strips.values());
+    await Promise.allSettled([...this.#strips.values(), ...this.#looks]);
+    await this.#gate.close();
     await Promise.all(this.#directories.splice(0).map(removeSealed));
   }
 
@@ -188,32 +296,49 @@ export class AgyStripPreparer {
       customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
       excludedSkills: requested.includes("skills") ? new Set() : null
     };
-    await this.#confirm(strip);
+    await Promise.all([this.#confirm(strip), ...(strip.excludedSkills === null ? [] : [this.#proveStop(strip)])]);
     return strip;
-  }
-
-  /** What a worker can call is fixed by its agent; only the skills agy lists change under it. */
-  async #renew(strip: AgyStrip): Promise<void> {
-    if (strip.excludedSkills !== null) await this.#confirm(strip);
   }
 
   /**
    * Looks at what agy sends a model under the strip, excludes each skill it
-   * finds and looks again, until agy lists nothing left to exclude; then
-   * refuses the strip if anything it should have removed is still there.
+   * finds and looks again, until nothing was excluded since agy gathered
+   * its skills; then refuses the strip if anything it should have removed is
+   * still there.
    */
-  async #confirm(strip: AgyStrip): Promise<void> {
-    const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
-    try {
+  #confirm(strip: AgyStrip, workspaces: readonly string[] = []): Promise<void> {
+    const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
+    return this.#bounded(async (signal) => {
       for (;;) {
-        const surface = await this.#options.probe(strip.cwd, strip.customisation, signal);
+        const before = strip.excludedSkills?.size;
+        const surface = await this.#look(strip, further, signal, async () => true);
         if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
-        if (strip.excludedSkills === null || !await this.#exclude(strip.excludedSkills, surface, strip)) {
+        if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
+        // Another worker's look may have excluded what this one still lists.
+        if (strip.excludedSkills?.size === before) {
           refuseWhatIsLeft(strip.requested, surface);
           return;
         }
       }
+    });
+  }
+
+  /** Shows that agy asks before a turn, and calls no model for one it is told to stop; refuses the strip otherwise. */
+  #proveStop(strip: AgyStrip): Promise<void> {
+    return this.#bounded(async (signal) => {
+      let asked = false;
+      const surface = await this.#look(strip, [], signal, async () => { asked = true; return false; });
+      if (asked && surface === null) return;
+      throw unsupported(["skills"], `agy did not ${asked ? "heed" : "run"} the hook that stops a turn listing a skill added during the run`);
+    });
+  }
+
+  /** Runs looks within one bound, and says why where they fail. */
+  async #bounded(looks: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
+    try {
+      await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
@@ -222,12 +347,24 @@ export class AgyStripPreparer {
     }
   }
 
+  async #look({ cwd, customisation }: AgyStrip, workspaces: readonly string[], signal: AbortSignal, judge: AgyTurnJudge): Promise<AgyPromptSurface | null> {
+    const pass = await this.#gate.admit(judge);
+    const look = this.#options.probe({ cwd, customisation, workspaces, env: pass.env, signal });
+    this.#looks.add(look);
+    try {
+      return await look;
+    } finally {
+      this.#looks.delete(look);
+      pass.close();
+    }
+  }
+
   /**
    * Excludes every skill the surface lists, by directory name, and all agy
    * ships with, since which of its own it offers can differ between the
-   * probe's session and a signed-in one. Returns whether any was new.
+   * probe's session and a signed-in one.
    */
-  async #exclude(excluded: Set<string>, surface: AgyPromptSurface, { cwd, customisation }: AgyStrip): Promise<boolean> {
+  async #exclude(excluded: Set<string>, surface: AgyPromptSurface, { cwd, customisation }: AgyStrip): Promise<void> {
     const bundled = path.join(agyHome(this.#options.env, cwd), "builtin", "skills");
     const shipped = await readdir(bundled).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
@@ -235,13 +372,12 @@ export class AgyStripPreparer {
     });
     const before = excluded.size;
     for (const name of [...surface.skillDirectories.map((directory) => path.basename(directory)), ...shipped]) excluded.add(name);
-    if (excluded.size === before) return false;
+    if (excluded.size === before) return;
     // Whole or not at all, and in one step with reading the set: a worker
     // may be reading the file, and another call may be adding to it.
     const manifest = path.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded].sort() }));
     renameSync(`${manifest}.next`, manifest);
-    return true;
   }
 
   async #write(withoutAgents: boolean, withoutSkills: boolean): Promise<AgyCustomisation> {
@@ -263,6 +399,12 @@ export class AgyStripPreparer {
         name, description: "A worker without subagents.", tools: KEPT_TOOLS, subagent: false, skills: [markerDirectory]
       }));
     }
+    if (withoutSkills) {
+      const scriptPath = path.join(directory, "turn-gate.mjs");
+      const { script, hooks } = gateHook(scriptPath);
+      await writeFile(scriptPath, script);
+      await writeFile(path.join(root, "hooks.json"), hooks);
+    }
     await seal(directory);
     // Exclusions are written here as skills are found.
     if (withoutSkills) await chmod(root, 0o700);
@@ -281,7 +423,7 @@ function enforcementOf(strip: AgyStrip): Partial<Record<StrippableCapability, Di
     ...(strip.excludedSkills !== null ? {
       skills: {
         route: "config",
-        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again before every message`
+        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again as each turn starts`
       }
     } : {})
   };

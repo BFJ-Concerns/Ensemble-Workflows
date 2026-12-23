@@ -18410,7 +18410,7 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync2 } from "node:fs";
@@ -24133,7 +24133,7 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 
 // src/app-server.ts
 import { spawn as spawn3 } from "node:child_process";
@@ -26018,7 +26018,7 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26071,13 +26071,105 @@ async function readAgyConversationRecord(record, judged) {
   return { steps: Math.max(judged, lines.length), cut, modelMessage };
 }
 
+// src/agy-turn-gate.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
+import net from "node:net";
+var PASS_VARIABLE = "AGY_TURN_GATE";
+var ANSWER_MS = 9e4;
+var HOOK_TIMEOUT_S = 120;
+var HOOK_SCRIPT = `import net from "node:net";
+let answer = { terminationBehavior: "terminate" };
+try {
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  const { invocationNum, conversationId, cwd, workspacePaths } = JSON.parse(input);
+  if (invocationNum > 0) {
+    answer = {};
+  } else {
+    const [port, pass] = process.env.${PASS_VARIABLE}.split(":");
+    const socket = net.connect(Number(port), "127.0.0.1");
+    socket.setTimeout(${ANSWER_MS}, () => socket.destroy(new Error("no answer")));
+    const workspaces = [cwd, ...(workspacePaths ?? [])].filter((directory) => typeof directory === "string");
+    socket.write(JSON.stringify({ pass, conversation: conversationId, workspaces }) + "\\n");
+    let reply = "";
+    for await (const chunk of socket) reply += chunk;
+    if (reply === "go") answer = {};
+  }
+} catch {
+  // Nobody answered, so the turn stops.
+}
+process.stdout.write(JSON.stringify(answer) + "\\n");
+`;
+function gateHook(scriptPath) {
+  const command = [process.execPath, scriptPath].map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(" ");
+  return {
+    script: HOOK_SCRIPT,
+    hooks: JSON.stringify({ "ensemble-turn-gate": { PreInvocation: [{ type: "command", command, timeout: HOOK_TIMEOUT_S }] } })
+  };
+}
+var AgyTurnGate = class {
+  /** Each pass's judge. */
+  #judges = /* @__PURE__ */ new Map();
+  #sockets = /* @__PURE__ */ new Set();
+  #listening = null;
+  async admit(judge) {
+    this.#listening ??= this.#listen();
+    const { port } = (await this.#listening).address();
+    const pass = randomUUID6();
+    this.#judges.set(pass, judge);
+    return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
+      this.#judges.delete(pass);
+    } };
+  }
+  async close() {
+    this.#judges.clear();
+    const server = await this.#listening?.catch(() => void 0);
+    if (server === void 0) return;
+    const closed = new Promise((resolve) => server.close(() => resolve()));
+    for (const socket of this.#sockets) socket.destroy();
+    await closed;
+  }
+  async #listen() {
+    const server = net.createServer((socket) => this.#serve(socket));
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    server.unref();
+    return server;
+  }
+  #serve(socket) {
+    this.#sockets.add(socket);
+    socket.on("close", () => this.#sockets.delete(socket));
+    socket.on("error", () => void 0);
+    socket.setEncoding("utf8");
+    let question = "";
+    socket.on("data", (chunk) => {
+      const complete = question.includes("\n");
+      question += chunk;
+      if (!complete && question.includes("\n")) void this.#answer(question).then((go) => socket.end(go ? "go" : "stop"));
+    });
+  }
+  async #answer(question) {
+    try {
+      const { pass, ...start } = JSON.parse(question);
+      return await this.#judges.get(pass)?.(start) ?? false;
+    } catch {
+      return false;
+    }
+  }
+};
+
 // src/agy-strip-preparation.ts
 var AGENT_TOOLS = ["invoke_subagent", "define_subagent", "manage_subagents", "send_message", "run_workflow", "swarm", "browser_subagent"];
 var KEPT_TOOLS = ["read_file", "run_command", "manage_task", "update_steps", "schedule", "write_file", "edit_file", "search_web", "ask_question"];
 var DEFAULT_TIMEOUT_MS2 = 6e4;
-function customisationArgs(customisation) {
+function customisationArgs(customisation, workspaces = []) {
   if (customisation === void 0) return [];
-  return [...customisation.agent === null ? [] : ["--agent", customisation.agent], "--add-dir", customisation.directory];
+  return [
+    ...customisation.agent === null ? [] : ["--agent", customisation.agent],
+    ...[customisation.directory, ...workspaces].flatMap((directory) => ["--add-dir", directory])
+  ];
 }
 function isPreparedAgyStrip(prepared) {
   return prepared?.engine === "agy" && "customisation" in prepared;
@@ -26098,10 +26190,77 @@ function agyPromptSurface(requests) {
   }
   return null;
 }
+var AgyStripGuard = class {
+  #excluded;
+  #confirm;
+  /** How many names were excluded when the worker started: the fewest any of its turns gathered under. */
+  #excludedAtStart;
+  /** The fewest names each conversation's next turn can have gathered under. */
+  #gatheredUnder = /* @__PURE__ */ new Map();
+  #pass = null;
+  #watcher = null;
+  /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
+  #own = null;
+  constructor(excluded, confirm) {
+    this.#excluded = excluded;
+    this.#confirm = confirm;
+    this.#excludedAtStart = excluded.size;
+  }
+  async open(gate) {
+    this.#pass = await gate.admit((start) => this.#judge(start));
+    return this;
+  }
+  /** The variables the worker's agy is started with. */
+  get env() {
+    return this.#pass?.env ?? {};
+  }
+  /** Notes that a message is about to be sent. */
+  sending(conversation) {
+    this.#own = { conversation, lastTurn: "none" };
+    this.#gatheredUnder.set(conversation, this.#excluded.size);
+  }
+  /**
+   * Whether agy left the conversation at a turn the guard stopped. agy 1.6.2
+   * starts a stopped automatic turn again by itself, except under a custom
+   * agent, and never one that a message began. What the turn would have
+   * answered is still in the conversation, for the next message to bring up.
+   */
+  get leftStopped() {
+    return this.#own?.lastTurn === "stopped";
+  }
+  /** Whether agy started no turn it put to the guard since the last message. */
+  get unasked() {
+    return this.#own?.lastTurn === "none";
+  }
+  watch(watcher) {
+    this.#watcher = watcher;
+  }
+  close() {
+    this.#pass?.close();
+  }
+  async #judge({ conversation, workspaces }) {
+    const own = this.#own?.conversation === conversation ? this.#own : null;
+    if (own !== null) this.#watcher?.onTurnStart();
+    try {
+      await this.#confirm(workspaces);
+    } catch (error) {
+      if (!(error instanceof EngineShutdownError)) this.#watcher?.onRefused(error);
+      throw error;
+    }
+    const excluded = this.#excluded.size;
+    const clean = (this.#gatheredUnder.get(conversation) ?? this.#excludedAtStart) === excluded;
+    this.#gatheredUnder.set(conversation, excluded);
+    if (own !== null) own.lastTurn = clean ? "ran" : "stopped";
+    return clean;
+  }
+};
 var AgyStripPreparer = class {
   #options;
   #strips = /* @__PURE__ */ new Map();
   #directories = [];
+  #gate = new AgyTurnGate();
+  /** Every look in flight, whose agy reads a strip's directory. */
+  #looks = /* @__PURE__ */ new Set();
   #abort = new AbortController();
   constructor(options) {
     this.#options = options;
@@ -26119,14 +26278,15 @@ var AgyStripPreparer = class {
       strip = await making;
     } else {
       strip = await made;
-      await this.#renew(strip);
+      if (strip.excludedSkills !== null) await this.#confirm(strip);
     }
+    const { excludedSkills, customisation } = strip;
     return {
       engine: "agy",
       requested: requestedOnce,
       enforcement: enforcementOf(strip),
-      customisation: strip.customisation,
-      renew: () => this.#renew(strip)
+      customisation,
+      guard: async () => excludedSkills === null ? null : new AgyStripGuard(excludedSkills, (workspaces) => this.#confirm(strip, workspaces)).open(this.#gate)
     };
   }
   /** Ends every look in flight as the engine's shutdown, and refuses any later one. */
@@ -26135,7 +26295,8 @@ var AgyStripPreparer = class {
   }
   async close() {
     this.abort();
-    await Promise.allSettled(this.#strips.values());
+    await Promise.allSettled([...this.#strips.values(), ...this.#looks]);
+    await this.#gate.close();
     await Promise.all(this.#directories.splice(0).map(removeSealed));
   }
   async #make(requested, cwd) {
@@ -26145,30 +26306,48 @@ var AgyStripPreparer = class {
       customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
       excludedSkills: requested.includes("skills") ? /* @__PURE__ */ new Set() : null
     };
-    await this.#confirm(strip);
+    await Promise.all([this.#confirm(strip), ...strip.excludedSkills === null ? [] : [this.#proveStop(strip)]]);
     return strip;
-  }
-  /** What a worker can call is fixed by its agent; only the skills agy lists change under it. */
-  async #renew(strip) {
-    if (strip.excludedSkills !== null) await this.#confirm(strip);
   }
   /**
    * Looks at what agy sends a model under the strip, excludes each skill it
-   * finds and looks again, until agy lists nothing left to exclude; then
-   * refuses the strip if anything it should have removed is still there.
+   * finds and looks again, until nothing was excluded since agy gathered
+   * its skills; then refuses the strip if anything it should have removed is
+   * still there.
    */
-  async #confirm(strip) {
-    const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
-    const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
-    try {
+  #confirm(strip, workspaces = []) {
+    const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
+    return this.#bounded(async (signal) => {
       for (; ; ) {
-        const surface = await this.#options.probe(strip.cwd, strip.customisation, signal);
+        const before = strip.excludedSkills?.size;
+        const surface = await this.#look(strip, further, signal, async () => true);
         if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
-        if (strip.excludedSkills === null || !await this.#exclude(strip.excludedSkills, surface, strip)) {
+        if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
+        if (strip.excludedSkills?.size === before) {
           refuseWhatIsLeft(strip.requested, surface);
           return;
         }
       }
+    });
+  }
+  /** Shows that agy asks before a turn, and calls no model for one it is told to stop; refuses the strip otherwise. */
+  #proveStop(strip) {
+    return this.#bounded(async (signal) => {
+      let asked = false;
+      const surface = await this.#look(strip, [], signal, async () => {
+        asked = true;
+        return false;
+      });
+      if (asked && surface === null) return;
+      throw unsupported(["skills"], `agy did not ${asked ? "heed" : "run"} the hook that stops a turn listing a skill added during the run`);
+    });
+  }
+  /** Runs looks within one bound, and says why where they fail. */
+  async #bounded(looks) {
+    const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
+    const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
+    try {
+      await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
@@ -26176,10 +26355,21 @@ var AgyStripPreparer = class {
       throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker: ${reason}`, error instanceof Error ? error : void 0);
     }
   }
+  async #look({ cwd, customisation }, workspaces, signal, judge) {
+    const pass = await this.#gate.admit(judge);
+    const look = this.#options.probe({ cwd, customisation, workspaces, env: pass.env, signal });
+    this.#looks.add(look);
+    try {
+      return await look;
+    } finally {
+      this.#looks.delete(look);
+      pass.close();
+    }
+  }
   /**
    * Excludes every skill the surface lists, by directory name, and all agy
    * ships with, since which of its own it offers can differ between the
-   * probe's session and a signed-in one. Returns whether any was new.
+   * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
     const bundled = path19.join(agyHome(this.#options.env, cwd), "builtin", "skills");
@@ -26189,16 +26379,15 @@ var AgyStripPreparer = class {
     });
     const before = excluded.size;
     for (const name of [...surface.skillDirectories.map((directory) => path19.basename(directory)), ...shipped]) excluded.add(name);
-    if (excluded.size === before) return false;
+    if (excluded.size === before) return;
     const manifest = path19.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded].sort() }));
     renameSync(`${manifest}.next`, manifest);
-    return true;
   }
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path19.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID6().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID7().slice(0, 8)}`;
     const marker = `${name}-loaded`;
     const root = path19.join(directory, ".agents");
     const markerDirectory = withoutAgents ? path19.join(directory, marker) : path19.join(root, "skills", marker);
@@ -26218,6 +26407,12 @@ var AgyStripPreparer = class {
         skills: [markerDirectory]
       }));
     }
+    if (withoutSkills) {
+      const scriptPath = path19.join(directory, "turn-gate.mjs");
+      const { script, hooks } = gateHook(scriptPath);
+      await writeFile7(scriptPath, script);
+      await writeFile7(path19.join(root, "hooks.json"), hooks);
+    }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
     return { directory, agent: withoutAgents ? name : null, marker };
@@ -26234,7 +26429,7 @@ function enforcementOf(strip) {
     ...strip.excludedSkills !== null ? {
       skills: {
         route: "config",
-        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again before every message`
+        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again as each turn starts`
       }
     } : {}
   };
@@ -26420,6 +26615,7 @@ var FOLLOW_UP_SETTLE_MS = 250;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
+var BLANK_MESSAGE = " ";
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 var AGY_AUTHENTICATION_REQUIRED = -32e3;
 var AGY_INVALID_PARAMS = -32602;
@@ -26466,6 +26662,8 @@ var AgyWorker = class _AgyWorker {
   effort;
   /** This worker's session usage: a replacement worker starts its own. */
   account;
+  /** What keeps the worker's strip true while it runs, where that takes any keeping. */
+  guard;
   #listener = null;
   #exitListener;
   #stop = null;
@@ -26475,12 +26673,13 @@ var AgyWorker = class _AgyWorker {
   #judgedSteps = 0;
   /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
   #unjudged = false;
-  constructor(client, session, effort, account, record, route) {
+  constructor(client, session, effort, account, record, guard, route) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
     this.#record = record;
+    this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
   }
@@ -26499,9 +26698,9 @@ var AgyWorker = class _AgyWorker {
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
-        args: ["acp", ...customisationArgs(settings.customisation)],
+        args: ["acp", ...customisationArgs(settings.customisation, settings.workspaces)],
         cwd: settings.cwd,
-        env: launch.env,
+        env: { ...launch.env, ...settings.guard?.env },
         commands: launch.commands,
         clientInfo: launch.clientInfo,
         permissionPolicy: AGY_PERMISSION_POLICY,
@@ -26513,6 +26712,7 @@ var AgyWorker = class _AgyWorker {
         ...launch.requestTimeoutMs !== void 0 ? { requestTimeoutMs: launch.requestTimeoutMs } : {}
       });
     } catch (error) {
+      settings.guard?.close();
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
     const loaded = Promise.withResolvers();
@@ -26524,10 +26724,11 @@ var AgyWorker = class _AgyWorker {
       if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
       const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
-      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, (worker) => {
+      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
+      settings.guard?.close();
       await client.close();
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
@@ -26569,6 +26770,7 @@ var AgyWorker = class _AgyWorker {
   }
   /** Stops the process; every call shares the one stop. */
   close() {
+    this.guard?.close();
     this.#stop ??= this.client.close();
     return this.#stop;
   }
@@ -26603,14 +26805,14 @@ async function confirmLoaded(client, loaded, timeoutMs) {
     `the worker's session did not show the strip loaded within ${timeoutMs}ms, and was stopped before its prompt`
   );
 }
-async function readPromptSurface(launch, cwd, customisation, signal) {
+async function readPromptSurface(launch, { cwd, customisation, workspaces, env, signal }) {
   signal.throwIfAborted();
   const provider = await startCaptureProvider();
   try {
     const worker = await AgyWorker.open({
       ...launch,
-      env: { ...launch.env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
-    }, { cwd, ...customisation !== void 0 ? { customisation } : {} });
+      env: { ...launch.env, ...env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
+    }, { cwd, customisation, workspaces });
     const abort = () => {
       void worker.close();
     };
@@ -26712,14 +26914,14 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const startedAt = Date.now();
   const turn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    reply: null,
+    replies: [],
     finalText: "",
     notice: null,
     allText: "",
     startedAt,
     firstDeltaAt: null,
     endedAt: startedAt,
-    transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
+    transcript: [],
     stops: [],
     promptCut: null,
     taskFile
@@ -26745,7 +26947,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     clearTimeout(silence);
     silence = setTimeout(() => stop({ kind: "background-silence", commands: [...commands] }), FOLLOW_UP_SILENCE_MS);
   };
-  const followUp = Promise.withResolvers();
+  let followUp = Promise.withResolvers();
   let waiting = false;
   let seen = false;
   let messageId;
@@ -26792,9 +26994,17 @@ async function runTurn(worker, sent, timeoutMs, context) {
     if (waiting && stopping === null) resetSilence();
     safely(() => context.onOutput?.());
   }, (exit) => followUp.resolve(exit));
-  try {
-    const reply = await worker.session.prompt(message, (reply2) => {
-      turn.reply = reply2;
+  const { guard } = worker;
+  guard?.watch({
+    // A follow-up starting now has nothing to show until it is answered.
+    onTurnStart: () => clearTimeout(settleFollowUp),
+    onRefused: (error) => stop({ kind: "strip-refused", error })
+  });
+  const converse = async (text) => {
+    turn.transcript.push(JSON.stringify({ type: "prompt", at: (/* @__PURE__ */ new Date()).toISOString(), text }));
+    guard?.sending(worker.session.id);
+    const reply = await worker.session.prompt(text, (reply2) => {
+      turn.replies.push(reply2);
       turn.transcript.push(JSON.stringify({ type: "reply", at: (/* @__PURE__ */ new Date()).toISOString(), reply: reply2.reply }));
       if (stopping === null && reply2.stopReason === "end_turn" && commands.size > 0) {
         turn.finalText = "";
@@ -26809,6 +27019,23 @@ async function runTurn(worker, sent, timeoutMs, context) {
         const error = new AcpExitedError(describeExit(exit));
         throw attachWorkerExitStatus(error, { exitCode: exit.exitCode, signal: exit.signal });
       }
+    }
+    return reply;
+  };
+  try {
+    let reply = await converse(message);
+    while (guard?.leftStopped === true && stopping === null) {
+      waiting = false;
+      followUp = Promise.withResolvers();
+      turn.finalText = "";
+      reply = await converse(BLANK_MESSAGE);
+    }
+    if (guard?.unasked === true && reply.usage !== null) {
+      stopping ??= { kind: "strip-refused", error: new CapabilityStripUnsupportedError(
+        "agy",
+        "skills",
+        "agy called its model without running the hook that stops a turn listing a skill added during the run"
+      ) };
     }
     turn.ending = stopping ?? { kind: "replied", reply };
   } catch (error) {
@@ -26832,6 +27059,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     clearTimeout(silence);
     whitespace.clear();
     worker.listen(null);
+    guard?.watch(null);
     turn.endedAt = Date.now();
   }
   if (turn.ending.kind === "replied") {
@@ -26885,7 +27113,7 @@ var AgyAccount = class {
   }
   /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
   usage(worker, reply, context) {
-    if (reply?.usage == null) return null;
+    if (reply.usage === null) return null;
     const last = breakdownOf(reply.usage);
     if (last.totalTokens === 0) return null;
     this.#total = addUsage(this.#total, last);
@@ -26907,8 +27135,7 @@ var AgyAccount = class {
 };
 function turnEvidence(worker, turn, context) {
   const ending = turn.ending;
-  const reply = turn.reply;
-  const usageEvent = worker.account.usage(worker, reply, context);
+  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript = {
     filename: "transcript.agy.jsonl",
@@ -26928,12 +27155,12 @@ function turnEvidence(worker, turn, context) {
     durationMs: turn.endedAt - turn.startedAt,
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
-    tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
+    tokenUsageEvents: usageEvents,
     transcripts: [transcript],
     diagnostics: {
       agy: {
         session_id: worker.session.id,
-        stop_reason: reply?.stopReason ?? null,
+        stop_reason: turn.replies.at(-1)?.stopReason ?? null,
         ...requestError !== void 0 ? { error: { code: requestError.code ?? null, message: requestError.message } } : {},
         ...turn.promptCut !== null ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } } : {},
         ...taskFileDiagnostics(turn.taskFile)
@@ -26960,6 +27187,8 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     }
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+    case "strip-refused":
+      throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
     case "background-silence": {
       const waitingFor = ending.commands.length > 0 ? `background tool calls ${ending.commands.join(", ")}` : "the automatic follow-up";
       evidence.attemptFailure = {
@@ -27000,7 +27229,7 @@ function delivered(turn) {
   return turn.ending.kind === "replied" || turn.ending.kind === "invalid-reply" || harnessStopped(turn.ending);
 }
 function harnessStopped(ending) {
-  return ending.kind === "deadline" || ending.kind === "whitespace" || ending.kind === "background-silence";
+  return ending.kind === "deadline" || ending.kind === "whitespace" || ending.kind === "background-silence" || ending.kind === "strip-refused";
 }
 var AgyEngineInvocation = class {
   #options;
@@ -27027,10 +27256,9 @@ var AgyEngineInvocation = class {
     const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
     if (this.#closed) throw new EngineShutdownError("agy");
-    const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
+    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
-      await renewStrip(options);
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
@@ -27055,23 +27283,21 @@ var AgyEngineInvocation = class {
     }
   }
 };
-function workerSettings(cwd, options) {
+async function workerSettings(cwd, options) {
   return {
     cwd,
     ...options.model !== void 0 ? { model: options.model } : {},
     ...options.effort !== void 0 ? { effort: options.effort } : {},
-    ...strippedBy(options)
+    ...await strippedBy(options)
   };
 }
-function strippedBy({ strip = [], preparedStrip }) {
+async function strippedBy({ strip = [], preparedStrip }) {
   if (strip.length === 0) return {};
   if (!isPreparedAgyStrip(preparedStrip) || !strip.every((capability) => preparedStrip.requested.includes(capability))) {
     throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
   }
-  return { customisation: preparedStrip.customisation };
-}
-async function renewStrip({ preparedStrip }) {
-  if (isPreparedAgyStrip(preparedStrip)) await preparedStrip.renew();
+  const guard = await preparedStrip.guard();
+  return { customisation: preparedStrip.customisation, ...guard !== null ? { guard } : {} };
 }
 var AgyWorkerSession = class {
   #options;
@@ -27104,8 +27330,6 @@ var AgyWorkerSession = class {
         const sent = turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
-        await renewStrip(this.#options.options);
-        if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
@@ -27160,7 +27384,7 @@ ${message}`;
     if (this.#worker !== null) return Promise.resolve(this.#worker);
     this.#opening ??= (async () => {
       try {
-        const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, this.#options.options));
+        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options));
         if (this.#closed) {
           await worker.close();
           throw new EngineShutdownError("agy");
@@ -27249,7 +27473,7 @@ var AgyEngineAdapter = class {
     };
     this.#strips = new AgyStripPreparer({
       env: this.#launch.env,
-      probe: (cwd, customisation, signal) => readPromptSurface(this.#launch, cwd, customisation, signal)
+      probe: (request) => readPromptSurface(this.#launch, request)
     });
   }
   prepareStrip(strip, context) {
@@ -27321,7 +27545,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 
 // src/opencode-launch-config.ts
 import { constants as constants3 } from "node:fs";
@@ -28052,7 +28276,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID7()}`;
+    return `opencode-no-session-${randomUUID8()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -28391,7 +28615,7 @@ function watchOpenCodeLine(line, whitespace) {
 }
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -28924,7 +29148,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID8()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID9()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -30114,7 +30338,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID9()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID10()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -30509,7 +30733,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID10(),
+      runId: options.runId ?? randomUUID11(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}

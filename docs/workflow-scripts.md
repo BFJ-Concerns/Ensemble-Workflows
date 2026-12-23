@@ -796,8 +796,8 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
     `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` or a plugin. If
     agy still lists one, the call is refused, naming it.
 
-  Before the first such worker in a directory starts, Ensemble opens one or
-  two short agy sessions whose model provider is a stand-in on this
+  Before the first such worker in a directory starts, Ensemble opens up to
+  three short agy sessions whose model provider is a stand-in on this
   machine, reads the tools and skills agy would have sent a model, and
   refuses the strip if one it should have removed is there. No model is
   called. Later calls in that directory with the same strips share the
@@ -806,14 +806,18 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   stripped worker is checked as it opens, and is stopped before its prompt
   if agy did not load the restrictions.
 
-  agy reads its skills afresh at every turn, so a `skills` strip is
-  confirmed again in the same way before every message: each call, each
-  retry and each turn of a held worker. This adds between half a second and
-  two seconds. A skill added since is excluded too, or the message is
-  refused, unsent, if agy cannot hide it. One gap remains. agy can only
-  exclude a skill that exists, so one added while a worker's turn is running
-  is listed to that worker if agy then follows up by itself on a background
-  command.
+  agy reads its skills afresh at the start of every turn, so a `skills`
+  strip is confirmed again in the same way each time: for a message, for
+  agy's automatic follow-up to a background command or timer, and for a
+  subagent's turn. The private directory carries an agy hook that holds the
+  turn, before agy calls its model, until Ensemble has looked. This adds
+  about a second to a turn. If a skill has been added, Ensemble excludes it
+  and agy starts the turn again without it. Where agy does not start it
+  again by itself, Ensemble sends a blank message, which the transcript
+  shows; the task is not sent twice. If agy cannot hide the new skill, the
+  worker's turn is stopped there and the call is refused, naming the skill.
+  A strip is also refused where agy does not run the hook or does not heed
+  it, which is tried before the first worker starts.
 
   The worker sees the private directory as a second workspace, whose top
   level is read-only. Its shell can still run `agy` itself.

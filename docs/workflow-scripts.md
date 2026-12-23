@@ -784,10 +784,11 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   in the system's temporary directory, passed with `--add-dir` and removed
   when the run ends.
   - An `agents` strip runs the worker as a custom agent (`--agent`) whose
-    tools leave out `invoke_subagent`, `define_subagent`,
-    `manage_subagents`, `send_message`, `run_workflow` and `swarm`. The
-    worker keeps agy's other tools, the operator's rules, skills and MCP
-    servers. It loses the skills agy itself ships and the parts of agy's
+    built-in tools are `read_file`, `write_file`, `edit_file`,
+    `run_command`, `manage_task`, `schedule`, `update_steps`, `search_web`
+    and `ask_question`. That leaves out every tool that starts or messages
+    a subagent, `browser_subagent` included. The worker keeps the
+    operator's rules, skills and MCP servers. It loses the skills agy itself ships and the parts of agy's
     own prompt about subagents and slash commands.
   - A `skills` strip excludes every skill agy lists, by directory name, in
     a `skills.json`. agy has no skill tool: it lists skills for the model
@@ -930,7 +931,8 @@ cannot pass silently:
   could not be opened, an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
-  be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
+  be enforced (on agy, a `skills` strip can be found so while the worker
+  runs, and throws then too), or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
   sentinel record it as the run's error. Before an engine's first attempt in a
@@ -1471,8 +1473,9 @@ signed in to, and the `agy` binary is found on the worker environment's
     resolves its failure value.
   - An overloaded provider (`agy-overloaded`, `agy.overloaded`) is
     availability too.
-  - Any other notice (`agy-turn-error`, `agy.turn-error`) is unclassified
-    and retried on agy.
+  - Any other notice (`agy-turn-error`) is unclassified
+    (`agy.turn-error`) and retried on agy, unless its words show a failure
+    the runtime knows on every engine, such as a refused sign-in.
 
   agy waits out a short rate limit itself, inside the turn. A held
   session's retry sends the whole turn again, since agy never answered it.

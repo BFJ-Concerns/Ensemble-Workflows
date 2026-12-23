@@ -31,7 +31,7 @@ test("a cut is agy's mark after the last section it closed, and a mark the promp
   assert.equal(cutOfUserInput("<USER_REQUEST>\nshort\n</USER_REQUEST>"), null);
 });
 
-test("a read judges only the steps already judged, and leaves a line still being written", async (t) => {
+test("a read judges only the steps past those already judged, and leaves a line still being written", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-record-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const record = path.join(dir, "transcript_full.jsonl");

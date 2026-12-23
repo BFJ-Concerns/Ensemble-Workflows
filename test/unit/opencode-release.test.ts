@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
 import {
-  CapabilityStripUnsupportedError, EngineShutdownError, SubstrateRefusedError, failedTurnResultOf, partialWorkerTextOf
+  CapabilityStripUnsupportedError, EngineShutdownError, LeanStartUnsupportedError, SubstrateRefusedError, failedTurnResultOf, partialWorkerTextOf
 } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
@@ -263,6 +263,33 @@ test("an opencode worker that only narrated is retried as one that gave an empty
   const [first] = runtime.lastAgentRecord()?.attempts ?? [];
   assert.equal(first?.rawOutput, "Looking.");
   assert.equal(first?.classification?.class, "output");
+});
+
+test("a refused strip or lean start on opencode throws, and no fallback entry takes the call", async () => {
+  const [first, second] = testOpenCodeModels;
+  assert.ok(first && second && first.providerModel !== second.providerModel);
+  for (const [asked, refusal] of [
+    [{ lean: true }, new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1")],
+    [{ strip: ["skills"] }, new CapabilityStripUnsupportedError("opencode", "skills", "`opencode debug config` failed with exit code 1")]
+  ] as const) {
+    const models: string[] = [];
+    const runtime = new EnsembleRuntime({
+      defaultMaxAttempts: 2,
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
+        run: async ({ providerModel }) => {
+          models.push(providerModel);
+          throw refusal;
+        },
+        exportSession: async () => assert.fail("no worker ran"),
+        deleteSession: async () => null
+      } })])
+    });
+    await assert.rejects(runtime.agent("answer", {
+      engine: "opencode", model: first.key, fallback: [{ engine: "opencode", model: second.key }],
+      ...("lean" in asked ? { lean: true } : { strip: ["skills"] })
+    }), (error: unknown) => error === refusal);
+    assert.deepEqual(models, [first.providerModel]);
+  }
 });
 
 test("an opencode attempt cut short keeps the text of every step it had finished", async () => {

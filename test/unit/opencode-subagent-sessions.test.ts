@@ -177,7 +177,7 @@ const answered = line("text", { text: "answer" }) + line("step_finish", { reason
 
 /** One opencode call against a scripted worker, with what its runner was asked after the run. */
 async function call(worker: {
-  tool?: string; exported?: boolean; exportTokens?: { session?: unknown; message?: unknown }; run?: Partial<OpenCodeRunResult>; subagents?: SubagentSessions; options?: Partial<AgentOptions>;
+  tool?: string; exported?: boolean; exportData?: unknown; exportTokens?: { session?: unknown; message?: unknown }; run?: Partial<OpenCodeRunResult>; subagents?: SubagentSessions; options?: Partial<AgentOptions>;
 }) {
   const asked: string[] = [];
   const runner: OpenCodeRunner = {
@@ -185,6 +185,7 @@ async function call(worker: {
     exportSession: async () => {
       asked.push("export");
       if (worker.exported === false) return { status: "command-failed", exitCode: 1, signal: null, stderr: "no export" };
+      if (worker.exportData !== undefined) return { status: "ok", ...stdout(worker.exportData) };
       return {
         status: "ok",
         ...stdout({
@@ -353,4 +354,24 @@ test("a worker's step that does not tell its spend whole marks its usage, unless
   const totalAlone = { stdout: line("text", { text: "answer" }) + step({ tokens: { total: 9 } }) };
   const { usage: [event] } = await call({ run: totalAlone, exported: false, options: { strip: ["agents"] } });
   assert.deepEqual([event?.last.totalTokens, event?.last.unreadable], [9, undefined]);
+});
+
+test("an export that cannot be used does not show that a worker delegated nothing", async () => {
+  const assistant = (parts: unknown) => ({ messages: [{ info: { role: "assistant" }, parts }] });
+  for (const exportData of [{}, { messages: "bad" }, { messages: [] }, { messages: ["bad"] }, assistant("bad"), assistant([{ type: "text", text: " " }])]) {
+    const told = await call({ exportData });
+    assert.deepEqual(told.usage.map(({ last }) => last.totalTokens), [15, 420, 2], JSON.stringify(exportData));
+    assert.deepEqual(told.diagnostic, { status: "counted", sessions: 2 });
+    const untold = await call({ exportData, subagents: { sessions: [], failure: "no answer" } });
+    assert.deepEqual(untold.diagnostic, { status: "unavailable", error: "no answer" });
+    assert.equal((await call({ exportData, subagents: { sessions: [] } })).diagnostic, undefined);
+  }
+});
+
+test("a subagent whose model or provider name is missing or blank ran on a model opencode did not name", async () => {
+  for (const model of [{ providerID: "p", id: "" }, { providerID: "p", id: "  " }, { providerID: "", id: "child" }, { providerID: "\t", id: "child" }, { id: "child" }]) {
+    const { usage, diagnostic } = await call({ tool: "task", subagents: { sessions: [{ id: "ses_b", model, tokens: tokens(12, 2) }, { id: "ses_c", model }] } });
+    assert.deepEqual([usage[1]?.last.totalTokens, usage[1]?.subagent, usage[1]?.raw.providerModel], [14, { model: null }, null], JSON.stringify(model));
+    assert.deepEqual(diagnostic, { status: "incomplete", sessions: 2, unread: [{ session_id: "ses_c", model: null }] });
+  }
 });

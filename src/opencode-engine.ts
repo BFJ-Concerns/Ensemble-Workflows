@@ -640,9 +640,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
             exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
           }
         }
-        // Without an export to show every tool call, the worker may have started a
-        // subagent unseen. Deleting the worker's session deletes its subagents' too.
-        if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
+        // Without a usable export to show every tool call, the worker may have started
+        // a subagent unseen. Deleting the worker's session deletes its subagents' too.
+        if (exportData === null || writtenText(exportData).length === 0 || startedSubagent(parsedRun.events, exportData)) {
           subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
         }
       } catch (error) {
@@ -668,11 +668,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       );
     }
     const exported = assistantMessages(exportData);
-    const exportedText = exported.map(({ text }) => text).join("");
     // All the worker wrote, which the attempt keeps where it ends without an answer.
     let written: string;
     let answer: string;
-    if (exportedText.trim().length > 0) {
+    const exportedText = writtenText(exportData);
+    if (exportedText.length > 0) {
       // The summary opencode 1 writes when it compacts a session is its own message.
       answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
       written = exportedText;
@@ -1127,9 +1127,16 @@ function usageFromStream(events: unknown[]): OpenCodeUsage {
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
 
-/** The `provider/model` a session ran on, as opencode names it. */
+/** All the worker wrote, as its export shows it; empty where it shows only blank text, which leaves the export unusable. */
+function writtenText(exportData: OpenCodeExport | null): string {
+  const text = assistantMessages(exportData).map((message) => message.text).join("");
+  return text.trim().length === 0 ? "" : text;
+}
+
+/** The `provider/model` a session ran on, as opencode names it; null where either name is missing or blank. */
 function sessionModel({ model }: Record<string, unknown>): string | null {
-  return isRecord(model) && typeof model.id === "string" && typeof model.providerID === "string"
+  const names = (name: unknown): name is string => typeof name === "string" && name.trim().length > 0;
+  return isRecord(model) && names(model.id) && names(model.providerID)
     ? `${model.providerID}/${model.id}`
     : null;
 }

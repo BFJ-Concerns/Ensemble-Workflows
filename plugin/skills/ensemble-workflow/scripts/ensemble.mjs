@@ -29927,7 +29927,7 @@ var OpenCodeEngineInvocation = class {
             exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
           }
         }
-        if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
+        if (exportData === null || writtenText(exportData).length === 0 || startedSubagent(parsedRun.events, exportData)) {
           subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
         }
       } catch (error) {
@@ -29948,10 +29948,10 @@ var OpenCodeEngineInvocation = class {
       );
     }
     const exported = assistantMessages(exportData);
-    const exportedText = exported.map(({ text }) => text).join("");
     let written;
     let answer;
-    if (exportedText.trim().length > 0) {
+    const exportedText = writtenText(exportData);
+    if (exportedText.length > 0) {
       answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
       written = exportedText;
     } else {
@@ -30298,8 +30298,13 @@ function usageFromStream(events) {
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
+function writtenText(exportData) {
+  const text = assistantMessages(exportData).map((message) => message.text).join("");
+  return text.trim().length === 0 ? "" : text;
+}
 function sessionModel({ model }) {
-  return isRecord(model) && typeof model.id === "string" && typeof model.providerID === "string" ? `${model.providerID}/${model.id}` : null;
+  const names = (name) => typeof name === "string" && name.trim().length > 0;
+  return isRecord(model) && names(model.id) && names(model.providerID) ? `${model.providerID}/${model.id}` : null;
 }
 function isWholeTokenAccount(tokens) {
   if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;

@@ -21,7 +21,14 @@ export type EngineConcurrencyCaps = Partial<Record<EngineName, number>>;
  * engine's workers; everything undeclared still inherits from the launching
  * process.
  */
-export type EngineWorkerEnvironment = Partial<Record<EngineName, Record<string, string>>>;
+export type EngineWorkerEnvironment = Partial<Record<EngineName, Record<string, WorkerVariable>>>;
+
+/**
+ * One declared variable: its value, or the file that holds it. The file is
+ * absolute or starts with `~/`, and is read each time an engine's process is
+ * launched, so the declaration itself carries no secret.
+ */
+export type WorkerVariable = string | { file: string };
 
 /**
  * One entry of a fallback chain: a full literal target — engine and model

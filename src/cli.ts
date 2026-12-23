@@ -26,6 +26,7 @@ import type { SingleFamilyJudgement } from "./model-family.js";
 import { defaultWorkflowRegistryDirs, listSavedWorkflows } from "./workflow-registry.js";
 import { harnessVersion } from "./harness-version.js";
 
+import { inlineCredentialEntries } from "./worker-variables.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { AmbientSettings } from "./ambient-settings.js";
 import type { ResourceRequirement } from "./resource-preflight.js";
@@ -350,6 +351,14 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
   } catch (error) {
     stderr.write(`No run was started and nothing was recorded. ${presentOperationalError(error) ?? formatError(error)}\n`);
     return 2;
+  }
+
+  const inlineCredentials = inlineCredentialEntries(ambientSettings.workerEnvironment);
+  if (inlineCredentials.length > 0) {
+    stderr.write(
+      `[configuration] ${ambientSettings.configFile} holds what looks like a credential in ${inlineCredentials.join(", ")}, ` +
+      `so printing the file shows it; keep the value in a file of its own and write { "file": "<path>" } in its place\n`
+    );
   }
 
   let runtime: EnsembleRuntime | null = null;

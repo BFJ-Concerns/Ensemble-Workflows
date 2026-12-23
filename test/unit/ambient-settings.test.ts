@@ -217,6 +217,58 @@ test("worker_environment resolves per engine from the config file alone", async 
   }
 });
 
+test("a worker_environment entry may name the file that holds its value, and resolving never opens it", async () => {
+  const entries = {
+    claude: { ANTHROPIC_AUTH_TOKEN: { file: "~/keys/no-such-file" }, ANTHROPIC_BASE_URL: "https://gateway.local" },
+    codex: { GATEWAY_KEY: { file: "/no/such/file" } }
+  };
+  const fixture = await configFixture({ schema_version: 1, worker_environment: entries });
+  try {
+    const settings = resolveAmbientSettings({ env: { XDG_CONFIG_HOME: fixture.configHome }, cwd: fixture.cwd });
+    assert.deepEqual(settings.workerEnvironment, entries);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("a malformed worker_environment file entry stops the run by its key", async () => {
+  for (const [entry, pattern] of [
+    [{ file: "keys/relative" }, /worker_environment\.claude\.K\.file .*must be an absolute path, or one starting with ~\//],
+    [{ file: "" }, /worker_environment\.claude\.K\.file .*must be an absolute path/],
+    [{ file: 3 }, /worker_environment\.claude\.K\.file .*must be an absolute path/],
+    [{}, /worker_environment\.claude\.K\.file .*must be an absolute path/],
+    [{ file: "/a", command: "b" }, /Unknown machine configuration key worker_environment\.claude\.K\.command/],
+    [["/a"], /worker_environment\.claude\.K .*must be a string, or \{ "file": "<path>" \}/],
+    [null, /worker_environment\.claude\.K .*must be a string, or/]
+  ] as const) {
+    const fixture = await configFixture({ schema_version: 1, worker_environment: { claude: { K: entry } } });
+    try {
+      assert.throws(() => resolveAmbientSettings({ env: { XDG_CONFIG_HOME: fixture.configHome }, cwd: fixture.cwd }), pattern);
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
+test("a configuration that is not JSON is refused without quoting what it holds", async () => {
+  for (const source of [
+    '{"schema_version":1,"k":"sentinel"x}',
+    '{"schema_version":1,"worker_environment":{"claude":{"TOKEN":sentinel-value-of-some-length}}}',
+    'sentinel'
+  ]) {
+    const fixture = await rawConfigFixture(source);
+    try {
+      assert.throws(() => resolveAmbientSettings({ env: { XDG_CONFIG_HOME: fixture.configHome }, cwd: fixture.cwd }), (error: Error) => {
+        assert.match(error.message, /^Cannot parse JSON machine configuration .*config\.json: /);
+        assert.doesNotMatch(error.message, /sentin|entinel/);
+        return true;
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
 test("an absent worker_environment section resolves empty, changing nothing", async () => {
   const fixture = await configFixture({ schema_version: 1 });
   try {

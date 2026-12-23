@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
-import { launchEnvironment } from "./engine-environment.js";
+import { launchEnvironmentReader } from "./engine-environment.js";
 import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
   EngineShutdownError,
@@ -33,7 +33,7 @@ import type {
   EngineInvocation,
   EngineTurnOptions
 } from "./engines.js";
-import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent } from "./types.js";
+import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
@@ -129,7 +129,7 @@ type ParsedExport = { ok: true; data: OpenCodeExport } | { ok: false; error: str
 
 export interface OpenCodeCliRunnerOptions {
   killGraceMs?: number;
-  workerEnv?: Record<string, string>;
+  workerEnv?: Readonly<Record<string, WorkerVariable>>;
   commands?: CommandContainment;
   /** The release `bin` is known to be; omitted, the runner asks the command. */
   release?: OpenCodeRelease;
@@ -150,7 +150,7 @@ type CommandSupervision = Pick<OpenCodeRunOptions, "signal" | "onCommandStop">;
 export class OpenCodeCliRunner implements OpenCodeRunner {
   #bin: string;
   #killGraceMs: number;
-  #env: NodeJS.ProcessEnv;
+  #readEnvironment: () => NodeJS.ProcessEnv;
   #commands: CommandContainment | undefined;
   readonly #declaredRelease: OpenCodeRelease | undefined;
   #release: OpenCodeRelease | undefined;
@@ -161,11 +161,16 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   constructor(bin = "opencode", options: OpenCodeCliRunnerOptions = {}) {
     this.#bin = bin;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_STOP_BOUNDS.stopGraceMs;
-    this.#env = launchEnvironment("opencode", options.workerEnv);
+    this.#readEnvironment = launchEnvironmentReader("opencode", options.workerEnv);
     this.#commands = options.commands;
     this.#declaredRelease = options.release;
     this.#release = options.release;
     this.#retryPromiseSilenceTimeoutMs = options.retryPromiseSilenceTimeoutMs ?? DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS;
+  }
+
+  /** What the next command is launched with; each use reads the declared values kept in files. */
+  get #env(): NodeJS.ProcessEnv {
+    return this.#readEnvironment();
   }
 
   async run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult> {

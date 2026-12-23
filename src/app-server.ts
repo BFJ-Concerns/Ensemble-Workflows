@@ -33,7 +33,8 @@ import type {
   ThreadStartOptions,
   TokenUsageEvent,
   TurnResult,
-  TurnStartOptions
+  TurnStartOptions,
+  WorkerVariable
 } from "./types.js";
 import { readBoundedLines } from "./bounded-line-reader.js";
 import { tokenUsageEventFromParams } from "./budget.js";
@@ -164,7 +165,7 @@ export interface CodexAppServerTransportOptions {
   scopes?: WorkerScopes;
   scopeGroup?: string;
   /** Machine-declared variables injected over the inherited environment. */
-  workerEnv?: Record<string, string>;
+  workerEnv?: Readonly<Record<string, WorkerVariable>>;
   requestTimeoutMs: number;
   retryPromiseSilenceTimeoutMs?: number;
   firstOutputTimeoutMs?: number;

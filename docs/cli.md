@@ -232,6 +232,9 @@ Logs and diagnostics go to stderr. These lines are written there:
 
 - `[sentinel] will write <path> when the run ends` — where the completion
   sentinel will appear (see [Run records](run-records.md#completion-sentinel)).
+- `[configuration] <path> holds what looks like a credential in <entries>, …` —
+  the machine configuration has a key written inline; see
+  [Keep a key in a file of its own](configuration.md#keep-a-key-in-a-file-of-its-own).
 - `[status-file] {"run_id":…,"status_path":…}` — the exact live status path,
   announced after initial publication and before workflow execution. Creates
   `$XDG_DATA_HOME/ensemble/status/` (normally

@@ -182,7 +182,8 @@ export type {
   TokenUsageEvent,
   TurnResult,
   TurnStartOptions,
-  WorkerSessionOptions
+  WorkerSessionOptions,
+  WorkerVariable
 } from "./types.js";
 export { WorkerSession } from "./runtime.js";
 export type {

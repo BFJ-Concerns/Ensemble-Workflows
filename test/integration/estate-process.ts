@@ -58,8 +58,9 @@ export function assertNotInsideSuiteSpawningTest(): void {
  * The child environment every gate-run estate spawn runs under: the
  * inherited environment with every harness-owned ambient key stripped —
  * the whole `ENSEMBLE_` prefix (bar the suite-isolation keys above), plus
- * the colour variables — and the caller's declared overrides spread on
- * top, so declared wins and everything undeclared still inherits. An
+ * the colour variables, and with the machine's own configuration file out
+ * of reach, since a setting or a credential in it would change a run and
+ * its stderr — and the caller's declared overrides spread on top, so declared wins and everything undeclared still inherits. An
  * override explicitly set to `undefined` removes the key from the child
  * entirely. A machine exporting `ENSEMBLE_*` cannot steer a spawned CLI
  * or consumer, and a test that needs a harness setting declares it.
@@ -92,7 +93,7 @@ export function hermeticEstateEnvironment(overrides: NodeJS.ProcessEnv = {}): No
       env[key] = value;
     }
   }
-  const composed: NodeJS.ProcessEnv = { ...env, ...overrides };
+  const composed: NodeJS.ProcessEnv = { ...env, XDG_CONFIG_HOME: "/definitely/absent", ...overrides };
   for (const key of Object.keys(composed)) {
     if (composed[key] === undefined) {
       delete composed[key];

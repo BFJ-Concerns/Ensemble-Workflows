@@ -16,12 +16,13 @@ import { assertValidFallbackChain, assertValidFallbackEffort } from "./engine-op
 import { AgentOptionRejectedError } from "./errors.js";
 import { HOLD_SCOPE_ENV } from "./holds.js";
 import { createOpenCodeModelRegistry } from "./opencode-model-registry.js";
+import { valueFilePath } from "./worker-variables.js";
 
 import type { FallbackMap, MachineFallback } from "./fallback-source.js";
 import type { ModelFamilyAssignments } from "./model-family.js";
 import type { NamedTargetBinding, NamedTargets } from "./named-targets.js";
 import type { OpenCodeModelRegistryEntry } from "./opencode-model-registry.js";
-import type { EngineConcurrencyCaps, EngineName, EngineWorkerEnvironment } from "./types.js";
+import type { EngineConcurrencyCaps, EngineName, EngineWorkerEnvironment, WorkerVariable } from "./types.js";
 
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 
@@ -168,7 +169,7 @@ interface MachineConfig {
     enabled?: boolean;
     dir?: string;
   };
-  worker_environment?: Partial<Record<EngineName, Record<string, string>>>;
+  worker_environment?: Partial<Record<EngineName, Record<string, WorkerVariable>>>;
   opencode_models?: Record<string, OpenCodeModelDeclaration>;
   targets?: Record<string, NamedTargetBinding>;
   fallback?: FallbackMap;
@@ -295,7 +296,7 @@ function readMachineConfig(configFile: string): MachineConfig | null {
   try {
     parsed = JSON.parse(source);
   } catch (error) {
-    throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${errorMessage(error)}`);
+    throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
   if (!isObject(parsed) || Array.isArray(parsed)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
@@ -382,7 +383,9 @@ function validateRunSetting(
  * `worker_environment` is a map of maps, not a scalar setting, so it takes its
  * own validator rather than riding `validateSection`'s known-key walk: engines
  * are the known keys, and each engine's value is an open set of variable
- * names whose values must all be strings.
+ * names, each a string or `{ file }`. The shape is judged here; the file is
+ * read when a worker is launched, so a run that never uses the engine never
+ * needs it. No message quotes a value.
  */
 function validateWorkerEnvironment(root: Record<string, unknown>, configFile: string): void {
   const section = root.worker_environment;
@@ -400,16 +403,26 @@ function validateWorkerEnvironment(root: Record<string, unknown>, configFile: st
     }
     const qualified = `worker_environment.${engine}`;
     if (!isObject(variables) || Array.isArray(variables)) {
-      throw fileValueError(configFile, qualified, "must be a JSON object of variable names to string values");
+      throw fileValueError(configFile, qualified, "must be a JSON object of variable names to values");
     }
     for (const [name, value] of Object.entries(variables)) {
       if (name.trim().length === 0) {
         throw fileValueError(configFile, qualified, "variable names must be non-empty");
       }
       if (typeof value !== "string") {
-        throw fileValueError(configFile, `${qualified}.${name}`, "must be a string");
+        validateValueFile(value, `${qualified}.${name}`, configFile);
       }
     }
+  }
+}
+
+function validateValueFile(value: unknown, key: string, configFile: string): void {
+  if (!isObject(value) || Array.isArray(value)) {
+    throw fileValueError(configFile, key, "must be a string, or { \"file\": \"<path>\" } naming the file that holds the value");
+  }
+  assertKnownKeys(value, ["file"], configFile, key);
+  if (typeof value.file !== "string" || valueFilePath(value.file) === null) {
+    throw fileValueError(configFile, `${key}.file`, "must be an absolute path, or one starting with ~/");
   }
 }
 
@@ -836,6 +849,16 @@ function assertPositiveInteger(value: unknown, key: string, source: string): ass
     }
     throw new AmbientConfigError(`Invalid value for ${key} from ${source}: expected an integer of at least 1`);
   }
+}
+
+/**
+ * Node's account of a JSON fault without the text it quotes from around it:
+ * that text can be part of a credential written inline. The accounts that
+ * quote give no position, so the command that finds one stands in.
+ */
+function jsonFaultWithoutSource(message: string): string {
+  const quoting = /^(Unexpected token .+?), (?:\.\.\.)?".*is not valid JSON$/su.exec(message);
+  return quoting === null ? message : `${quoting[1]}; \`jq empty\` on the file names the line`;
 }
 
 function fileValueError(configFile: string, key: string, detail: string): AmbientConfigError {

@@ -137,6 +137,7 @@ function authenticationFailure(engine: AttemptFailureEvidence["engine"], diagnos
   const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
+      : engine === "agy" ? "Run `agy` and sign in."
       : "Run `opencode auth login` for the provider you selected.";
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
@@ -346,8 +347,15 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
  * missing sign-in at `session/new` and a session agy would not open are
  * thrown as `AgySubstrateRefusedError`, a substrate refusal. A prompt error
  * with any other JSON-RPC code is left `rule: null` beside agy's own
- * message: what a reached usage limit looks like has not been seen, and is
- * not guessed.
+ * message.
+ *
+ * A reached quota is not a prompt error. agy ends the turn `end_turn` and
+ * sends a notice of its own where the answer would be, such as
+ * `⚠ Individual quota reached. … Resets in 3h12m5s.` or
+ * `⚠ You have exhausted your quota on this model.` (agy 1.5.15 and 1.6.2);
+ * an overloaded provider and any other failed model request end a turn the
+ * same way. The engine tells those notices from an answer and from each
+ * other (`noticeFailure`).
  */
 const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -356,6 +364,12 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   // The worker's process ended mid-turn: the substrate lost it before it answered.
   ["agy-worker-lost", { class: "availability", rule: "agy.worker-lost" }],
   ["agy-invalid-prompt-reply", { class: "output", rule: "agy.invalid-prompt-reply" }],
+  // agy reported its account's quota used up in place of an answer.
+  ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+  // agy reported its provider overloaded, past its own retries.
+  ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+  // agy reported some other failure of its own in place of an answer.
+  ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
   ["agy-stop-reason", { class: "unclassified", rule: "agy.stop-reason" }],
   ["agy-background-silence", { class: "unclassified", rule: "agy.background-silence" }],

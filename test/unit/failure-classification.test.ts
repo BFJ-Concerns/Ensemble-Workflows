@@ -101,6 +101,13 @@ test("a dead or unstartable Codex substrate is availability, a deadline is recog
     classifyAttemptFailure(evidence({ engine: "agy", failure: { kind: "agy-background-silence", message: "background wait" } })),
     { class: "unclassified", rule: "agy.background-silence" }
   );
+  for (const [kind, expected] of [
+    ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+    ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+    ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }]
+  ] as const) {
+    assert.deepEqual(classifyAttemptFailure(evidence({ engine: "agy", failure: { kind, message: "⚠ notice" } })), expected);
+  }
 });
 
 test("Codex schema rejection before generation is recognised without attributing a worker answer", () => {

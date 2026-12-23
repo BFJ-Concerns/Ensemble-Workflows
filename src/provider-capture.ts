@@ -41,7 +41,7 @@ export interface CaptureProvider {
   close(): Promise<void>;
 }
 
-const CREDENTIAL_HEADERS = new Set(["authorization", "proxy-authorization", "cookie", "x-api-key", "api-key"]);
+const CREDENTIAL_HEADERS = new Set(["authorization", "proxy-authorization", "cookie", "x-api-key", "x-goog-api-key", "api-key"]);
 
 /** Listens on an ephemeral port of 127.0.0.1 only; nothing off the machine can reach it. */
 export async function startCaptureProvider(): Promise<CaptureProvider> {

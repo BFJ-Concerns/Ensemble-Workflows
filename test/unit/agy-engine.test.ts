@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -12,7 +12,7 @@ import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
-import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
+import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
@@ -21,6 +21,8 @@ import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
+import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-preparation.js";
+import type { PreparedStrip } from "../../src/capability-stripping.js";
 import type { TokenUsageEvent } from "../../src/types.js";
 
 const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
@@ -31,9 +33,24 @@ interface AgentScript {
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
-  record?: { bound: number | number[] };
+  record?: { bound: number | number[]; modelMessage?: string };
+  skills?: string[];
+  signedInSkills?: string[];
+  skillsFrom?: string;
+  unhideable?: string[];
+  unhideableFrom?: string;
+  agentsFail?: true | "signed-in";
+  stillOffers?: string[];
+  hooks?: "never" | "unheeded" | "signed-out";
+  addsFirst?: string;
+  afterReply?: Record<string, unknown>[];
+  onCancel?: Record<string, unknown>[];
+  launches?: string;
 }
 
+/** A message agy sends in one chunk of its own, as it sends its notices, and the reply it ends such a turn with. */
+const notice = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", messageId: `notice-${text}`, content: { type: "text", text: `\n⚠ ${text}\n` } } });
+const UNMETERED = { result: { stopReason: "end_turn" } };
 const say = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
 const tool = (toolCallId: string): Record<string, unknown> => ({ update: { sessionUpdate: "tool_call", toolCallId, title: "run", kind: "execute", status: "pending" } });
 const ECHO = { echo: true };
@@ -52,7 +69,7 @@ async function scriptedAdapter(t: TestContext, script: AgentScript, events: unkn
   const { bin, dir } = await scriptedAgy(t);
   const commands = new CommandContainment(new NoWorkerScopes());
   const adapter = new AgyEngineAdapter({
-    bin, cwd: dir, commands,
+    bin, cwd: dir, commands, stripLoadTimeoutMs: 1_000,
     // agy keeps its record of a conversation under HOME; the test's directory holds it.
     workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir },
     onEvent: (event) => events.push(event)
@@ -323,14 +340,347 @@ test("a held agy worker whose process ends is lost, and its later turns settle a
   assert.equal(third?.attempts[0]?.failure?.kind, "session-lost");
 });
 
-test("agy refuses a capability strip and a lean start before any worker spawns", async (t) => {
+/** The file a script counts its turns in, so each one-shot worker plays the next. */
+async function turnCounter(t: TestContext): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-turns-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return path.join(dir, "turn");
+}
+
+/** A Codex stand-in that enforces any strip and answers every call: a chain's next entry. */
+const codexAnswering = (text: string): EngineAdapter => ({
+  name: "codex", concurrency: 1, schedule: (task) => task(), close: async () => undefined,
+  capabilities: { skills: { route: "config", detail: "fixture" }, agents: { route: "config", detail: "fixture" } },
+  createInvocation: () => ({
+    runAttempt: async (): Promise<EngineAttemptResult> => ({ text, deltaText: "", durationMs: 1, firstDeltaMs: null, items: {}, tokenUsageEvents: [] })
+  })
+});
+
+const QUOTA_NOTICES = [
+  "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h12m5s.",
+  "You have exhausted your quota on this model.",
+  "RESOURCE_EXHAUSTED (code 429): Resource has been used up.",
+  "You have exhausted your capacity on this model.",
+  "Your prepaid balance is insufficient."
+];
+
+for (const text of QUOTA_NOTICES) {
+  test(`an agy turn that ends in the notice ${JSON.stringify(text.slice(0, 40))} fails for availability on a text and a schema call`, async (t) => {
+    const { runtime } = await scriptedRuntime(t, { counter: await turnCounter(t), turns: [[notice(text), UNMETERED], [say("Looking."), tool("t1"), notice(text)]] }, 1);
+    for (const [options, before] of [[{}, ""], [{ schema: { type: "string" } }, "Looking."]] as const) {
+      assert.equal(await runtime.agent("go", { engine: "agy", ...options }), null);
+      const attempt = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(attempt?.failure?.kind, "agy-quota-reached");
+      assert.ok(attempt?.failure?.message.includes(text));
+      assert.deepEqual(attempt?.classification, { class: "availability", rule: "agy.quota-reached" });
+      assert.equal(attempt?.rawOutput, `${before}\n⚠ ${text}\n`, "what the worker wrote first is kept");
+    }
+  });
+}
+
+test("a reached agy quota steps the call to its next chain entry", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { turns: [[notice(QUOTA_NOTICES[0]!), UNMETERED]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+  assert.equal(runtime.lastAgentRecord()?.attempts.length, 2, "the quota is not retried on agy");
+});
+
+test("agy's other notices fail the turn under rules of their own, and a worker's own warning sign is an answer", async (t) => {
+  const { runtime } = await scriptedRuntime(t, {
+    counter: await turnCounter(t),
+    turns: [
+      [notice("Our servers are experiencing high traffic right now, please try again in a minute."), UNMETERED],
+      [notice("UNAVAILABLE (code 503): busy"), UNMETERED],
+      [notice("INVALID_ARGUMENT (code 400): the quota project is unavailable"), UNMETERED],
+      [say("⚠ The quota table is empty.")],
+      [say("Checked."), say("\n⚠ The quota table is empty.\n"), say("Nothing else.")]
+    ]
+  }, 1);
+  const overloaded = { class: "availability", rule: "agy.overloaded" };
+  for (const expected of [overloaded, overloaded, { class: "unclassified", rule: "agy.turn-error" }]) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected);
+  }
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "⚠ The quota table is empty.");
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "Checked.\n⚠ The quota table is empty.\nNothing else.");
+});
+
+test("a worker's message in the form of agy's notice is its answer where agy reports or records the model's words", async (t) => {
+  const usage = { update: { sessionUpdate: "usage_update", used: 109, size: 1000 } };
+  const text = "The quota table is empty.";
+  await Promise.all(([
+    [{ turns: [[notice(text), usage]] }, `⚠ ${text}`],
+    [{ turns: [[notice(text), UNMETERED]], record: { bound: 192_000, modelMessage: `\n⚠ ${text}\n` } }, `⚠ ${text}`],
+    [{ turns: [[notice("You have exhausted your quota on this model."), UNMETERED]], record: { bound: 192_000 } }, null]
+  ] as [AgentScript, string | null][]).map(async ([script, answer]) => {
+    const { runtime } = await scriptedRuntime(t, script, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), answer);
+  }));
+});
+
+test("a held agy turn that met a notice is sent again whole", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[notice(QUOTA_NOTICES[1]!), UNMETERED], [ECHO]] }, 2);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  assert.ok(String(await session.send("the task")).includes("the task"));
+});
+
+test("agy refuses a lean start before any worker spawns", async (t) => {
   const agent = inProcessAgent(t);
   const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new AgyEngineAdapter({ commands: agent.commands })]) });
   t.after(() => runtime.close());
-  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["skills"] }), /agy/);
-  assert.equal(agent.started(), 0);
   await assert.rejects(runtime.agent("go", { engine: "agy", lean: true }), /agy/);
   assert.equal(agent.started(), 0);
+});
+
+/** A runtime on a scripted agy, with an account of every `agy` it started. */
+async function launchedRuntime(t: TestContext, script: AgentScript): Promise<{
+  runtime: EnsembleRuntime; adapter: AgyEngineAdapter; launches: () => Promise<{ args: string[]; gateway: boolean }[]>;
+}> {
+  const log = path.join(await mkdtemp(path.join(tmpdir(), "ensemble-agy-launches-")), "launches");
+  t.after(() => rm(path.dirname(log), { recursive: true, force: true }));
+  const { adapter, dir } = await scriptedAdapter(t, { ...script, launches: log, counter: await turnCounter(t) });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter]) });
+  t.after(() => runtime.close());
+  return {
+    runtime, adapter,
+    launches: async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; gateway: boolean }) : []
+  };
+}
+
+test("a stripped agy worker runs as an agent without subagent tools, and with every listed skill excluded", async (t) => {
+  const { runtime, adapter, launches } = await launchedRuntime(t, { skills: ["/skills/review", "/project/.agents/skills/deploy"], turns: [[say("one")], [say("two")]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"] }), "one");
+  const strip = runtime.lastAgentRecord()?.strip;
+  assert.deepEqual(strip?.requested, ["skills", "agents"]);
+  assert.equal(strip?.enforcement.skills?.route, "config");
+  assert.match(strip?.enforcement.skills?.detail ?? "", /deploy, review/);
+  assert.equal(strip?.enforcement.agents?.route, "config");
+  assert.doesNotMatch(strip?.enforcement.agents?.detail ?? "", /invoke_subagent/);
+
+  assert.equal(await runtime.agent("again", { engine: "agy", strip: ["skills", "agents"] }), "two");
+  const started = await launches();
+  assert.ok(started.slice(0, 2).every(({ gateway }) => gateway), "the strip is confirmed before any worker starts");
+  const workers = started.filter(({ gateway }) => !gateway);
+  assert.equal(workers.length, 2, "no worker keeps the stand-in gateway");
+  for (const { args } of started) assert.deepEqual(args, workers[0]!.args, "every worker loads what was confirmed");
+  const directory = workers[0]!.args.at(-1)!;
+  assert.ok(existsSync(directory));
+  await adapter.close();
+  assert.ok(!existsSync(directory), "the strip's directory goes with the adapter");
+});
+
+async function skillsDirectory(t: TestContext): Promise<string> {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-agy-skills-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+const LIST = { listSkills: true };
+const NOTHING_LISTED = "skills:";
+
+for (const strip of [["skills"], ["skills", "agents"]] as const) {
+  test(`a skill added while a worker stripped of ${strip.join(" and ")} runs is hidden from every turn agy starts`, async (t) => {
+    const skillsFrom = await skillsDirectory(t);
+    const add = (name: string): string => path.join(skillsFrom, name);
+    const { runtime } = await launchedRuntime(t, {
+      skillsFrom, addsFirst: add("before-the-first-message"),
+      turns: [
+        [LIST],
+        [LIST, { add: add("during-a-command") }, tool("t1"), { turn: true }, LIST],
+        [{ add: add("one") }, tool("t2"), { turn: true }, { add: add("two") }, tool("t3"), { turn: true }, LIST],
+        [say("first")],
+        [LIST],
+        [{ add: add("held-during") }, tool("t4"), { turn: true }, LIST],
+        [say("last")]
+      ]
+    });
+    const go = (): Promise<unknown> => runtime.agent("go", { engine: "agy", strip: [...strip] });
+    assert.equal(await go(), NOTHING_LISTED, "added between the preparation and the first message");
+    assert.equal(await go(), NOTHING_LISTED, "added before an automatic follow-up");
+    assert.equal(await go(), NOTHING_LISTED, "added before each of two automatic follow-ups");
+    const session = runtime.createWorkerSession({ engine: "agy", strip: [...strip] });
+    t.after(() => session.close());
+    assert.equal(await session.send("one"), "first");
+    await mkdir(add("between-messages"));
+    assert.equal(await session.send("two"), NOTHING_LISTED, "added between two messages");
+    assert.equal(await session.send("three"), NOTHING_LISTED, "added during a held worker's turn");
+    assert.equal(await go(), "last");
+    assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", /before-the-first-message.*held-during/);
+  });
+}
+
+test("a turn agy leaves stopped is taken up by a blank message, and the attempt counts what both replies used", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { skillsFrom, turns: [[say("so far"), { add: path.join(skillsFrom, "new") }, { turn: true }, say("the answer")]] });
+  const strip: ("skills" | "agents")[] = ["skills", "agents"];
+  const invocation = adapter.createInvocation("go", { cwd: dir, strip, preparedStrip: await adapter.prepareStrip(strip, { cwd: dir }) });
+  const result = await invocation.runAttempt({ attempt: 1 });
+  assert.equal(result.text, "the answer");
+  assert.equal(result.deltaText, "so farthe answer");
+  assert.deepEqual(result.tokenUsageEvents.map(({ total }) => total.totalTokens), [110, 220]);
+  const prompts = result.transcripts![0]!.content!.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
+  assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
+});
+
+test("a stopped follow-up is taken up while a command agy already replied for still runs", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const command = { update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" } };
+  const finished = { update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed" } };
+  const { runtime } = await launchedRuntime(t, { skillsFrom, turns: [[command, { add: path.join(skillsFrom, "new") }, { turn: true }, finished, LIST]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"], timeoutMs: 20_000 }), NOTHING_LISTED);
+});
+
+for (const restarts of [false, true]) {
+  test(`a follow-up stopped after agy's reply ${restarts ? "is agy's to start again" : "is taken up by a blank message where agy leaves it"}`, async (t) => {
+    const agent = inProcessAgent(t);
+    const adapter = new AgyEngineAdapter({ commands: agent.commands });
+    t.after(() => adapter.close());
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    let watcher: AgyStripWatcher | null = null;
+    const guard = { env: {}, unasked: false, leftStopped: false, close: () => undefined, watch: (given: AgyStripWatcher | null) => { watcher = given; }, sending: () => { guard.leftStopped = false; } };
+    const preparedStrip = { engine: "agy", requested: ["skills"], enforcement: {}, customisation: { directory: "/strip", agent: null, marker: "loaded" }, guard: async () => guard } as unknown as PreparedStrip;
+    const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+    await until(() => {
+      agent.update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "loaded" }] });
+      return agent.prompts.length === 1;
+    });
+    agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId: "short", status: "in_progress" });
+    agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+    await flush();
+    agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+    await flush();
+    watcher!.onTurnStart();
+    guard.leftStopped = true;
+    watcher!.onTurnStopped();
+    t.mock.timers.tick(1_000);
+    if (restarts) {
+      watcher!.onTurnStart();
+      guard.leftStopped = false;
+    }
+    t.mock.timers.tick(5_000);
+    if (!restarts) await until(() => agent.prompts.length === 2);
+    await flush();
+    agent.update(say("Done.").update);
+    agent.update({ sessionUpdate: "usage_update", used: 500, size: 1000 });
+    if (!restarts) agent.prompts[1]?.answer("end_turn", { totalTokens: 7 });
+    await flush();
+    t.mock.timers.tick(1_000);
+    assert.equal((await pending).text, "Done.");
+    assert.equal(agent.prompts.length, restarts ? 1 : 2);
+  });
+}
+
+test("a skill in a subagent's own workspace is hidden from its turn", async (t) => {
+  const workspace = await skillsDirectory(t);
+  const { runtime } = await launchedRuntime(t, {
+    turns: [[{ add: path.join(workspace, ".agents", "skills", "in-the-branch") }, { turn: workspace }, LIST]]
+  });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), NOTHING_LISTED);
+});
+
+test("a skill one stripped worker's look excluded is hidden from a turn another had already started", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { runtime } = await launchedRuntime(t, {
+    skillsFrom, turns: Array.from({ length: 4 }, (_, index) => [{ add: path.join(skillsFrom, `by-${index}`) }, tool("t1"), { turn: true }, LIST])
+  });
+  const answers = await Promise.all([1, 2, 3, 4].map(() => runtime.agent("go", { engine: "agy", strip: ["skills"] })));
+  assert.deepEqual(answers, [NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED]);
+});
+
+test("a skill agy cannot hide, added while a stripped worker runs, ends the turn and refuses the call with what it showed", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { unhideableFrom, turns: [
+    [say("so far"), { add: path.join(unhideableFrom, "pinned") }, { turn: true }, say("listed it")],
+    [say("after")]
+  ] });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
+  await assert.rejects(session.beginTurn("first", {}).runAttempt({ attempt: 1 }), (error: unknown) =>
+    error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message)
+    && failedTurnResultOf(error)?.deltaText === "so far" && failedTurnResultOf(error)?.transcripts?.length === 1);
+  await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError, "while it is there");
+  await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
+  assert.equal((await session.beginTurn("third", {}).runAttempt({ attempt: 1 })).attemptFailure, undefined, "the session takes messages once it is gone");
+  await session.close();
+});
+
+test("an agy that does not stop a turn at the hook a skills strip needs is refused, before a worker starts where it can be seen then", async (t) => {
+  const go = async (script: AgentScript): Promise<{ workers: number; message: string }> => {
+    const { runtime, launches } = await launchedRuntime(t, { turns: [[say("unguarded")]], ...script });
+    const error = await runtime.agent("go", { engine: "agy", strip: ["skills"] }).then(() => assert.fail("it answered"), (error: unknown) => error);
+    assert.ok(error instanceof CapabilityStripUnsupportedError);
+    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, message: error.message };
+  };
+  const [never, unheeded, signedOut] = await Promise.all([go({ hooks: "never" }), go({ hooks: "unheeded" }), go({ hooks: "signed-out" })]);
+  assert.deepEqual([never.workers, unheeded.workers], [0, 0]);
+  assert.match(never.message, /did not run the hook/);
+  assert.match(unheeded.message, /did not heed the hook/);
+  assert.equal(signedOut.workers, 1);
+  assert.match(signedOut.message, /called its model without running the hook/);
+});
+
+test("a skill agy ships and offers only a signed-in session is hidden from the worker", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { signedInSkills: ["/builtin/skills/shipped"], turns: [[LIST]] });
+  await mkdir(path.join(dir, ".gemini", "antigravity-cli", "builtin", "skills", "shipped"), { recursive: true });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const result = await adapter.createInvocation("go", { cwd: dir, strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+  assert.equal(result.text.trim(), NOTHING_LISTED);
+});
+
+test("a strip whose exclusions could not be written once is prepared again when they can be", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { skillsFrom });
+  const { customisation } = await adapter.prepareStrip(["skills"], { cwd: dir }) as PreparedAgyStrip;
+  await mkdir(path.join(skillsFrom, "late"));
+  const inTheWay = path.join(customisation.directory, ".agents", "skills.json.next");
+  await mkdir(inTheWay);
+  await assert.rejects(adapter.prepareStrip(["skills"], { cwd: dir }), AgySubstrateRefusedError);
+  await rm(inTheWay, { recursive: true });
+  await adapter.prepareStrip(["skills"], { cwd: dir });
+});
+
+test("a held agy worker is stripped when it opens", async (t) => {
+  const { runtime, launches } = await launchedRuntime(t, { turns: [[say("one")], [say("two")]] });
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["agents"] });
+  t.after(() => session.close());
+  assert.equal(await session.send("first"), "one");
+  assert.equal(await session.send("second"), "two");
+  const started = await launches();
+  assert.deepEqual(started.map(({ gateway }) => gateway), [true, false]);
+  assert.deepEqual(started.map(({ args }) => args.slice(0, 2)), [["acp", "--agent"], ["acp", "--agent"]]);
+});
+
+test("agy starts no worker for a strip it does not deliver", async (t) => {
+  const cases: [AgentScript, "skills" | "agents", RegExp][] = [
+    [{ unhideable: ["/home/.gemini/antigravity-cli/skills/pinned"] }, "skills", /still lists \/home\/\.gemini\/antigravity-cli\/skills\/pinned/],
+    [{ agentsFail: true }, "agents", /did not show the strip loaded/],
+    [{ stillOffers: ["invoke_subagent"] }, "agents", /still offers invoke_subagent/]
+  ];
+  await Promise.all(cases.map(async ([script, capability, reason]) => {
+    const { runtime, launches } = await launchedRuntime(t, script);
+    await assert.rejects(runtime.agent("go", { engine: "agy", strip: [capability] }), reason);
+    assert.ok((await launches()).every(({ gateway }) => gateway), "only the preparation's sessions started");
+  }));
+});
+
+test("an agy worker that does not load its prepared strip is stopped before its prompt", async (t) => {
+  const { runtime } = await launchedRuntime(t, { agentsFail: "signed-in", turns: [[say("unstripped")]] });
+  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["agents"] }), CapabilityStripUnsupportedError);
+});
+
+test("an agy dispatch carrying a strip nobody prepared refuses", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("unstripped")]] });
+  const invocation = adapter.createInvocation("go", { cwd: dir, strip: ["skills"] });
+  await assert.rejects(invocation.runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError);
+});
+
+test("a stripped call steps past an agy that is not signed in", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { signedOut: true });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"], fallback: [{ engine: "codex", model: "m" }] }), "from codex");
 });
 
 /**
@@ -557,6 +907,124 @@ test("a silent background command cancels the agy attempt even without a turn de
   assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
   assert.equal(result.transcripts?.[0]?.partial, true);
   assert.equal(agent.stops(), 1);
+});
+
+test("agy's notice in the automatic follow-up ends the attempt, though no usage follows it", async (t) => {
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const pending = adapter.createInvocation("run commands", { cwd: process.cwd() }).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 1);
+  agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" });
+  agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+  await flush();
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed" });
+  agent.update(notice(QUOTA_NOTICES[1]!).update);
+  await flush();
+  t.mock.timers.tick(1_000);
+  assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
+});
+
+test("news of a running command does not put off the check of agy's notice in a follow-up", async (t) => {
+  const agent = inProcessAgent(t, { ignoreCancel: true });
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const pending = adapter.createInvocation("run commands", { cwd: process.cwd() }).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 1);
+  for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+  agent.update(notice(QUOTA_NOTICES[1]!).update);
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "long", status: "in_progress" });
+  await flush();
+  t.mock.timers.tick(250);
+  await until(() => agent.cancels() === 1);
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "long", status: "failed" });
+  assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
+});
+
+for (const after of ["the message", "a follow-up"]) {
+  for (const text of [QUOTA_NOTICES[1]!, "Our servers are experiencing high traffic right now, please try again in a minute.", "bad"]) {
+    test(`agy's notice ${JSON.stringify(text.slice(0, 12))} in place of ${after} fails a held turn at once while a command still runs, and the command is cancelled`, async (t) => {
+      const agent = inProcessAgent(t, { ignoreCancel: true });
+      const adapter = new AgyEngineAdapter({ commands: agent.commands });
+      t.after(() => adapter.close());
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const session = adapter.createSession({ cwd: process.cwd(), timeoutMs: 8_000 }, { onLost: () => assert.fail("the held session was lost") });
+      const pending = session.beginTurn("run commands", {}).runAttempt({ attempt: 1 });
+      await until(() => agent.prompts.length === 1);
+      for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
+      if (after === "the message") {
+        agent.update(notice(text).update);
+        agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+      } else {
+        agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+        await flush();
+        agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+        agent.update(notice(text).update);
+        await flush();
+        t.mock.timers.tick(250);
+      }
+      await until(() => agent.cancels() === 1);
+      for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+      const result = await pending;
+      const kind = text === "bad" ? "agy-turn-error" : text === QUOTA_NOTICES[1] ? "agy-quota-reached" : "agy-overloaded";
+      assert.equal(result.attemptFailure?.kind, kind);
+      assert.ok(result.attemptFailure?.message.includes(text));
+      assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
+      assert.equal(result.transcripts?.[0]?.partial, undefined, "agy ended the turn itself");
+
+      const next = session.beginTurn("next", {}).runAttempt({ attempt: 1 });
+      await until(() => agent.prompts.length === 2);
+      agent.update(say("Still here.").update);
+      agent.prompts[1]?.answer("end_turn");
+      assert.equal((await next).text, "Still here.");
+      assert.equal(agent.started(), 1);
+    });
+  }
+}
+
+test("a notice keeps standing when a command ends before agy's reply", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[
+    tool("t1"), notice(QUOTA_NOTICES[1]!), { update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" } }, UNMETERED
+  ]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  assert.equal(runtime.lastAgentRecord()?.attempts?.[0]?.failure?.kind, "agy-quota-reached");
+});
+
+test("a worker's own warning line does not end the wait for its running command", async (t) => {
+  const command = { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" };
+  const { runtime } = await scriptedRuntime(t, {
+    record: { bound: 192_000, modelMessage: "\n⚠ Still running.\n" },
+    turns: [[
+      { update: command }, notice("Still running."), UNMETERED
+    ]],
+    afterReply: [
+      { update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed" } },
+      say("All done."), { update: { sessionUpdate: "usage_update", used: 109, size: 1000 } }
+    ]
+  }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "All done.");
+});
+
+test("a quota agy reaches while a command runs steps a text and a schema call to the next chain entry", async (t) => {
+  const command = { update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" } };
+  const { adapter } = await scriptedAdapter(t, {
+    turns: [1, 2].map(() => [command, notice(QUOTA_NOTICES[1]!), UNMETERED]),
+    onCancel: [{ update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "failed" } }], counter: await turnCounter(t)
+  });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, codexAnswering('"from codex"')]) });
+  t.after(() => runtime.close());
+  const fallback = [{ engine: "codex" as const, model: "m" }];
+  for (const [options, answer] of [[{}, '"from codex"'], [{ schema: { type: "string" } }, "from codex"]] as const) {
+    assert.equal(await runtime.agent("go", { engine: "agy", fallback, ...options }), answer);
+    const attempts = runtime.lastAgentRecord()?.attempts;
+    assert.equal(attempts?.[0]?.failure?.kind, "agy-quota-reached");
+    assert.deepEqual(attempts?.map(({ status }) => status), ["failed", "complete"]);
+  }
 });
 
 test("command completion resets the silence bound before a missing automatic follow-up", async (t) => {

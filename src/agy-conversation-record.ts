@@ -33,14 +33,15 @@ export interface AgyRecordedCut {
   record: string;
 }
 
-/**
- * The record of the session `sessionId` for an agy whose environment is
- * `env`, started in `cwd`: agy keeps it under its home, which a relative
- * `HOME` names from the directory agy starts in.
- */
-export function agyConversationRecordPath(env: NodeJS.ProcessEnv, cwd: string, sessionId: string): string {
+/** agy's own directory for an agy whose environment is `env`, started in `cwd`: a relative `HOME` names it from there. */
+export function agyHome(env: NodeJS.ProcessEnv, cwd: string): string {
   const home = env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
-  return path.join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path.join(home, ".gemini", "antigravity-cli");
+}
+
+/** The record of the session `sessionId`, which agy keeps under its home. */
+export function agyConversationRecordPath(env: NodeJS.ProcessEnv, cwd: string, sessionId: string): string {
+  return path.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 
 /** agy's mark where it cut a step's content; the newline after it is left unconsumed, so a mark directly before another still matches. */
@@ -64,24 +65,27 @@ export interface AgyRecordReading {
   steps: number;
   /** The first cut `USER_INPUT` step among those judged, or null. */
   cut: AgyRecordedCut | null;
+  /** The last message a model gave among those steps, or null. A notice of agy's own is not one. */
+  modelMessage: string | null;
 }
 
 /**
- * Reads the record and judges the `USER_INPUT` steps after the first
- * `judged` steps. An absent or unreadable record, or a line that is not a
- * step, shows no cut.
+ * Reads the record and judges the steps after the first `judged`. An absent
+ * or unreadable record, or a line that is not a step, shows neither a cut nor
+ * a model's message.
  */
 export async function readAgyConversationRecord(record: string, judged: number): Promise<AgyRecordReading> {
   let text: string;
   try {
     text = await readFile(record, "utf8");
   } catch {
-    return { steps: judged, cut: null };
+    return { steps: judged, cut: null, modelMessage: null };
   }
   // A line still being written is left for the next read.
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut: AgyRecordedCut | null = null;
+  let modelMessage: string | null = null;
   for (const line of lines.slice(judged)) {
     let step: unknown;
     try {
@@ -91,12 +95,11 @@ export async function readAgyConversationRecord(record: string, judged: number):
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step as { type?: unknown; content?: unknown };
-    if (type !== "USER_INPUT" || typeof content !== "string") continue;
+    if (typeof content !== "string") continue;
+    if (type === "PLANNER_RESPONSE") modelMessage = content;
+    if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
-    if (found !== null) {
-      cut = { ...found, record };
-      break;
-    }
+    if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut };
+  return { steps: Math.max(judged, lines.length), cut, modelMessage };
 }

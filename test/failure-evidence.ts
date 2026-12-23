@@ -11,14 +11,20 @@ export const suiteEvidenceVariable = "ENSEMBLE_SUITE_EVIDENCE_DIRECTORY";
 /**
  * Each test and subtest that starts has a directory of its own under
  * `tests/`: `test.json` is its `TestIdentity`, `run-records/` is the store
- * its runs write to, and `retained.jsonl` names the private directories it
- * left after failing.
+ * its runs write to, `retained.jsonl` names the private directories it left
+ * after failing, and `overlaps.jsonl` names the directories of tests that
+ * were still running when it started, those it is a subtest of apart.
+ *
+ * A process has one environment and so one store in force, that of the test
+ * started last. What overlapping tests leave can lie in either's directory,
+ * so the runner reports it as theirs together.
  */
 export const testEvidenceLayout = {
   tests: "tests",
   identity: "test.json",
   runRecords: "run-records",
-  retained: "retained.jsonl"
+  retained: "retained.jsonl",
+  overlaps: "overlaps.jsonl"
 } as const;
 
 export interface TestIdentity {
@@ -38,14 +44,16 @@ export interface TestStart {
 interface RunningTest {
   fullName: string;
   directory: string;
-  /** The run-record store in force when the test started. */
-  outerStore: string | undefined;
+  parent: RunningTest | undefined;
 }
 
-/** The test this process is running, last, after the tests it is a subtest of. Files run their tests one at a time. */
-const running: RunningTest[] = [];
+/** The tests this process is running, in the order they started. */
+let running: RunningTest[] = [];
+/** Tests that reached their time limit. Node reports them and goes on, while their bodies can still be running. */
+const abandoned: RunningTest[] = [];
+const baseRecordStore = process.env.ENSEMBLE_RUN_RECORD_DIR;
 let testsBegun = 0;
-let assignedRecordStore = process.env.ENSEMBLE_RUN_RECORD_DIR;
+let assignedRecordStore = baseRecordStore;
 const declaredEvidence = new Set<string>();
 
 export function keepsFailureEvidence(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -61,25 +69,40 @@ export function keepsFailureEvidence(env: NodeJS.ProcessEnv = process.env): bool
 export function beginTestEvidence(fullName: string, env: NodeJS.ProcessEnv = process.env): TestStart | undefined {
   const root = env[suiteEvidenceVariable];
   if (root === undefined) return undefined;
-  // Node 24 runs no closing hook for a test that skips itself part-way.
-  // Node joins a subtest's name to its parent's with " > ".
-  while (running.length > 0 && !fullName.startsWith(`${running.at(-1)!.fullName} > `)) endTestEvidence(running.at(-1)!.directory, env);
   const directory = path.join(root, testEvidenceLayout.tests, `${process.pid}-${++testsBegun}`);
-  const recordStore = path.join(directory, testEvidenceLayout.runRecords);
-  mkdirSync(recordStore, { recursive: true });
-  const identity: TestIdentity = { file: process.argv[1]!, parent: running.at(-1)?.directory ?? null };
+  mkdirSync(path.join(directory, testEvidenceLayout.runRecords), { recursive: true });
+  // Node joins a subtest's name to its parent's with " > ".
+  const parent = running.findLast((test) => fullName.startsWith(`${test.fullName} > `));
+  const identity: TestIdentity = { file: process.argv[1]!, parent: parent?.directory ?? null };
   writeFileSync(path.join(directory, testEvidenceLayout.identity), JSON.stringify(identity));
-  running.push({ fullName, directory, outerStore: assignedRecordStore });
-  assignRecordStore(recordStore, env);
+  const test: RunningTest = { fullName, directory, parent };
+  for (const other of [...running, ...abandoned]) {
+    if (!isWithin(test, other)) {
+      appendFileSync(path.join(directory, testEvidenceLayout.overlaps), `${JSON.stringify(other.directory)}\n`);
+    }
+  }
+  running.push(test);
+  assignRecordStore(recordStoreInForce(), env);
   return { at: new Date().toISOString(), directory };
 }
 
-/** Give the parent of a subtest that has ended its own directory and store back. */
-export function endTestEvidence(directory: string, env: NodeJS.ProcessEnv = process.env): void {
-  const index = running.findIndex((test) => test.directory === directory);
-  if (index < 0) return;
-  const [ended] = running.splice(index);
-  assignRecordStore(ended!.outerStore, env);
+/** Whether `test` is `other` or a subtest of it, at any depth. */
+function isWithin(test: RunningTest | undefined, other: RunningTest): boolean {
+  return test !== undefined && (test === other || isWithin(test.parent, other));
+}
+
+/** Put the store of whichever test is still running back in force. `timedOut` says the test's body may not have stopped. */
+export function endTestEvidence(directory: string, timedOut: boolean, env: NodeJS.ProcessEnv = process.env): void {
+  const ended = running.find((test) => test.directory === directory);
+  if (ended === undefined) return;
+  running = running.filter((test) => !isWithin(test, ended));
+  if (timedOut) abandoned.push(ended);
+  assignRecordStore(recordStoreInForce(), env);
+}
+
+function recordStoreInForce(): string | undefined {
+  const test = running.at(-1);
+  return test === undefined ? baseRecordStore : path.join(test.directory, testEvidenceLayout.runRecords);
 }
 
 function assignRecordStore(store: string | undefined, env: NodeJS.ProcessEnv): void {

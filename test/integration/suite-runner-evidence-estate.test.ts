@@ -98,14 +98,54 @@ describe("suite", () => {
 });
 `;
 
+const overlappingFile = `
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
+import { describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const archive = async (name, wait) => {
+  await delay(wait);
+  const directory = path.join(process.env.ENSEMBLE_RUN_RECORD_DIR, name);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "manifest.json"), "{}");
+};
+const fail = () => { throw new Error("failed"); };
+test("one of two", { concurrency: true }, (t) => Promise.all([
+  t.test("fails", async () => { await archive("a-failed-run", 20); fail(); }),
+  t.test("passes", () => archive("a-passed-run", 60))
+]));
+test("both", { concurrency: true }, (t) => Promise.all([
+  t.test("first", async () => { await archive("b-first-run", 20); fail(); }),
+  t.test("second", async () => { await archive("b-second-run", 60); fail(); })
+]));
+test("neither", { concurrency: true }, (t) => Promise.all([
+  t.test("first", () => archive("c-first-run", 20)),
+  t.test("second", () => archive("c-second-run", 60))
+]));
+describe("suite", { concurrency: true }, () => {
+  test("fails", async () => { await archive("d-failed-run", 20); fail(); });
+  test("passes", () => archive("d-passed-run", 60));
+});
+test("checks its subtest's run", async (t) => {
+  await t.test("runs", () => archive("e-checked-run", 0));
+  fail();
+});
+test("clean", () => archive("f-clean-run", 0));
+test("times out", { timeout: 50 }, () => archive("g-late-run", 250));
+test("runs on beside it", () => archive("g-next-run", 500));
+`;
+
 /** The runner's report on one failed test: its lines, by what each names. */
-function reportOn(result: ProcessResult, title: string): { error: string; output: string | undefined; left: string[]; parentLeft: string[] } {
+function reportOn(result: ProcessResult, title: string): { error: string; output: string | undefined; left: string[]; parentLeft: string[]; besideLeft: string[]; subtestLeft: string[] } {
   const start = result.stderr.indexOf(`[test-failure-evidence] ${title}:\n`);
   assert.ok(start >= 0, `no report on ${title}:\n${result.stderr}`);
   const lines = result.stderr.slice(start).split("\n").slice(1);
   const own = lines.slice(0, lines.findIndex((line) => !line.startsWith("  ")));
   const after = (prefix: string): string[] => own.filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
-  return { error: after("  error: ")[0]!, output: after("  its file's output: ")[0], left: after("  it left: "), parentLeft: after("  the test it is part of left: ") };
+  return { error: after("  error: ")[0]!, output: after("  its file's output: ")[0], left: after("  it left: "), parentLeft: after("  the test it is part of left: "),
+    besideLeft: after("  it or a test running beside it left: "), subtestLeft: after("  a subtest of it left: ") };
 }
 
 test("each result names its file and when the test started, and each failure its own evidence", { timeout: 30_000 }, async () => {
@@ -143,7 +183,7 @@ test("each result names its file and when the test started, and each failure its
     assert.doesNotMatch(result.stderr, /"a parent" \(/);
 
     assert.deepEqual(reportOn(result, `"a bare failure" (${slow})`).left, []);
-    assert.match(result.stderr, /it left no run archive or files of its own/);
+    assert.match(result.stderr, /no run archive or file of its own was kept/);
     assert.doesNotMatch(result.stderr, /passing-run|not traced to a failed test/);
     const kept = await readdir(directory, { recursive: true });
     assert.ok(!kept.some((entry) => entry.includes("passing-run")), "a passing test's archive was kept as evidence");
@@ -171,6 +211,31 @@ test("subtests and tests that share a name are each given only their own evidenc
 
     const kept = (await readdir(directory, { recursive: true })).map((entry) => path.basename(entry)).filter((name) => name.endsWith("-run"));
     assert.deepEqual(kept.sort(), ["after-hook-run", "failing-subtest-run", ...parentRuns, "second-same-run"]);
+    assert.doesNotMatch(result.stderr, /not traced to a failed test/);
+  });
+});
+
+test("what overlapping tests left is kept for each that failed, and said to be either's", { timeout: 30_000 }, async () => {
+  await runSuite({ "overlapping.test.js": overlappingFile }, { ENSEMBLE_LIVE_FAILURE_EVIDENCE: "1" }, async (result, directory) => {
+    assert.equal(result.code, 1, result.stderr);
+    const file = path.join(directory, "overlapping.test.js");
+    const names = (paths: string[]): string[] => paths.map((left) => path.basename(left)).sort();
+    const shared: Array<[string, string[]]> = [
+      ["one of two > fails", ["a-failed-run", "a-passed-run"]],
+      ["both > first", ["b-first-run", "b-second-run"]],
+      ["both > second", ["b-first-run", "b-second-run"]],
+      ["suite > fails", ["d-failed-run", "d-passed-run"]],
+      // Its body goes on after the limit, into the next test.
+      ["times out", ["g-late-run", "g-next-run"]]
+    ];
+    for (const [name, runs] of shared) {
+      const report = reportOn(result, `"${name}" (${file})`);
+      assert.deepEqual([report.left, names(report.besideLeft)], [[], runs], name);
+    }
+    const checked = reportOn(result, `"checks its subtest's run" (${file})`);
+    assert.deepEqual([checked.left, names(checked.subtestLeft)], [[], ["e-checked-run"]]);
+    const kept = (await readdir(directory, { recursive: true })).map((entry) => path.basename(entry)).filter((name) => name.endsWith("-run"));
+    assert.deepEqual(kept.sort(), [...new Set(shared.flatMap(([, runs]) => runs)), "e-checked-run"].sort());
     assert.doesNotMatch(result.stderr, /not traced to a failed test/);
   });
 });

@@ -20,8 +20,16 @@ export interface TestOutcome {
   error?: string;
 }
 
-interface TestDirectory extends TestIdentity {
+interface TestDirectory {
   directory: string;
+  file: string;
+  within: TestDirectory | undefined;
+  /** Tests that ran at the same time, so that what one left can lie in the other's directory. */
+  beside: Set<TestDirectory>;
+  /** Undefined for a test that never finished. */
+  result: TestOutcome["result"] | undefined;
+  /** The run archives in the test's store and the private directories kept for it. */
+  left: string[];
 }
 
 /** The file under `kind` in the evidence directory that belongs to one test file. */
@@ -30,9 +38,10 @@ export function perFilePath(root: string, kind: string, file: string): string {
 }
 
 /**
- * Say on stderr, for each failed test, where its evidence is or that it left
- * none. Where evidence is kept, what passing tests archived is removed, so
- * whatever stays belongs to a failure or is named as belonging to none.
+ * Say on stderr, for each failed test, where its evidence is or that none
+ * was kept. Where evidence is kept, what passing tests archived is removed
+ * unless it may be a failed test's, so whatever stays belongs to a failure or
+ * is named as traced to none.
  */
 export async function reportFailureEvidence(suiteRoot: string, evidenceRoot: string): Promise<void> {
   const outcomes = (await readLines(path.join(evidenceRoot, suiteEvidenceLayout.outcomes))) as TestOutcome[];
@@ -42,49 +51,59 @@ export async function reportFailureEvidence(suiteRoot: string, evidenceRoot: str
     return;
   }
 
-  const claimed = new Set<string>();
-  const results = new Map(outcomes.map((outcome) => [outcome.directory, outcome.result]));
-  const directories = new Map((await testDirectories(evidenceRoot)).map((test) => [test.directory, test]));
-  const found = new Map<string, string[]>();
-  for (const directory of directories.keys()) {
-    if (results.get(directory) === "passed") {
-      await rm(directory, { recursive: true, force: true });
-      continue;
-    }
-    const retained = (await readLines(path.join(directory, testEvidenceLayout.retained))) as string[];
-    found.set(directory, [...await runArchives(path.join(directory, testEvidenceLayout.runRecords)), ...retained]);
+  const tests = await testDirectories(evidenceRoot);
+  for (const outcome of outcomes) {
+    const test = tests.get(outcome.directory ?? "");
+    if (test !== undefined) test.result = outcome.result;
   }
-  /** What the tests a failed one is a subtest of left themselves, their other subtests' evidence apart. */
-  const leftByParents = (directory: string | null): string[] => {
-    const parent = directory === null ? null : directories.get(directory)?.parent ?? null;
-    return parent === null ? [] : [...found.get(parent) ?? [], ...leftByParents(parent)];
-  };
+  for (const test of tests.values()) {
+    if (test.result === "passed" && ![...test.beside].some((other) => other.result !== "passed") &&
+        !ancestors(test).some((parent) => parent.result === "failed")) {
+      await rm(test.directory, { recursive: true, force: true });
+      test.left = [];
+    }
+  }
 
+  const claimed = new Set<string>();
   for (const failure of failures) {
     // A file that dies reports nothing for the tests it was running.
-    const kept = failure.wholeFile
-      ? [...directories.values()].filter((test) => test.file === failure.file && !results.has(test.directory)).flatMap((test) => found.get(test.directory)!)
-      : found.get(failure.directory ?? "") ?? [];
-    const inherited = leftByParents(failure.directory);
+    const own = [...tests.values()].filter((test) =>
+      failure.wholeFile ? test.file === failure.file && test.result === undefined : test.directory === failure.directory);
+    const parents = failure.wholeFile ? [] : own.flatMap(ancestors);
+    const subtests = failure.wholeFile ? [] : [...tests.values()].filter((test) => ancestors(test).some((parent) => own.includes(parent)));
+    const evidence = new Map<string, string>();
+    const add = (label: string, from: readonly TestDirectory[]): void => {
+      for (const directory of from.flatMap((test) => test.left)) if (!evidence.has(directory)) evidence.set(directory, label);
+    };
+    add("it left", own.filter((test) => failure.wholeFile || test.beside.size === 0));
+    add("it or a test running beside it left", own.flatMap((test) => [test, ...test.beside]));
+    add("a subtest of it left", subtests);
+    add("the test it is part of left", parents.filter((test) => test.beside.size === 0));
+    add("the test it is part of, or one running beside that, left", parents.flatMap((test) => [test, ...test.beside]));
+
     const output = perFilePath(evidenceRoot, suiteEvidenceLayout.output, failure.file);
     const printed = await readFile(output).then(() => true, () => false);
     say([
       `${title(failure)}:`,
       `error: ${failure.error}`,
       printed ? `its file's output: ${output}` : "its file printed nothing",
-      ...(kept.length === 0 ? ["it left no run archive or files of its own"] : kept.map((directory) => `it left: ${directory}`)),
-      ...inherited.map((directory) => `the test it is part of left: ${directory}`)
+      ...(evidence.size === 0 ? ["no run archive or file of its own was kept"] : [...evidence].map(([directory, label]) => `${label}: ${directory}`))
     ].join("\n  "));
     for (const file of [failure.error!, ...(printed ? [output] : [])]) declareFailureEvidence(file);
-    for (const directory of [...kept, ...inherited]) claimed.add(directory);
+    for (const directory of evidence.keys()) claimed.add(directory);
   }
 
-  const retained = [...found.values()].flat();
+  const retained = [...tests.values()].flatMap((test) => test.left);
   const inside = (candidate: string, directory: string): boolean => candidate === directory || candidate.startsWith(directory + path.sep);
   for (const directory of retained) if (inside(directory, suiteRoot)) declareFailureEvidence(directory);
   const unclaimed = [...retained, ...(await runArchives(suiteRoot)).filter((archive) => !retained.some((directory) => inside(archive, directory)))]
     .filter((directory) => !claimed.has(directory));
   for (const directory of unclaimed) say(`not traced to a failed test: ${directory}`);
+}
+
+/** The tests a subtest is part of, nearest first. */
+function ancestors(test: TestDirectory): TestDirectory[] {
+  return test.within === undefined ? [] : [test.within, ...ancestors(test.within)];
 }
 
 /** A test file as a person names it: relative to the repository, or whole when it lies outside. */
@@ -102,19 +121,36 @@ function say(message: string): void {
   process.stderr.write(`[test-failure-evidence] ${message}\n`);
 }
 
-async function testDirectories(evidenceRoot: string): Promise<TestDirectory[]> {
+async function testDirectories(evidenceRoot: string): Promise<Map<string, TestDirectory>> {
   const root = path.join(evidenceRoot, testEvidenceLayout.tests);
-  const directories = [];
-  for (const name of await entriesOf(root)) {
-    const directory = path.join(root, name.name);
+  const tests = new Map<string, TestDirectory>();
+  const parents = new Map<TestDirectory, string>();
+  for (const { name } of await entriesOf(root)) {
+    const directory = path.join(root, name);
+    let identity: TestIdentity;
     try {
-      directories.push({ directory, ...JSON.parse(await readFile(path.join(directory, testEvidenceLayout.identity), "utf8")) as TestIdentity });
+      identity = JSON.parse(await readFile(path.join(directory, testEvidenceLayout.identity), "utf8")) as TestIdentity;
     } catch {
       // Killed between making the directory and saying whose it is: its
       // archives, if any, are found with those no test claims.
+      continue;
+    }
+    const retained = (await readLines(path.join(directory, testEvidenceLayout.retained))) as string[];
+    const left = [...await runArchives(path.join(directory, testEvidenceLayout.runRecords)), ...retained];
+    const test: TestDirectory = { directory, file: identity.file, within: undefined, beside: new Set(), result: undefined, left };
+    tests.set(directory, test);
+    if (identity.parent !== null) parents.set(test, identity.parent);
+  }
+  for (const test of tests.values()) {
+    test.within = tests.get(parents.get(test) ?? "");
+    for (const directory of (await readLines(path.join(test.directory, testEvidenceLayout.overlaps))) as string[]) {
+      const other = tests.get(directory);
+      if (other === undefined) continue;
+      test.beside.add(other);
+      other.beside.add(test);
     }
   }
-  return directories;
+  return tests;
 }
 
 /** Every directory below `root` that holds a manifest, which is what makes one a run archive. */

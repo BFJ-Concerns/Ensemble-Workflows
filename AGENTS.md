@@ -28,14 +28,17 @@ file. It withholds the calling shell's run settings (`ENSEMBLE_HOLD_SCOPE`,
 `ENSEMBLE_STATUS_DIR` and the rest of the environment layer) from the tests,
 so a test that needs one declares it.
 
-Each result line names the test's file and when the test started. After a failure
-the runner says on stderr, for each failed test, where its evidence is. It
-keeps evidence only under `ENSEMBLE_LIVE_FAILURE_EVIDENCE=1`: the whole error,
-its diagnostics, what its file printed, the run archives the test made (each
-test and subtest writes to a run-record store of its own), and what its
-`removeTestDirectory()` call kept (`test/failure-evidence.ts`). A test whose engine can fail before any run
-starts names what the engine left with `declareFailureEvidence()`. Declared
-files are kept whole, so they must hold no real credential.
+Each result line names the test's file and when the test started. After a
+failure the runner says on stderr, for each failed test, where its evidence
+is. It keeps evidence only under `ENSEMBLE_LIVE_FAILURE_EVIDENCE=1`: the
+whole error, its diagnostics, what its file printed, the run archives the
+test made (each test and subtest writes to a run-record store of its own),
+and what its `removeTestDirectory()` call kept (`test/failure-evidence.ts`).
+A test whose engine can fail before any run starts names what the engine left
+with `declareFailureEvidence()`. A live test removes its private directory
+with `removeTestDirectory()`, never with `rm()`, which would take its
+archives too. Declared files are kept whole, so they must hold no real
+credential.
 
 A live run through `scripts/run-test-suite.mjs` (`ENSEMBLE_LIVE=1`, the whole
 suite or named files) first settles the daemon serving the machine's Claude

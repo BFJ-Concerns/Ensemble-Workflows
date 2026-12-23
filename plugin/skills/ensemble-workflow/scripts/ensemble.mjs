@@ -30552,9 +30552,6 @@ var ZCodeStream = class {
     observe(() => this.#context.onOutput?.());
     if (!isRecord2(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
-    if (event.type === "turn.started" || event.type === "result" && event.outcome === "finished") {
-      this.#onPromptDelivered?.();
-    }
     if (event.type === "result") {
       this.#result = event;
       const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
@@ -30574,8 +30571,15 @@ var ZCodeStream = class {
       this.#request(payload);
     }
   }
-  /** A model request's start names the served model; its completion carries its usage. */
+  /**
+   * A model request's start names the served model; its completion carries its
+   * usage. A request is also the first sign that the session holds the run's
+   * prompt. `turn.started` comes before zcode runs its prompt hooks and stores
+   * the prompt: a run killed there leaves a session that never saw it, and one
+   * a hook blocks still ends `finished` (zcode 0.17.1).
+   */
   #request(payload) {
+    this.#onPromptDelivered?.();
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
     const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;

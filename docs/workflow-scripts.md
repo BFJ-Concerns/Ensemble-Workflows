@@ -661,8 +661,10 @@ is an availability failure, so a remaining fallback entry runs instead.
   and the schema's size. A held worker's later turns resume
   the ZCode session its first run created (`--resume`); if zcode no longer
   finds that session, the session is lost. A retry sends only the correction
-  if the session it resumes already accepted that turn. If a retry opens a
-  fresh session, it sends the opening instructions and task again.
+  if an earlier attempt at that turn made a model request in the session it
+  resumes, which zcode does only once it has stored the task. Otherwise it
+  sends the task again, with the opening instructions where the session has
+  none.
 - zcode closes every run it handles with a `result` line, so a run whose
   process ends without one — killed, or crashed — is a dead worker: an
   availability failure that advances a remaining fallback entry.
@@ -1241,7 +1243,7 @@ the prompt with the failure appended until then, as when the thread failed to
 open or Codex refused the turn. A held agy session corrects in place while
 its worker lives (see [agy workers](#agy-workers)). A held zcode worker
 retries in its resumed session. The retry includes the task and its schema, if
-any, when ZCode has yet to confirm the turn started.
+any, unless the session is known to hold them.
 
 An opencode model absent from the machine registry, a missing model, or an
 unsupported registry variant is refused before worker admission: the call

@@ -613,9 +613,39 @@ test("a held zcode retry includes the task when the CLI failed before accepting 
   }
 });
 
-test("a held zcode retry sends only the correction after a failed turn started in the same session", async () => {
+test("a held zcode retry includes the task until a run of that turn has made a model request", async () => {
+  const started = { type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 0 } };
+  // zcode announces the turn before its prompt hooks run and the prompt is stored.
+  const killed: ScriptedRun = { exitCode: null, signal: "SIGKILL", events: [started] };
+  // A prompt hook that blocks the turn ends it as finished, its reason in the answer's place.
+  const blocked: ScriptedRun = { events: [started, { type: "result", sessionId: "sess_held", response: "Prompt blocked", outcome: "finished" }] };
+  for (const unsent of [killed, blocked]) {
+    for (const position of ["opening", "follow-up"] as const) {
+      const runner = new FakeZCodeRunner([
+        ...(position === "opening" ? [] : [finishedRun("sess_held", "first answer")]), unsent, finishedRun("sess_held", '{"ok": true}')
+      ]);
+      const { runtime } = runtimeWith(runner);
+      try {
+        const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
+        if (position === "follow-up") assert.equal(await session.send("first prompt"), "first answer");
+        const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
+        assert.deepEqual(await session.send("TASKMARK", { schema }), { ok: true });
+        const retry = runner.runs.at(-1)!.prompt;
+        assert.match(retry, /A previous attempt failed \(/);
+        assert.ok(retry.endsWith("TASKMARK"));
+        assert.equal(retry.startsWith(WORKER_STANDING_INSTRUCTIONS), position === "opening");
+        await session.close();
+      } finally {
+        await runtime.close();
+      }
+    }
+  }
+});
+
+test("a held zcode retry sends only the correction after a failed turn reached the model in the same session", async () => {
   const failed = failedRun("sess_held", "provider failed mid-turn");
-  failed.events.unshift({ type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 1 } });
+  failed.events.unshift({ type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 1 } },
+    { type: "session.updated", sessionId: "sess_held", payload: { requestId: "req-1", providerId: "gateway", modelId: "gpt-6.2-sol" } });
   const runner = new FakeZCodeRunner([
     finishedRun("sess_held", "first answer"),
     failed,
@@ -638,7 +668,8 @@ test("a held zcode retry sends only the correction after a failed turn started i
 
 test("a held zcode retry resends an opening task whose only delivery was in a different session", async () => {
   const failed = failedRun(null, "session id was missing");
-  failed.events.unshift({ type: "turn.started", payload: { turnNumber: 0 } });
+  failed.events.unshift({ type: "turn.started", payload: { turnNumber: 0 } },
+    { type: "session.updated", payload: { requestId: "req-1", providerId: "gateway", modelId: "gpt-6.2-sol" } });
   const runner = new FakeZCodeRunner([
     failed,
     failedRun("sess_new", "could not open the working directory"),

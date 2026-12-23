@@ -32,7 +32,7 @@ test("suite runner ignores an ambient direct-child override outside its test con
       ...spawningTestMarker
     });
     assert.equal(result.code, 1, result.stderr);
-    assert.match(result.stdout, /^not ok \d+ - only the real consumer runs this$/m);
+    assert.match(result.stdout, /^not ok \d+ - only the real consumer runs this \(/m);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
-import { removeTestDirectory } from "../failure-evidence.js";
+import { declareFailureEvidence, removeTestDirectory } from "../failure-evidence.js";
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeStripPreparer } from "../../src/claude-strip-preparation.js";
 import { CLAUDE_TOOL_CLASSIFICATION, claudeToolSurfaceProbePrompt, readClaudeToolSurface } from "../../src/claude-tool-surface.js";
@@ -17,7 +18,37 @@ import { findOnlyFile, runNode } from "../integration/estate-process.js";
 const exec = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const skip = isLive ? false : "set ENSEMBLE_LIVE=1 to exercise the real Claude background tool surface";
+const probeSampleIntervalMs = 5_000;
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
+
+/**
+ * Append to `file` what Claude Code lists and shows for its sessions while
+ * `probe` runs. A probe that gives up removes its session, so what the
+ * session printed can only be read before then.
+ */
+async function recordingSessions<T>(probe: Promise<T>, file: string, workerEnv: Record<string, string>): Promise<T> {
+  const settled = new AbortController();
+  const claude = async (...args: string[]): Promise<string> => {
+    const { stdout, stderr } = await exec("claude", args, { env: { ...process.env, ...workerEnv }, timeout: 15_000, signal: settled.signal });
+    return stdout + stderr;
+  };
+  const sampling = (async () => {
+    for (;;) {
+      await delay(probeSampleIntervalMs, undefined, { signal: settled.signal });
+      const roster = await claude("agents", "--json").catch(String);
+      await appendFile(file, `${new Date().toISOString()} claude agents --json\n${roster}\n`);
+      for (const [, id] of roster.matchAll(/"id": *"([^"]+)"/g)) {
+        await appendFile(file, `${new Date().toISOString()} claude logs ${id}\n${await claude("logs", id!).catch(String)}\n`);
+      }
+    }
+  })().catch((error: unknown) => { if (!settled.signal.aborted) throw error; });
+  try {
+    return await probe;
+  } finally {
+    settled.abort();
+    await sampling;
+  }
+}
 
 /** Private settings, placeholder credentials and a private daemon; no model is reached. */
 async function fixture() {
@@ -39,9 +70,14 @@ async function fixture() {
   await writeFile(path.join(xdg, "ensemble", "config.json"), JSON.stringify({
     schema_version: 1, worker_environment: { claude: workerEnv }
   }));
+  // What Claude Code wrote of its sessions. The key beside it is a placeholder.
+  const sessions = path.join(root, "claude-sessions.txt");
+  for (const evidence of [sessions, ...["daemon.log", "jobs", "projects"].map((name) => path.join(config, name))]) {
+    declareFailureEvidence(evidence);
+  }
   const env = { ...workerEnv, XDG_CONFIG_HOME: xdg, TMPDIR: root,
     ENSEMBLE_STATUS: "0", ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: path.join(root, "records") };
-  return { root, workerEnv, env, provider, async close(testFailed = false) {
+  return { root, sessions, workerEnv, env, provider, async close(testFailed = false) {
     let cleanupFailed = false;
     try {
       // This config directory belongs solely to this test. No operator daemon is stopped.
@@ -123,7 +159,7 @@ test("a built-in agent tool nobody has classified is denied while unrelated tool
     delete classification.ListAgents;
     const surfaces: Awaited<ReturnType<typeof plane.probeToolSurface>>[] = [];
     const preparer = new ClaudeStripPreparer({ classification, probe: async (request) => {
-      const surface = await plane.probeToolSurface(request);
+      const surface = await recordingSessions(plane.probeToolSurface(request), f.sessions, f.workerEnv);
       surfaces.push(surface);
       return surface;
     } });

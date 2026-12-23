@@ -12,11 +12,23 @@ machine.
 normal: `codex`, `claude`, `agy` and `zcode` workers need none. `opencode`
 workers need their models declared in it.
 
-**Read it by key, not whole.** Its `worker_environment` section can hold a
-credential, such as a gateway key, and whatever a command prints stays in
-your transcript. Read every other section with
-`jq 'del(.worker_environment)'` on the file, and the variable names alone
-with `jq '.worker_environment // {} | map_values(keys)'`.
+**Read it by key, not whole.** A value in its `worker_environment` section
+can be a credential written inline, such as a gateway key, and you cannot
+tell that this machine's file holds none without reading it. Whatever a
+command prints stays in your transcript, which goes to your model provider
+and, when you are a worker, into the run archive. Two commands between them
+show everything else in the file:
+
+```sh
+jq 'del(.worker_environment)' ~/.config/ensemble/config.json
+jq '.worker_environment // {} | map_values(map_values(if type == "string" then "<written inline>" else . end))' ~/.config/ensemble/config.json
+```
+
+The first prints every other section. The second prints each engine's
+variable names, with the file that holds a value kept in one and a marker
+in place of a value written inline. Where you need an inline value whose
+name shows it is no secret, such as a base URL, read that one by its own
+key: `jq '.worker_environment.<engine>.<VARIABLE>'`.
 
 **It is strict.** An unknown key, an invalid value, invalid JSON, or an
 unsupported `schema_version` stops every run before any worker starts, with
@@ -51,7 +63,7 @@ thing, keep the rest byte for byte, and confirm with a small run.
 | `worker_scope` | `"worker"` or `"run"`: how worker processes are grouped under systemd |
 | `run_record.enabled`, `run_record.dir` | Whether runs are archived, and the data home the archive goes under |
 | `status.enabled`, `status.dir` | Whether runs publish a live status file, and where |
-| `worker_environment.<engine>` | Environment variables given to that engine's workers and to no other engine's |
+| `worker_environment.<engine>` | Environment variables given to that engine's workers and to no other engine's, each a string or `{ "file": "<path>" }` naming the file that holds the value |
 | `opencode_models` | The models `opencode` workers may name |
 | `targets` | Named targets; see [rerouting.md](rerouting.md) |
 | `fallback` | Fallback chains keyed by `engine:model` or `engine`; see [rerouting.md](rerouting.md) |
@@ -143,6 +155,36 @@ inherited value, and reach no other engine's. Everything undeclared is
 inherited from the launching process as usual. This is where a machine
 points an engine at a gateway or a different credential.
 
+A value is a string, or an object naming the file that holds it:
+
+```json
+"worker_environment": {
+  "<engine>": {
+    "<VARIABLE>": "<value>",
+    "<OTHER_VARIABLE>": { "file": "<path>" }
+  }
+}
+```
+
+The path is absolute or starts with `~/`. Any other path, like any other
+shape of value, stops every run before a worker starts. The worker is given
+the file's text without the line endings that close it. Any variable of any
+engine can be kept this way.
+
+The file is read when a worker is dispatched, and before each later turn of
+a held session, so a replaced key reaches the next worker without a new
+run. Codex workers are the exception: they share one app-server for the
+run, which keeps the values it was started with.
+
+A file that is missing, unreadable, empty, not a regular file, or that
+holds a NUL byte refuses the dispatch before the engine starts. The error
+names the entry, as `worker_environment.<engine>.<VARIABLE>`, and the file,
+and never what the file holds. The call's fallback chain then advances, as
+for any engine that cannot be reached. A run that dispatches nothing to
+that engine never reads the file and does not need it. Such a file is the
+operator's to mend, so report the entry and the file. Look at a key file by
+its listing and its size (`ls -l`, `wc -c`), never by printing it.
+
 One consequence for nested runs: the run's own settings
 (`ENSEMBLE_AGENT_CEILING`, the five concurrency variables,
 `ENSEMBLE_RUN_RECORD`, `ENSEMBLE_RUN_RECORD_DIR`, `ENSEMBLE_STATUS`,
@@ -150,6 +192,52 @@ One consequence for nested runs: the run's own settings
 are withheld from Claude workers. A launcher that a Claude worker starts
 resolves them from this file and the defaults. The hold scope is passed
 through, so nested runs still share it.
+
+### Keep a key in a file of its own
+
+A key kept in a file of its own shows in the configuration only as the
+file's path, so the whole configuration can be printed without showing one.
+
+A value written inline is given to the worker as it stands. While one that
+looks like a credential is in the file, each run prints one line on stderr
+that starts `[configuration] ` and names the file and the entries, never a
+value. That line judges by the variable's name and the value's length, so a
+run that prints none has not shown the file to be free of keys.
+
+The file is the operator's. When a run prints that line, or you find a key
+written inline, tell the user which entries, and move one when they ask.
+Before a key moves, tell them that every Ensemble installed on the machine
+reads this one file, each tool's copy of the plugin and any npm
+installation included, and that one too old to know the `file` form refuses
+every run over a configuration that uses it. Those are updated first.
+
+These commands move one key without printing it, for a configuration in its
+usual place. `<name>` is the key file's name, yours to choose:
+
+```sh
+cd ~/.config/ensemble && (
+  umask 077
+  set -C
+  mkdir -p keys &&
+  jq -er '.worker_environment.<engine>.<VARIABLE> | strings' config.json > keys/<name> &&
+  jq '.worker_environment.<engine>.<VARIABLE> = {"file": "~/.config/ensemble/keys/<name>"}' config.json > config.json.new &&
+  mv config.json.new config.json
+)
+```
+
+They leave the key in a file only its owner can read, and change the
+configuration's layout and no other value in it. They stop, with the
+configuration untouched, where the key file already exists or the entry is
+not a value written inline. Find out which before removing anything: a key
+file that was already there may hold the only copy of a key moved earlier,
+while a stop on the entry leaves a new, empty one to remove. Afterwards,
+confirm with a small run that dispatches to that engine, since no other run
+reads the key file.
+
+Moving a key does not recall one already printed. A key that has reached a
+transcript, by your own command or another agent's, has reached a model
+provider and any archive of that session, and needs replacing with its
+provider as well as moving. Say so to the user when you know of one.
 
 ## Where runs are recorded
 

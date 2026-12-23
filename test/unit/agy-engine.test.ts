@@ -1885,6 +1885,9 @@ for (const position of ["opening", "follow-up"] as const) {
     { ending: "stopped at its deadline and shown by agy's record", step: { untilCancelled: true }, timeoutMs: 300, recorded: true, resent: false },
     { ending: "answered malformed and absent from agy's record", step: { result: {} }, timeoutMs: undefined, recorded: false, resent: true },
     { ending: "agy itself cancelled, absent from its record", step: { result: { stopReason: "cancelled" } }, timeoutMs: undefined, recorded: false, resent: true },
+    // agy stops at a limit only once it has worked on the message, so no record is needed.
+    { ending: "ended at its token limit", step: { result: { stopReason: "max_tokens" } }, timeoutMs: undefined, recorded: false, resent: false },
+    { ending: "ended at its request limit", step: { result: { stopReason: "max_turn_requests" } }, timeoutMs: undefined, recorded: false, resent: false },
     // ACP leaves a refused message out of the conversation, whatever the record shows.
     { ending: "answered with a refusal", step: { result: { stopReason: "refusal" } }, timeoutMs: undefined, recorded: true, resent: true }
   ]) {

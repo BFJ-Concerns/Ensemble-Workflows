@@ -1311,10 +1311,12 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
   const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
   try {
     const threadId = await transport.openThread({});
+    let abandonedRecorded = 0;
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => undefined }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => { abandonedRecorded += 1; } }),
       TurnTimeoutError
     );
+    assert.equal(abandonedRecorded, 0, "an acknowledged and started turn was taken for a recorded prompt");
 
     const observed: unknown[] = [];
     let promptsRecorded = 0;
@@ -1350,10 +1352,12 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
   try {
     const threadId = await transport.openThread({});
+    let abandonedRecorded = 0;
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => undefined }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => { abandonedRecorded += 1; } }),
       TurnTimeoutError
     );
+    assert.equal(abandonedRecorded, 0, "an acknowledged and started turn was taken for a recorded prompt");
     const observed: unknown[] = [];
     let promptsRecorded = 0;
     const second = await transport.runTurn(threadId, "second turn, live", {

@@ -21,7 +21,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
 import { WhitespaceStream } from "../../src/whitespace-stream.js";
-import { laterTurnPrompt, openingPrompt, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
+import { laterTurnPrompt, openingPrompt, previousFailureNotice, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import {
   ZCodeEngineAdapter,
   assertZCodePromptFits,
@@ -630,10 +630,11 @@ test("a held zcode retry includes the task until a run of that turn has made a m
         if (position === "follow-up") assert.equal(await session.send("first prompt"), "first answer");
         const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
         assert.deepEqual(await session.send("TASKMARK", { schema }), { ok: true });
-        const retry = runner.runs.at(-1)!.prompt;
-        assert.match(retry, /A previous attempt failed \(/);
-        assert.ok(retry.endsWith("TASKMARK"));
-        assert.equal(retry.startsWith(WORKER_STANDING_INSTRUCTIONS), position === "opening");
+        const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
+        const previousFailure = { kind, message };
+        assert.equal(runner.runs.at(-1)!.prompt, position === "opening"
+          ? openingPrompt({ task: "TASKMARK", schema, previousFailure })
+          : `${previousFailureNotice(previousFailure)}\n\n${laterTurnPrompt({ task: "TASKMARK", schema })}`);
         await session.close();
       } finally {
         await runtime.close();

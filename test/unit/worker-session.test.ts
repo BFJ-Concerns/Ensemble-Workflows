@@ -790,6 +790,8 @@ interface ScriptedClaudeTurn {
    * ignores them.
    */
   arrival?: ((sent: string) => string) | "withheld" | "refused";
+  /** Why the valve refused, for a turn whose arrival is `"refused"`. */
+  refusal?: string;
   /** How many polls the session stays busy on this turn before its reply is written. Default 0. */
   busyPolls?: number;
 }
@@ -858,7 +860,7 @@ class SessionFakeControlPlane implements ClaudeControlPlane {
     this.steeredMidTurn.push(this.#open !== null);
     const turn = this.#turns.shift() ?? {};
     if (turn.arrival === "refused") {
-      return { submitted: false, reason: "fake valve refused" };
+      return { submitted: false, reason: turn.refusal ?? "fake valve refused" };
     }
     if (turn.arrival === "withheld") {
       this.#withheld = { message, turn };
@@ -1248,7 +1250,12 @@ test("a submitted follow-up that never lands is replaced, not repeated", async (
 
 test("a follow-up the valve never submitted is sent again with the latest failure after it", async () => {
   await withClaudeRuntime(
-    [{ text: "first reply" }, { arrival: "refused" }, { arrival: "refused" }, { text: "second reply" }],
+    [
+      { text: "first reply" },
+      { arrival: "refused", refusal: "the first refusal" },
+      { arrival: "refused", refusal: "the second refusal" },
+      { text: "second reply" }
+    ],
     async (runtime, controlPlane) => {
       const records = captureRecords(runtime);
       const session = runtime.createWorkerSession({ engine: "claude", maxAttempts: 3 });
@@ -1259,6 +1266,9 @@ test("a follow-up the valve never submitted is sent again with the latest failur
       const failures = records.at(-1)!.attempts.map((attempt) => attempt.failure);
       const after = (failure: PreviousAttemptFailure | null | undefined) => `now fix the tests\n\n${previousFailureNotice(failure!)}`;
       assert.deepEqual(controlPlane.steered, ["now fix the tests", after(failures[0]), after(failures[1])]);
+      assert.match(controlPlane.steered[1]!, /the first refusal/);
+      assert.match(controlPlane.steered[2]!, /the second refusal/);
+      assert.doesNotMatch(controlPlane.steered[2]!, /the first refusal/);
       assert.equal(records.at(-1)?.attempts[0]?.failure?.kind, "claude-valve-error");
       await runtime.close();
     }

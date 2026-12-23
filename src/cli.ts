@@ -629,7 +629,9 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         // which worker failed and why; the archive holds the full account.
         // The direct-agent form is exempt: its collapse is the run's own
         // failure, and the terminal diagnosis already renders every attempt.
-        if (invocation.kind === "agent") {
+        // One that leaves as its last target's refusal is reported as that
+        // refusal alone, so this line is where its chain is accounted for.
+        if (invocation.kind === "agent" && event.params.leaves !== true) {
           return;
         }
         const engine = event.method.slice(0, -"/agentFailed".length);

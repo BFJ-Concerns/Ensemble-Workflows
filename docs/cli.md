@@ -256,7 +256,8 @@ Logs and diagnostics go to stderr. These lines are written there:
   when recording is enabled.
 - `[<engine>] agent <id> (<label>) failed after N attempts — <cause>` — a
   workflow worker that failed, with its cause. A single `ensemble agent` run
-  reports its failure in its own final diagnostic instead. When a fallback chain was used, the line
+  reports its failure in its own final diagnostic instead, and has this line
+  only where its chain's last target refused before a worker started. When a fallback chain was used, the line
   reads `failed after N attempts (<count> <ending>, …) across M chain
   targets — the first target's failure, on <engine>/<model>: <cause>; the last
   target's failure: <cause>`. Each attempt is counted by how it ended:
@@ -264,7 +265,8 @@ Logs and diagnostics go to stderr. These lines are written there:
   no answer`, `lost` where the worker or its engine's process was gone before
   it answered, `refused` where the engine or its provider would not run it,
   `timed out`, or `failed` for anything else. N counts every attempt in the
-  run record, the refusals that `maxAttempts` leaves out included.
+  run record, the refusals that `maxAttempts` leaves out included. A last
+  target that failed before its first attempt is in M and not in N.
 - `[<engine>] agent <id> (<label>) answered by fallback entry <n> …` — a
   fallback entry answered. Each refused target is named with its engine,
   model, classification rule and diagnostic; quoted engine stderr is labelled

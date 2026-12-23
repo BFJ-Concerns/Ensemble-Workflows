@@ -1,4 +1,4 @@
-import { isTimeoutFailureKind, isWhitespaceStreamFailureKind, isWorkerLossFailureKind } from "./cost-rollup.js";
+import { isTimeoutFailureKind, isWorkerLossFailureKind } from "./cost-rollup.js";
 
 import type { RuntimeAgentAttemptRecord } from "./run-record.js";
 
@@ -12,13 +12,22 @@ export interface AttemptTallyEntry {
  * How an attempt ended, for a person reading the call's failure:
  *
  * - `answered`: a model gave an answer, which the call could not use;
- * - `ended with no answer`: the turn ended, or was stopped, with nothing in it;
+ * - `ended with no answer`: the turn ended, or was stopped, with nothing in it
+ *   that could be read as an answer;
  * - `lost`: the worker, or the engine process it ran on, was gone before it answered;
  * - `refused`: the engine or its provider would not run the worker;
  * - `timed out`: a deadline ended it;
  * - `failed`: any other failure, which its own account explains.
  */
 export type AttemptTallyWord = "answered" | "ended with no answer" | "lost" | "refused" | "timed out" | "failed";
+
+/** The failures that come after a model's answer was read, and are about that answer. */
+const UNUSABLE_ANSWER_KINDS: ReadonlySet<string> = new Set(["invalid-json", "schema-validation"]);
+
+/** Workers gone before they answered, under names that do not say so (`isWorkerLossFailureKind` knows the rest). */
+const LOST_BEFORE_ANSWERING_KINDS: ReadonlySet<string> = new Set([
+  "AppServerExitedError", "claude-registration-timeout", "claude-first-life-timeout"
+]);
 
 /** A call's attempts counted by how each ended, in the order the endings first came. */
 export function tallyAttempts(attempts: readonly RuntimeAgentAttemptRecord[]): AttemptTallyEntry[] {
@@ -31,11 +40,10 @@ export function tallyAttempts(attempts: readonly RuntimeAgentAttemptRecord[]): A
 }
 
 function attemptTallyWord({ status, failure, classification }: RuntimeAgentAttemptRecord): AttemptTallyWord {
-  if (status === "complete") return "answered";
   const kind = failure?.kind ?? "";
+  if (status === "complete" || UNUSABLE_ANSWER_KINDS.has(kind)) return "answered";
   if (isTimeoutFailureKind(kind)) return "timed out";
-  if (isWorkerLossFailureKind(kind) || kind === "AppServerExitedError") return "lost";
-  if (kind === "empty-output" || isWhitespaceStreamFailureKind(kind)) return "ended with no answer";
-  if (classification?.class === "output") return "answered";
+  if (isWorkerLossFailureKind(kind) || LOST_BEFORE_ANSWERING_KINDS.has(kind)) return "lost";
+  if (classification?.class === "output") return "ended with no answer";
   return classification?.class === "availability" ? "refused" : "failed";
 }

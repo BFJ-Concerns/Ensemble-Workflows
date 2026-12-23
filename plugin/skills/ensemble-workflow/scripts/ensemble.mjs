@@ -20516,6 +20516,12 @@ function resolveLeanStart(engine, support) {
 }
 
 // src/attempt-tally.ts
+var UNUSABLE_ANSWER_KINDS = /* @__PURE__ */ new Set(["invalid-json", "schema-validation"]);
+var LOST_BEFORE_ANSWERING_KINDS = /* @__PURE__ */ new Set([
+  "AppServerExitedError",
+  "claude-registration-timeout",
+  "claude-first-life-timeout"
+]);
 function tallyAttempts(attempts) {
   const counts = /* @__PURE__ */ new Map();
   for (const attempt of attempts) {
@@ -20525,12 +20531,11 @@ function tallyAttempts(attempts) {
   return [...counts].map(([ending, count]) => ({ ending, attempts: count }));
 }
 function attemptTallyWord({ status, failure, classification }) {
-  if (status === "complete") return "answered";
   const kind = failure?.kind ?? "";
+  if (status === "complete" || UNUSABLE_ANSWER_KINDS.has(kind)) return "answered";
   if (isTimeoutFailureKind(kind)) return "timed out";
-  if (isWorkerLossFailureKind(kind) || kind === "AppServerExitedError") return "lost";
-  if (kind === "empty-output" || isWhitespaceStreamFailureKind(kind)) return "ended with no answer";
-  if (classification?.class === "output") return "answered";
+  if (isWorkerLossFailureKind(kind) || LOST_BEFORE_ANSWERING_KINDS.has(kind)) return "lost";
+  if (classification?.class === "output") return "ended with no answer";
   return classification?.class === "availability" ? "refused" : "failed";
 }
 
@@ -34489,8 +34494,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
       if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
-        if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
-          this.#announceFailure(engineName, identity, agentId, agentRecord, error);
+        const decision = agentRecord.attempts.at(-1)?.chainDecision;
+        if (decision === "exhausted" || decision === "advanced" && this.#runSettlementCause(error) === null && !(error instanceof BudgetExceededError) && !(error instanceof SessionClosedError)) {
+          this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
           markRunEnding(error);
@@ -34550,9 +34556,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * advanced, how the call's own target was lost, so an exhausted chain
    * reads as its first and last targets' failures beside the count, never
    * as a new failure of its own. Both are null where no chain was declared.
+   * `leaves` says the call throws `thrown` rather than resolving a value:
+   * its last target may then have failed before any attempt was numbered,
+   * and `thrown` alone says how.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown) {
-    const failure = settledFailureAccount(agentRecord);
+  #announceFailure(engine, identity, agentId, agentRecord, thrown, leaves = false) {
+    const unattempted = leaves && agentRecord.attempts.at(-1)?.chainDecision === "advanced";
+    const failure = unattempted ? failureFromError(thrown) : settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
     const [declared] = advancesOf(agentRecord);
     this.#emitEvent({
@@ -34564,7 +34574,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
         status: agentRecord.status,
         attempts: agentRecord.attempts.length,
         attemptEndings: tallyAttempts(agentRecord.attempts),
-        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord),
+        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord) + (unattempted ? 1 : 0),
+        leaves,
         firstTarget: declared === void 0 ? null : { target: declared.target, failure: declared.failure },
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
@@ -43589,7 +43600,7 @@ async function runEnsembleCli(argv, options = {}) {
         return;
       }
       if (event.method.endsWith("/agentFailed")) {
-        if (invocation.kind === "agent") {
+        if (invocation.kind === "agent" && event.params.leaves !== true) {
           return;
         }
         const engine = event.method.slice(0, -"/agentFailed".length);

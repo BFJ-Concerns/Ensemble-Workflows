@@ -410,6 +410,7 @@ test("a text call's exhausted attempts resolve null with the account on the reco
             // No chain declared, so no count of chain targets to carry.
             attemptEndings: [{ ending: "ended with no answer", attempts: 2 }],
             targetsTried: null,
+            leaves: false,
             firstTarget: null,
             failure: { kind: "empty-output", message: "agent returned empty text on attempt 2" },
             // An answered failure has no thrown error for the diagnosis

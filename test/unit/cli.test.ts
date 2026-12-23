@@ -15,7 +15,7 @@ import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
-import { AppServerExitedError, AppServerSystemError, CodexSubstrateRefusedError, EngineShutdownError, StopUnconfirmedError } from "../../src/errors.js";
+import { AppServerExitedError, AppServerSystemError, ClaudeDispatchError, CodexSubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, StopUnconfirmedError } from "../../src/errors.js";
 import { HoldManager, enumerateHolds } from "../../src/holds.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
@@ -4342,6 +4342,61 @@ test("an exhausted chain counts each attempt by how it ended, and as answered on
 
   const answered = await run([async () => turn("not json"), async () => turn("")], 'schema: { type: "object" },');
   assert.ok(answered.stderr.includes(`failed after 3 attempts (1 lost, 1 answered, 1 ended with no answer) across 2 chain targets — ${first}`), answered.stderr);
+});
+
+test("only a reply that held an answer counts as answered, and a worker that never came to life as lost", async () => {
+  const failing = (kind: string) => async (): Promise<EngineAttemptResult> =>
+    ({ ...turn(""), attemptFailure: { kind, message: "fixture" } as NonNullable<EngineAttemptResult["attemptFailure"]> });
+  for (const [engine, kind, word] of [
+    ["agy", "agy-invalid-prompt-reply", "ended with no answer"],
+    ["claude", "claude-registration-timeout", "lost"], ["claude", "claude-first-life-timeout", "lost"],
+    ["claude", "claude-prompt-editor", "refused"], ["claude", "claude-poll-timeout", "timed out"],
+    ["agy", "agy-prompt-error", "failed"], ["agy", "agy-quota-reached", "refused"]
+  ] as const) {
+    const { stderr } = await runChainScript(
+      `export const meta = { name: "ending-words" };
+       return await agent("work", { engine: "codex", model: "first", fallback: [{ engine: "${engine}", model: "last" }] });`,
+      [
+        new ChainEngine("codex", [async () => { throw new CodexSubstrateRefusedError(undefined, new Error("gone")); }]),
+        new ChainEngine(engine, [failing(kind)])
+      ],
+      1
+    );
+    assert.ok(stderr.includes(word === "refused" ? "2 attempts (2 refused)" : `2 attempts (1 refused, 1 ${word})`), `${kind}: ${stderr}`);
+  }
+});
+
+test("a single agent whose chain ends in a throw says how its first target was lost", async () => {
+  const refuse = (message: string) => async () => { throw new CodexSubstrateRefusedError(undefined, new Error(message)); };
+  for (const last of ["refuses", "cannot be prepared", "has a worker"] as const) {
+    const stderr = new CaptureStream();
+    const claude = new ChainEngine("claude", last === "has a worker" ? [async () => turn("")] : [
+      async () => { throw new ClaudeDispatchError("last unavailable"); }
+    ]);
+    if (last === "cannot be prepared") {
+      claude.createInvocation = () => { throw new InvalidAgentOptionValueError("effort", "low", "absent"); };
+    }
+    const directory = await mkdtemp(path.join(tmpdir(), "cli-agent-chain-"));
+    try {
+      assert.equal(await runEnsembleCli([
+        "agent", "--engine=codex", "--model=primary", "--fallback", '[{"engine":"claude","model":"last"}]', "--max-attempts", "1", "hello"
+      ], {
+        cwd: directory, stdout: new CaptureStream(), stderr, runRecordDir: null, statusDir: null,
+        createRuntime: async () => new EnsembleRuntime({
+          engines: new EngineRegistry([new ChainEngine("codex", [refuse("primary unavailable")]), claude]), defaultMaxAttempts: 1
+        })
+      }), 1);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    assert.match(stderr.text(), /primary unavailable/, last);
+    const line = stderr.text().split("\n").find((candidate) => candidate.includes("failed after"));
+    if (last === "has a worker") {
+      assert.equal(line, undefined, "the final diagnostic lists every attempt itself");
+      continue;
+    }
+    assert.match(line ?? "", last === "refuses"
+      ? /failed after 2 attempts \(2 refused\) across 2 chain targets — the first target's failure, on codex\/primary: .*primary unavailable; the last target's failure: .*last unavailable/
+      : /failed after 1 attempt \(1 refused\) across 2 chain targets — the first target's failure, on codex\/primary: .*primary unavailable; the last target's failure: InvalidAgentOptionValueError: .*effort/);
+  }
 });
 
 test("the sentinel carries worker outcomes, so `complete` cannot mean every worker failed", async () => {

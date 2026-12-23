@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 
-import { AgentCwdRejectedError } from "./errors.js";
+import { AgentCwdRejectedError, PreSpawnAuthorError, WorktreeCreationError } from "./errors.js";
 import { GitWorktreeIsolationManager } from "./worktree-isolation.js";
 
 import type { AgentOptions } from "./types.js";
@@ -37,13 +37,25 @@ export class AgentPlacementManager {
     assertDirectory(requestedCwd, () => statSync(requestedCwd));
   }
 
+  /**
+   * Whatever stops a worktree being made leaves as a rejection raised before
+   * a worker exists: git failing at a step before the checkout, and a
+   * supplied manager's own error, are a `WorktreeCreationError` with nothing
+   * known to be left behind.
+   */
   async open(options: Pick<Partial<AgentOptions>, "cwd" | "isolation">, signal?: AbortSignal): Promise<AgentPlacement> {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     if (options.isolation !== "worktree") {
       return { cwd: requestedCwd };
     }
 
-    const worktree = await this.#worktreeManager.create(requestedCwd, signal === undefined ? {} : { signal });
+    let worktree: IsolatedWorktree;
+    try {
+      worktree = await this.#worktreeManager.create(requestedCwd, signal === undefined ? {} : { signal });
+    } catch (error) {
+      if (error instanceof PreSpawnAuthorError) throw error;
+      throw new WorktreeCreationError(error instanceof Error ? error.message : String(error), null, { cause: error });
+    }
     return { cwd: worktree.path, worktree };
   }
 

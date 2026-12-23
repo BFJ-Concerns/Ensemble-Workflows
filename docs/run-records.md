@@ -960,7 +960,7 @@ The fields present throughout a record's lifetime are:
 - `termination_cause`: the `{ kind, message }` that settled the agent at that
   status when the runtime decided it — a run that ended under the worker, or a
   deadline or silence bound the runtime enforced — and `null` when the attempts already name the
-  cause. An unsettled dispatch record carries `"record-unsettled"`: the writer has not yet observed an outcome, and a reaped record retains that account. A close failure after a completed attempt carries the close error here. Two deadline kinds are distinguished: `"turn-timeout"` (the per-agent
+  cause. An unsettled dispatch record carries `"record-unsettled"`: the writer has not yet observed an outcome, and a reaped record retains that account. A close failure after a completed attempt carries the close error here, and a call refused on a fallback entry before that entry's first attempt carries that refusal. Two deadline kinds are distinguished: `"turn-timeout"` (the per-agent
   turn deadline expired while the worker was still going) and
   `"request-timeout"` (a transport request deadline expired because the engine
   never answered a request). The first means a slow worker; the second, an

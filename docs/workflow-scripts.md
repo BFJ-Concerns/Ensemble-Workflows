@@ -344,6 +344,10 @@ rejected after siblings have already started. If the error is uncaught, the
 run fails and cuts those siblings short; their spend and side effects are
 not undone.
 
+A worktree that could not be made for an `isolation: "worktree"` call
+(`WorktreeCreationError`) propagates too, whatever stopped it: a failing
+checkout hook, a repository with no commit, a full disk.
+
 A budget refusal (`BudgetExceededError`) also propagates when a dispatch or
 session turn is not admitted. If uncaught, it fails the run; the manifest and
 completion sentinel record the refusal as the run's error. The message names
@@ -1086,7 +1090,8 @@ Two kinds of failure still throw, so that a broken script or a stopped run
 cannot pass silently:
 
 - Errors raised before a worker exists: an invalid option, a placement that
-  could not be opened, an engine refusing the dispatch itself
+  could not be opened (`WorktreeCreationError` for a worktree that could not
+  be made), an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
   be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal

@@ -14697,7 +14697,7 @@ var WorktreePlacementRejectedError = class extends AgentOptionRejectedError {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
   }
 };
-var WorktreeCreationError = class extends EnsembleError {
+var WorktreeCreationError = class extends PreSpawnAuthorError {
   left;
   remains;
   unseen;
@@ -20234,12 +20234,24 @@ var AgentPlacementManager = class {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     assertDirectory(requestedCwd, () => statSync3(requestedCwd));
   }
+  /**
+   * Whatever stops a worktree being made leaves as a rejection raised before
+   * a worker exists: git failing at a step before the checkout, and a
+   * supplied manager's own error, are a `WorktreeCreationError` with nothing
+   * known to be left behind.
+   */
   async open(options, signal) {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     if (options.isolation !== "worktree") {
       return { cwd: requestedCwd };
     }
-    const worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
+    let worktree;
+    try {
+      worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
+    } catch (error) {
+      if (error instanceof PreSpawnAuthorError) throw error;
+      throw new WorktreeCreationError(error instanceof Error ? error.message : String(error), null, { cause: error });
+    }
     return { cwd: worktree.path, worktree };
   }
   async close(placement) {
@@ -34972,7 +34984,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       return;
     }
     record.status = "failed";
-    record.terminationCause = record.attempts.at(-1)?.status === "complete" || attemptedFailureAccount(record) === null ? failedWithoutAttemptCause(error, record.attempts.length > 0) : null;
+    record.terminationCause = lastAttemptLeavesCauseUnsaid(record) || attemptedFailureAccount(record) === null ? failedWithoutAttemptCause(error, record.attempts.length > 0) : null;
   }
   /**
    * One target's placement, invocation, and bounded attempts. Resolves to
@@ -35907,8 +35919,12 @@ function targetsTriedOf(record) {
   }
   return advancesOf(record).length + (record.attempts.at(-1)?.chainDecision === "advanced" ? 0 : 1);
 }
+function lastAttemptLeavesCauseUnsaid(record) {
+  const last = record.attempts.at(-1);
+  return last?.status === "complete" || last?.chainDecision === "advanced";
+}
 function settledFailureAccount(record) {
-  if (record.attempts.at(-1)?.status === "complete" && record.terminationCause !== null) {
+  if (lastAttemptLeavesCauseUnsaid(record) && record.terminationCause !== null) {
     return record.terminationCause;
   }
   return attemptedFailureAccount(record) ?? record.terminationCause ?? {

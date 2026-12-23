@@ -147,6 +147,9 @@ export interface EngineAttemptFailure {
     | "agy-worker-lost"
     | "agy-prompt-cut"
     | "agy-message-too-long"
+    | "agy-strip-refused"
+    | "agy-strip-unread"
+    | "agy-strip-unchecked"
     | "zcode-run-error"
     | "zcode-worker-lost";
   message: string;
@@ -571,7 +574,9 @@ export class CodexEngineAdapter implements EngineAdapter {
  * reused by every later one, so the session's context — and its prompt
  * cache — accumulates on the server side. Retries stay in-session too: a
  * failed attempt's correction rides the same thread as a follow-up turn,
- * unlike the one-shot invocation whose retries open a fresh thread.
+ * unlike the one-shot invocation whose retries open a fresh thread. A retry
+ * carries the turn's prompt as well until Codex has recorded it on the
+ * thread.
  */
 class CodexWorkerSession implements EngineWorkerSession {
   #options: EngineTurnOptions;
@@ -602,30 +607,37 @@ class CodexWorkerSession implements EngineWorkerSession {
   }
 
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation {
+    /** Whether the thread holds this turn's prompt. */
+    let promptRecorded = false;
     return {
-      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context)
+      runAttempt: (context) =>
+        this.#runTurnAttempt(prompt, turn.schema, context, promptRecorded, () => { promptRecorded = true; })
     };
   }
 
   async #runTurnAttempt(
     prompt: string,
     schema: JsonSchema | undefined,
-    context: EngineAttemptContext
+    context: EngineAttemptContext,
+    promptRecorded: boolean,
+    onPromptRecorded: () => void
   ): Promise<EngineAttemptResult> {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    // In-session correction: the thread already holds the prompt and the
-    // failed reply, so the correction names only the failure — restating
-    // the whole prompt would spend cache re-reading what the thread knows.
-    const message =
-      context.previousFailure === undefined
-        ? prompt
-        : previousFailureNotice(context.previousFailure);
+    // Where the thread holds the prompt, a correction names only the failure:
+    // restating the prompt would spend cache re-reading what the thread knows.
+    // An attempt can also fail before the prompt gets there — the thread did
+    // not open, or Codex refused the turn — and the failure alone would then
+    // reach a worker never told its task.
+    const message = promptRecorded && context.previousFailure !== undefined
+      ? previousFailureNotice(context.previousFailure)
+      : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
+        onPromptRecorded,
         ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
         ...(schema !== undefined ? { schema: normaliseForCodexOutputSchema(schema) } : {}),
         ...(this.#options.model !== undefined ? { model: this.#options.model } : {}),

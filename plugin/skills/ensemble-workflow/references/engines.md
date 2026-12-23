@@ -216,7 +216,8 @@ Each attempt is one run of the opencode CLI.
   Every session the runtime made is titled `ensemble-worker`, a finished
   worker's included; delete the ones the killed run left. Keep
   `--standalone`: without it the command starts the background service
-  itself. Where the runtime stopped a worker and could not make its
+  itself. Where the runtime stopped a worker, or something outside
+  killed the worker or its server, and the runtime could not make its
   session safe, stderr names the session and gives the same command.
   opencode 1 has no such service and resumes nothing.
 - **`strip`:** the call is refused before the worker spawns where a
@@ -370,8 +371,8 @@ Each attempt is one run of the opencode CLI.
   provider, charged for its own input, and spend counts the input of
   every step. A worker that makes many tool calls spends far more than
   its prompt and its answer hold. The calls of a worker's own subagents
-  are not counted, so a worker that delegates costs more than its record
-  and the run's budget show.
+  are added when the worker ends, so until then a worker that delegates
+  has cost more than the run's budget shows.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`
@@ -391,12 +392,14 @@ Each worker is one session of Google's Antigravity CLI.
   `~/.gemini/skills` or a plugin. The error names the skill. The strip is
   confirmed again as each turn starts, `agy`'s automatic follow-ups and
   subagents included, which adds about a second. A skill added during the
-  run is hidden, or the call is refused if `agy` cannot hide it. The call is
-  also refused, and the answer dropped, where `agy`'s own record cannot be
-  read or shows a turn that ran without the check. After a turn that ran
-  without the check a held session is refused every later message, so open a
-  new one. A record that cannot be read refuses that answer alone. An
-  `agents` strip also takes away the skills `agy` itself ships.
+  run is hidden, or the attempt fails if `agy` cannot hide it. The attempt
+  also fails, and the answer is dropped, where `agy`'s own record cannot be
+  read or shows a turn that ran without the check. Where the
+  check could not be completed as a turn started, a remaining fallback entry
+  takes the call. A held session is lost after a turn that ran without the check, so
+  open a new one; only where that was its first message does the session go
+  on, with a new worker. A record that cannot be read costs that answer
+  alone. An `agents` strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …
   Resets in 3h12m5s.` The runtime fails the attempt for availability as
@@ -501,8 +504,9 @@ shown no skill listing, and on `codex` a `$name` mention loads no skill.
   still start processes from its shell.
 - Where the runtime cannot confirm the capability is gone, the call is
   refused before the worker spawns. On `agy` a `skills` strip can also be
-  refused after the worker has started, and may then have done some work. It
-  never runs unstripped in silence. A `skills` strip on `codex` is the
+  found not to hold after the worker has started, which fails the attempt,
+  and the worker may then have done some work. It never runs unstripped in
+  silence. A `skills` strip on `codex` is the
   exception: see its section above.
 - A run-wide `--strip` and a call's own `strip` add together. A call cannot
   lift a run-wide strip.

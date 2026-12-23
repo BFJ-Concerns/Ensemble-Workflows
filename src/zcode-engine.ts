@@ -515,8 +515,8 @@ class ZCodeEngineInvocation implements EngineInvocation {
 /**
  * One held zcode worker: a persisted ZCode session, created by its first
  * run and resumed by every later one, so the session's context and prompt
- * cache accumulate. A retry sends only the correction if ZCode accepted
- * the turn's prompt. The session is lost when ZCode no longer finds it.
+ * cache accumulate. A retry sends only the correction if ZCode is known to
+ * have stored the turn's prompt. The session is lost when ZCode no longer finds it.
  */
 class ZCodeWorkerSession implements EngineWorkerSession {
   #settings: ZCodeTurnSettings;
@@ -903,9 +903,6 @@ class ZCodeStream {
     observe(() => this.#context.onOutput?.());
     if (!isRecord(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
-    if (event.type === "turn.started" || (event.type === "result" && event.outcome === "finished")) {
-      this.#onPromptDelivered?.();
-    }
     if (event.type === "result") {
       this.#result = event;
       const usage = isRecord(event.usage) ? usageBreakdown(event.usage) : null;
@@ -926,8 +923,15 @@ class ZCodeStream {
     }
   }
 
-  /** A model request's start names the served model; its completion carries its usage. */
+  /**
+   * A model request's start names the served model; its completion carries its
+   * usage. A request is also the first sign that the session holds the run's
+   * prompt. `turn.started` comes before zcode runs its prompt hooks and stores
+   * the prompt: a run killed there leaves a session that never saw it, and one
+   * a hook blocks still ends `finished` (zcode 0.17.1).
+   */
   #request(payload: Record<string, unknown>): void {
+    this.#onPromptDelivered?.();
     const model = typeof payload.modelId === "string" ? `${payload.providerId as string}/${payload.modelId}` : null;
     const reasoning = isRecord(payload.modelCall) && isRecord(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown"

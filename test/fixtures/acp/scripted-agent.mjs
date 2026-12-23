@@ -10,7 +10,7 @@
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
 //     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
-//     unhooked?: number[], keepsNoRecord?: true,
+//     unhooked?: number[], unhookedOnce?: path, keepsNoRecord?: true,
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
@@ -51,7 +51,8 @@
 // `end_turn` with no more, and the steps left are played at the next prompt.
 // `hooks` makes it run none, heed none, or run none without a gateway;
 // `unhooked` lists the turns, counted from 0 as this process starts them, that
-// run none. A cancel kills the hook a turn waits on. `addsFirst` is a skill directory a session without a
+// run none, and `unhookedOnce` has only the first turn across processes run
+// none, which leaves that file. A cancel kills the hook a turn waits on. `addsFirst` is a skill directory a session without a
 // gateway creates just before its first prompt.
 // `launches` is a file that gains one JSON line per start: its arguments, and whether a
 // gateway was set.
@@ -136,7 +137,9 @@ async function startTurn(conversationId, workspaces = furtherDirectories) {
   const turn = turnsStarted++;
   const gathered = loadedSurface(workspaces);
   const manifest = path.join(argument("--add-dir") ?? "", ".agents", "hooks.json");
-  const runs = !(gateway === undefined && script.unhooked?.includes(turn)) && script.hooks !== "never" && !(script.hooks === "signed-out" && gateway === undefined);
+  const once = gateway === undefined && script.unhookedOnce !== undefined && !existsSync(script.unhookedOnce);
+  if (once) writeFileSync(script.unhookedOnce, "");
+  const runs = !once && !(gateway === undefined && script.unhooked?.includes(turn)) && script.hooks !== "never" && !(script.hooks === "signed-out" && gateway === undefined);
   if (argument("--add-dir") === undefined || !existsSync(manifest) || !runs) return gathered;
   const [{ command }] = Object.values(JSON.parse(readFileSync(manifest, "utf8")))[0].PreInvocation;
   const child = spawn("sh", ["-c", `exec ${command}`], { stdio: ["pipe", "pipe", "ignore"] });

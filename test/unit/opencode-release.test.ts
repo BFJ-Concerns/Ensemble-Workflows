@@ -163,6 +163,7 @@ function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeo
     options: timeoutMs === undefined ? {} : { timeoutMs },
     runner: {
       run: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, ...run }),
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => exported === null
         ? { status: "command-failed", exitCode: 1, signal: null, stderr: "Session not found" }
         : { status: "ok", stdout: exported },
@@ -254,6 +255,7 @@ test("an opencode worker that only narrated is retried as one that gave an empty
         prompts.push(prompt);
         return { exitCode: 0, signal: null, stdout: runs[prompts.length - 1]!.stream, stderr: "", durationMs: 1 };
       },
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => ({ status: "ok", stdout: runs[prompts.length - 1]!.exports[1]! }),
       deleteSession: async () => null
     } })])
@@ -280,6 +282,7 @@ test("a refused strip or lean start on opencode throws, and no fallback entry ta
           models.push(providerModel);
           throw refusal;
         },
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("no worker ran"),
         deleteSession: async () => null
       } })])
@@ -306,6 +309,7 @@ test("an opencode attempt cut short keeps the text of every step it had finished
         void invocation.close();
         return { exitCode: null, signal: "SIGTERM", stdout: stream, stderr: "", durationMs: 1 };
       },
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => assert.fail("a cancelled run must not export"),
       deleteSession: async () => null
     }
@@ -385,7 +389,7 @@ async function withRetryingOpenCode(
   const line = (event: object) => `echo '${JSON.stringify({ sessionID: "ses_a", ...event })}'`;
   await writeFile(bin, `#!/bin/sh
 [ "$1" = --version ] && { echo 'opencode v2.6.7'; exit 0; }
-[ "$1" = --standalone ] && exit 0
+[ "$1" = --standalone ] && { echo '{"data":[{"id":"ses_a"}]}'; exit 0; }
 retry() { ${line({ type: "retry", error: retrying.error })}; }
 finish() { ${line({ type: "step_finish", part: { type: "step-finish", reason: "tool-calls" } })}; }
 say() { ${line({ type: "text", part: { type: "text", text: "WORDS" } })}; }

@@ -1074,9 +1074,14 @@ The fields present throughout a record's lifetime are:
     first two are `null` where opencode could not be started),
     `parse-failed` or `unusable` (each with an `error`), and on a failure
     the provider's `http_status` and opencode 2's `error_type` (such
-    as `provider.quota`) where the error carried them. An attempt stopped by
-    its deadline, for streaming only whitespace or by cancellation supplies
-    none of these. One stopped for a broken
+    as `provider.quota`) where the error carried them. `subagent_sessions`
+    says whether the attempt's usage takes in the sessions of the worker's
+    subagents: `{ status: "counted", sessions }`, with how many there were, or
+    `{ status: "unavailable", error }` where opencode could not be asked and
+    the usage is the worker's own alone. It is absent where no subagent was
+    found. An attempt stopped by its deadline or for streaming only whitespace
+    supplies `subagent_sessions` alone, and a cancelled one none of these: its
+    subagents are not counted. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
     `session_export`; its `http_status` and `error_type` are those of the
     error opencode was retrying on.
@@ -1116,14 +1121,14 @@ The fields present throughout a record's lifetime are:
     manager did not report the scope's processes; the process group's
     membership could not be read; or the command was cut short where no
     scope held it, so a process it had started outside its process group
-    was never visible. An opencode 2 session whose turn was cut off, and
-    which could not be deleted, is listed here too, even when the run's own
-    ending cut it short: `owner` names the session and `reason` gives the
-    command that clears it. `reason` is a description, not a fixed vocabulary.
-    The key is absent when the attempt has
-    no such stop. It does not change the attempt's `status` or the run's
-    outcome. A command the run's own ending cut short is reported by the
-    completion sentinel's `teardown_error` instead.
+    was never visible. An opencode 2 session whose turn was cut off, or may
+    have been, and which could not be deleted, is listed here too, even when
+    the run's own ending cut it short: `owner` names the session and
+    `reason` gives the command that clears it. `reason` is a description,
+    not a fixed vocabulary. The key is absent when the attempt has no such
+    stop. It does not change the attempt's `status` or the run's outcome. A
+    command the run's own ending cut short is reported by the completion
+    sentinel's `teardown_error` instead.
   - `app_server_diagnostic`: Codex's own account of the failure,
     `{ code, http_status_code, message, payload }`. `code` is the condition
     Codex named; `http_status_code` is the provider status Codex forwarded
@@ -1280,7 +1285,7 @@ on the same target.
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
-| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent; or its skills could not be read again as a turn of a stripped worker started, and that turn was stopped |
+| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
@@ -1291,6 +1296,9 @@ on the same target.
 | `agy.background-silence` | `unclassified` | agy sent no session updates for 15 minutes while Ensemble waited for a background command or its automatic follow-up |
 | `agy.prompt-cut` | `unclassified` | agy's own record of the conversation shows it cut the turn's message, so the reply answered part of the prompt (kind `agy-prompt-cut`) |
 | `agy.message-too-long` | `unclassified` | The attempt's message had grown past what agy shows whole since the call was admitted, and was not sent (kind `agy-message-too-long`) |
+| `agy.strip-refused` | `unclassified` | As a turn of a stripped worker started, agy still offered what the strip removes, such as a skill it cannot hide, and that turn was stopped (kind `agy-strip-refused`) |
+| `agy.strip-unread` | `availability` | The check of what agy offers could not be completed as a turn of a stripped worker started, and that turn was stopped (kind `agy-strip-unread`) |
+| `agy.strip-unchecked` | `unclassified` | A stripped worker's answer was set aside: agy's record shows a turn that ran without its check, cannot be read, or does not show the answer's model call (kind `agy-strip-unchecked`) |
 | `agy.deadline` | `unclassified` | The call's `timeoutMs` cancelled the turn |
 | `null` | `unclassified` | No rule recognised the failure |
 
@@ -1361,7 +1369,10 @@ no export is available does it sum the streamed `step_finish` events'
 own input, so input, cached input, output and reasoning are each summed over
 every step. A step carrying only `total` contributes that figure as
 unclassified spend. opencode keeps a subagent's calls on the subagent's own
-session, and they are not in the attempt's usage. In an opencode breakdown, `cacheCreationInputTokens` is the write
+session. When the attempt ends, the adapter adds each such session's
+`tokens` and `cost`, those of a subagent's own subagents included, so they
+are in the attempt's last usage event and book under the worker's served
+model, whichever model the subagent ran on. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
 unclassified spend. The opencode adapter fills an omitted native reasoning
 count with `0`.

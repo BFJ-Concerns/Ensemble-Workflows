@@ -365,13 +365,12 @@ default, each retry told what was wrong with the last) the call resolves
   exactly when the worker answered. Use it when a fan-in has to know which
   worker failed and why, or which engine and model answered.
 
-Three things still throw, through `parallel()` and `pipeline()` too. A call
+Two things still throw, through `parallel()` and `pipeline()` too. A call
 rejected before its worker exists fails the run unless the script catches
 it: an invalid option, an unknown engine, an unbound target, a schema that
 does not compile, a budget refusal, an engine that refused the dispatch
-outright. A `skills` strip on `agy` found not to hold while the worker runs
-throws in the same way. The run's own ending, an interrupt or the whole-run
-deadline, throws through every call it cut short.
+outright. The run's own ending, an interrupt or the whole-run deadline,
+throws through every call it cut short.
 
 A run that ends without its script returning prints a partial-result
 envelope on stdout, `{ partial: true, reason, error, completed }`, where

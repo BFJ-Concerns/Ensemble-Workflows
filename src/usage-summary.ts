@@ -39,6 +39,21 @@ export interface UsageSummary {
   totalTokens: number;
 }
 
+/** Sum two usages reported apart. A class neither reported stays absent. */
+export function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBreakdown): TokenUsageBreakdown {
+  if (total === null) return last;
+  const optional = (key: "cacheCreationInputTokens" | "reasoningOutputTokens"): Partial<TokenUsageBreakdown> =>
+    total[key] === undefined && last[key] === undefined ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
+  return {
+    inputTokens: total.inputTokens + last.inputTokens,
+    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
+    outputTokens: total.outputTokens + last.outputTokens,
+    totalTokens: total.totalTokens + last.totalTokens,
+    ...optional("cacheCreationInputTokens"),
+    ...optional("reasoningOutputTokens")
+  };
+}
+
 /**
  * Return the monotonic usage increase since the previous engine report.
  * Engines may repeat their cumulative total while a worker is live; clamping

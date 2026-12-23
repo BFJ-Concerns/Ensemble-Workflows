@@ -38,7 +38,7 @@ async function exercise({ ending, grouping, unavailable = false }: {
     await writeFile(fixture, `#!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-if (process.argv.includes('--version')) { console.log('fixture'); process.exit(0); }
+if (process.argv.includes('--version') || process.argv.includes('session')) { console.log('fixture'); process.exit(0); }
 // A separate session survives killing either the engine PID or its group.
 // Its immediate parent exits before readiness, so the workflow sees it reparented.
 const parent = spawn('sh', ['-c', 'setsid sleep infinity & echo $! > "$1"', 'sh', ${JSON.stringify(marker)}], { stdio: ['ignore', 'inherit', 'inherit'] });
@@ -121,7 +121,7 @@ for (const retry of [false, true]) {
       await writeFile(path.join(config, "config.json"), JSON.stringify({ schema_version: 1, opencode_models: { fixture: { provider_model: "fixture/model" } } }));
       const fixture = path.join(directory, "opencode");
       await writeFile(fixture, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo fixture; exit 0; fi
+if [ "$1" = "--version" ] || [ "$2" = "session" ]; then echo fixture; exit 0; fi
 if [ -f '${marker}' ]; then
   printf '%s\\n' '{"type":"text","part":{"type":"text","text":"recovered"}}'
   exit 0

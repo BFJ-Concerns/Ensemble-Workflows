@@ -65,7 +65,7 @@ test("a runner asks opencode's version once, and again after a run fails", async
     assert.equal((await run("two")).exitCode, 0);
     assert.equal((await runner.exportSession("ses_a", directory)).status, "ok");
     assert.deepEqual(await commands(), [
-      "--version ", "run --auto", "export ses_a", "run --auto", "--version ", "run --standalone", "--standalone session"
+      "--version ", "run --auto", "export ses_a", "run --auto", "--version ", "--standalone session", "run --standalone", "--standalone session"
     ]);
   });
 });
@@ -78,7 +78,45 @@ test("a runner asks opencode's version again after a stripped worker is refused"
     await assert.rejects(stripped(), CapabilityStripUnsupportedError);
     await setVersion("opencode v2.6.7");
     await assert.rejects(stripped(), CapabilityStripUnsupportedError);
-    assert.deepEqual(await commands(), ["--version ", "debug config", "--version ", "--standalone debug"]);
+    assert.deepEqual(await commands(), ["--version ", "debug config", "--version ", "--standalone session", "--standalone debug"]);
+  });
+});
+
+test("workers that start together wait for one opencode 2 command to open the data store", async () => {
+  await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
+    // Until one command has finished, another started beside it fails, as two servers creating the store do.
+    await writeFile(bin, `#!/bin/sh
+cd '${directory}'
+echo "$1 $2" >> commands
+[ "$1" = --version ] && exec cat version
+[ -e store ] && exit 0
+mkdir opening || { echo 'Standalone server exited before reporting readiness' >&2; exit 1; }
+sleep 0.2
+touch store
+`);
+    await setVersion("opencode v2.6.7");
+    const runner = new OpenCodeCliRunner(bin);
+    const run = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" });
+    const results = await Promise.all([run(), run(), run()]);
+    assert.deepEqual(results.map(({ exitCode, stderr }) => ({ exitCode, stderr })), Array(3).fill({ exitCode: 0, stderr: "" }));
+    assert.deepEqual(await commands(), ["--version ", "--standalone session", ...Array<string>(3).fill("run --standalone")]);
+  });
+});
+
+test("an opencode 2 that could not open its data store is opened again for the next worker", async () => {
+  await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
+    await writeFile(bin, `#!/bin/sh
+cd '${directory}'
+echo "$1 $2" >> commands
+[ "$1" = --version ] && exec cat version
+[ "$2" != session ] || [ -e store ] || { touch store; exit 1; }
+`);
+    await setVersion("opencode v2.6.7");
+    const runner = new OpenCodeCliRunner(bin);
+    const run = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" });
+    for (let worker = 0; worker < 3; worker += 1) assert.equal((await run()).exitCode, 0);
+    const opened = ["--version ", "--standalone session", "run --standalone"];
+    assert.deepEqual(await commands(), [...opened, ...opened, "run --standalone"]);
   });
 });
 
@@ -94,7 +132,7 @@ test("an opencode that cannot name its version fails the run with its own accoun
     });
     await setVersion("opencode v2.6.7");
     assert.equal((await runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" })).exitCode, 0);
-    assert.deepEqual(await commands(), ["--version ", "--version ", "run --standalone"]);
+    assert.deepEqual(await commands(), ["--version ", "--version ", "--standalone session", "run --standalone"]);
     await invocation.close();
   });
 });

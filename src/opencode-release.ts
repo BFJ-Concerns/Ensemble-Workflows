@@ -11,6 +11,11 @@ export interface OpenCodeRunSelection {
 
 /** How one major release of the opencode CLI is driven. */
 export interface OpenCodeRelease {
+  /**
+   * A short command to finish before any other starts, for a release whose
+   * commands fail when two of them create or update its data store together.
+   */
+  readonly openingArguments?: readonly string[];
   /** The worker's command. Its prompt goes on stdin, and it is started in `cwd`. */
   runArguments(selection: OpenCodeRunSelection): string[];
   /** The command that prints a finished session as JSON. */
@@ -35,6 +40,9 @@ export const OPENCODE_1: OpenCodeRelease = {
  * whose environment is not the worker's, or leaves one running behind it.
  */
 export const OPENCODE_2: OpenCodeRelease = {
+  // Every command starts a server. Of two that find no data store yet, one
+  // exits with "Standalone server exited before reporting readiness".
+  openingArguments: ["--standalone", "session", "list"],
   runArguments: ({ providerModel, variant }) => [
     "run", "--standalone", "--auto", "--format", "json",
     "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, "--title", "ensemble-worker"

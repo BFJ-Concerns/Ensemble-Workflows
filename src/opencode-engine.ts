@@ -137,6 +137,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   #commands: CommandContainment | undefined;
   readonly #declaredRelease: OpenCodeRelease | undefined;
   #release: OpenCodeRelease | undefined;
+  #releaseLookup: Promise<unknown> = Promise.resolve();
   #profileSweep: Promise<void> | undefined;
 
   constructor(bin = "opencode", options: OpenCodeCliRunnerOptions = {}) {
@@ -213,15 +214,31 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     return { status: "ok", stdout: result.stdout };
   }
 
-  /** The installed release, or the failed command that should have named it. */
-  async #installedRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease | { failed: OpenCodeRunResult }> {
-    if (this.#release !== undefined) return this.#release;
+  /**
+   * The installed release, or the failed command that should have named it.
+   * Callers take turns, so that one asks for the version and opens the data
+   * store, each under its own signal, while the others wait for it.
+   */
+  #installedRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease | { failed: OpenCodeRunResult }> {
+    const lookup = this.#releaseLookup.then(() => this.#release ?? this.#openRelease(cwd, supervision));
+    this.#releaseLookup = lookup.catch(() => undefined);
+    return lookup;
+  }
+
+  async #openRelease(cwd: string, supervision: CommandSupervision): Promise<OpenCodeRelease | { failed: OpenCodeRunResult }> {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
       const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
       return { failed: { ...result, stdout: "", stderr: `\`opencode --version\` failed: ${cause}`, deadlineExpired: false } };
     }
-    return this.#release = openCodeReleaseOf(result.stdout);
+    const release = openCodeReleaseOf(result.stdout);
+    if (release.openingArguments !== undefined) {
+      const opening = await this.#command([...release.openingArguments], cwd, supervision, this.#env);
+      // The worker's own command gives the account of an opencode that cannot
+      // start. The next worker opens the store again.
+      if (opening.exitCode !== 0) return release;
+    }
+    return this.#release = release;
   }
 
   /** One short opencode command, whose output is read whole. */

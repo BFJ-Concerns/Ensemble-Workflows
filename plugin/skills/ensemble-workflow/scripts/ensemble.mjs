@@ -27430,6 +27430,9 @@ var OPENCODE_1 = {
   prepareLaunch: prepareOpenCode1Launch
 };
 var OPENCODE_2 = {
+  // Every command starts a server. Of two that find no data store yet, one
+  // exits with "Standalone server exited before reporting readiness".
+  openingArguments: ["--standalone", "session", "list"],
   runArguments: ({ providerModel, variant }) => [
     "run",
     "--standalone",
@@ -27624,6 +27627,7 @@ var OpenCodeCliRunner = class {
   #commands;
   #declaredRelease;
   #release;
+  #releaseLookup = Promise.resolve();
   #profileSweep;
   constructor(bin = "opencode", options = {}) {
     this.#bin = bin;
@@ -27701,15 +27705,28 @@ var OpenCodeCliRunner = class {
     }
     return { status: "ok", stdout: result.stdout };
   }
-  /** The installed release, or the failed command that should have named it. */
-  async #installedRelease(cwd, supervision) {
-    if (this.#release !== void 0) return this.#release;
+  /**
+   * The installed release, or the failed command that should have named it.
+   * Callers take turns, so that one asks for the version and opens the data
+   * store, each under its own signal, while the others wait for it.
+   */
+  #installedRelease(cwd, supervision) {
+    const lookup = this.#releaseLookup.then(() => this.#release ?? this.#openRelease(cwd, supervision));
+    this.#releaseLookup = lookup.catch(() => void 0);
+    return lookup;
+  }
+  async #openRelease(cwd, supervision) {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
       const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
       return { failed: { ...result, stdout: "", stderr: `\`opencode --version\` failed: ${cause}`, deadlineExpired: false } };
     }
-    return this.#release = openCodeReleaseOf(result.stdout);
+    const release = openCodeReleaseOf(result.stdout);
+    if (release.openingArguments !== void 0) {
+      const opening = await this.#command([...release.openingArguments], cwd, supervision, this.#env);
+      if (opening.exitCode !== 0) return release;
+    }
+    return this.#release = release;
   }
   /** One short opencode command, whose output is read whole. */
   #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`) {

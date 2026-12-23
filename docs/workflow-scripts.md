@@ -873,9 +873,17 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
-  opencode 1.19.6 masks an API key kept in its configuration when it reports
-  that configuration, so a lean worker there is refused by a provider whose
-  key is kept that way.
+  A lean worker reaches its provider with the credential an ordinary worker
+  would use: a key in your opencode configuration, one kept by
+  `opencode auth login`, or one the provider finds in your environment or home
+  directory, such as an AWS profile or Google application credentials. A
+  credential that only the project's opencode configuration or an external
+  plugin supplies does not reach it; the provider's refusal is then recorded
+  as `authentication-failure` with advice to drop `lean`.
+  opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
+  yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
+  behind a password made for that one read, and ends straight after. Any key
+  in it goes into the worker's private profile, which only your user can read.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.
@@ -1165,7 +1173,9 @@ is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
 `authentication-failure`, the engine's diagnostic and a sign-in step
 (`codex login`, `claude auth login`, `opencode auth login`, or configuring
-the provider's credentials in ZCode). Their credential failures follow the
+the provider's credentials in ZCode). For a lean opencode worker the step is
+to drop `lean`, since signing in may not supply what the lean start withheld.
+Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401 identifies an authentication

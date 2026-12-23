@@ -19868,7 +19868,7 @@ function diagnoseAttemptFailure(evidence) {
     return authenticationFailure(engine, failure.message);
   }
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(engine, failure.message, evidence.lean);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
@@ -19880,7 +19880,7 @@ function diagnoseAttemptFailure(evidence) {
   }
   const authentication = status != null ? status === 401 : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(engine, failure.message, evidence.lean);
   }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
@@ -19893,7 +19893,13 @@ function diagnoseAttemptFailure(evidence) {
   }
   return failure;
 }
-function authenticationFailure(engine, diagnostic) {
+function authenticationFailure(engine, diagnostic, lean = false) {
+  if (engine === "opencode" && lean) {
+    return {
+      kind: "authentication-failure",
+      message: `opencode authentication failed for a lean worker, which is given no credential that the project's opencode configuration or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
+    };
+  }
   const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
@@ -27679,7 +27685,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
@@ -27808,7 +27814,10 @@ async function prepareOpenCode1Launch(options) {
     return { env: stripped };
   }
   const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
-  const operator = await readConfig({ ...env, ...withoutProject });
+  const operator = parseObject(await options.serve("/config", { ...env, ...withoutProject }) ?? "") ?? refuse("opencode serve did not return readable configuration");
+  if (holdsMask(operator.provider)) {
+    refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
+  }
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
@@ -27847,6 +27856,10 @@ async function prepareOpenCode1Launch(options) {
     await close();
     throw error;
   }
+}
+var CREDENTIAL_MASK = "***";
+function holdsMask(value) {
+  return value === CREDENTIAL_MASK || typeof value === "object" && value !== null && Object.values(value).some(holdsMask);
 }
 function withStrippedPermissions(config, strip, lean = false) {
   const permission = (value) => {
@@ -28169,7 +28182,7 @@ function unstartable(label, error) {
   return new SubstrateRefusedError(`${label} could not be started (${code}): ${error.message}`, { cause: error });
 }
 function collectProcess(command, startedAt, options) {
-  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { finished, timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout = [];
@@ -28200,6 +28213,7 @@ function collectProcess(command, startedAt, options) {
       settled = true;
       clearTimeout(drainTimer);
       abortSignal?.removeEventListener("abort", terminate);
+      finished?.removeEventListener("abort", finish);
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.unref();
@@ -28236,6 +28250,9 @@ function collectProcess(command, startedAt, options) {
     };
     const terminate = () => {
       if (!settled) stop();
+    };
+    const finish = () => {
+      if (!exited) child.kill("SIGTERM");
     };
     const timeout = timeoutMs === void 0 || exited ? void 0 : setTimeout(() => {
       if (!settled && !exited) {
@@ -28293,6 +28310,7 @@ function collectProcess(command, startedAt, options) {
       settle();
     });
     abortSignal?.addEventListener("abort", terminate, { once: true });
+    finished?.addEventListener("abort", finish, { once: true });
     if (exited) stop();
     if (abortSignal?.aborted) terminate();
   });
@@ -28333,7 +28351,8 @@ var OpenCodeCliRunner = class {
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env)
+        run: (command, env) => this.#command(command, cwd, options, env),
+        serve: (request, env) => this.#served(request, cwd, options, env)
       });
       try {
         const result = await runStreamedCommand({
@@ -28450,6 +28469,39 @@ var OpenCodeCliRunner = class {
       signal: supervision.signal,
       onCommandStop: supervision.onCommandStop
     });
+  }
+  /**
+   * One answer from an opencode 1 server, started for it and ended after it.
+   * The server listens on this machine alone, behind a password made for it
+   * that only its environment and the request carry.
+   */
+  async #served(request, cwd, supervision, env) {
+    const username = "ensemble";
+    const password = randomBytes2(32).toString("base64url");
+    const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+    const finished = new AbortController();
+    let printed = "";
+    let answer;
+    await runStreamedCommand({
+      label: "opencode serve",
+      file: this.#bin,
+      args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
+      cwd,
+      env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+      commands: this.#commands,
+      timeoutMs: 3e4,
+      killGraceMs: this.#killGraceMs,
+      signal: supervision.signal,
+      finished: finished.signal,
+      onCommandStop: supervision.onCommandStop,
+      onData: (chunk) => {
+        printed += chunk;
+        const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
+        if (url === void 0 || answer !== void 0) return;
+        answer = fetch(new URL(request, url), { headers }).then((response) => response.ok ? response.text() : null, () => null).catch(() => null).finally(() => finished.abort());
+      }
+    });
+    return await answer ?? null;
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -33141,7 +33193,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
-      diagnostics: result.diagnostics
+      diagnostics: result.diagnostics,
+      lean: record.lean !== null
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -33186,7 +33239,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: attempts.target.engine,
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
-      diagnostics: failedTurnResultOf(error)?.diagnostics
+      diagnostics: failedTurnResultOf(error)?.diagnostics,
+      lean: record.lean !== null
     });
     const failedResult = failedTurnResultOf(error);
     if (observed2.kind === "effort-rejected") {

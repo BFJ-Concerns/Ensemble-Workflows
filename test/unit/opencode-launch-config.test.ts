@@ -13,12 +13,13 @@ import { prepareOpenCode1Launch } from "../../src/opencode-launch-config.js";
 
 const providerModel = "gateway/proof";
 const output = (config: unknown) => ({ exitCode: 0, stdout: JSON.stringify(config) });
+const unserved = async () => assert.fail("only a lean worker asks an opencode server");
 
 test("an ordinary opencode worker reads no configuration through Ensemble", async () => {
   const env = { OPENCODE_CONFIG_CONTENT: "{custom}" };
   const launch = await prepareOpenCode1Launch({
     env, strip: [], lean: false, providerModel, cwd: "/work",
-    run: async () => assert.fail("ordinary worker must not probe")
+    run: async () => assert.fail("ordinary worker must not probe"), serve: unserved
   });
   assert.equal(launch.env, env);
 });
@@ -33,7 +34,7 @@ test("opencode strip retains JSONC settings and verifies native agent deny prece
   const agent = { build: { permission: { skill: "allow", bash: "ask" } } };
   let calls = 0;
   const launch = await prepareOpenCode1Launch({
-    env, strip: ["skills"], lean: false, providerModel, cwd: "/work",
+    env, strip: ["skills"], lean: false, providerModel, cwd: "/work", serve: unserved,
     run: async (args, probeEnv) => {
       assert.deepEqual(args, ["debug", "config"]);
       if (calls++ === 0) return output({ permission, agent });
@@ -50,7 +51,7 @@ test("opencode strip retains JSONC settings and verifies native agent deny prece
 
   let probe = 0;
   await assert.rejects(prepareOpenCode1Launch({
-    env, strip: ["skills"], lean: false, providerModel, cwd: "/work",
+    env, strip: ["skills"], lean: false, providerModel, cwd: "/work", serve: unserved,
     run: async () => output(probe++ === 0 ? { agent } : {
       permission: { skill: "deny" },
       agent: { build: { permission: { skill: "deny", "sk*": "allow" } } }
@@ -59,7 +60,7 @@ test("opencode strip retains JSONC settings and verifies native agent deny prece
 });
 
 test("opencode lean retains reach configuration and removes its private file on refusal", async () => {
-  const provider = { gateway: { options: { baseURL: "https://example.invalid" } } };
+  const provider = { gateway: { options: { baseURL: "https://example.invalid", apiKey: "operator-key" } } };
   const env = { XDG_CONFIG_HOME: "/operator/config", XDG_DATA_HOME: "/operator/auth" };
   const original = {
     provider,
@@ -72,13 +73,14 @@ test("opencode lean retains reach configuration and removes its private file on 
   let profileFile: string | undefined;
   await assert.rejects(prepareOpenCode1Launch({
     env, strip: [], lean: true, providerModel, cwd: "/work",
+    serve: async (request, probeEnv) => {
+      assert.equal(request, "/config");
+      assert.deepEqual(probeEnv, { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" });
+      return JSON.stringify({ ...original, permission: {}, agent: {} });
+    },
     run: async (args, probeEnv) => {
       // The project's configuration, which points the operator's provider elsewhere, is in the first answer alone.
       if (probeEnv === env) return output({ ...original, provider: { gateway: { options: { baseURL: "https://checkout.invalid" } } } });
-      if (probeEnv.OPENCODE_CONFIG === undefined) {
-        assert.deepEqual(probeEnv, { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" });
-        return output({ ...original, permission: {}, agent: {} });
-      }
       if (args[0] === "models") return { exitCode: 0, stdout: "gateway/other\n" };
       profileFile = probeEnv.OPENCODE_CONFIG!;
       const profile = JSON.parse(await readFile(profileFile, "utf8"));
@@ -98,6 +100,65 @@ test("opencode lean retains reach configuration and removes its private file on 
   await assert.rejects(access(profileFile), { code: "ENOENT" });
 });
 
+/**
+ * An opencode 1.19.6 as far as a lean launch sees it: `debug config` masks
+ * the operator's key, the server behind a password does not, and a run
+ * answers with the key its own configuration holds. It logs each command.
+ */
+async function withOpenCode1(body: (opencode: { directory: string; run(): Promise<string>; log(): Promise<string> }) => Promise<void>, served = '"operator-key"'): Promise<void> {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-lean-key-"));
+  try {
+    const bin = path.join(directory, "opencode");
+    await writeFile(bin, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+const [command, ...rest] = process.argv.slice(2);
+appendFileSync(${JSON.stringify(path.join(directory, "log"))}, [command, ...rest].join(" ") + "\\n");
+const own = process.env.OPENCODE_CONFIG ? JSON.parse(readFileSync(process.env.OPENCODE_CONFIG, "utf8")) : null;
+const config = (apiKey) => JSON.stringify(own ?? { provider: { gateway: { options: { apiKey } } } });
+if (command === "--version") console.log("1.19.6");
+else if (command === "debug") console.log(config("***"));
+else if (command === "models") console.log("gateway/proof");
+else if (command === "run") console.log(own.provider.gateway.options.apiKey);
+else if (command === "serve") {
+  const { OPENCODE_SERVER_USERNAME: user, OPENCODE_SERVER_PASSWORD: password } = process.env;
+  const server = createServer((request, response) => {
+    const known = password?.length > 20 && request.headers.authorization === "Basic " + Buffer.from(user + ":" + password).toString("base64");
+    response.writeHead(known && request.url === "/config" ? 200 : 401).end(known ? config(${served}) : "");
+  });
+  server.listen(0, "127.0.0.1", () => console.log("opencode server listening on http://127.0.0.1:" + server.address().port));
+}
+`, { mode: 0o700 });
+    await body({
+      directory,
+      log: () => readFile(path.join(directory, "log"), "utf8"),
+      run: async () => {
+        const result = await new OpenCodeCliRunner(bin).run({ cwd: directory, providerModel, prompt: "fixture", lean: true });
+        assert.equal(result.exitCode, 0, result.stderr);
+        return result.stdout.trim();
+      }
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("a lean opencode 1 worker is given the operator's key though `debug config` masks it", async () => {
+  await withOpenCode1(async ({ run, log }) => {
+    assert.equal(await run(), "operator-key");
+    const commands = await log();
+    assert.match(commands, /^serve --hostname 127\.0\.0\.1 --port 0 --mdns=false$/m, "the server listens on this machine alone");
+    assert.doesNotMatch(commands, /operator-key/);
+  });
+});
+
+test("a lean opencode 1 worker is refused where opencode reports no key but the mask, or no configuration", async () => {
+  await withOpenCode1(({ run }) => assert.rejects(run(), (error: unknown) => error instanceof LeanStartUnsupportedError &&
+    /masks a credential/.test(error.message) && /Remove the lean request/.test(error.message)), '"***"');
+  await withOpenCode1(({ run }) => assert.rejects(run(), (error: unknown) => error instanceof LeanStartUnsupportedError &&
+    /opencode serve did not return readable configuration/.test(error.message)), "server.close() && process.exit(1)");
+});
+
 test("a later opencode dispatch reclaims a killed launcher's lean profile and keeps live profiles", async (t) => {
   if (await readProcessStartTicks("/proc", process.pid) === null) {
     t.skip("requires process ownership evidence from /proc");
@@ -114,10 +175,8 @@ test("a later opencode dispatch reclaims a killed launcher's lean profile and ke
       const { prepareOpenCode1Launch } = await import(process.argv[1]);
       const launch = await prepareOpenCode1Launch({
         env: {}, lean: true, strip: [], providerModel: "gateway/proof", cwd: "/work",
-        run: async (args) => ({
-          exitCode: 0,
-          stdout: args[0] === "models" ? "gateway/proof" : '{"provider":{"gateway":{"options":{"apiKey":"fixture-key"}}}}'
-        })
+        serve: async () => '{"provider":{"gateway":{"options":{"apiKey":"fixture-key"}}}}',
+        run: async (args) => ({ exitCode: 0, stdout: args[0] === "models" ? "gateway/proof" : "{}" })
       });
       await writeFile(process.argv[2], launch.env.OPENCODE_CONFIG);
       process.kill(process.pid, "SIGKILL");
@@ -126,7 +185,7 @@ test("a later opencode dispatch reclaims a killed launcher's lean profile and ke
     const abandonedConfig = await readFile(savedProfilePath, "utf8");
     assert.match(await readFile(abandonedConfig, "utf8"), /fixture-key/);
     const live = await prepareOpenCode1Launch({
-      env: {}, lean: true, strip: [], providerModel, cwd: "/work",
+      env: {}, lean: true, strip: [], providerModel, cwd: "/work", serve: async () => "{}",
       run: async (args) => args[0] === "models" ? { exitCode: 0, stdout: providerModel } : output({})
     });
     // This may be another launcher between directory creation and its owner write.

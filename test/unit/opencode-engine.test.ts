@@ -1058,6 +1058,7 @@ test("opencode launches with verified strip or lean settings and refuses an unve
   try {
     await writeFile(bin, `#!/usr/bin/env node
       import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { createServer } from "node:http";
       const env = process.env;
       const original = ${JSON.stringify(original)};
       const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}");
@@ -1067,6 +1068,11 @@ test("opencode launches with verified strip or lean settings and refuses an unve
           console.log(JSON.stringify(env.OPENCODE_TEST_HOME ? profile() :
             existsSync(${JSON.stringify(rejectStrip)}) ? original : { ...original, ...content }));
           break;
+        case "serve": {
+          const server = createServer((_request, response) => response.end(JSON.stringify({ ...original, ...content })));
+          server.listen(0, "127.0.0.1", () => console.log("opencode server listening on http://127.0.0.1:" + server.address().port));
+          break;
+        }
         case "models":
           console.log("openrouter/z-ai/glm-5.2");
           break;

@@ -26,6 +26,8 @@ export interface OpenCodeLaunchRequest {
   cwd: string;
   /** Runs one opencode command there. Its output can hold credentials and instructions, so it stays inside the adapter. */
   run: (args: string[], env: NodeJS.ProcessEnv) => Promise<ConfigCommandResult>;
+  /** Asks a private opencode 1 server, started there for this one request, and resolves to the body it answers, or null. The same care applies. */
+  serve: (request: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
 }
 
 /** Refuse the worker before its prompt is sent, naming what it asked for. */
@@ -79,7 +81,12 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   // The provider definitions come from the operator alone: a checkout's own
   // could send the operator's credential to its own address.
   const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
-  const operator = await readConfig({ ...env, ...withoutProject });
+  // `debug config` masks credentials, which the profile has to carry.
+  const operator = parseObject(await options.serve("/config", { ...env, ...withoutProject }) ?? "") ??
+    refuse("opencode serve did not return readable configuration");
+  if (holdsMask(operator.provider)) {
+    refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
+  }
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
@@ -122,6 +129,13 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
     await close();
     throw error;
   }
+}
+
+/** What opencode prints in place of a credential it withholds. */
+const CREDENTIAL_MASK = "***";
+
+function holdsMask(value: unknown): boolean {
+  return value === CREDENTIAL_MASK || (typeof value === "object" && value !== null && Object.values(value).some(holdsMask));
 }
 
 function withStrippedPermissions(config: JsonObject, strip: readonly StrippableCapability[], lean = false): {

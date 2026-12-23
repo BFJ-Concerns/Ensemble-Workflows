@@ -274,6 +274,23 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
   assert.equal(diagnoseAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-worker-diagnostic", message: "denied" }, diagnostics: { apiError: { status: 401, code: "authentication_error" } } })).kind, "authentication-failure");
 });
 
+test("a lean opencode worker's credential failure names lean, and not a sign-in, as the thing to change", () => {
+  for (const [message, diagnostics] of [
+    ["opencode run failed: Invalid API key", { opencode: { http_status: 401 } }],
+    ["opencode run failed: Missing API key", { opencode: { error_type: "provider.auth" } }]
+  ] as const) {
+    const input = evidence({ engine: "opencode", failure: { kind: "opencode-run-error", message }, diagnostics, lean: true });
+    const failure = diagnoseAttemptFailure(input);
+    assert.equal(failure.kind, "authentication-failure");
+    assert.match(failure.message, /lean worker.*Drop `lean` from the call/);
+    assert.ok(failure.message.endsWith(message));
+    assert.doesNotMatch(failure.message, /auth login/);
+    assert.match(diagnoseAttemptFailure({ ...input, lean: false }).message, /opencode auth login/);
+  }
+  const claude = evidence({ engine: "claude", failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" }, lean: true });
+  assert.match(diagnoseAttemptFailure(claude).message, /claude auth login/, "a lean Claude worker keeps the operator's sign-in");
+});
+
 test("an opencode provider's missing API key advances the chain, while a tool's does not", () => {
   for (const [diagnostic, expected] of [
     ["API key is missing. Pass it using the 'apiKey' parameter.", { class: "availability", rule: "opencode.authentication-failure" }],

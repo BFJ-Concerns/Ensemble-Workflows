@@ -33,7 +33,8 @@ function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unkn
 }
 
 function launch(request: Partial<OpenCodeLaunchRequest> & Pick<OpenCodeLaunchRequest, "run">) {
-  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree", ...request });
+  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree",
+    serve: async () => assert.fail("opencode 2 answers for itself"), ...request });
 }
 
 /** opencode's own resolution: the global rules, then the agent's. */

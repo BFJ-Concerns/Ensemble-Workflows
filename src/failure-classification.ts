@@ -38,6 +38,8 @@ export interface AttemptFailureEvidence {
   failure: { kind: string; message: string };
   appServerDiagnostic: { code: number | string | null; httpStatusCode?: number | null; payload?: string | null } | null;
   diagnostics: JsonObject | undefined;
+  /** The worker was started lean. */
+  lean?: boolean;
 }
 
 /**
@@ -98,7 +100,7 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   }
   // opencode 2 names one too, where no request went out to be refused.
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(engine, failure.message, evidence.lean);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
@@ -116,7 +118,7 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
     apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
     /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(engine, failure.message, evidence.lean);
   }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
@@ -133,7 +135,15 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   return failure;
 }
 
-function authenticationFailure(engine: AttemptFailureEvidence["engine"], diagnostic: string): AttemptFailureEvidence["failure"] {
+function authenticationFailure(engine: AttemptFailureEvidence["engine"], diagnostic: string, lean = false): AttemptFailureEvidence["failure"] {
+  if (engine === "opencode" && lean) {
+    // A good key can be missing here, so signing in is not the first remedy.
+    return {
+      kind: "authentication-failure",
+      message: "opencode authentication failed for a lean worker, which is given no credential that the project's opencode configuration " +
+        `or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
+    };
+  }
   const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."

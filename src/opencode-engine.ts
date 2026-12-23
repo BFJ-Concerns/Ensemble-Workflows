@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { launchEnvironment } from "./engine-environment.js";
@@ -181,7 +181,8 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env)
+        run: (command, env) => this.#command(command, cwd, options, env),
+        serve: (request, env) => this.#served(request, cwd, options, env)
       });
       try {
         const result = await runStreamedCommand({
@@ -298,6 +299,36 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       commands: this.#commands, timeoutMs, killGraceMs: this.#killGraceMs,
       signal: supervision.signal, onCommandStop: supervision.onCommandStop
     });
+  }
+
+  /**
+   * One answer from an opencode 1 server, started for it and ended after it.
+   * The server listens on this machine alone, behind a password made for it
+   * that only its environment and the request carry.
+   */
+  async #served(request: string, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv): Promise<string | null> {
+    const username = "ensemble";
+    const password = randomBytes(32).toString("base64url");
+    const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+    const finished = new AbortController();
+    let printed = "";
+    let answer: Promise<string | null> | undefined;
+    await runStreamedCommand({
+      label: "opencode serve", file: this.#bin, args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"], cwd,
+      env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+      commands: this.#commands, timeoutMs: 30_000, killGraceMs: this.#killGraceMs,
+      signal: supervision.signal, finished: finished.signal, onCommandStop: supervision.onCommandStop,
+      onData: (chunk) => {
+        printed += chunk;
+        const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
+        if (url === undefined || answer !== undefined) return;
+        answer = fetch(new URL(request, url), { headers })
+          .then((response) => response.ok ? response.text() : null, () => null)
+          .catch(() => null)
+          .finally(() => finished.abort());
+      }
+    });
+    return await answer ?? null;
   }
 }
 

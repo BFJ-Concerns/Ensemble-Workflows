@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import "../without-inherited-git-settings.js";
 import { readArchiveIntegrity } from "../archive-integrity-reader.js";
 import { findOnlyFile, hermeticEstateEnvironment, runNode } from "./estate-process.js";
 

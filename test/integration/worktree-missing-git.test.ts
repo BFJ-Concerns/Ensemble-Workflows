@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import "../without-inherited-git-settings.js";
 import { runNode } from "./estate-process.js";
 
 const execFileAsync = promisify(execFile);

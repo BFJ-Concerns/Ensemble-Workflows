@@ -10,7 +10,7 @@ import test from "node:test";
 import { syncBuiltinESMExports } from "node:module";
 import { Writable } from "node:stream";
 
-import "../without-machine-git-config.js";
+import "../without-inherited-git-settings.js";
 import { readArchiveIntegrity } from "../archive-integrity-reader.js";
 import { EngineRegistry } from "../../src/engines.js";
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";

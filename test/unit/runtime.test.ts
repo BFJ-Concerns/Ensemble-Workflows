@@ -1,3 +1,4 @@
+import "../without-inherited-git-settings.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";

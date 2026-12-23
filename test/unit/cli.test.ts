@@ -10,7 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import "../without-machine-git-config.js";
+import "../without-inherited-git-settings.js";
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";
 import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";

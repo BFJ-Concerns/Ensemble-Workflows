@@ -25,8 +25,8 @@ the usage reference.
 `scripts/run-test-suite.mjs` runs every compiled test pattern it is given
 (the whole suite by default) and refuses to start if any pattern names no
 file. It withholds the calling shell's run settings (`ENSEMBLE_HOLD_SCOPE`,
-`ENSEMBLE_STATUS_DIR` and the rest of the environment layer) from the tests,
-so a test that needs one declares it.
+`ENSEMBLE_STATUS_DIR` and the rest of the environment layer) and its `GIT_*`
+variables from the tests, so a test that needs one declares it.
 
 Each result line names the test's file and when the test started. After a
 failure the runner says on stderr, for each failed test, where its evidence

@@ -106,7 +106,7 @@ const child = spawn(
   {
     cwd: repositoryRoot,
     env: {
-      ...withoutRunScopedSettings(process.env),
+      ...withoutLaunchingShellSettings(process.env),
       ENSEMBLE_RUN_RECORD_DIR: recordStoreDirectory,
       [suiteEvidenceVariable]: evidenceDirectory,
       TMPDIR: suiteDirectory,
@@ -266,9 +266,12 @@ async function patternMatchesAFile(pattern) {
 // identity, record and status locations, ceilings — belong to the invoking
 // shell's own runs. A gate started from inside a build run inherits that
 // run's, and a test result must not depend on where the gate was started, so
-// the test child never sees them; a test that wants one declares it.
-function withoutRunScopedSettings(environment) {
-  return Object.fromEntries(Object.entries(environment).filter(([name]) => !isRunScopedEnvironmentVariable(name)));
+// the test child never sees them; a test that wants one declares it. The same
+// holds for git's own variables: a gate started from a git alias or hook has a
+// GIT_DIR, which would send the commits of tests, and of the workers of a
+// Claude daemon the live setup starts, into the caller's repository.
+function withoutLaunchingShellSettings(environment) {
+  return Object.fromEntries(Object.entries(environment).filter(([name]) => !isRunScopedEnvironmentVariable(name) && !name.startsWith("GIT_")));
 }
 
 async function recoverFinishedSuites(directory) {

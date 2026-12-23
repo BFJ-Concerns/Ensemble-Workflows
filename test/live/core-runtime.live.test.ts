@@ -12,6 +12,7 @@ import { validateJsonSchema } from "../../src/schema.js";
 import { archivedAgent, archivedAgents, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexOptions, liveCodexScriptOptions } from "./live-models.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
+import { initialiseLiveRepository } from "./live-repository.js";
 
 import type { RuntimeEvent } from "../../src/types.js";
 
@@ -200,9 +201,7 @@ test("live worktree isolation gives autonomous writable agents separate git work
   await withRun(t.signal, async ({ directory, run }) => {
     const repo = path.join(directory, "repo");
     await mkdir(repo);
-    await git(repo, ["init"]);
-    await git(repo, ["config", "user.email", "ensemble-workflows@example.invalid"]);
-    await git(repo, ["config", "user.name", "Ensemble Workflows Test"]);
+    await initialiseLiveRepository(repo);
     await writeFile(path.join(repo, "README.md"), "temporary isolation fixture\n");
     await git(repo, ["add", "README.md"]);
     await git(repo, ["commit", "-m", "initial"]);

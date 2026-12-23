@@ -11,6 +11,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { assertEach } from "./launcher.js";
 import { liveCodexModel, liveCodexScriptOptions, liveOpenCodeModel } from "./live-models.js";
 import { credentialRefusal } from "./worker-credentials.js";
+import { initialiseLiveRepository } from "./live-repository.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const codexModelSkip = liveCodexModel === undefined ? "ENSEMBLE_LIVE_CODEX_MODEL is unset" : false;
@@ -586,9 +587,7 @@ for (const scenario of placementScenarios) {
   let testFailed = false;
   try {
     await mkdir(repo);
-    await git(repo, ["init"]);
-    await git(repo, ["config", "user.email", "ensemble-workflows@example.invalid"]);
-    await git(repo, ["config", "user.name", "Ensemble Workflows Test"]);
+    await initialiseLiveRepository(repo);
     await writeFile(path.join(repo, "README.md"), "temporary worktree commit fixture\n");
     await writeFile(
       script,

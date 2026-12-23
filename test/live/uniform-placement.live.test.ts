@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { archivedAgent, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexScriptOptions, liveOpenCodeModel } from "./live-models.js";
+import { initialiseLiveRepository } from "./live-repository.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const execFileAsync = promisify(execFile);
@@ -155,9 +156,7 @@ test(
 
 async function initialiseRepo(repo: string): Promise<void> {
   await mkdir(repo, { recursive: true });
-  await git(repo, ["init"]);
-  await git(repo, ["config", "user.email", "ensemble-workflows@example.invalid"]);
-  await git(repo, ["config", "user.name", "Ensemble Workflows Test"]);
+  await initialiseLiveRepository(repo);
   await writeFile(path.join(repo, "README.md"), "uniform placement fixture\n");
   await git(repo, ["add", "README.md"]);
   await git(repo, ["commit", "-m", "initial"]);

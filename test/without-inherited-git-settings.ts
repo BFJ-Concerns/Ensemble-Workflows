@@ -1,16 +1,19 @@
 import process from "node:process";
 
+import "./without-inherited-git-variables.js";
+
 /**
- * Imported for its effect by each test file that writes to a repository of
- * its own, or that needs a directory to be in none. Git, the product's and every child's included, then takes nothing
- * from the shell that started the tests or from the machine's configuration:
- * a hook or commit signing set there would decide the test, and an inherited
- * GIT_DIR would send the test's writes into the caller's repository. The
- * test repository's own configuration still applies.
+ * Imported for its effect by each gated test file that writes to a repository
+ * of its own, or that needs a directory to be in none. Git, the product's and
+ * every child's included, then takes nothing from the shell that started the
+ * tests or from the machine's configuration, whose hooks and commit signing
+ * would decide the test. The test repository's own configuration still
+ * applies.
+ *
+ * A live test uses `initialiseLiveRepository` instead: what it starts can
+ * include a Claude daemon that outlives it and serves the user's own sessions,
+ * which need the user's configuration.
  */
-for (const name of Object.keys(process.env)) {
-  if (name.startsWith("GIT_")) delete process.env[name];
-}
 Object.assign(process.env, {
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",

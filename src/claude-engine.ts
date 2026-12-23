@@ -169,6 +169,7 @@ export const CLAUDE_TASK_END_LINE =
  *
  * - `unsent` — no submission of it has been accepted. The next attempt
  *   sends the prompt itself; after a valve refusal that is still true.
+ *   A retry adds the failure it follows, here and on a redelivery.
  * - `accepted` — a submission of it was accepted and no receipt has
  *   verified it. The session may hold an altered copy, or none. The next
  *   attempt sends the redelivery, which says it replaces an earlier copy;
@@ -186,6 +187,12 @@ type TurnDelivery = "unsent" | "accepted" | "verified";
  */
 interface Submission {
   message: string;
+  /**
+   * A turn's message without the note of the failure this attempt follows.
+   * A resend starts from it, so it carries only the latest failure. Unset
+   * on a message that carries no turn.
+   */
+  turnMessage?: string;
   /** The transcript's length before the submission: where its receipt is read from. 0 for an opening. */
   mark: number;
   /** What the message is, for the failure account: "the opening prompt", "the follow-up turn", "the correction". */
@@ -282,13 +289,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   /**
    * The turn's prompt as the session first accepted it: the opening prompt
    * its launch carried, preamble included, or the turn message the valve
-   * carried. A redelivery repeats this copy. Read only while `#turn` is
-   * `accepted`.
+   * carried, without any note of an earlier failure. A redelivery repeats
+   * this copy. Read only while `#turn` is `accepted`.
    */
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending: PendingSubmission | null = null;
-  /** A message the valve refused before submission; the next attempt sends this exact copy. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
   #refused: Submission | null = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure: ClaudeDeliveryError | null = null;
@@ -415,7 +422,10 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         // A refusal can span native input cancellation. Judge the retry's
         // receipt after those rows while retaining the task's earlier work.
         const latest = await this.#readTranscript(handle, context);
-        const submission = { ...this.#refused, mark: latest.entries.length };
+        const mark = latest.entries.length;
+        const submission = this.#refused.turnMessage === undefined
+          ? { ...this.#refused, mark }
+          : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         // A turn can settle while the valve is refusing its recovery nudge.
         // Collect that answer or diagnostic before attempting more input.
@@ -462,7 +472,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             : await this.#tryReadTranscript(held, context);
           fromIndex = before?.entries.length ?? 0;
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
-          return await this.#sendTurnInSession(held, fromIndex, context);
+          return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
       }
 
@@ -620,7 +630,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#handle = handle;
     // The launch submitted the opening prompt, and like the valve it attests
     // no more than that. From here every failure is this session's own.
-    const opening: Submission = { message: prompt, mark: 0, what: "the opening prompt", carriesTurn: true };
+    const opening: Submission = {
+      message: prompt, turnMessage: this.#buildDispatchPrompt(undefined), mark: 0, what: "the opening prompt", carriesTurn: true
+    };
     this.#accept(opening);
     // close() awaits this attempt before tearing the handle down. Its
     // catch takes one evidence read, including when dispatch returns late.
@@ -633,15 +645,19 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   /**
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
-   * accepted without a verified receipt, what goes is the redelivery.
+   * accepted without a verified receipt, what goes is the redelivery. A
+   * retry names the failure it follows after either.
    */
   async #sendTurnInSession(
     handle: ClaudeSessionHandle,
+    previousFailure: PreviousAttemptFailure | undefined,
     fromIndex: number,
     observers: AttemptObservers
   ): Promise<TurnResult> {
-    const message = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
-    await this.#deliver(handle, { message, mark: fromIndex, what: "the follow-up turn", carriesTurn: true }, observers);
+    const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
+    await this.#deliver(handle, {
+      ...turnMessageAfter(turnMessage, previousFailure), mark: fromIndex, what: "the follow-up turn", carriesTurn: true
+    }, observers);
     const transcript = await this.#runToCompletion(handle, fromIndex, observers);
     return this.#buildResult(handle, transcript, fromIndex);
   }
@@ -702,7 +718,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     }
     this.#refused = null;
     const sent = { ...submission, message: textFor(closedInput) };
-    this.#accept(sent, submission.message);
+    this.#accept(sent);
     await this.#requireReceipt(handle, sent, observers);
   }
 
@@ -712,13 +728,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * may be running a turn on it, and nothing else is sent until its receipt
    * has been judged.
    */
-  #accept(submission: Submission, turnCopy = submission.message): void {
+  #accept(submission: Submission): void {
     this.#pending = { ...submission, answersTurn: true };
     if (submission.carriesTurn) {
       // The copy a redelivery repeats is the turn's own text, without any
-      // account of a prompt the valve closed on the way.
+      // account of a prompt the valve closed on the way or of a failure.
       if (this.#turn === "unsent") {
-        this.#acceptedTurnCopy = turnCopy;
+        this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
@@ -1508,6 +1524,14 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     dispatchCounter += 1;
     return `${this.#namePrefix}-${dispatchCounter}-${randomUUID().slice(0, 8)}`;
   }
+}
+
+/**
+ * A turn's message for an attempt that follows `failure`: the turn first, so
+ * a task that opens with a command stays one, then the failure.
+ */
+function turnMessageAfter(turnMessage: string, failure: PreviousAttemptFailure | undefined): { message: string; turnMessage: string } {
+  return { message: failure === undefined ? turnMessage : `${turnMessage}\n\n${previousFailureNotice(failure)}`, turnMessage };
 }
 
 /**

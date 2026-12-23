@@ -1332,10 +1332,13 @@ are told apart:
 
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
-  refused message again, unchanged, in the same session, within the call's
+  refused message again in the same session, within the call's
   `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. A
-  correction still describes the failure it was written for, not the valve
-  error. A one-shot call redispatches
+  follow-up turn is followed by a note naming the failed attempt's kind and
+  message; where the follow-up opens with a skill's command, that note reaches
+  the skill at the end of its arguments. A correction or a nudge goes
+  unchanged, so a correction still describes the failure it was written for,
+  not the valve error. A one-shot call redispatches
   its task if the old session is gone or the valve is unavailable; a held
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript
@@ -1348,7 +1351,7 @@ are told apart:
   size and digest of both. In a session, once a turn's text has been
   submitted without a verified receipt, the retry sends it again behind a
   preface telling the worker that an earlier copy did not arrive as sent
-  and is void. A one-shot call's retry dispatches its task afresh in a new
+  and is void, with the same note of the failed attempt after it. A one-shot call's retry dispatches its task afresh in a new
   session, with a note naming the failed attempt's kind and message. A
   reply to altered text is never returned as the turn's value.
 

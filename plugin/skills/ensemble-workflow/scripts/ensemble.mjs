@@ -23356,13 +23356,13 @@ var ClaudeEngineInvocation = class {
   /**
    * The turn's prompt as the session first accepted it: the opening prompt
    * its launch carried, preamble included, or the turn message the valve
-   * carried. A redelivery repeats this copy. Read only while `#turn` is
-   * `accepted`.
+   * carried, without any note of an earlier failure. A redelivery repeats
+   * this copy. Read only while `#turn` is `accepted`.
    */
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
-  /** A message the valve refused before submission; the next attempt sends this exact copy. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure = null;
@@ -23473,7 +23473,8 @@ var ClaudeEngineInvocation = class {
         const handle = this.#handle;
         const pending = this.#pending;
         const latest = await this.#readTranscript(handle, context);
-        const submission = { ...this.#refused, mark: latest.entries.length };
+        const mark = latest.entries.length;
+        const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0);
         if (settled) this.#refused = null;
@@ -23502,7 +23503,7 @@ var ClaudeEngineInvocation = class {
           const before = this.#nativeLifeObserved ? await this.#readTranscript(held, context) : await this.#tryReadTranscript(held, context);
           fromIndex = before?.entries.length ?? 0;
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
-          return await this.#sendTurnInSession(held, fromIndex, context);
+          return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
       }
       const correcting = previousFailure !== void 0 && this.#handle !== null;
@@ -23630,7 +23631,13 @@ var ClaudeEngineInvocation = class {
       ...this.#options.lean === true ? { lean: true } : {}
     });
     this.#handle = handle;
-    const opening = { message: prompt, mark: 0, what: "the opening prompt", carriesTurn: true };
+    const opening = {
+      message: prompt,
+      turnMessage: this.#buildDispatchPrompt(void 0),
+      mark: 0,
+      what: "the opening prompt",
+      carriesTurn: true
+    };
     this.#accept(opening);
     this.#assertOpen();
     const transcript = await this.#runToCompletion(handle, 0, observers, opening);
@@ -23639,11 +23646,17 @@ var ClaudeEngineInvocation = class {
   /**
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
-   * accepted without a verified receipt, what goes is the redelivery.
+   * accepted without a verified receipt, what goes is the redelivery. A
+   * retry names the failure it follows after either.
    */
-  async #sendTurnInSession(handle, fromIndex, observers) {
-    const message = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
-    await this.#deliver(handle, { message, mark: fromIndex, what: "the follow-up turn", carriesTurn: true }, observers);
+  async #sendTurnInSession(handle, previousFailure, fromIndex, observers) {
+    const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
+    await this.#deliver(handle, {
+      ...turnMessageAfter(turnMessage, previousFailure),
+      mark: fromIndex,
+      what: "the follow-up turn",
+      carriesTurn: true
+    }, observers);
     const transcript = await this.#runToCompletion(handle, fromIndex, observers);
     return this.#buildResult(handle, transcript, fromIndex);
   }
@@ -23687,7 +23700,7 @@ var ClaudeEngineInvocation = class {
     }
     this.#refused = null;
     const sent = { ...submission, message: textFor(closedInput) };
-    this.#accept(sent, submission.message);
+    this.#accept(sent);
     await this.#requireReceipt(handle, sent, observers);
   }
   /**
@@ -23696,11 +23709,11 @@ var ClaudeEngineInvocation = class {
    * may be running a turn on it, and nothing else is sent until its receipt
    * has been judged.
    */
-  #accept(submission, turnCopy = submission.message) {
+  #accept(submission) {
     this.#pending = { ...submission, answersTurn: true };
     if (submission.carriesTurn) {
       if (this.#turn === "unsent") {
-        this.#acceptedTurnCopy = turnCopy;
+        this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
@@ -24357,6 +24370,11 @@ var ClaudeEngineInvocation = class {
     return `${this.#namePrefix}-${dispatchCounter}-${randomUUID5().slice(0, 8)}`;
   }
 };
+function turnMessageAfter(turnMessage, failure) {
+  return { message: failure === void 0 ? turnMessage : `${turnMessage}
+
+${previousFailureNotice(failure)}`, turnMessage };
+}
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
   return `Ensemble closed a prompt you were waiting on (Claude Code reported it as waiting for: ${closedInput}), because nobody is present to answer prompts in this session. Nobody refused the action: a tool result saying the user doesn't want to proceed came from that close, not from a person.`;

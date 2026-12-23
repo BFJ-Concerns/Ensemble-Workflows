@@ -1286,6 +1286,7 @@ on the same target.
 | `codex.retry-promise-broken` | `availability` | The provider promised a retry and then stayed silent past the bound |
 | `codex.schema-rejected` | `unclassified` | Codex refused the authored schema before generation; *settles* |
 | `codex.provider-request-rejected` | `unclassified` | Codex forwarded a provider `invalid_request_error` as `other` |
+| `codex.turn-ended` | `unclassified` | Codex's completion notice said the turn failed or was interrupted, and gave no error (kind `AppServerTurnEndedError`) |
 | `codex.first-output-deadline` | `unclassified` | A started turn produced no output within its bound |
 | `codex.deadline` | `unclassified` | The call's `timeoutMs` ended the turn |
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |

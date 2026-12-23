@@ -94,6 +94,10 @@ test("a dead or unstartable Codex substrate is availability, a deadline is recog
     { class: "unclassified", rule: "codex.deadline" }
   );
   assert.deepEqual(
+    classifyAttemptFailure(evidence({ engine: "codex", failure: { kind: "AppServerTurnEndedError", message: "interrupted" } })),
+    { class: "unclassified", rule: "codex.turn-ended" }
+  );
+  assert.deepEqual(
     classifyAttemptFailure(evidence({ engine: "opencode", failure: { kind: "TurnTimeoutError", message: "deadline" } })),
     { class: "unclassified", rule: "opencode.deadline" }
   );

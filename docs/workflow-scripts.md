@@ -1723,7 +1723,15 @@ terminal `serverOverloaded` error, are retried within the attempt bound. A `thre
 with `status.type: "systemError"` ends the turn as an app-server failure,
 retried within the attempt bound like other failures. That notification
 carries no diagnostic; Ensemble uses an error notification that follows it
-closely, and otherwise says that none was supplied.
+closely, or the error on the turn's completion notice, and otherwise says that
+none was supplied.
+
+Codex names how a turn ended in its completion notice. A turn it names
+`failed` or `interrupted` is a failed attempt even where no error notification
+came first: its text is kept in `raw_output` and never returned as the answer,
+the failure says which ending Codex named, and any error the notice holds is
+classified as an error notification's is. A turn interrupted from outside
+Ensemble has no error, and fails as `AppServerTurnEndedError`.
 
 ### agy workers
 

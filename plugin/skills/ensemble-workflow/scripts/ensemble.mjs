@@ -14227,6 +14227,7 @@ __export(errors_exports, {
   AppServerRetryPromiseBrokenError: () => AppServerRetryPromiseBrokenError,
   AppServerStartupTimeoutError: () => AppServerStartupTimeoutError,
   AppServerSystemError: () => AppServerSystemError,
+  AppServerTurnEndedError: () => AppServerTurnEndedError,
   BudgetExceededError: () => BudgetExceededError,
   CODEX_SCHEMA_REJECTION_REMEDY: () => CODEX_SCHEMA_REJECTION_REMEDY,
   CapabilityStripUnsupportedError: () => CapabilityStripUnsupportedError,
@@ -14525,6 +14526,8 @@ var AppServerOverloadedError = class extends AppServerRequestError {
 var AppServerRetryPromiseBrokenError = class extends AppServerRequestError {
 };
 var AppServerSystemError = class extends AppServerRequestError {
+};
+var AppServerTurnEndedError = class extends AppServerRequestError {
 };
 var AcpRequestError = class extends EnsembleError {
   method;
@@ -20633,6 +20636,8 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["CodexSchemaSubsetUnsupportedError", { class: "unclassified", rule: "codex.schema-rejected" }],
   // A started turn that never produced output before the transport's bound.
   ["AppServerFirstOutputTimeoutError", { class: "unclassified", rule: "codex.first-output-deadline" }],
+  // Codex's completion notice named an ending other than completed and gave no error.
+  ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
 var CLAUDE_AVAILABILITY_STATUSES = /* @__PURE__ */ new Map([
@@ -26254,12 +26259,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         return;
       }
       turn.completedAt = now;
-      turn.endedShort = completionEndsShort(params);
-      if (turn.systemErrorDiagnosticGraceDeadline !== void 0) {
-        this.#rejectTurn(threadId, turn, turn.systemErrorDiagnosticFallback);
-        return;
+      const failure = failureFromCompletion(params, turn.systemErrorDiagnosticFallback);
+      if (failure === null) {
+        this.#completeTurn(threadId, turn);
+      } else {
+        this.#rejectTurn(threadId, turn, failure, { over: true });
       }
-      this.#completeTurn(threadId, turn);
       return;
     }
     if (method === "error") {
@@ -26497,9 +26502,10 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
    * systemError, per-turn timeout, transport close, process death — comes
    * through here, so the terminalisation invariant is enforced once: the
    * worker's accumulated text rides the rejection instead of being deleted
-   * with the turn state.
+   * with the turn state. Codex is asked to stop the turn unless it has
+   * itself said the turn is `over`.
    */
-  #rejectTurn(threadId, turn, error) {
+  #rejectTurn(threadId, turn, error, { over = false } = {}) {
     this.#turns.delete(threadId);
     if (error instanceof AppServerRequestError && error.code === "modelNotFound") {
       const identity = this.#transcripts.get(threadId);
@@ -26532,7 +26538,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (turn.turnId !== void 0) {
+    if (over) {
+    } else if (turn.turnId !== void 0) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused") {
       if (turn.start === "unanswered") {
@@ -26568,8 +26575,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId),
-          ...turn.endedShort ? { partial: true } : {}
+          content: this.#transcriptText(threadId)
         }
       ]
     };
@@ -26626,7 +26632,6 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
-      endedShort: false,
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
@@ -26731,14 +26736,32 @@ function appServerErrorFromPayload(method, errorPayload) {
   return attachAppServerDiagnostic(error, diagnostic);
 }
 function appServerErrorFromNotification(params) {
-  const errorPayload = errorPayloadFromNotification(params);
+  return appServerTurnError("turn notification", errorPayloadFromNotification(params));
+}
+function appServerTurnError(method, errorPayload) {
   if (errorPayload.code === "serverOverloaded") {
     return attachAppServerDiagnostic(
-      new AppServerOverloadedError("turn notification", errorPayload),
+      new AppServerOverloadedError(method, errorPayload),
       appServerDiagnosticFromPayload(errorPayload)
     );
   }
-  return appServerErrorFromPayload("turn notification", errorPayload);
+  return appServerErrorFromPayload(method, errorPayload);
+}
+function failureFromCompletion(params, systemError) {
+  const turn = asJsonObject(params.turn);
+  const error = asJsonObject(turn?.error);
+  const status = turn?.status;
+  const endedShort = status !== void 0 && status !== "completed";
+  if (error === null && systemError !== void 0) return systemError;
+  if (!endedShort && systemError === void 0) return null;
+  const ending = `Codex ended the turn as ${typeof status === "string" ? status : renderPayloadSafely(status)}`;
+  const notice = { threadId: params.threadId, turnId: turn?.id, status, error: turn?.error ?? null };
+  if (error === null) {
+    const payload2 = { code: void 0, message: `${ending} and gave no error`, data: notice };
+    return attachAppServerDiagnostic(new AppServerTurnEndedError("turn/completed", payload2), appServerDiagnosticFromPayload(payload2));
+  }
+  const payload = errorPayloadFromNotification(notice);
+  return appServerTurnError("turn/completed", { ...payload, message: `${ending}: ${payload.message}` });
 }
 function appServerDiagnosticFromPayload(payload) {
   return {
@@ -26823,10 +26846,6 @@ function turnIdFromParams(params) {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : void 0;
-}
-function completionEndsShort(params) {
-  const status = asJsonObject(params.turn)?.status;
-  return status !== void 0 && status !== "completed";
 }
 var MAX_INBOUND_PAYLOAD_DEPTH = 64;
 function payloadContainsInvalidJsonSchema(value, depth = 0) {

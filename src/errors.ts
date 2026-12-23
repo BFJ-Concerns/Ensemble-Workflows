@@ -480,6 +480,9 @@ export class AppServerRetryPromiseBrokenError extends AppServerRequestError {}
 /** A terminal app-server status with no protocol-level retryability signal. */
 export class AppServerSystemError extends AppServerRequestError {}
 
+/** A turn Codex said it had ended short of completing, with no error to say why, as when something interrupts it. */
+export class AppServerTurnEndedError extends AppServerRequestError {}
+
 /**
  * An Agent Client Protocol agent answered a request with a JSON-RPC error.
  * `code` is the agent's own and is what tells one refusal from another: a

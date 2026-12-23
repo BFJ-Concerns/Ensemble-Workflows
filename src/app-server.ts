@@ -12,6 +12,7 @@ import {
   AppServerRequestError,
   AppServerRetryPromiseBrokenError,
   AppServerSystemError,
+  AppServerTurnEndedError,
   AppServerStartupTimeoutError,
   attachAppServerDiagnostic,
   attachPartialWorkerText,
@@ -102,8 +103,6 @@ interface TurnState {
   promptId: string | undefined;
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
-  /** Whether the server's completion notice says the turn failed or was interrupted. */
-  endedShort: boolean;
   /** What each agent message streamed. */
   deltaTexts: MessageTexts;
   /** Every agent message of the turn: as completed, or what had streamed of it. */
@@ -1176,15 +1175,16 @@ export class CodexAppServerTransport implements RuntimeTransport {
         return;
       }
       turn.completedAt = now;
-      turn.endedShort = completionEndsShort(params);
       // A systemError has already made this turn terminal. Codex normally
       // follows it with an error notification carrying the useful diagnostic,
-      // but a completion frame cannot turn that failed turn into success.
-      if (turn.systemErrorDiagnosticGraceDeadline !== undefined) {
-        this.#rejectTurn(threadId, turn, turn.systemErrorDiagnosticFallback!);
-        return;
+      // but a completion frame cannot turn that failed turn into success. It
+      // can carry the diagnostic itself.
+      const failure = failureFromCompletion(params, turn.systemErrorDiagnosticFallback);
+      if (failure === null) {
+        this.#completeTurn(threadId, turn);
+      } else {
+        this.#rejectTurn(threadId, turn, failure, { over: true });
       }
-      this.#completeTurn(threadId, turn);
       return;
     }
 
@@ -1460,9 +1460,10 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * systemError, per-turn timeout, transport close, process death — comes
    * through here, so the terminalisation invariant is enforced once: the
    * worker's accumulated text rides the rejection instead of being deleted
-   * with the turn state.
+   * with the turn state. Codex is asked to stop the turn unless it has
+   * itself said the turn is `over`.
    */
-  #rejectTurn(threadId: string, turn: TurnState, error: Error): void {
+  #rejectTurn(threadId: string, turn: TurnState, error: Error, { over = false } = {}): void {
     this.#turns.delete(threadId);
     // thread/start confirms configuration before the provider accepts the
     // model. An explicit rejection invalidates that tentative served identity,
@@ -1501,7 +1502,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (turn.turnId !== undefined) {
+    if (over) {
+      // Nothing is left running to stop.
+    } else if (turn.turnId !== undefined) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused") {
       // Codex may be running this turn under an id it has not told us.
@@ -1543,8 +1546,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId),
-          ...(turn.endedShort ? { partial: true } : {})
+          content: this.#transcriptText(threadId)
         }
       ]
     };
@@ -1616,7 +1618,6 @@ export class CodexAppServerTransport implements RuntimeTransport {
       promptId: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
-      endedShort: false,
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: new Map<string, number>(),
@@ -1739,14 +1740,47 @@ export function appServerErrorFromPayload(method: string, errorPayload: RpcError
 }
 
 function appServerErrorFromNotification(params: JsonObject): Error {
-  const errorPayload = errorPayloadFromNotification(params);
+  return appServerTurnError("turn notification", errorPayloadFromNotification(params));
+}
+
+function appServerTurnError(method: string, errorPayload: RpcErrorPayload): Error {
   if (errorPayload.code === "serverOverloaded") {
     return attachAppServerDiagnostic(
-      new AppServerOverloadedError("turn notification", errorPayload),
+      new AppServerOverloadedError(method, errorPayload),
       appServerDiagnosticFromPayload(errorPayload)
     );
   }
-  return appServerErrorFromPayload("turn notification", errorPayload);
+  return appServerErrorFromPayload(method, errorPayload);
+}
+
+/**
+ * The failure a `turn/completed` notice reports, or `null` where the turn
+ * completed. Codex sends the one notice for every ending and names which in
+ * `turn.status`: `completed`, `failed` or `interrupted`. On codex-cli
+ * 0.177.1 a failed turn's notice repeats, in `turn.error`, the error an
+ * `error` notification has already given; an interrupted turn has no error
+ * and no notification, so the notice is all that tells it from an answer.
+ *
+ * `systemError` is the failure of a turn whose thread has already reported
+ * that status, which stands unless the notice says more.
+ */
+function failureFromCompletion(params: JsonObject, systemError: Error | undefined): Error | null {
+  const turn = asJsonObject(params.turn);
+  const error = asJsonObject(turn?.error);
+  const status = turn?.status;
+  const endedShort = status !== undefined && status !== "completed";
+  if (error === null && systemError !== undefined) return systemError;
+  if (!endedShort && systemError === undefined) return null;
+  const ending = `Codex ended the turn as ${typeof status === "string" ? status : renderPayloadSafely(status)}`;
+  // The shape of an `error` notification, so that both are read alike. The
+  // turn's items are left out: they can hold everything the worker wrote.
+  const notice = { threadId: params.threadId, turnId: turn?.id, status, error: turn?.error ?? null };
+  if (error === null) {
+    const payload = { code: undefined, message: `${ending} and gave no error`, data: notice };
+    return attachAppServerDiagnostic(new AppServerTurnEndedError("turn/completed", payload), appServerDiagnosticFromPayload(payload));
+  }
+  const payload = errorPayloadFromNotification(notice);
+  return appServerTurnError("turn/completed", { ...payload, message: `${ending}: ${payload.message}` });
 }
 
 function appServerDiagnosticFromPayload(payload: RpcErrorPayload): AppServerDiagnostic {
@@ -1870,16 +1904,6 @@ function turnIdFromParams(params: JsonObject): string | undefined {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : undefined;
-}
-
-/**
- * Whether a `turn/completed` notice reports a turn that did not complete.
- * Codex sends the one notice for every ending and names which in
- * `turn.status`: `completed`, `failed` or `interrupted`.
- */
-function completionEndsShort(params: JsonObject): boolean {
-  const status = asJsonObject(params.turn)?.status;
-  return status !== undefined && status !== "completed";
 }
 
 /**

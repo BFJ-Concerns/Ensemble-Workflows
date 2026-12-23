@@ -6,6 +6,10 @@ import test from "node:test";
 
 import { isRunScopedEnvironmentVariable } from "../../src/ambient-settings.js";
 import type { WorkflowHooks } from "../../src/hooks.js";
+import { EngineRegistry } from "../../src/engines.js";
+import { EnsembleRuntime } from "../../src/runtime.js";
+import { Scheduler } from "../../src/scheduler.js";
+import { runWorkflowScript } from "../../src/script-runner.js";
 import type { AgentOptions, EngineName, LiteralWorkerSessionOptions } from "../../src/types.js";
 
 // The skill's text ships beside the launcher it describes. These tests hold
@@ -206,4 +210,46 @@ test("Codex's listing of the plugin and of its skill make one promise", () => {
   assert.ok(skillPrompt.startsWith(prefix), skillPrompt);
   const request = skillPrompt.slice(prefix.length);
   assert.deepEqual(manifest.interface.defaultPrompt, [request[0]!.toUpperCase() + request.slice(1)]);
+});
+
+test("SKILL.md's example script runs, and returns each checker's concern beside the claim it is about", async () => {
+  const source = /```js\n(export const meta = [\s\S]*?)```/.exec(skillFile)?.[1];
+  assert.ok(source, "SKILL.md has no example script");
+
+  const bugs = [{ line: 3, claim: "first claim" }, { line: 9, claim: "second claim" }];
+  const answering = (name: EngineName, answer: (prompt: string) => unknown) => {
+    const scheduler = new Scheduler(2);
+    return {
+      name,
+      concurrency: 2,
+      schedule: <T>(task: () => Promise<T>) => scheduler.schedule(task),
+      createInvocation: (prompt: string) => ({
+        runAttempt: async () => {
+          const text = JSON.stringify(answer(prompt));
+          return { text, deltaText: text, durationMs: 1, firstDeltaMs: 1, items: {}, tokenUsageEvents: [] };
+        }
+      }),
+      close: async () => {}
+    };
+  };
+  const runtime = new EnsembleRuntime({
+    defaultTurnTimeoutMs: 1_000,
+    defaultMaxAttempts: 1,
+    engines: new EngineRegistry([
+      answering("codex", () => ({ bugs })),
+      answering("claude", (prompt) => prompt.includes("first claim")
+        ? { real: true, reason: "survives", outOfScopeConcerns: "" }
+        : { real: false, reason: "refuted", outOfScopeConcerns: "describes other code" })
+    ])
+  });
+  try {
+    const { result } = await runWorkflowScript({ source, filename: "example.js", runtime, args: ["src/parser.ts"], log: () => {} });
+    assert.deepEqual(result, {
+      confirmed: [bugs[0]],
+      unchecked: 0,
+      concerns: [{ bug: bugs[1], concern: "describes other code" }]
+    });
+  } finally {
+    await runtime.close();
+  }
 });

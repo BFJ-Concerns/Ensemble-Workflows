@@ -278,7 +278,7 @@ neither throws before any worker spawns.
 | `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
 | `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
 | `opencode` | The opencode CLI | `opencode`; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
-| `agy` | Google's Antigravity CLI | `agy`, signed in | Optional | Yes | No | No |
+| `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | No | No |
 | `zcode` | The ZCode CLI | A `zcode` that accepts a run's provider, model and reasoning level and prints its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
 
 All five honour the same contract: the answer text, or with a `schema` a
@@ -302,9 +302,9 @@ work, and pin that.
 `codex`, `claude` and `agy` accept a call with no model and run the engine's
 own default, which is whatever that tool is set to at the time and changes
 when its user changes it. A script that leaves `model` off can therefore run
-on a different model from one day to the next, and a line on stderr from a
-Codex or Claude call is the only sign of it. A model pinned in `defaults` is
-also the script's record of what it ran on.
+on a different model from one day to the next, and the only warning is a line
+on stderr from a Codex or Claude call. A model pinned in `defaults` is also
+the script's record of what it ran on.
 
 A model's family belongs to the model, not to the engine that runs it: a
 Claude model reached through `opencode` or `zcode` is still the `claude`

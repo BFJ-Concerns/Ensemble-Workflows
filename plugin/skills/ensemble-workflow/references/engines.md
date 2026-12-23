@@ -148,13 +148,26 @@ Each attempt is one run of the opencode CLI.
   configuration is the operator's: ask the user, or put the leg on another
   engine. On opencode 2 an `agents` strip also withholds the tools that
   drive other opencode sessions and the tools that schedule prompts.
-- **`lean`:** on opencode 1.19.6 a lean worker fails as
-  `authentication-failure` when its provider's API key is kept in
-  opencode's configuration. opencode masks the key in the configuration it
-  reports, which is what a lean worker's configuration is built from, and
-  the provider refuses the mask. The key itself is good, and the same call
-  without `lean` answers: drop `lean` from that call before asking the user
-  to sign in. Lean works on opencode 2.6.7.
+- **`lean`:** on both releases a lean worker leaves out the providers and
+  models defined in the project's opencode configuration, the one in the
+  checkout it runs in, and keeps the operator's own, so that a checkout
+  cannot send the operator's credentials to an address it chose. The
+  project's permissions, and its limits on which providers may be used,
+  still apply. A call whose model has its provider defined only in the
+  project's configuration is refused before the worker spawns, as a
+  `LeanStartUnsupportedError` saying that the isolated configuration
+  cannot reach the registered model. The same call without `lean` can use
+  that provider, because an ordinary worker reads the project's
+  configuration as opencode itself does. Where the leg has to stay lean,
+  the provider has to be defined in the operator's configuration: ask the
+  user.
+  On opencode 1.19.6 a lean worker fails as `authentication-failure` when
+  its provider's API key is kept in the operator's opencode configuration.
+  opencode masks the key in the configuration it reports, which is what a
+  lean worker's configuration is built from, and the provider refuses the
+  mask. The key itself is good, and the same call without `lean` answers:
+  drop `lean` from that call before asking the user to sign in. Lean on
+  opencode 2.6.7 does not fail this way.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`

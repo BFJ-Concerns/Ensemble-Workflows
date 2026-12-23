@@ -70,6 +70,8 @@ class ScriptedSession implements ClaudeControlPlane {
     await this.onPoll();
     return { ...this.status, present: true };
   }
+  /** What an interruption does; unset, the session has no way to be interrupted. */
+  interrupt?: () => Promise<void>;
   async transcriptPath(): Promise<string> { return this.#path; }
   async stop(): Promise<void> {}
   async close(): Promise<void> {}
@@ -494,5 +496,71 @@ test("a later turn that runs out of time on an earlier turn's task fails with it
     assert.equal(result.text, "the second answer");
     assert.equal(result.transcripts?.[0]?.partial, true);
     assert.deepEqual(result.backgroundWaits?.map(({ taskId, endedAt }) => [taskId, endedAt]), [["server", null]]);
+  });
+});
+
+const CLEANED = /^the follow-up turn holds U\+200B \(zero-width space\) at line 1, column 5 of the prompt/;
+const interruption = { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } };
+const runTurn = (session: ReturnType<ClaudeEngineAdapter["createSession"]>, prompt: string): Promise<EngineAttemptResult> =>
+  session.beginTurn(prompt, {}).runAttempt({ attempt: 1 });
+
+for (const queued of [false, true]) {
+  test(`a follow-up Claude Code cleaned${queued ? " and queued" : ""} is interrupted, and the session takes its next turn`, async () => {
+    let interruptions = 0;
+    await withSession(async (session, message, index) => {
+      session.status = index === 1 ? BUSY : IDLE;
+      if (index !== 1) return session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+      const cleaned = message.replaceAll("\u200b", "");
+      session.interrupt = async () => {
+        interruptions += 1;
+        await session.write(interruption);
+        session.status = IDLE;
+      };
+      if (!queued) return session.write(user(cleaned), says("working on it", "tool_use"));
+      await session.write(enqueued(cleaned));
+      session.later(() => session.write(...absorbed(cleaned)));
+    }, TURN_MS, async (session, plane) => {
+      assert.equal((await runTurn(session, "first")).text, "answer 0");
+      const altered = failed(await runTurn(session, "zero\u200bwidth"));
+      assert.equal(altered.kind, "claude-prompt-altered");
+      assert.match(altered.message ?? "", CLEANED);
+      assert.equal(interruptions, 1);
+      assert.equal((await runTurn(session, "next")).text, "answer 2");
+      assert.equal(plane.messages.at(-1), "next");
+    });
+  });
+}
+
+test("a cleaned follow-up whose turn cannot be interrupted is followed to its end", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = index === 0 ? IDLE : BUSY;
+    if (index === 0) return session.write(says("answer 0"));
+    await session.write(user(message.replaceAll("\u200b", "")));
+    session.later(async () => {
+      await session.write(says("reply to other text"));
+      session.status = IDLE;
+    });
+  }, TURN_MS, async (session) => {
+    await runTurn(session, "first");
+    const altered = await runTurn(session, "zero\u200bwidth");
+    assert.match(failed(altered).message ?? "", CLEANED);
+    assert.equal(altered.text, "reply to other text");
+  });
+});
+
+test("a follow-up Claude Code kept in its prompt fails its turn alone, with nothing left to account for", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    await session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+  }, TURN_MS, async (session, plane) => {
+    await runTurn(session, "first");
+    const steer = plane.steer.bind(plane);
+    plane.steer = async () => ({ submitted: false, reason: "kept", keptText: "zerowidth" });
+    const altered = failed(await runTurn(session, "zero\u200bwidth"));
+    assert.equal(altered.kind, "claude-prompt-altered");
+    assert.match(altered.message ?? "", CLEANED);
+    plane.steer = steer;
+    assert.equal((await runTurn(session, "next")).text, "answer 1");
+    assert.deepEqual(plane.messages, [plane.messages[0], "next"]);
   });
 });

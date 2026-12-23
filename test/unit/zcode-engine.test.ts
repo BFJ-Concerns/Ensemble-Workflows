@@ -21,7 +21,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
 import { WhitespaceStream } from "../../src/whitespace-stream.js";
-import { laterTurnPrompt, openingPrompt, previousFailureNotice, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
+import { laterTurnPrompt, openingPrompt, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import {
   ZCodeEngineAdapter,
   assertZCodePromptFits,
@@ -340,7 +340,7 @@ test("a schema answer rides the prompt and is read from the worker's final messa
   }
 });
 
-test("a failed zcode run spends an attempt and the retry carries the failure into a fresh run", async () => {
+test("a failed zcode run spends an attempt and the retry gives a fresh run its task alone", async () => {
   const runner = new FakeZCodeRunner([
     failedRun("sess_a", "The model stream ended early", { code: "model_request_failed", type: "model_error", message: "The model stream ended early" }),
     finishedRun("sess_b", "recovered")
@@ -350,7 +350,7 @@ test("a failed zcode run spends an attempt and the retry carries the failure int
     assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "recovered");
     assert.equal(runner.runs.length, 2);
     assert.equal(runner.runs[1]?.resume, undefined);
-    assert.match(runner.runs[1]!.prompt, /A previous attempt failed \(zcode-run-error\): zcode run failed: The model stream ended early/);
+    assert.equal(runner.runs[1]!.prompt, runner.runs[0]!.prompt);
     const failed = records.at(-1)!.attempts[0]!;
     assert.equal(failed.failure?.kind, "zcode-run-error");
     assert.deepEqual(failed.classification, { class: "unclassified", rule: "zcode.run-error" });
@@ -697,8 +697,7 @@ test("a held zcode retry includes the task when the CLI failed before accepting 
     assert.deepEqual(runner.runs.map((run) => run.resume), [undefined, "sess_held", "sess_held"]);
     const task = laterTurnPrompt({ task: "second prompt", schema });
     assert.equal(runner.runs[1]!.prompt, task);
-    assert.match(runner.runs[2]!.prompt, /^A previous attempt failed .*could not open the working directory/);
-    assert.ok(runner.runs[2]!.prompt.endsWith(`\n\n${task}`));
+    assert.equal(runner.runs[2]!.prompt, task);
     await session.close();
   } finally {
     await runtime.close();
@@ -722,11 +721,9 @@ test("a held zcode retry includes the task until a run of that turn has made a m
         if (position === "follow-up") assert.equal(await session.send("first prompt"), "first answer");
         const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
         assert.deepEqual(await session.send("TASKMARK", { schema }), { ok: true });
-        const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
-        const previousFailure = { kind, message };
         assert.equal(runner.runs.at(-1)!.prompt, position === "opening"
-          ? openingPrompt({ task: "TASKMARK", schema, previousFailure })
-          : `${previousFailureNotice(previousFailure)}\n\n${laterTurnPrompt({ task: "TASKMARK", schema })}`);
+          ? openingPrompt({ task: "TASKMARK", schema })
+          : laterTurnPrompt({ task: "TASKMARK", schema }));
         await session.close();
       } finally {
         await runtime.close();
@@ -751,8 +748,7 @@ test("a held zcode retry sends only the correction after a failed turn reached t
     assert.equal(await session.send("second prompt"), "second answer");
     assert.deepEqual(runner.runs.map((run) => run.resume), [undefined, "sess_held", "sess_held"]);
     assert.equal(runner.runs[1]!.prompt, laterTurnPrompt({ task: "second prompt" }));
-    assert.match(runner.runs[2]!.prompt, /^Your last turn did not complete .*provider failed mid-turn/);
-    assert.doesNotMatch(runner.runs[2]!.prompt, /second prompt/);
+    assert.equal(runner.runs[2]!.prompt, "Your last turn did not complete. Please complete the task and output your final answer now.");
     await session.close();
   } finally {
     await runtime.close();
@@ -777,7 +773,7 @@ test("a held zcode retry resends an opening task whose only delivery was in a di
       assert.ok(retry.prompt.startsWith(WORKER_STANDING_INSTRUCTIONS));
       assert.ok(retry.prompt.endsWith("Task:\nopening task"));
     }
-    assert.match(runner.runs[2]!.prompt, /could not open the working directory/);
+    assert.equal(runner.runs[2]!.prompt, runner.runs[0]!.prompt);
     await session.close();
   } finally {
     await runtime.close();
@@ -1063,7 +1059,7 @@ test("a zcode call is refused before any worker spawns only where its schema alo
 test("a zcode call is admitted to the byte with room for the task file's real path, not a worst-case path", async () => {
   const pointer = taskFilePointer(taskFilePathOfLength());
   const base = argumentBytes(openingPrompt({
-    task: pointer, schema: { type: "string", description: "" }, previousFailure: { kind: "x".repeat(64), message: `${"\uFFFF".repeat(2_000)}…` }
+    task: pointer, schema: { type: "string", description: "" }, previousFailure: { kind: "agy-background-silence", message: `${"\uFFFF".repeat(2_000)}…` }
   }));
   const fitting = { type: "string", description: "x".repeat(131_072 - base) };
   const long = "y".repeat(140_000);
@@ -1092,7 +1088,6 @@ test("a zcode retry and a held session's later turn point at the task's one file
     const [first, retry] = [zcodeTaskFile(records.at(-1), 0), zcodeTaskFile(records.at(-1), 1)];
     assert.ok(first !== undefined && retry !== undefined);
     assert.equal(retry.path, first.path, "the retry points at the file already written");
-    assert.match(runner.runs[1]!.prompt, /A previous attempt failed \(zcode-run-error\)/);
     assert.ok(runner.runs[1]!.prompt.endsWith(`\nTask:\n${taskFilePointer(first.path)}`), "the retry's task is the pointer");
 
     const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
@@ -1106,15 +1101,16 @@ test("a zcode retry and a held session's later turn point at the task's one file
   }
 });
 
-test("a zcode retry repeats at most 2000 characters of the failure's message, in the words every engine's worker is given", async () => {
-  const runner = new FakeZCodeRunner([failedRun("sess_a", "y".repeat(5_000)), finishedRun("sess_b", "recovered")]);
+test("a zcode retry repeats at most 2000 characters of a failure the worker can mend, in the words every engine's worker is given", async () => {
+  const schema = { enum: ["y".repeat(5_000)] };
+  const runner = new FakeZCodeRunner([finishedRun("sess_a", '"no"'), finishedRun("sess_b", JSON.stringify(schema.enum[0]))]);
   const { runtime, records } = runtimeWith(runner);
   try {
-    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "recovered");
+    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol", schema }), schema.enum[0]);
     const failure = records.at(-1)!.attempts[0]!.failure!;
     assert.ok(failure.message.length > 2_000);
     assert.equal(runner.runs[1]!.prompt, openingPrompt({
-      task: "work",
+      task: "work", schema,
       previousFailure: { kind: failure.kind, message: `${failure.message.slice(0, 2_000)}…` }
     }));
   } finally {

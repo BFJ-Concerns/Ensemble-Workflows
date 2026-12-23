@@ -25,6 +25,7 @@ import { usageSince } from "../../src/claude-transcript.js";
 
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
+import type { EngineWorkerEnvironment } from "../../src/types.js";
 import type { TranscriptEntry } from "../../src/claude-transcript.js";
 import type {
   ClaudeControlPlane,
@@ -326,6 +327,7 @@ function makeRuntime(
     receiptTimeoutMs?: number;
     turnTimeoutMs?: number;
     firstLifeTimeoutMs?: number;
+    workerEnvironment?: EngineWorkerEnvironment;
   } = {}
 ): EnsembleRuntime {
   let runtime: EnsembleRuntime | null = null;
@@ -344,6 +346,7 @@ function makeRuntime(
   runtime = new EnsembleRuntime({
     engines: new EngineRegistry([adapter]),
     ...(options.claudeBudget === undefined ? {} : { budgetCeilings: { claude: options.claudeBudget } }),
+    ...(options.workerEnvironment === undefined ? {} : { workerEnvironment: options.workerEnvironment }),
     defaultTurnTimeoutMs: options.turnTimeoutMs ?? 5_000,
     defaultMaxAttempts: options.maxAttempts ?? 3
   });
@@ -1294,6 +1297,49 @@ for (const refusal of [
   }
 }
 
+for (const held of [false, true]) {
+  test(`a ${held ? "held" : "one-shot"} worker retried after a refused credential is told neither where the credential is kept nor to correct it`, async () => {
+    const keyFile = "/home/operator/keys/claude-gateway";
+    await withControlPlane(
+      [...(held ? [{ assistant: { text: "first answer" } }] : []), { outcome: "blocked" }, { assistant: { text: "the answer" } }],
+      async (plane) => {
+        const refusedTurn = held ? 1 : 0;
+        const poll = plane.poll.bind(plane);
+        let refused = false;
+        plane.poll = async () => {
+          if (!refused && plane.steerCount === refusedTurn) {
+            refused = true;
+            const file = await plane.transcriptPath();
+            assert.ok(file);
+            await appendFile(file, `${JSON.stringify({
+              type: "assistant", isApiErrorMessage: true, error: "authentication_failed", apiErrorStatus: 401,
+              message: { role: "assistant", model: "<synthetic>", stop_reason: "stop_sequence",
+                content: [{ type: "text", text: "API Error: 401 invalid x-api-key" }] }
+            })}\n`);
+          }
+          return poll();
+        };
+        const runtime = makeRuntime(plane, { maxAttempts: 2, workerEnvironment: { claude: { ANTHROPIC_AUTH_TOKEN: { file: keyFile } } } });
+        try {
+          if (held) {
+            const session = runtime.createWorkerSession({ engine: "claude" });
+            assert.equal(await session.send("first"), "first answer");
+            assert.equal(await session.send("decide"), "the answer");
+          } else {
+            assert.equal(await runtime.agent("decide", { engine: "claude" }), "the answer");
+          }
+          const failure = runtime.lastAgentRecord()?.attempts[0]?.failure;
+          assert.equal(failure?.kind, "authentication-failure");
+          assert.ok(failure.message.includes(`(read from ${keyFile}). Correct it there`), "the record keeps the remedy for the person");
+          const sent = [...plane.dispatched.map(({ prompt }) => prompt), ...plane.steered];
+          assert.equal(sent.at(-1), held ? "Your last turn did not complete. Please complete the task and output your final answer now." : "decide");
+          for (const message of sent) assert.doesNotMatch(message, /keys|orrect it|authentication|401/);
+        } finally { await runtime.close(); }
+      }
+    );
+  });
+}
+
 const GENERIC_NUDGE = "You appear to be waiting for input. " +
   "Proceed autonomously without asking — make a reasonable decision, complete the task, and output your final answer.";
 
@@ -1627,7 +1673,7 @@ for (const unavailable of ["session", "valve"] as const) {
           // terminal even though the creating turn never completed.
           assert.equal(controlPlane.steerCount, held && unavailable === "valve" ? 2 : 1);
           if (held) assert.equal(session?.lost, unavailable === "session");
-          if (!held) assert.match(controlPlane.dispatched[1]?.prompt ?? "", /previous attempt failed \(claude-valve-error\)/);
+          if (!held) assert.equal(controlPlane.dispatched[1]?.prompt, controlPlane.dispatched[0]?.prompt, "the new worker is given its task alone");
           await session?.close();
           assert.equal(controlPlane.stopCount, held ? 1 : 2);
         } finally { await runtime.close(); }
@@ -3209,6 +3255,29 @@ test("an opening the session received altered stays on its target: each session 
   );
 });
 
+test("an opening Claude Code cleaned settles the call on its first attempt, naming the character, and the chain is never consulted", async () => {
+  await withControlPlane([{ assistant: { text: "reply to the cleaned prompt" } }], async (controlPlane) => {
+    const runtime = makeRuntime(controlPlane);
+    const records: RuntimeAgentRecord[] = [];
+    runtime.setRunRecorder({
+      recordAgent: async (record: RuntimeAgentRecord) => void records.push(structuredClone(record))
+    } as unknown as RunRecordWriter);
+    try {
+      assert.equal(await runtime.agent("decide\nzero\u200bwidth", { engine: "claude", fallback: [{ engine: "claude", model: "sonnet" }] }), null);
+      assert.equal(controlPlane.dispatched.length, 1);
+      assert.equal(controlPlane.stopCount, 1);
+      const attempts = records.at(-1)?.attempts ?? [];
+      assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind), ["claude-prompt-altered"]);
+      assert.match(attempts[0]?.failure?.message ?? "", /^the opening prompt holds U\+200B \(zero-width space\) at line 2, column 5 of the prompt/);
+      assert.deepEqual(attempts[0]?.classification, { class: "unclassified", rule: "claude.prompt-altered" });
+      assert.equal(attempts[0]?.chainDecision, "chain-not-consulted");
+      assert.equal(attempts[0]?.rawOutput, "reply to the cleaned prompt");
+    } finally {
+      await runtime.close();
+    }
+  }, { openingArrival: (sent) => sent.replaceAll("\u200b", "") });
+});
+
 test("a launch that left no session moves the call to its next chain entry, and that entry's opening is verified like any other", async () => {
   await withControlPlane([{ assistant: { text: "answer from the chain entry" } }], async (controlPlane) => {
     const launch = controlPlane.dispatch.bind(controlPlane);
@@ -3561,7 +3630,7 @@ for (const [altered, lateOpening] of [[true, false], [false, false], [false, tru
       if (altered) {
         assert.match(attempts[1]?.failure?.message ?? "", /^the opening prompt was submitted, but the session received different text:/);
         assert.equal(attempts[1]?.rawOutput, nudgeAnswer);
-        assert.ok(plane.messages[1]?.includes(`\n\n${plane.dispatched[0]!.prompt}\n\nA previous attempt failed (claude-delivery-error): `), "the full opening was not redelivered");
+        assert.ok(plane.messages[1]?.endsWith(`\n\n${plane.dispatched[0]!.prompt}`), "the full opening was not redelivered");
       } else assert.equal(plane.messages.length, 1, "a verified task was redelivered after its nudge's receipt arrived");
     } finally { await runtime.close(); await rm(dir, { recursive: true, force: true }); }
   });

@@ -4297,7 +4297,7 @@ class ThrowThenAnswerTransport implements RuntimeTransport {
   }
 }
 
-test("a thrown Codex failure spends an attempt and retries within the bound, carried into the next attempt's prompt", async () => {
+test("a thrown Codex failure spends an attempt and retries within the bound, and only what the worker can mend reaches the next attempt's prompt", async () => {
   const deadline = new TurnTimeoutError("turn on thread-1 timed out after 50ms", {
     kind: "turn",
     timeoutMs: 50,
@@ -4317,12 +4317,13 @@ test("a thrown Codex failure spends an attempt and retries within the bound, car
 
   assert.equal(await runtime.agent("keep trying", { engine: "codex" }), "third time lucky");
 
-  // Three dispatches, the second and third told what went wrong before —
-  // the same correction shape an empty answer gets.
+  // Three dispatches. The second is told of the limit it can keep to, in the
+  // correction shape an empty answer gets; the third, after a failure that
+  // was Codex's own, has its task alone.
   assert.equal(transport.prompts.length, 3);
   assert.equal(transport.prompts[0], "keep trying");
-  assert.match(transport.prompts[1]!, /A previous attempt failed \(TurnTimeoutError\): turn on thread-1 timed out after 50ms/);
-  assert.match(transport.prompts[2]!, /A previous attempt failed \(AppServerSystemError\): turn notification failed \(threadFailed\): the thread failed/);
+  assert.match(transport.prompts[1]!, /A previous attempt failed \(TurnTimeoutError\): the turn ran past its time limit of 50 milliseconds\. Correct it this time\.$/);
+  assert.equal(transport.prompts[2], "keep trying");
   const settled = records.at(-1)!;
   assert.equal(settled.status, "complete");
   assert.deepEqual(

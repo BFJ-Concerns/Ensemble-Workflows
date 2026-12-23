@@ -229,7 +229,8 @@ test("opencode retains a zero-exit shell refusal from the stream or session expo
         assert.match(attempt.failure.message, /tool bash failed: The user rejected permission/);
         assert.deepEqual(attempt.worker_exit, { exit_code: 0, signal: null });
       }
-      assert.match(runner.runs[1]?.prompt ?? "", /tool bash failed: The user rejected permission/);
+      assert.match(runner.runs[1]?.prompt ?? "", /A previous attempt failed \(opencode-run-error\): the turn ended with no answer after its bash tool failed\. Correct it/);
+      assert.doesNotMatch(runner.runs[1]?.prompt ?? "", /rejected permission/, "a tool's own diagnostic can say anything");
     } finally {
       await runtime.close();
       await rm(directory, { recursive: true, force: true });
@@ -699,11 +700,12 @@ test("an opencode process that exited before its streams close is not timed out"
   }
 });
 
-test("an opencode run failure consumes an attempt and the retry redispatches with the failure", async () => {
+test("an opencode run failure consumes an attempt and the retry redispatches the task", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-retry-cwd-"));
   // First dispatch dies operationally; the second succeeds. The documented
   // retry contract: the failure spends one of the bounded attempts, and the
-  // fresh dispatch carries the failure folded into its prompt.
+  // fresh dispatch is given its task as the first was, since a provider's
+  // failure is nothing the worker could mend.
   const runner = new FakeOpenCodeRunner({
     runResults: [{ exitCode: 7, stderr: "provider fell over" }]
   });
@@ -720,7 +722,7 @@ test("an opencode run failure consumes an attempt and the retry redispatches wit
     const result = await runtime.agent("recover on the second dispatch", { engine: "opencode", model: "glm-5.2" });
     assert.equal(result, "final answer");
     assert.equal(runner.runs.length, 2);
-    assert.match(runner.runs[1]?.prompt ?? "", /A previous attempt failed \(opencode-run-error\): opencode run failed: provider fell over/);
+    assert.equal(runner.runs[1]?.prompt, runner.runs[0]?.prompt);
     const settledRecord = records.at(-1);
     assert.equal(settledRecord?.attempts.length, 2);
     assert.equal(settledRecord?.attempts[0]?.failure?.kind, "opencode-run-error");

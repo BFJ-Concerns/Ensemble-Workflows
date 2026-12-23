@@ -101,7 +101,9 @@ Workers are Claude Code background sessions.
   that starts with a slash as text, put something before it.
 - **Prompt size:** the runtime sets no limit on a Claude prompt. It counts
   a prompt as delivered only when the session's transcript records exactly
-  the text sent, and fails the attempt otherwise. A prompt Claude Code
+  the text sent, and fails the attempt otherwise, or the whole call where
+  Claude Code took out characters that do not show
+  (`claude-prompt-altered`). A prompt Claude Code
   expands as a command is the one exception: its record holds the command's
   name and its arguments, each of which must match exactly, and not the
   whitespace between the two, which goes unchecked. That receipt covers what

@@ -574,7 +574,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         : await zcodeMessage(prompt, (task) => {
           if (opening) return openingRunPrompt(task, schema, context.previousFailure);
           const later = laterTurnPrompt({ task, ...(schema !== undefined ? { schema } : {}) });
-          return failure === undefined ? later : `${previousFailureNotice(failure)}\n\n${later}`;
+          const notice = previousFailureNotice(failure);
+          return notice === null ? later : `${notice}\n\n${later}`;
         }, this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,

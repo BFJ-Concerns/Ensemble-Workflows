@@ -13,7 +13,7 @@ import type { DischargedLeanStart } from "./lean-start.js";
 import { unestablishedStopsOf } from "./contained-command.js";
 import { isTimeoutFailureKind, runEndingFailureKind } from "./cost-rollup.js";
 import { tallyAttempts } from "./attempt-tally.js";
-import { classifyAttemptFailure, diagnoseAttemptFailure, settlesWithoutRetry } from "./failure-classification.js";
+import { classifyAttemptFailure, diagnoseAttemptFailure, failedToolOf, settlesWithoutRetry } from "./failure-classification.js";
 import { remapFallbackFor } from "./dispatch-remap.js";
 import type { DispatchRemap, RemapMatch } from "./dispatch-remap.js";
 import { selectFallback } from "./fallback-source.js";
@@ -3269,7 +3269,7 @@ export class EnsembleRuntime {
       )
     );
     const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
-    return { failure: carriedToRetry(failure, timeLimit), refused, settles };
+    return { failure: carriedToRetry(attempts.target.engine, failure, timeLimit), refused, settles };
   }
 
   /**
@@ -3367,7 +3367,7 @@ export class EnsembleRuntime {
       ), ...(wasUndispatched(error) ? { dispatched: false as const } : {}) }
     );
     const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
-    return { refused, leaves, failure: carriedToRetry(observed, timeLimit), settles };
+    return { refused, leaves, failure: carriedToRetry(attempts.target.engine, observed, timeLimit), settles };
   }
 
   /**
@@ -3764,9 +3764,13 @@ function requireTransport(transport: RuntimeTransport | undefined): RuntimeTrans
   return transport;
 }
 
-/** A failure as the next attempt is given it, with the time limit that ended the attempt where one did. */
-function carriedToRetry(failure: { kind: string; message: string }, turnLimitMs: number | null): PreviousAttemptFailure {
-  return { kind: failure.kind, message: failure.message, ...(turnLimitMs === null ? {} : { turnLimitMs }) };
+/** A failure as the next attempt is given it, with the time limit that ended the attempt, or the tool its turn ended on, where one did. */
+function carriedToRetry(engine: EngineName, failure: { kind: string; message: string }, turnLimitMs: number | null): PreviousAttemptFailure {
+  const failedTool = failedToolOf(engine, failure);
+  return {
+    kind: failure.kind, message: failure.message,
+    ...(turnLimitMs === null ? {} : { turnLimitMs }), ...(failedTool === null ? {} : { failedTool })
+  };
 }
 
 /** Whether the shared bound leaves the loop another attempt (one bound across the whole chain). */

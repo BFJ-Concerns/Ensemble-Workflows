@@ -991,8 +991,16 @@ async function installValveStubs(dir: string, mode = "exact") {
         editorMode: statSync(path.join(root, "editor.cjs")).mode & 0o777, root
       }) + "\\n");
     }
-    if (step === "Enter") {
+    // An Enter that Claude Code is slow to handle leaves the prompt as it was
+    // until it has been looked at once.
+    const clean = () => writeFileSync(target, readFileSync(target, "utf8").replaceAll("\u200b", ""));
+    if (step === "C-g" && mode === "kept-late" && existsSync(path.join(root, "entered"))) clean();
+    if (step === "Enter" && mode.startsWith("kept")) {
+      writeFileSync(path.join(root, "entered"), "");
+      if (mode === "kept") clean();
+    } else if (step === "Enter") {
       const text = readFileSync(target, "utf8");
+      writeFileSync(target, "");
       if ((mode === "notification" || mode === "notification-missing")) appendFileSync(${JSON.stringify(transcript)}, JSON.stringify({
         type: "user", origin: { kind: "task-notification" }, message: { content: "<task-notification>background task complete</task-notification>" }
       }) + "\\n");
@@ -1034,6 +1042,44 @@ for (const mode of ["blocked", "blocked-late", "empty"] as const) {
       }
       await assert.rejects(access(path.dirname(calls[0]!.argv[1]!)));
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
+for (const mode of ["kept", "kept-late"] as const) {
+  test(`a message Claude Code cleaned and kept in its prompt was not submitted, and is cleared from it: ${mode}`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-kept-"));
+    try {
+      const stub = await installValveStubs(dir, mode);
+      const control = new ClaudeCliControlPlane({
+        claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, valveDeliveryTimeoutMs: 3_000
+      });
+      const outcome = await control.steer(stub.handle, "zero\u200bwidth");
+      assert.equal(outcome.submitted, false);
+      assert.equal(outcome.submitted ? undefined : outcome.keptText, "zerowidth");
+      const looks = (await readFile(path.join(dir, "copied.jsonl"), "utf8")).trim().split("\n")
+        .map(line => (JSON.parse(line) as { text: string }).text);
+      assert.deepEqual(looks, ["zero\u200bwidth", ...(mode === "kept" ? ["zerowidth"] : ["zero\u200bwidth", "zerowidth"]), ""]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const text of ["zero\u200bwidth", "plain"]) {
+  test(`a submitted message is reported so, its prompt looked at only for an unseen character: ${JSON.stringify(text)}`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-looked-"));
+    try {
+      const stub = await installValveStubs(dir);
+      const control = new ClaudeCliControlPlane({
+        claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, valveDeliveryTimeoutMs: 1_000
+      });
+      assert.deepEqual(await control.steer(stub.handle, text), { submitted: true });
+      const keys = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
+        .map(line => (JSON.parse(line) as { argv: string[] }).argv.at(-1)).slice(1);
+      assert.deepEqual(keys, ["C-g", "Enter", ...(text === "plain" ? [] : ["C-g"]), "kill-server"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 }
 
@@ -2120,6 +2166,45 @@ test("an opening Claude Code took to another editor fails under its own kind and
     assert.deepEqual(first?.classification, { class: "availability", rule: "claude.prompt-editor" });
     assert.equal(first?.chainDecision, "advanced");
     assert.equal(second?.failure ?? null, null);
+  } finally {
+    await runtime?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an opening Claude Code cleaned and kept in its prompt settles the call and leaves the chain alone", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-kept-opening-"));
+  let runtime: EnsembleRuntime | undefined;
+  try {
+    const stub = await installValveStubs(dir, "kept");
+    await writeFile(stub.transcript, "");
+    const launches = path.join(dir, "launches.jsonl");
+    const removed = path.join(dir, "removed");
+    await writeFile(stub.claude, `#!/usr/bin/env node
+      import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      if (args[0] === "--bg") appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ name: args[args.indexOf("--name") + 1], model: args[args.indexOf("--model") + 1] }) + "\\n");
+      if (args[0] === "rm") writeFileSync(${JSON.stringify(removed)}, "");
+      if (args[0] === "agents") console.log(JSON.stringify(!existsSync(${JSON.stringify(launches)}) || existsSync(${JSON.stringify(removed)}) ? [] : [{
+        ...${JSON.stringify({ ...stub.handle, kind: "background", status: "idle", state: "done" })}, pid: process.pid,
+        name: JSON.parse(readFileSync(${JSON.stringify(launches)}, "utf8").trim().split("\\n").at(-1)).name
+      }]));
+    `);
+    const plane = new ClaudeCliControlPlane({ claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, reapGraceMs: 200 });
+    const records: RuntimeAgentRecord[] = [];
+    runtime = new EnsembleRuntime({ cwd: dir, defaultMaxAttempts: 3, engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: plane, config: { pollIntervalMs: 1 } })]) });
+    runtime.setRunRecorder({
+      recordAttemptStart: async () => {}, recordAttemptEnd: async () => {},
+      recordAgent: async (record: RuntimeAgentRecord) => { records.push(structuredClone(record)); }
+    } as unknown as RunRecordWriter);
+    assert.equal(await runtime.agent("one line\nzero\u200bwidth", { engine: "claude", model: "primary", fallback: [{ engine: "claude", model: "fallback" }] }), null);
+    const attempts = records.at(-1)!.attempts;
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0]?.failure?.kind, "claude-prompt-altered");
+    assert.match(attempts[0]?.failure?.message ?? "", /^the opening prompt holds U\+200B \(zero-width space\) at line 2, column 5 of the prompt/);
+    assert.deepEqual(attempts[0]?.classification, { class: "unclassified", rule: "claude.prompt-altered" });
+    assert.deepEqual((await readFile(launches, "utf8")).trim().split("\n").map(line => (JSON.parse(line) as { model: string }).model), ["primary"]);
+    await access(removed);
   } finally {
     await runtime?.close();
     await rm(dir, { recursive: true, force: true });

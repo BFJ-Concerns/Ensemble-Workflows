@@ -351,8 +351,8 @@ whatever this would have chosen.
 
 Once a worker has spawned, a failed call is a value and does not throw, save
 in one case on `agy` given below. After its attempts are spent (three by
-default, each retry told what was wrong with the last) the call resolves
-`null`, and stderr reports
+default, each retry told what was wrong with the last where the worker can
+mend it) the call resolves `null`, and stderr reports
 `[<engine>] agent <id> (<label>) failed after N attempts` with the cause.
 
 - Check every result for `null` before using it, and decide at each stage

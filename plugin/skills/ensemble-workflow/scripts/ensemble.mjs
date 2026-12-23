@@ -14240,6 +14240,7 @@ __export(errors_exports, {
   ClaudeFirstLifeTimeoutError: () => ClaudeFirstLifeTimeoutError,
   ClaudeHeldWhitespaceStreamError: () => ClaudeHeldWhitespaceStreamError,
   ClaudePollTimeoutError: () => ClaudePollTimeoutError,
+  ClaudePromptAlteredError: () => ClaudePromptAlteredError,
   ClaudePromptEditorError: () => ClaudePromptEditorError,
   ClaudeRegistrationTimeoutError: () => ClaudeRegistrationTimeoutError,
   ClaudeTranscriptError: () => ClaudeTranscriptError,
@@ -14658,6 +14659,8 @@ var ClaudeValveError = class extends ClaudeWorkerError {
 var ClaudeDeliveryError = class extends ClaudeWorkerError {
 };
 var ClaudeCommandNotSkillError = class extends ClaudeWorkerError {
+};
+var ClaudePromptAlteredError = class extends ClaudeWorkerError {
 };
 var ClaudeTranscriptError = class extends ClaudeWorkerError {
 };
@@ -20728,7 +20731,9 @@ var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
   // The engine had to stop the native session to end its whitespace stream.
   "ClaudeHeldWhitespaceStreamError",
   // Claude Code ran no skill for the command the task opens with, and a retry sends the same opening.
-  "claude-command-not-skill"
+  "claude-command-not-skill",
+  // Claude Code cleaned the message of characters that do not show, and cleans every copy alike.
+  "claude-prompt-altered"
 ]);
 function settlesWithoutRetry(failure) {
   return SETTLING_FAILURE_KINDS.has(failure.kind);
@@ -20914,6 +20919,9 @@ var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The task opened with a command Claude Code ran no skill for: the
   // operator's text named something absent, not the engine unavailable.
   ["claude-command-not-skill", { class: "unclassified", rule: "claude.command-not-skill" }],
+  // Claude Code took unseen characters out of the message: the text is what
+  // it will not carry, and the engine is available for any other.
+  ["claude-prompt-altered", { class: "unclassified", rule: "claude.prompt-altered" }],
   ["claude-transcript-error", { class: "unclassified", rule: "claude.transcript" }],
   ["claude-collection-error", { class: "unclassified", rule: "claude.collection" }]
 ]);
@@ -21080,7 +21088,11 @@ function isLeanOpenCodeCondition({ engine, lean, failure }) {
   return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
 }
 function isOpenCodeToolFailure({ engine, failure }) {
-  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+  return failedToolOf(engine, failure) !== null;
+}
+function failedToolOf(engine, failure) {
+  if (engine !== "opencode" || failure.kind !== "opencode-run-error") return null;
+  return /^opencode run failed: tool (\S+) failed:/.exec(failure.message)?.[1] ?? null;
 }
 function isLeanCredentialRefusal(evidence) {
   if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
@@ -22000,6 +22012,89 @@ import { createHash as createHash4, randomUUID as randomUUID5 } from "node:crypt
 
 // src/claude-transcript.ts
 import { readFile as readFile9 } from "node:fs/promises";
+
+// src/claude-prompt-cleaning.ts
+var UNSEEN = String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]`;
+var UNSEEN_IN_TEXT = new RegExp(String.raw`(?!\t|\n|\r\n)${UNSEEN}`, "u");
+var UNSEEN_CHARACTER = new RegExp(`^${UNSEEN}$`, "u");
+var LINE_BREAKS = /* @__PURE__ */ new Set(["\r", "\v", "\f", "\x85", "\u2028", "\u2029"]);
+var NAMES = /* @__PURE__ */ new Map([
+  ["\0", "null"],
+  ["\x07", "bell"],
+  ["\b", "backspace"],
+  ["\v", "vertical tab"],
+  ["\f", "form feed"],
+  ["\r", "carriage return"],
+  ["\x1B", "escape"],
+  ["\x7F", "delete"],
+  ["\x85", "next line"],
+  ["\xAD", "soft hyphen"],
+  ["\u200B", "zero-width space"],
+  ["\u200C", "zero-width non-joiner"],
+  ["\u200D", "zero-width joiner"],
+  ["\u200E", "left-to-right mark"],
+  ["\u200F", "right-to-left mark"],
+  ["\u2028", "line separator"],
+  ["\u2029", "paragraph separator"],
+  ["\u202A", "left-to-right embedding"],
+  ["\u202B", "right-to-left embedding"],
+  ["\u202C", "pop directional formatting"],
+  ["\u202D", "left-to-right override"],
+  ["\u202E", "right-to-left override"],
+  ["\u2060", "word joiner"],
+  ["\uFE0F", "variation selector-16"],
+  ["\uFEFF", "zero-width no-break space, or byte-order mark"]
+]);
+function holdsUnseenCharacter(text) {
+  return UNSEEN_IN_TEXT.test(text);
+}
+function cleanedCharacters(sent, received) {
+  const cleaned = [];
+  const lineEnds = [];
+  let arrived = 0;
+  for (let at2 = 0; at2 < sent.length; ) {
+    const character = String.fromCodePoint(sent.codePointAt(at2) ?? 0);
+    if (received.startsWith(character, arrived)) {
+      arrived += character.length;
+    } else if (UNSEEN_CHARACTER.test(character) && character !== "\n" && character !== "	") {
+      const endsLine = character === "\r" && sent[at2 + 1] === "\n";
+      const becameLineFeed = LINE_BREAKS.has(character) && !endsLine && received[arrived] === "\n";
+      if (becameLineFeed) arrived += 1;
+      (endsLine ? lineEnds : cleaned).push({ at: at2, character, becameLineFeed });
+    } else if (character.trim() !== "" || arrived !== 0 && arrived !== received.length) {
+      return null;
+    }
+    at2 += character.length;
+  }
+  if (arrived !== received.length) return null;
+  const missing = cleaned.length > 0 ? cleaned : lineEnds;
+  return missing.length > 0 ? missing : null;
+}
+function cleanedPromptAccount(message) {
+  const cleaned = cleanedCharacters(message.sent, message.received);
+  const first = cleaned?.[0];
+  if (cleaned === null || first === void 0) return null;
+  const promptAt = promptHolding(message.sent, message.prompt, first.at);
+  const place = promptAt === null ? `${lineAndColumn(message.sent, first.at)} of the message Ensemble sent, outside the prompt itself` : `${lineAndColumn(message.prompt, first.at - promptAt)} of the prompt`;
+  const others = cleaned.length - 1;
+  return `${message.what} holds ${characterName(first.character)} at ${place}, and Claude Code ${first.becameLineFeed ? "turned it into a line feed" : "removed it"} instead of giving it to the worker` + (others === 0 ? "" : ` (the first of ${cleaned.length} characters it took out)`) + ". Ensemble does not alter a prompt to get it through, and a retry would meet the same cleaning. Take the character out, write it as an escape, have the worker read the text from a file, or send the prompt to another engine";
+}
+function characterName(character) {
+  const code = `U+${(character.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
+  const name = NAMES.get(character);
+  return name === void 0 ? code : `${code} (${name})`;
+}
+function promptHolding(message, prompt, at2) {
+  if (prompt === "") return null;
+  const start = message.lastIndexOf(prompt, at2);
+  return start !== -1 && at2 < start + prompt.length ? start : null;
+}
+function lineAndColumn(text, at2) {
+  const before = text.slice(0, at2).split("\n");
+  return `line ${before.length}, column ${[...before.at(-1) ?? ""].length + 1}`;
+}
+
+// src/claude-transcript.ts
 function expandedCommand(content) {
   const command = /^<command-message>[^]*?<\/command-message>\n<command-name>(\/[^<\n]+)<\/command-name>(?:\n<command-args>([^]*)<\/command-args>)?$/.exec(content);
   return command === null ? null : { name: command[1] ?? "", args: command[2] ?? "" };
@@ -22035,14 +22130,20 @@ function submissionReceipt(entries, mark, message, ahead = []) {
     if (received === message || content === message || typeof content === "string" && commandReceives(content, message)) {
       return { state: "verified", at: index };
     }
-    if (!queued && !ahead.includes(received)) return { state: "differing", received };
+    if (!queued && !ahead.includes(received) || cleanedCharacters(message, received) !== null) return { state: "differing", received };
   }
   return { state: queued ? "queued" : "missing" };
+}
+function interruptedSince(entries, mark) {
+  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) && message.content.some((block) => {
+    const text = asRecord(block)?.text;
+    return typeof text === "string" && text.startsWith("[Request interrupted by user");
+  }));
 }
 function isQueued(entries, mark, message) {
   let queued = false;
   for (const entry of entries.slice(Math.max(0, mark))) {
-    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.type !== "queue-operation" || typeof entry.content !== "string" || entry.content !== message && cleanedCharacters(message, entry.content) === null) continue;
     if (entry.operation === "enqueue") queued = true;
     if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
   }
@@ -22693,18 +22794,41 @@ function schemaContract(schema, turn) {
   ].join("\n");
 }
 var CARRIED_FAILURE_MESSAGE_CHARACTERS = 2e3;
+var MENDABLE_FAILURE_KINDS = /* @__PURE__ */ new Set([
+  "empty-output",
+  "invalid-json",
+  "schema-validation",
+  "WhitespaceStreamError",
+  // The worker waited for an answer from a person, and nobody is there.
+  "claude-blocked",
+  // agy ended the turn at a token or request limit, or as a refusal.
+  "agy-stop-reason",
+  // The worker left a command of its own running that said nothing for minutes.
+  "agy-background-silence"
+]);
+var TIME_LIMIT_KINDS = /* @__PURE__ */ new Set(["TurnTimeoutError", "claude-poll-timeout"]);
+function mendableAccount(failure) {
+  if (failure.turnLimitMs !== void 0 && TIME_LIMIT_KINDS.has(failure.kind)) {
+    return `the turn ran past its time limit of ${durationInWords(failure.turnLimitMs)}`;
+  }
+  if (failure.failedTool !== void 0) return `the turn ended with no answer after its ${failure.failedTool} tool failed`;
+  return MENDABLE_FAILURE_KINDS.has(failure.kind) ? failure.message : null;
+}
 var LONGEST_CARRIED_FAILURE = {
-  kind: "x".repeat(64),
+  kind: [...MENDABLE_FAILURE_KINDS].reduce((longest, kind) => kind.length > longest.length ? kind : longest),
   message: "\uFFFF".repeat(CARRIED_FAILURE_MESSAGE_CHARACTERS + 1)
 };
 function carriedFailure(failure) {
   return failure.message.length > CARRIED_FAILURE_MESSAGE_CHARACTERS ? { ...failure, message: `${failure.message.slice(0, CARRIED_FAILURE_MESSAGE_CHARACTERS)}\u2026` } : failure;
 }
 function previousFailureNotice(failure) {
-  return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
+  if (failure === void 0) return null;
+  const account = mendableAccount(failure);
+  return account === null ? null : `A previous attempt failed (${failure.kind}): ${account}. Correct it this time.`;
 }
 function inSessionCorrection(failure) {
   if (failure.turnLimitMs !== void 0) return timeLimitCorrection(failure.turnLimitMs);
+  const account = mendableAccount(failure);
   switch (failure.kind) {
     case "schema-validation":
       return `Your final JSON did not satisfy the required schema. Validation errors: ${failure.message}. Reply with a corrected JSON value that conforms to the schema. You may surround the value with prose or markdown fences.`;
@@ -22715,7 +22839,7 @@ function inSessionCorrection(failure) {
     case "WhitespaceStreamError":
       return "Your last turn was stopped because it had streamed nothing but whitespace for two minutes. The work you had already done stands. Please continue the task from where it stopped and output your final answer.";
     default:
-      return `Your last turn did not complete (${failure.kind}: ${failure.message}). Please complete the task and output your final answer now.`;
+      return `Your last turn did not complete${account === null ? "" : ` (${failure.kind}: ${account})`}. Please complete the task and output your final answer now.`;
   }
 }
 function timeLimitCorrection(turnLimitMs) {
@@ -22748,7 +22872,8 @@ function taskFilePointer(file) {
 function openingPrompt(parts) {
   const lines = [WORKER_STANDING_INSTRUCTIONS];
   if (parts.schema !== void 0) lines.push(schemaContract(parts.schema, "opening"));
-  if (parts.previousFailure !== void 0) lines.push(previousFailureNotice(parts.previousFailure));
+  const notice = previousFailureNotice(parts.previousFailure);
+  if (notice !== null) lines.push(notice);
   lines.push("", "Task:", parts.task);
   return lines.join("\n");
 }
@@ -23029,6 +23154,8 @@ var VALVE_DIR_PREFIX = "ensemble-claude-valve-";
 var VALVE_PANE_CAPTURE_TIMEOUT_MS = 2e3;
 var VALVE_ATTACHMENTS = 2;
 var PROMPT_EDITOR_CHECK_MS = 500;
+var TURN_START_GRACE_MS = 1500;
+var PROMPT_REVIEW_TIMEOUT_MS = 1e4;
 var PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
 var PROMPT_EDITOR_OPEN = /Save and close the editor to continue…?/g;
 var TERMINAL_LENT = "\f";
@@ -23355,6 +23482,13 @@ var ClaudeCliControlPlane = class {
       const delivery = await controlCommandContext.run({ owner: this, signal }, () => this.steer(handle, options.prompt));
       if (!delivery.submitted) {
         const account = `Claude opening submission failed for worker '${options.name}' in ${options.cwd}: ${delivery.reason}; ` + launchAccount(dispatch.result);
+        const altered = delivery.keptText === void 0 ? null : cleanedPromptAccount({
+          what: "the opening prompt",
+          sent: options.prompt,
+          received: delivery.keptText,
+          prompt: options.task ?? options.prompt
+        });
+        if (altered !== null) throw new ClaudePromptAlteredError(altered);
         throw delivery.otherEditor === true ? new ClaudePromptEditorError(account) : new ClaudeRegistrationTimeoutError(account);
       }
       return acceptHandle(handle);
@@ -23580,6 +23714,8 @@ var ClaudeCliControlPlane = class {
       const payload = path20.join(socketDir, "prompt.txt");
       const editor = path20.join(socketDir, "editor.cjs");
       const copied = path20.join(socketDir, "copied");
+      let sent = message;
+      let drafts = /* @__PURE__ */ new Set();
       const screen = path20.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
@@ -23633,10 +23769,10 @@ var ClaudeCliControlPlane = class {
               await delay(50, signal);
             }
           }
-          const sent = closure.closedInput !== void 0 && options.onInputClosed !== void 0 ? options.onInputClosed(closure.closedInput) : message;
+          sent = closure.closedInput !== void 0 && options.onInputClosed !== void 0 ? options.onInputClosed(closure.closedInput) : message;
           await writeFile6(payload, sent, { mode: 384 });
         }
-        const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
+        drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         if (attachment === 1) await record();
         const drawnBefore = (await readFile10(screen).catch(() => Buffer.alloc(0))).length;
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
@@ -23659,7 +23795,12 @@ var ClaudeCliControlPlane = class {
       const submitted = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "Enter"]);
       if (!submitted.ok) return refused("tmux send-keys (submit)", submitted);
       await delay(this.#valveKillSettleMs, signal);
-      return { submitted: true };
+      const kept = holdsUnseenCharacter(sent) ? await this.#keptForReview({ handle, server, valve, editor, socketDir, drafts, sent, idle: status.status !== "busy" }, signal) : null;
+      return kept === null ? { submitted: true } : {
+        submitted: false,
+        keptText: kept,
+        reason: "Claude Code removed characters that do not show and kept the message in its prompt for review"
+      };
     } catch (error) {
       return submitAttempted ? { submitted: true } : {
         submitted: false,
@@ -23669,6 +23810,54 @@ var ClaudeCliControlPlane = class {
       await this.#run(this.#tmuxBin, [...server, "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
       await rm6(socketDir, { recursive: true, force: true }).catch(() => void 0);
     }
+  }
+  /**
+   * The text Claude Code left in the prompt after a message's Enter, when it
+   * is the message cleaned of unseen characters, and null otherwise. Claude
+   * Code cleans a prompt on Enter. Before 2.1.316 it then always waited for
+   * a second Enter, and 2.1.357 still does after removing a character that
+   * changes the direction of text, or for a command. An idle session that
+   * turns busy has taken the message, and its prompt is left alone. Any other
+   * is opened in the copy helper again, as often as it still holds the
+   * message untouched, since its Enter is then yet to be handled. Cleaned
+   * text is cleared from it. A prompt that cannot be read, or holds anything
+   * else, says nothing about the message.
+   */
+  async #keptForReview(delivery, signal) {
+    const { handle, server, valve, editor, socketDir, drafts, sent, idle } = delivery;
+    const looksFrom = Date.now() + Math.min(TURN_START_GRACE_MS, this.#valveDeliveryTimeoutMs);
+    while (idle) {
+      if ((await this.poll(handle)).status === "busy") return null;
+      if (Date.now() >= looksFrom) break;
+      await delay(100, signal);
+    }
+    const deadline = Date.now() + Math.min(PROMPT_REVIEW_TIMEOUT_MS, this.#valveDeliveryTimeoutMs);
+    const review = path20.join(socketDir, "review");
+    const reviewed = path20.join(socketDir, "reviewed");
+    const openPrompt = async (script) => {
+      await rm6(reviewed, { force: true });
+      await writeFile6(editor, `#!${process.execPath}
+        const fs = require("node:fs");
+        ${script}
+        fs.writeFileSync(${JSON.stringify(reviewed)}, "complete", { mode: 0o600 });
+      `, { mode: 448 });
+      const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
+      while (opened.ok && Date.now() < deadline) {
+        if (await access2(reviewed).then(() => true, () => false)) return true;
+        await delay(50, signal);
+      }
+      await this.#closePromptEditors(handle, editor, drafts, signal);
+      return false;
+    };
+    let kept = sent;
+    while (kept === sent) {
+      if (!await openPrompt(`fs.copyFileSync(process.argv.at(-1), ${JSON.stringify(review)});`)) return null;
+      kept = await readFile10(review, "utf8");
+      if (kept === sent) await delay(250, signal);
+    }
+    if (cleanedCharacters(sent, kept) === null) return null;
+    await openPrompt(`fs.writeFileSync(process.argv.at(-1), "");`);
+    return kept;
   }
   /**
    * Wait for the copy helper to say it ran. Claude Code opening another
@@ -23896,7 +24085,23 @@ var ClaudeCliControlPlane = class {
     } catch {
     }
   }
-  /** A separate, input-free client keeps the native session attached between turns. */
+  async interrupt(handle) {
+    try {
+      await this.#ensureHeldAttachment(handle);
+      const directory = this.#heldAttachments.get(handle.sessionId);
+      if (directory === void 0) return;
+      await this.#run(this.#tmuxBin, [
+        "-S",
+        path20.join(directory, "tmux.sock"),
+        "send-keys",
+        "-t",
+        `ensemble-held-${handle.id}`,
+        "Escape"
+      ], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    } catch {
+    }
+  }
+  /** A separate client keeps the native session attached between turns. It types nothing but an interruption. */
   #ensureHeldAttachment(handle, signal) {
     const previous = this.#attaching.get(handle.sessionId);
     if (previous !== void 0) return previous;
@@ -24329,6 +24534,7 @@ function claudeNativeEffort(effort) {
 }
 var dispatchCounter = 0;
 var SETTLED_CONFIRMATION_POLLS = 5;
+var INTERRUPTION_BOUND_MS = 1e4;
 var NOT_YET_RECEIVED = Infinity;
 var CLAUDE_TASK_END_LINE = "(This line only marks where the task above ends; any whitespace before it belongs to the task.)";
 var ClaudeEngineInvocation = class {
@@ -24645,6 +24851,7 @@ var ClaudeEngineInvocation = class {
     const prompt = this.#buildDispatchPrompt(previousFailure);
     const handle = await this.#controlPlane.dispatch({
       prompt,
+      task: this.#turnPrompt,
       appendSystemPrompt: WORKER_STANDING_INSTRUCTIONS,
       name: this.#nextName(),
       cwd: this.#cwd,
@@ -24675,7 +24882,7 @@ var ClaudeEngineInvocation = class {
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
    * accepted without a verified receipt, what goes is the redelivery. A
-   * retry names the failure it follows after either.
+   * notice of the failure a retry follows, where one is due, comes after either.
    */
   async #sendTurnInSession(handle, previousFailure, fromIndex, observers) {
     const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
@@ -24712,7 +24919,9 @@ var ClaudeEngineInvocation = class {
    * The one way a message enters a live session: submit it through the
    * valve, then require its receipt (`#requireReceipt`). The valve did not
    * submit → `ClaudeValveError`: nothing reached the session and nothing is
-   * pending.
+   * pending. Where that is because Claude Code cleaned the message and held
+   * it for review → `ClaudePromptAlteredError`, since sending it again would
+   * go the same way.
    */
   async #deliver(handle, submission, observers) {
     if (this.#lost !== null) throw new ClaudeWorkerLostError(this.#lost.reason);
@@ -24722,6 +24931,11 @@ var ClaudeEngineInvocation = class {
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== void 0 ? { onInputClosed } : {});
     const closedInput = outcome.closedInput ?? submission.closedInput;
     if (!outcome.submitted) {
+      const altered = outcome.keptText === void 0 ? null : this.#alteredFailure({ ...submission, message: textFor(closedInput) }, outcome.keptText);
+      if (altered !== null) {
+        this.#refused = null;
+        throw altered;
+      }
       this.#refused = closedInput !== void 0 ? { ...submission, closedInput } : submission;
       throw new ClaudeValveError(`reply valve failed to inject ${submission.what}: ${outcome.reason}`);
     }
@@ -24795,6 +25009,9 @@ var ClaudeEngineInvocation = class {
    *   boundary before anything else is sent, and the turn's text and spend
    *   belong on the attempt that started it. A one-shot call is torn down
    *   by its failure, which ends the turn with it.
+   * - The receipt differs only by characters Claude Code cleaned out →
+   *   `ClaudePromptAlteredError`, once a held session's turn on the cleaned
+   *   text has been interrupted.
    * - The receipt is missing at the deadline → `ClaudeDeliveryError`, with
    *   the submission left pending: it may yet land, so the next attempt
    *   reads its receipt again before sending (`#accountForPending`).
@@ -24862,16 +25079,47 @@ var ClaudeEngineInvocation = class {
       }
       return;
     }
-    const failure = new ClaudeDeliveryError(
-      receipt.state === "differing" ? `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, receipt.received)}` : `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
+    const failure = receipt.state === "differing" ? this.#differenceFailure(submission, receipt.received) : new ClaudeDeliveryError(
+      `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
     );
     if (receipt.state === "differing" && this.#deliveryFailure === null) this.#deliveryFailure = failure;
     if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
-      await this.#runToCompletion(handle, this.#collectionMark, observers);
+      await this.#endDifferingTurn(handle, submission, failure, observers);
       this.#pending = null;
     }
     throw failure;
+  }
+  /** The failure of a submission the session took as different text. */
+  #differenceFailure(submission, received) {
+    return this.#alteredFailure(submission, received) ?? new ClaudeDeliveryError(
+      `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, received)}`
+    );
+  }
+  /** The failure of a submission Claude Code cleaned, or null when cleaning does not account for the text it made. */
+  #alteredFailure(submission, received) {
+    const account = cleanedPromptAccount({ what: submission.what, sent: submission.message, received, prompt: this.#turnPrompt });
+    return account === null ? null : new ClaudePromptAlteredError(account);
+  }
+  /**
+   * Bring a held session to the end of a turn it took on text nobody sent.
+   * The turn's work is wanted by no one. Where the call settles on the
+   * failure, nothing is gained by waiting, so the turn is interrupted; where
+   * a retry follows, or the interruption does not take, it is followed to
+   * its end.
+   */
+  async #endDifferingTurn(handle, submission, failure, observers) {
+    if (failure instanceof ClaudePromptAlteredError && this.#controlPlane.interrupt !== void 0) {
+      await this.#controlPlane.interrupt(handle);
+      const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
+      do {
+        this.#assertOpen();
+        const transcript = await this.#tryReadTranscript(handle, observers);
+        if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) || this.#answered(transcript.entries, this.#collectionMark))) return;
+        await this.#pollDelay();
+      } while (Date.now() < deadline);
+    }
+    await this.#runToCompletion(handle, this.#collectionMark, observers);
   }
   /**
    * Read the submission's receipt until the transcript shows one, or shows
@@ -24980,9 +25228,12 @@ var ClaudeEngineInvocation = class {
         this.#turn = "verified";
         this.#deliveryFailure = null;
       } else if (receipt.state === "differing" && this.#deliveryFailure === null) {
-        this.#deliveryFailure = new ClaudeDeliveryError(
-          `${pending.what} was submitted, but the session received different text: ${differenceAccount(pending.message, receipt.received)}`
-        );
+        this.#deliveryFailure = this.#differenceFailure(pending, receipt.received);
+      }
+      if (receipt.state === "differing" && this.#deliveryFailure instanceof ClaudePromptAlteredError) {
+        await this.#endDifferingTurn(handle, pending, this.#deliveryFailure, observers);
+        this.#pending = null;
+        throw this.#deliveryFailure;
       }
     }
     const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
@@ -25462,12 +25713,13 @@ var ClaudeEngineInvocation = class {
    * first word is `/<skill>` runs that skill exactly as an operator's typed
    * message would, unless the worker is stripped of skills; the standing instructions are appended to Claude Code's
    * default system prompt at launch (`WORKER_STANDING_INSTRUCTIONS`), and the turn's
-   * schema contract and any previous attempt's failure follow the task.
+   * schema contract and any notice of a previous attempt follow the task.
    */
   #buildDispatchPrompt(previousFailure) {
     const after = [];
     if (this.#turnSchema !== void 0) after.push(schemaContract(this.#turnSchema, "opening"));
-    if (previousFailure !== void 0) after.push(previousFailureNotice(previousFailure));
+    const notice = previousFailureNotice(previousFailure);
+    if (notice !== null) after.push(notice);
     const task = this.#turnPrompt;
     const framed = task === "" || task.trimStart() !== task || this.#options.strip?.includes("skills") === true;
     if (!framed && after.length === 0 && task.trimEnd() !== task) after.push(CLAUDE_TASK_END_LINE);
@@ -25515,9 +25767,10 @@ var ClaudeEngineInvocation = class {
   }
 };
 function turnMessageAfter(turnMessage, failure) {
-  return { message: failure === void 0 ? turnMessage : `${turnMessage}
+  const notice = previousFailureNotice(failure);
+  return { message: notice === null ? turnMessage : `${turnMessage}
 
-${previousFailureNotice(failure)}`, turnMessage };
+${notice}`, turnMessage };
 }
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
@@ -25603,6 +25856,9 @@ function claudeAttemptFailure(error) {
   }
   if (error instanceof ClaudeCommandNotSkillError) {
     return { kind: "claude-command-not-skill", message: error.message };
+  }
+  if (error instanceof ClaudePromptAlteredError) {
+    return { kind: "claude-prompt-altered", message: error.message };
   }
   if (error instanceof ClaudePollTimeoutError) {
     return { kind: "claude-poll-timeout", message: error.message };
@@ -29640,7 +29896,7 @@ var AgyWorkerSession = class {
   /**
    * A turn's message: the opening prompt for the session's first, which
    * carries the standing instructions, and the later-turn prompt after.
-   * An opening resent after a failure it never saw is told of the failure.
+   * A turn sent again carries the notice of the failure, where one is due.
    * A task too long for the message goes to the worker as a file.
    */
   #turnMessage(prompt, schema, previousFailure) {
@@ -29648,7 +29904,8 @@ var AgyWorkerSession = class {
     return agyMessage(prompt, (task) => {
       if (opened) {
         const message = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
-        return previousFailure === void 0 ? message : `${previousFailureNotice(previousFailure)}
+        const notice = previousFailureNotice(previousFailure);
+        return notice === null ? message : `${notice}
 
 ${message}`;
       }
@@ -32130,7 +32387,8 @@ var ZCodeWorkerSession = class {
       const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
         if (opening) return openingRunPrompt(task, schema, context.previousFailure);
         const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
-        return failure === void 0 ? later : `${previousFailureNotice(failure)}
+        const notice = previousFailureNotice(failure);
+        return notice === null ? later : `${notice}
 
 ${later}`;
       }, this.#settings.files);
@@ -33620,12 +33878,10 @@ async function startCodexThread(transport, options, cwd) {
   }
 }
 function promptWithFailureFeedback(prompt, failure) {
-  if (failure === void 0) {
-    return prompt;
-  }
-  return `${prompt}
+  const notice = previousFailureNotice(failure);
+  return notice === null ? prompt : `${prompt}
 
-${previousFailureNotice(failure)}`;
+${notice}`;
 }
 
 // src/runtime.ts
@@ -35927,7 +36183,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       )
     );
     const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
-    return { failure: carriedToRetry(failure, timeLimit), refused: refused2, settles };
+    return { failure: carriedToRetry(attempts.target.engine, failure, timeLimit), refused: refused2, settles };
   }
   /**
    * A thrown failure (the Codex transport's shape, and any engine's
@@ -35993,7 +36249,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
     const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
-    return { refused: refused2, leaves, failure: carriedToRetry(observed2, timeLimit), settles };
+    return { refused: refused2, leaves, failure: carriedToRetry(attempts.target.engine, observed2, timeLimit), settles };
   }
   /**
    * What a target needs before its attempts can run: a placement, a resolved
@@ -36314,8 +36570,14 @@ function requireTransport(transport) {
   }
   return transport;
 }
-function carriedToRetry(failure, turnLimitMs) {
-  return { kind: failure.kind, message: failure.message, ...turnLimitMs === null ? {} : { turnLimitMs } };
+function carriedToRetry(engine, failure, turnLimitMs) {
+  const failedTool = failedToolOf(engine, failure);
+  return {
+    kind: failure.kind,
+    message: failure.message,
+    ...turnLimitMs === null ? {} : { turnLimitMs },
+    ...failedTool === null ? {} : { failedTool }
+  };
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;

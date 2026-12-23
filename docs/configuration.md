@@ -244,8 +244,9 @@ credential itself, as on any 403. It then names no entry and says only to drop
 `lean`.
 
 Ensemble's own words never hold the value. A provider can quote the key it
-refuses, and its diagnostic is kept as it was written: in the error, in what a
-retry is told and in the [run record](run-records.md), which is unredacted.
+refuses, and its diagnostic is kept as it was written: in the error and in the
+[run record](run-records.md), which is unredacted. A retried worker is given
+neither that diagnostic nor the step that mends it.
 
 #### How the values reach a worker
 

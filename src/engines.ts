@@ -131,6 +131,7 @@ export interface EngineAttemptFailure {
     | "claude-valve-error"
     | "claude-delivery-error"
     | "claude-command-not-skill"
+    | "claude-prompt-altered"
     | "claude-transcript-error"
     | "claude-collection-error"
     | "claude-worker-diagnostic"
@@ -161,11 +162,13 @@ export interface EngineAttemptFailure {
 }
 
 /**
- * What a retry carries back to the worker (one retry rule on every engine):
- * the previous attempt's failure as the record holds it — an engine's returned
- * failure under its own kind, or a thrown one under the error's class name
- * (`TurnTimeoutError`, `AppServerSystemError`). Engines render it as prose
- * in the correction, so the kind is open here and nowhere else.
+ * What the next attempt is given of the last one (one retry rule on every
+ * engine): the previous attempt's failure as the record holds it — an engine's
+ * returned failure under its own kind, or a thrown one under the error's class
+ * name (`TurnTimeoutError`, `AppServerSystemError`), so the kind is open here
+ * and nowhere else. Its message is written for the person running Ensemble.
+ * `worker-instructions.ts` decides how much of it a worker is told, and an
+ * engine puts none of it in a prompt by any other way.
  */
 export interface PreviousAttemptFailure {
   kind: string;
@@ -176,6 +179,8 @@ export interface PreviousAttemptFailure {
    * next attempt runs under the same limit.
    */
   turnLimitMs?: number;
+  /** The worker's tool that failed last, where the turn ended on that failure with no answer. */
+  failedTool?: string;
 }
 
 export interface EngineAttemptContext extends LiveTranscriptObserver, TurnProgressObserver {
@@ -1219,10 +1224,8 @@ async function startCodexThread(
 }
 
 function promptWithFailureFeedback(prompt: string, failure: PreviousAttemptFailure | undefined): string {
-  if (failure === undefined) {
-    return prompt;
-  }
-  return `${prompt}\n\n${previousFailureNotice(failure)}`;
+  const notice = previousFailureNotice(failure);
+  return notice === null ? prompt : `${prompt}\n\n${notice}`;
 }
 
 export {

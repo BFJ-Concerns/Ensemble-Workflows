@@ -30,6 +30,7 @@ for (const ending of ["complete", "failure", "deadline", "run-throw", "export-fa
           stderr: "", durationMs: 1, deadlineExpired: ending === "deadline"
         };
       },
+      subagentSessions: async () => ({ sessions: [] }),
       async exportSession(_sessionId, _cwd, _signal, onCommandStop) {
         onCommandStop?.(exportStop);
         if (ending === "export-throw") throw thrown;
@@ -74,6 +75,7 @@ test("opencode cancellation during export preserves earlier command stops on the
       options.onCommandStop?.(runStop);
       return { exitCode: 0, signal: null, stdout: JSON.stringify({ sessionID: "fixture-session", type: "text", part: { type: "text", text: "partial" } }), stderr: "", durationMs: 1 };
     },
+    subagentSessions: async () => ({ sessions: [] }),
     async exportSession(_sessionId, _cwd, signal, onCommandStop) {
       exporting();
       await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));

@@ -19,8 +19,10 @@ import { openCodeCommandFailure } from "./opencode-command-failure.js";
 import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
+import { object } from "./opencode-json.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
-import { subtractUsage } from "./usage-summary.js";
+import type { SubagentSessions } from "./opencode-subagent-sessions.js";
+import { addUsage, subtractUsage } from "./usage-summary.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
 import { commandEnding, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { openingPrompt } from "./worker-instructions.js";
@@ -41,6 +43,8 @@ import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, Token
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
   exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult>;
+  /** Reads the sessions a worker's subagents ran in, and theirs. */
+  subagentSessions(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<SubagentSessions>;
   /** Deletes a session from opencode's own store. Resolves to what prevented it, or null once it is gone. */
   deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null>;
 }
@@ -128,6 +132,11 @@ type OpenCodeExportDiagnostic =
   | { status: "parse-failed"; error: string }
   | { status: "unusable"; error: string };
 
+/** Whether an attempt's usage takes in its subagents' sessions; absent where opencode shows it started none. */
+type SubagentUsageDiagnostic =
+  | { status: "counted"; sessions: number }
+  | { status: "unavailable"; error: string };
+
 type ParsedExport = { ok: true; data: OpenCodeExport } | { ok: false; error: string };
 
 export interface OpenCodeCliRunnerOptions {
@@ -196,7 +205,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         cwd,
         // Run by hand, only a command under the worker's own environment meets the same configuration.
         run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined),
-        serve: (request, asked) => this.#served(request, cwd, options, asked)
+        serve: (request, asked) => this.#withServer(cwd, options, asked, (get) => get(request))
       });
       try {
         const result = await runStreamedCommand({
@@ -268,6 +277,24 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     return { status: "ok", stdout: result.stdout };
   }
 
+  async subagentSessions(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<SubagentSessions> {
+    const supervision = { ...(signal === undefined ? {} : { signal }), ...(onCommandStop === undefined ? {} : { onCommandStop }) };
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      const { apiArguments } = release;
+      if (apiArguments !== undefined) {
+        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, undefined));
+      }
+      // The answer is in opencode's own store: neither the project's
+      // configuration nor a plugin has a part in it.
+      const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
+      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+    } catch (error) {
+      // The worker has already run, so this costs its subagents' usage alone.
+      return { failure: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   async deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null> {
     try {
       const supervision = onCommandStop === undefined ? {} : { onCommandStop };
@@ -336,17 +363,21 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   }
 
   /**
-   * One answer from an opencode 1 server, started for it and ended after it.
-   * The server listens on this machine alone, behind a password made for it
-   * that only its environment and the request carry.
+   * What `converse` learns from an opencode 1 server, started for it and ended
+   * after it, or how the server failed. The server listens on this machine
+   * alone, behind a password made for it that only its environment and the
+   * requests carry.
    */
-  async #served(request: string, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv): Promise<OpenCodeAnswer> {
+  async #withServer<T>(
+    cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
+    converse: (get: (request: string) => Promise<OpenCodeAnswer>) => Promise<T>
+  ): Promise<T | { failure: string }> {
     const username = "ensemble";
     const password = randomBytes(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     let printed = "";
-    let answer: Promise<OpenCodeAnswer> | undefined;
+    let learnt: Promise<T> | undefined;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
     const result = await runStreamedCommand({
       label: "opencode serve", file: this.#bin, args, cwd,
@@ -356,19 +387,19 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       onData: (chunk) => {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
-        if (url === undefined || answer !== undefined) return;
-        answer = fetch(new URL(request, url), { headers })
+        if (url === undefined || learnt !== undefined) return;
+        learnt = converse((request) => fetch(new URL(request, url), { headers })
           .then(async (response): Promise<OpenCodeAnswer> => response.ok
             ? { stdout: await response.text() }
             : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` })
-          .catch((): OpenCodeAnswer => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))
+          .catch((): OpenCodeAnswer => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` })))
           .finally(() => finished.abort());
       }
     });
-    if (answer === undefined || result.deadlineExpired === true) {
+    if (learnt === undefined || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
-    return answer;
+    return learnt;
   }
 }
 
@@ -486,6 +517,12 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    // A stopped worker's stream may not show a subagent that was still at
+    // work, and deleting its session deletes its subagents' too.
+    const stoppedUsage = stopped
+      ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop)
+      : { usage: streamUsage };
+    reportUsage(sessionId, stoppedUsage.usage);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       // A cancelled worker is a shutdown, not an opencode failure — and a
@@ -511,7 +548,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           threadId: sessionId,
           ...(advice === undefined ? {} : { advice })
         });
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -520,7 +557,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...evidence
+        ...evidence,
+        ...(stoppedUsage.diagnostic === undefined ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } })
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -541,12 +579,20 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
-        ...(retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } })
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
+        ...(retried === null && stoppedUsage.diagnostic === undefined ? {} : {
+          diagnostics: {
+            opencode: {
+              ...(stoppedUsage.diagnostic === undefined ? {} : { subagent_sessions: stoppedUsage.diagnostic }),
+              ...(retried === null ? {} : conditionDiagnostics(retried))
+            }
+          }
+        })
       };
     }
     let exportData: OpenCodeExport | null = null;
     let exportDiagnostic: OpenCodeExportDiagnostic;
+    let subagents: { usage: OpenCodeUsage; diagnostic?: SubagentUsageDiagnostic } = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
@@ -554,6 +600,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       let exportResult: OpenCodeSessionExportResult;
       try {
         exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+        const exported = exportResult.status === "ok" ? parseExport(exportResult.stdout) : null;
+        // Without an export to show every tool call, the worker may have started a subagent unseen.
+        if (exported?.ok !== true || startedSubagent(parsedRun.events, exported.data)) {
+          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
+        }
       } catch (error) {
         if (error instanceof Error) {
           attachPartialWorkerText(error, streamedText);
@@ -608,9 +659,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage = exportData === null
+    const usage = addOpenCodeUsage(exportData === null
       ? streamUsage
-      : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
+      : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+    const subagentDiagnostic = subagents.diagnostic === undefined ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage);
 
@@ -646,6 +698,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
+            ...subagentDiagnostic,
             ...(reportedFailure === null ? {} : conditionDiagnostics(reportedFailure))
           }
         }
@@ -667,9 +720,28 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       transcripts,
       diagnostics: {
         opencode: {
-          session_export: exportDiagnostic
+          session_export: exportDiagnostic,
+          ...subagentDiagnostic
         }
       }
+    };
+  }
+
+  /**
+   * A worker's usage with its subagents' added. opencode runs each subagent in
+   * a session of its own, whose calls the worker's stream and export leave out.
+   */
+  async #withSubagents(
+    usage: OpenCodeUsage, sessionId: string | null, onCommandStop: (stop: CommandStop) => void
+  ): Promise<{ usage: OpenCodeUsage; diagnostic?: SubagentUsageDiagnostic }> {
+    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage };
+    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+    if ("failure" in read) return { usage, diagnostic: { status: "unavailable", error: read.failure } };
+    return {
+      usage: read.sessions
+        .map(({ tokens, cost }): OpenCodeUsage => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost }))
+        .reduce(addOpenCodeUsage, usage),
+      ...(read.sessions.length === 0 ? {} : { diagnostic: { status: "counted" as const, sessions: read.sessions.length } })
     };
   }
 
@@ -986,6 +1058,28 @@ function usageFromStream(events: unknown[]): OpenCodeUsage {
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
+}
+
+function addOpenCodeUsage(left: OpenCodeUsage, right: OpenCodeUsage): OpenCodeUsage {
+  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
+  return {
+    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
+    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
+  };
+}
+
+/**
+ * The tools a worker reaches its subagents through: opencode 1's `task`,
+ * opencode 2's `subagent`, and `execute`, whose code can call other tools.
+ */
+const SUBAGENT_TOOLS: ReadonlySet<unknown> = new Set(["task", "subagent", "execute"]);
+
+/** Whether a tool call in a run's stream or its export could have started a subagent. */
+function startedSubagent(events: unknown[], exportData: OpenCodeExport): boolean {
+  return [
+    ...events.map((event) => object(object(event).part)),
+    ...assistantMessages(exportData).flatMap(({ parts }) => parts)
+  ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
 
 function openCodeTokenSnapshot(tokens: unknown): OpenCodeTokenSnapshot | null {

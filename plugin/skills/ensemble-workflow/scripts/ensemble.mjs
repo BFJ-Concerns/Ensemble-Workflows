@@ -16736,6 +16736,18 @@ function transcriptContent(events) {
 }
 
 // src/usage-summary.ts
+function addUsage(total, last) {
+  if (total === null) return last;
+  const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
+  return {
+    inputTokens: total.inputTokens + last.inputTokens,
+    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
+    outputTokens: total.outputTokens + last.outputTokens,
+    totalTokens: total.totalTokens + last.totalTokens,
+    ...optional("cacheCreationInputTokens"),
+    ...optional("reasoningOutputTokens")
+  };
+}
 function subtractUsage(total, previous) {
   const before = previous ?? {
     cachedInputTokens: 0,
@@ -27846,18 +27858,6 @@ function breakdownOf(usage2) {
     totalTokens: usage2.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
   };
 }
-function addUsage(total, last) {
-  if (total === null) return last;
-  const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
-  return {
-    inputTokens: total.inputTokens + last.inputTokens,
-    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
-    outputTokens: total.outputTokens + last.outputTokens,
-    totalTokens: total.totalTokens + last.totalTokens,
-    ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
-  };
-}
 var AgyAccount = class {
   #total = null;
   #turns = 0;
@@ -28978,6 +28978,58 @@ function verifyStrips2(agents, strip) {
   }
 }
 
+// src/opencode-subagent-sessions.ts
+async function openCode1SubagentSessions(sessionId, get) {
+  const sessions = /* @__PURE__ */ new Map();
+  const parents = [sessionId];
+  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
+    const request = `/session/${encodeURIComponent(parent)}/children`;
+    const answer = await get(request);
+    if ("failure" in answer) return answer;
+    const children = parseList(answer.stdout);
+    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
+    for (const child of children.filter(isObject3)) {
+      if (typeof child.id !== "string" || child.id === sessionId || sessions.has(child.id)) continue;
+      sessions.set(child.id, child);
+      parents.push(child.id);
+    }
+  }
+  return { sessions: [...sessions.values()] };
+}
+var SESSIONS_PER_PAGE = 1e3;
+async function openCode2SubagentSessions(sessionId, get) {
+  const sessions = [];
+  let query = { order: "desc" };
+  while (true) {
+    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
+    if ("failure" in answer) return answer;
+    const page = parseObject(answer.stdout);
+    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
+    const listed = page.data.filter(isObject3);
+    sessions.push(...listed);
+    const worker = sessions.find(({ id }) => id === sessionId);
+    const started = timeOf(worker, "created");
+    const oldest = timeOf(listed.at(-1), "updated");
+    if (started !== null && oldest !== null && oldest < started) break;
+    const next = isObject3(page.cursor) ? page.cursor.next : void 0;
+    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
+      break;
+    }
+    query = { cursor: next };
+  }
+  const family = /* @__PURE__ */ new Set([sessionId]);
+  for (const parent of family) {
+    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
+  }
+  family.delete(sessionId);
+  return { sessions: [...new Map(sessions.map((session) => [session.id, session])).values()].filter(({ id }) => family.has(id)) };
+}
+function timeOf(session, moment) {
+  const time = isObject3(session?.time) ? session.time[moment] : void 0;
+  return typeof time === "number" ? time : null;
+}
+
 // src/opencode-release.ts
 var OPENCODE_1 = {
   runArguments: ({ providerModel, variant, cwd }) => [
@@ -28994,6 +29046,7 @@ var OPENCODE_1 = {
     ...variant === void 0 ? [] : ["--variant", variant]
   ],
   exportArguments: (sessionId) => ["export", sessionId],
+  subagentSessions: openCode1SubagentSessions,
   prepareLaunch: prepareOpenCode1Launch
 };
 var OPENCODE_2 = {
@@ -29012,6 +29065,8 @@ var OPENCODE_2 = {
     "ensemble-worker"
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  apiArguments: (request) => ["--standalone", "api", "get", request],
+  subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell
     // command that ignores SIGTERM included. Its server must outlive the
@@ -29071,7 +29126,7 @@ var OpenCodeCliRunner = class {
         cwd,
         // Run by hand, only a command under the worker's own environment meets the same configuration.
         run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0),
-        serve: (request, asked) => this.#served(request, cwd, options, asked)
+        serve: (request, asked) => this.#withServer(cwd, options, asked, (get) => get(request))
       });
       try {
         const result = await runStreamedCommand({
@@ -29145,6 +29200,20 @@ var OpenCodeCliRunner = class {
     }
     return { status: "ok", stdout: result.stdout };
   }
+  async subagentSessions(sessionId, cwd, signal, onCommandStop) {
+    const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      const { apiArguments } = release;
+      if (apiArguments !== void 0) {
+        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0));
+      }
+      const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
+      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+    } catch (error) {
+      return { failure: error instanceof Error ? error.message : String(error) };
+    }
+  }
   async deleteSession(sessionId, cwd, onCommandStop) {
     try {
       const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
@@ -29205,17 +29274,18 @@ var OpenCodeCliRunner = class {
     return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
   /**
-   * One answer from an opencode 1 server, started for it and ended after it.
-   * The server listens on this machine alone, behind a password made for it
-   * that only its environment and the request carry.
+   * What `converse` learns from an opencode 1 server, started for it and ended
+   * after it, or how the server failed. The server listens on this machine
+   * alone, behind a password made for it that only its environment and the
+   * requests carry.
    */
-  async #served(request, cwd, supervision, env) {
+  async #withServer(cwd, supervision, env, converse) {
     const username = "ensemble";
     const password = randomBytes2(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     let printed = "";
-    let answer;
+    let learnt;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
     const result = await runStreamedCommand({
       label: "opencode serve",
@@ -29232,14 +29302,14 @@ var OpenCodeCliRunner = class {
       onData: (chunk) => {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
-        if (url === void 0 || answer !== void 0) return;
-        answer = fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` })).finally(() => finished.abort());
+        if (url === void 0 || learnt !== void 0) return;
+        learnt = converse((request) => fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
     });
-    if (answer === void 0 || result.deadlineExpired === true) {
+    if (learnt === void 0 || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
-    return answer;
+    return learnt;
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -29351,6 +29421,8 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    const stoppedUsage = stopped ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop) : { usage: streamUsage };
+    reportUsage(sessionId, stoppedUsage.usage);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
@@ -29371,7 +29443,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29380,7 +29452,8 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...evidence
+        ...evidence,
+        ...stoppedUsage.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } }
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -29398,12 +29471,20 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
-        ...retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } }
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
+        ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
+          diagnostics: {
+            opencode: {
+              ...stoppedUsage.diagnostic === void 0 ? {} : { subagent_sessions: stoppedUsage.diagnostic },
+              ...retried === null ? {} : conditionDiagnostics(retried)
+            }
+          }
+        }
       };
     }
     let exportData = null;
     let exportDiagnostic;
+    let subagents = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
@@ -29411,6 +29492,10 @@ var OpenCodeEngineInvocation = class {
       let exportResult;
       try {
         exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+        const exported2 = exportResult.status === "ok" ? parseExport(exportResult.stdout) : null;
+        if (exported2?.ok !== true || startedSubagent(parsedRun.events, exported2.data)) {
+          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
+        }
       } catch (error) {
         if (error instanceof Error) {
           attachPartialWorkerText(error, streamedText);
@@ -29458,7 +29543,8 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
+    const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+    const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
@@ -29481,6 +29567,7 @@ var OpenCodeEngineInvocation = class {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
+            ...subagentDiagnostic,
             ...reportedFailure === null ? {} : conditionDiagnostics(reportedFailure)
           }
         }
@@ -29499,9 +29586,23 @@ var OpenCodeEngineInvocation = class {
       transcripts,
       diagnostics: {
         opencode: {
-          session_export: exportDiagnostic
+          session_export: exportDiagnostic,
+          ...subagentDiagnostic
         }
       }
+    };
+  }
+  /**
+   * A worker's usage with its subagents' added. opencode runs each subagent in
+   * a session of its own, whose calls the worker's stream and export leave out.
+   */
+  async #withSubagents(usage2, sessionId, onCommandStop) {
+    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage: usage2 };
+    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+    if ("failure" in read) return { usage: usage2, diagnostic: { status: "unavailable", error: read.failure } };
+    return {
+      usage: read.sessions.map(({ tokens, cost }) => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost })).reduce(addOpenCodeUsage, usage2),
+      ...read.sessions.length === 0 ? {} : { diagnostic: { status: "counted", sessions: read.sessions.length } }
     };
   }
   /**
@@ -29740,6 +29841,20 @@ function usageFromStream(events) {
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
+}
+function addOpenCodeUsage(left, right) {
+  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
+  return {
+    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
+    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
+  };
+}
+var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
+function startedSubagent(events, exportData) {
+  return [
+    ...events.map((event) => object(object(event).part)),
+    ...assistantMessages(exportData).flatMap(({ parts }) => parts)
+  ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
 function openCodeTokenSnapshot(tokens) {
   if (!isRecord(tokens)) {

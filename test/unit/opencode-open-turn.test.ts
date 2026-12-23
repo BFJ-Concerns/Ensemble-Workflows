@@ -80,7 +80,7 @@ for (const [ending, output] of [
       }
       await settled;
       assert.equal(await turn(), "cancelled");
-      assert.deepEqual(await commands(), [], "a cancelled turn's session stays in the operator's list");
+      assert.deepEqual((await commands()).filter((command) => command.includes("delete")), [], "a cancelled turn's session stays in the operator's list");
     }, { output });
   });
 }
@@ -135,6 +135,7 @@ test("a lean opencode worker's deadline says to drop lean beside the deadline, a
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10, lean },
       runner: {
         run: async () => ({ exitCode: 143, signal: null, stdout: "", stderr: "", durationMs: 1, deadlineExpired: true }),
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("a stopped run is not exported"),
         deleteSession: async () => assert.fail("its turn was cancelled")
       }
@@ -154,6 +155,7 @@ test("an open turn whose session was never named is disclosed with how to find i
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10 },
       runner: {
         run: async () => ({ exitCode: null, signal, stdout: "", stderr: "", durationMs: 1, deadlineExpired, turnLeftOpen: true }),
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("there is no session to export"),
         deleteSession: async () => assert.fail("there is no session to delete")
       }
@@ -179,6 +181,7 @@ for (const lost of [false, true]) {
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10 },
       runner: {
         run: async () => run,
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async (id) => { asked.push(`export ${id}`); return { status: "command-failed", exitCode: 1, signal: null, stderr: "" }; },
         deleteSession: async (id) => { asked.push(`delete ${id}`); return "the store is locked"; }
       }

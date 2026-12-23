@@ -9,6 +9,7 @@ import test from "node:test";
 
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
+import { OPENCODE_2 } from "../../src/opencode-release.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import { waitForRunListeners } from "../fixtures/opencode/runner.js";
 
@@ -26,7 +27,7 @@ for (const ending of ["abort", "deadline", "exit", "export"] as const) {
     const contain = t.mock.method(commands, "contain", async () => ({ child, reach: { kind: "scope", unit: "fixture.scope" }, stop }));
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const abort = new AbortController();
-    const runner = new OpenCodeCliRunner(undefined, { commands });
+    const runner = new OpenCodeCliRunner(undefined, { commands, release: OPENCODE_2 });
     const pending = ending === "export"
       ? runner.exportSession("fixture-session", process.cwd(), abort.signal, (stop) => observed.push(stop))
       : runner.run({ prompt: "fixture", cwd: process.cwd(), providerModel: "fixture/model", timeoutMs: 100, signal: abort.signal, onCommandStop: (stop) => observed.push(stop) });
@@ -65,7 +66,7 @@ test("opencode bounds pipe drainage after an unconfirmed stop without losing col
   t.mock.method(commands, "contain", async () => ({ child, reach: { kind: "scope", unit: "fixture.scope" }, stop }));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const abort = new AbortController();
-  const pending = new OpenCodeCliRunner(undefined, { commands }).run({ prompt: "fixture", cwd: process.cwd(), providerModel: "fixture/model", signal: abort.signal });
+  const pending = new OpenCodeCliRunner(undefined, { commands, release: OPENCODE_2 }).run({ prompt: "fixture", cwd: process.cwd(), providerModel: "fixture/model", signal: abort.signal });
   await started;
   child.stdout!.emit("data", "retained");
   abort.abort();
@@ -100,7 +101,7 @@ test("opencode settles and preserves the signal when containment hands back an a
     return command;
   });
   const abort = new AbortController();
-  const pending = new OpenCodeCliRunner(fixture, { commands }).run({
+  const pending = new OpenCodeCliRunner(fixture, { commands, release: OPENCODE_2 }).run({
     prompt: "fixture", cwd: dir, providerModel: "fixture/model", signal: abort.signal
   });
   let result: Awaited<typeof pending> | undefined;

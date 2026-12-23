@@ -79,7 +79,7 @@ for (const liveThreads of [false, true]) {
       const fixture = path.join(directory, "opencode");
       await writeFile(fixture, liveThreads ? `#!/usr/bin/env python3
 import ctypes, os, pathlib, signal, sys, threading, time
-if '--version' in sys.argv:
+if '--version' in sys.argv or 'session' in sys.argv:
     print('fixture')
     sys.exit(0)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -92,7 +92,7 @@ pathlib.Path(${JSON.stringify(marker)}).write_text(str(os.getpid()))
 ctypes.CDLL(None).pthread_exit(None)
 ` : `#!/usr/bin/env python3
 import os, pathlib, signal, sys
-if '--version' in sys.argv:
+if '--version' in sys.argv or 'session' in sys.argv:
     print('fixture')
     sys.exit(0)
 # Retain the child ourselves through SIGTERM. The group's SIGKILL ends this

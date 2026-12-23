@@ -1,0 +1,153 @@
+{
+  "info": {
+    "id": "ses_d5f70b087ffel8hWuBLDK5lbKP",
+    "projectID": "1ef8ca57b7d134e294126cbcf0a8657ea0f33438",
+    "model": {
+      "id": "gpt-6-luna",
+      "providerID": "gateway",
+      "variant": "low"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 5348,
+      "output": 48,
+      "reasoning": 0,
+      "cache": {
+        "read": 5292,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797990076293,
+      "updated": 1797990079103,
+      "busy": 1797990076787,
+      "idle": 1797990079112
+    },
+    "title": "t",
+    "location": {
+      "directory": "/work"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_2a08f4f910015Vs82xXqJRUdzy",
+      "time": {
+        "created": 1797990076811
+      },
+      "text": "Use the shell tool to run 'pwd && cat marker.txt', then reply with the output.",
+      "files": [],
+      "type": "user"
+    },
+    {
+      "id": "msg_2a08f519d001cQ1SFucF717OT2",
+      "time": {
+        "created": 1797990076839,
+        "firstToken": 1797990077725,
+        "streamed": 1797990077948,
+        "completed": 1797990078048
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "gpt-6-luna",
+        "providerID": "gateway",
+        "variant": "low"
+      },
+      "content": [
+        {
+          "type": "tool",
+          "id": "call_a205a5dec155419bb2e63631215e2bf5",
+          "name": "shell",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "pwd && cat marker.txt"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "/work\nMARK-9316\n"
+              }
+            ],
+            "metadata": {
+              "status": "completed",
+              "truncated": false,
+              "exit": 0
+            }
+          },
+          "time": {
+            "created": 1797990077728,
+            "ran": 1797990077946,
+            "completed": 1797990078041
+          }
+        }
+      ],
+      "snapshot": {
+        "start": "56174c8d5fa0008ac30ffd682a0350a8f481bf02",
+        "end": "56174c8d5fa0008ac30ffd682a0350a8f481bf02",
+        "files": []
+      },
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 5295,
+        "output": 21,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_2a08f566f0010aJWMUkqKwvbja",
+      "time": {
+        "created": 1797990078070,
+        "firstToken": 1797990078655,
+        "streamed": 1797990079097,
+        "completed": 1797990079103
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "gpt-6-luna",
+        "providerID": "gateway",
+        "variant": "low"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "```text\n/work\nMARK-9316\n```"
+        }
+      ],
+      "snapshot": {
+        "start": "56174c8d5fa0008ac30ffd682a0350a8f481bf02",
+        "end": "56174c8d5fa0008ac30ffd682a0350a8f481bf02",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 53,
+        "output": 27,
+        "reasoning": 0,
+        "cache": {
+          "read": 5292,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_2a08f5a88001bK25E76hKPtwF8",
+      "time": {
+        "created": 1797990079112
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

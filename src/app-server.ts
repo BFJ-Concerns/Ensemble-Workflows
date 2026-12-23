@@ -23,6 +23,7 @@ import {
 } from "./errors.js";
 import type { AppServerDiagnostic, WorkerExitStatus } from "./errors.js";
 import { CODEX_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
+import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS } from "./retry-promises.js";
 
 import type {
   JsonObject,
@@ -99,13 +100,6 @@ interface TurnState {
 }
 
 const MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
-/**
- * Bounds total silence after an unfulfilled in-band retry promise. A genuine
- * server-side retry backs off in seconds, so minutes of nothing at all means
- * the promise is broken; 15 minutes prefers never killing a theoretically
- * alive turn over freeing its slot promptly.
- */
-const DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS = 15 * 60 * 1_000;
 /**
  * A started turn that remains completely silent costs a worker slot without
  * producing evidence. Healthy long turns disarm this on their first output-bearing frame.

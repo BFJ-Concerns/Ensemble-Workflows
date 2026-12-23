@@ -268,7 +268,7 @@ export interface RuntimeOptions {
   budgetCeilings?: EngineBudgetCeilings;
   requestTimeoutMs?: number;
   /**
-   * Bounds total Codex silence after an in-band retry promise; expiry
+   * Bounds total Codex or opencode silence after an in-band retry promise; expiry
    * terminalises the turn. A library-level option like `requestTimeoutMs` —
    * deliberately not a CLI flag or ambient setting. Defaults to 15 minutes.
    */

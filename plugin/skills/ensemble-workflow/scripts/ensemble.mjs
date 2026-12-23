@@ -19850,6 +19850,9 @@ function diagnoseAttemptFailure(evidence) {
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
     return authenticationFailure(engine, failure.message);
   }
+  if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
+    return authenticationFailure(engine, failure.message);
+  }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
@@ -19998,8 +20001,23 @@ function classifyZCodeFailure(kind, diagnostics) {
 }
 var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["opencode-worker-lost", { class: "availability", rule: "opencode.worker-lost" }],
+  // As on Codex, the broken promise is the failure, whatever condition
+  // opencode was retrying on.
+  ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
+]);
+var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
+  ["provider.quota", "opencode.usage-limit"],
+  ["provider.chatgpt-limit", "opencode.usage-limit"],
+  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
+  ["provider.go-limit", "opencode.usage-limit"],
+  ["provider.go-active", "opencode.usage-limit"],
+  ["provider.free-limit", "opencode.usage-limit"],
+  ["provider.budget-limit", "opencode.usage-limit"],
+  ["provider.model-budget-limit", "opencode.usage-limit"],
+  ["provider.rate-limit", "opencode.rate-limit"],
+  ["provider.internal", "opencode.provider-internal-error"]
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -20056,13 +20074,8 @@ function classifyAttemptFailure(evidence) {
     case "claude":
       return classifyClaudeFailure(kind, evidence.diagnostics);
     case "opencode": {
-      const status = openCodeHttpStatus(evidence);
-      if (status === 401) return { class: "availability", rule: "opencode.authentication-failure" };
-      if (status === 402) return { class: "availability", rule: "opencode.usage-limit" };
-      if (status === 429) return { class: "availability", rule: "opencode.rate-limit" };
-      if (status !== void 0 && status >= 500 && status <= 599) {
-        return { class: "availability", rule: "opencode.provider-internal-error" };
-      }
+      const rule = openCodeProviderRule(evidence);
+      if (rule !== void 0) return { class: "availability", rule };
       return OPENCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     }
     case "agy":
@@ -20071,8 +20084,21 @@ function classifyAttemptFailure(evidence) {
       return classifyZCodeFailure(kind, evidence.diagnostics);
   }
 }
-function openCodeHttpStatus(evidence) {
+function openCodeProviderRule(evidence) {
   if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return void 0;
+  const type = objectField(evidence.diagnostics?.opencode, "error_type");
+  const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : void 0;
+  if (named !== void 0) return named;
+  const status = openCodeHttpStatus(evidence);
+  if (status === 401 || status === void 0 && type === "provider.auth") return "opencode.authentication-failure";
+  if (status === 402) return "opencode.usage-limit";
+  if (status === 429) return "opencode.rate-limit";
+  if (status !== void 0 && status >= 500 && status <= 599) return "opencode.provider-internal-error";
+  return void 0;
+}
+var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
+function openCodeHttpStatus(evidence) {
+  if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return void 0;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : void 0;
 }
@@ -20146,6 +20172,9 @@ function isProviderEffortRejection(evidence) {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
   if (engine === "zcode") {
     return failure.kind === "zcode-run-error" && /^zcode run failed: Unsupported reasoning level "/.test(failure.message);
+  }
+  if (engine === "opencode") {
+    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);
@@ -24146,6 +24175,49 @@ import { randomUUID as randomUUID10 } from "node:crypto";
 import { spawn as spawn3 } from "node:child_process";
 import { createInterface } from "node:readline";
 
+// src/retry-promises.ts
+var DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS = 15 * 60 * 1e3;
+var RetryPromiseWatch = class {
+  #bounds;
+  #onBroken;
+  #consecutive = 0;
+  #silence;
+  /** `onBroken` hears how the bounds were broken, worded to follow the command's name. */
+  constructor(bounds, onBroken) {
+    this.#bounds = bounds;
+    this.#onBroken = onBroken;
+  }
+  /** Any output at all: the clock measures silence, so it starts again. */
+  observeOutput() {
+    if (this.#silence !== void 0) this.#startSilence();
+  }
+  observeLine(line) {
+    const sign = this.#bounds.readLine(line);
+    if (sign === null) return;
+    if (sign === "progress") {
+      this.clear();
+      this.#consecutive = 0;
+      return;
+    }
+    this.#consecutive += 1;
+    if (this.#consecutive > this.#bounds.maxConsecutive) {
+      this.clear();
+      this.#onBroken(`promised ${this.#consecutive} retries in a row without progress`);
+      return;
+    }
+    this.#startSilence();
+  }
+  #startSilence() {
+    clearTimeout(this.#silence);
+    const { silenceTimeoutMs } = this.#bounds;
+    this.#silence = setTimeout(() => this.#onBroken(`was silent for ${silenceTimeoutMs}ms after a promised retry`), silenceTimeoutMs);
+  }
+  clear() {
+    clearTimeout(this.#silence);
+    this.#silence = void 0;
+  }
+};
+
 // src/bounded-line-reader.ts
 function readBoundedLines(stream, options) {
   const { maxLineBytes, oversizedPrefixBytes, onLine, onOversizedLine } = options;
@@ -24221,7 +24293,6 @@ function readBoundedLines(stream, options) {
 
 // src/app-server.ts
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
-var DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS = 15 * 60 * 1e3;
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
 var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
 var STDIN_CLOSE_EXIT_GRACE_MS = 500;
@@ -27593,14 +27664,13 @@ var AgyEngineAdapter = class {
 // src/opencode-engine.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
 
-// src/opencode-launch-config.ts
+// src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, rm as rm8, stat as stat7, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path21 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
-var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 async function sweepAbandonedOpenCodeProfiles() {
   const uid = process.geteuid?.();
   if (uid === void 0) return;
@@ -27632,13 +27702,68 @@ async function sweepAbandonedOpenCodeProfiles() {
     }
   }
 }
-async function prepareOpenCodeLaunch(options) {
+async function createOpenCodeLeanProfile() {
+  const owner = await captureProcessOwner("/proc", hostname4());
+  const directory = await mkdtemp6(path21.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path21.join(directory, "opencode.json");
+  const close = () => rm8(directory, { recursive: true, force: true });
+  try {
+    await writeFile9(path21.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return {
+    directory,
+    configFile,
+    write: (config) => writeFile9(configFile, resolvedConfigText(config), { mode: 384 }),
+    close
+  };
+}
+function resolvedConfigText(config) {
+  return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
+}
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject3(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject3(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-launch-config.ts
+var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
+function refuseOpenCodeLaunch({ lean, strip }, detail) {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
+  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
+}
+function permissionPatternCovers(pattern, tool) {
+  const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
+  return new RegExp(`^${wildcard}$`, process.platform === "win32" ? "i" : "").test(tool);
+}
+async function prepareOpenCode1Launch(options) {
   const { env, strip, lean, providerModel, run } = options;
   if (!lean && strip.length === 0) return { env };
-  const refuse = (detail) => {
-    if (lean) throw new LeanStartUnsupportedError("opencode", detail);
-    throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
-  };
+  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
   const readConfig = async (environment) => {
     const result = await run(["debug", "config"], environment);
     const config = result.exitCode === 0 ? parseObject(result.stdout) : null;
@@ -27665,22 +27790,18 @@ async function prepareOpenCodeLaunch(options) {
     verifyStrips(await readConfig(stripped), strip);
     return { env: stripped };
   }
-  const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path21.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const close = () => rm8(directory, { recursive: true, force: true });
+  const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
+  const operator = await readConfig({ ...env, ...withoutProject });
+  const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
-    await writeFile9(path21.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
-    const configFile = path21.join(directory, "opencode.json");
-    const profile = {
+    await write({
       $schema: "https://opencode.ai/config.json",
-      provider: original.provider,
+      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
       ...withStrippedPermissions(original, strip, true)
-    };
-    const content = JSON.stringify(profile).replace(/\{(?=(?:env|file):)/g, "\\u007b");
-    await writeFile9(configFile, content, { mode: 384 });
+    });
     const isolated = {
       ...env,
       XDG_CONFIG_HOME: directory,
@@ -27689,7 +27810,7 @@ async function prepareOpenCodeLaunch(options) {
       OPENCODE_CONFIG_CONTENT: void 0,
       OPENCODE_PERMISSION: void 0,
       OPENCODE_TEST_HOME: directory,
-      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      ...withoutProject,
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
       OPENCODE_PURE: "1"
@@ -27750,10 +27871,7 @@ function verifyStrips(config, strip) {
     const tool = OPENCODE_STRIP_TOOLS[capability];
     const agentRules = Object.values(object(config.agent)).map((agent) => Object.entries(object(object(agent).permission)));
     for (const rules of [globalRules, ...agentRules.map((rules2) => [...globalRules, ...rules2])]) {
-      const last = rules.findLast(([pattern]) => {
-        const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-        return new RegExp(`^${wildcard}$`, process.platform === "win32" ? "i" : "").test(tool);
-      });
+      const last = rules.findLast(([pattern]) => permissionPatternCovers(pattern, tool));
       const action = last?.[1];
       if (action === "deny") continue;
       const patterns = Object.entries(object(action));
@@ -27772,22 +27890,205 @@ function parseConfigContent(text) {
   const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
   return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
 }
-function parseObject(text) {
+
+// src/opencode-2-launch-config.ts
+var OPENCODE_2_STRIP_TOOLS = {
+  skills: ["skill"],
+  agents: [
+    "subagent",
+    "opencode_session_create",
+    "opencode_session_prompt",
+    "opencode_session_interrupt",
+    "automation_create",
+    "automation_update",
+    "automation_resume"
+  ]
+};
+async function prepareOpenCode2Launch(options) {
+  const { env, strip, lean, providerModel, cwd } = options;
+  if (!lean && strip.length === 0) return { env };
+  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
+  const read = async (args, environment, what) => {
+    const result = await options.run(["--standalone", ...args], environment);
+    const values = result.exitCode === 0 ? parseList(result.stdout) : null;
+    return values ?? refuse(`opencode did not return its ${what}`);
+  };
+  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
+  const readAgents = async (environment) => {
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    return agents2.length > 0 ? agents2 : refuse("opencode did not return its agents");
+  };
+  const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
+  if (!lean) {
+    const [agents2, injected] = await Promise.all([
+      readAgents(env),
+      env.OPENCODE_CONFIG_CONTENT ? readDocuments(env).then(injectedConfig) : Promise.resolve({})
+    ]);
+    const configured = object(injected.agents);
+    const stripped = {
+      ...env,
+      OPENCODE_CONFIG_CONTENT: resolvedConfigText({
+        ...injected,
+        permissions: [...list(injected.permissions), ...denials],
+        agents: {
+          ...configured,
+          ...Object.fromEntries(agents2.map(({ id }) => {
+            const agent = object(configured[id]);
+            return [id, { ...agent, permissions: [...list(agent.permissions), ...denials] }];
+          }))
+        }
+      })
+    };
+    verifyStrips2(await readAgents(stripped), strip);
+    return { env: stripped };
+  }
+  const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
+  const [documents, operatorDocuments, agents] = await Promise.all([
+    readDocuments(env),
+    readDocuments({ ...env, ...withoutProject }),
+    readAgents(env)
+  ]);
+  const configs = ownConfigs(documents);
+  const operatorConfigs = ownConfigs(operatorDocuments);
+  const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
-    const parsed = JSON.parse(text);
-    return isObject3(parsed) ? parsed : null;
-  } catch {
-    return null;
+    await write({
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))),
+      default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
+      // Within a document the last matching policy decides, and between
+      // documents the earliest one does.
+      policies: [
+        ...configs.toReversed().flatMap((config) => list(config.policies)),
+        { action: "skill.use", resource: "*", effect: "deny" }
+      ],
+      agents: {
+        ...disabledAgents(configs, agents),
+        ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) => [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
+      }
+    });
+    const isolated = {
+      ...env,
+      OPENCODE_CONFIG_DIR: directory,
+      OPENCODE_CONFIG: void 0,
+      OPENCODE_CONFIG_CONTENT: void 0,
+      ...withoutProject,
+      OPENCODE_DISABLE_CLAUDE_CODE: "1"
+    };
+    const [resolved, isolatedAgents, models] = await Promise.all([
+      readDocuments(isolated),
+      readAgents(isolated),
+      options.run(["--standalone", "models"], isolated)
+    ]);
+    if (resolved.some((entry) => carriesContext(object(entry.info))) || resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
+      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
+    }
+    verifyStrips2(isolatedAgents, strip);
+    if (models.exitCode !== 0 || !models.stdout.split(/\r?\n/).some((line) => line.trim() === providerModel)) {
+      refuse(`the isolated configuration cannot reach the registered model ${JSON.stringify(providerModel)}`);
+    }
+    return { env: isolated, close };
+  } catch (error) {
+    await close();
+    throw error;
   }
 }
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function ownConfigs(documents) {
+  return documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
 }
-function object(value) {
-  return isObject3(value) ? value : {};
+function injectedConfig(documents) {
+  return object(documents.find((entry) => entry.path === void 0 && entry.integrationID === void 0)?.info);
 }
-function list(value) {
-  return Array.isArray(value) ? value : [];
+function disabledAgents(configs, resolved) {
+  const ids = configs.flatMap((config) => Object.entries(object(config.agents))).filter(([id, agent]) => object(agent).disabled === true && !resolved.some((entry) => entry.id === id)).map(([id]) => id);
+  return Object.fromEntries(ids.map((id) => [id, { disabled: true }]));
+}
+function mergeProviders(documents) {
+  return documents.reduce((merged, providers) => overlay(merged, providers), {});
+}
+function overlay(base, over) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    const existing = merged[key];
+    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+  }
+  return merged;
+}
+function overlayVariants(base, over) {
+  const merged = [...base];
+  for (const variant of over.filter(isObject3)) {
+    const index = merged.findIndex((entry) => object(entry).id === variant.id);
+    if (index < 0) merged.push(variant);
+    else merged[index] = overlay(object(merged[index]), variant);
+  }
+  return merged;
+}
+function carriesContext(config) {
+  return list(config.instructions).length > 0 || list(config.skills).length > 0 || Object.values(object(object(config.mcp).servers)).some((server) => object(server).disabled !== true) || Object.values(object(config.agents)).some((agent) => typeof object(agent).system === "string");
+}
+function ruling(rules, action) {
+  let result = null;
+  for (const rule of rules.map(object)) {
+    if (typeof rule.action !== "string" || !permissionPatternCovers(rule.action, action)) continue;
+    if (rule.effect !== "deny") result = "granted";
+    else if (rule.resource === "*") result = "denied";
+  }
+  return result;
+}
+function verifyStrips2(agents, strip) {
+  for (const capability of strip) {
+    for (const tool of OPENCODE_2_STRIP_TOOLS[capability]) {
+      const agent = agents.find(({ permissions }) => ruling(permissions, tool) !== "denied");
+      if (agent === void 0) continue;
+      throw new CapabilityStripUnsupportedError(
+        "opencode",
+        capability,
+        `opencode's resolved agent ${JSON.stringify(agent.id)} is not denied every use of ${tool}`
+      );
+    }
+  }
+}
+
+// src/opencode-release.ts
+var OPENCODE_1 = {
+  runArguments: ({ providerModel, variant, cwd }) => [
+    "run",
+    "--auto",
+    "--format",
+    "json",
+    "--model",
+    providerModel,
+    "--dir",
+    cwd,
+    "--title",
+    "ensemble-worker",
+    ...variant === void 0 ? [] : ["--variant", variant]
+  ],
+  exportArguments: (sessionId) => ["export", sessionId],
+  prepareLaunch: prepareOpenCode1Launch
+};
+var OPENCODE_2 = {
+  // Every command starts a server. Of two that find no data store yet, one
+  // exits with "Standalone server exited before reporting readiness".
+  openingArguments: ["--standalone", "session", "list"],
+  runArguments: ({ providerModel, variant }) => [
+    "run",
+    "--standalone",
+    "--auto",
+    "--format",
+    "json",
+    "--model",
+    variant === void 0 ? providerModel : `${providerModel}#${variant}`,
+    "--title",
+    "ensemble-worker"
+  ],
+  exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  prepareLaunch: prepareOpenCode2Launch
+};
+function openCodeReleaseOf(versionOutput) {
+  const major = /(?:^|[\sv])(\d+)\.\d+/.exec(versionOutput)?.[1];
+  return major === "1" ? OPENCODE_1 : OPENCODE_2;
 }
 
 // src/streamed-command.ts
@@ -27841,7 +28142,7 @@ function unstartable(label, error) {
   return new SubstrateRefusedError(`${label} could not be started (${code}): ${error.message}`, { cause: error });
 }
 function collectProcess(command, startedAt, options) {
-  const { timeoutMs, killGraceMs, watchLine, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout = [];
@@ -27852,6 +28153,7 @@ function collectProcess(command, startedAt, options) {
     let stopped = false;
     let deadlineExpired = false;
     let whitespaceLimitReached = false;
+    let brokenRetryPromise;
     let stopping;
     let drainTimer;
     let processError;
@@ -27860,6 +28162,10 @@ function collectProcess(command, startedAt, options) {
     let streamBuffer = "";
     const whitespace = watchLine !== void 0 ? new WhitespaceStream(startedAt, () => {
       whitespaceLimitReached = true;
+      stop();
+    }) : null;
+    const retries = retryPromises !== void 0 ? new RetryPromiseWatch(retryPromises, (broken) => {
+      brokenRetryPromise = broken;
       stop();
     }) : null;
     const settle = () => {
@@ -27880,12 +28186,14 @@ function collectProcess(command, startedAt, options) {
           stderr: stderr.join(""),
           durationMs: Date.now() - startedAt,
           deadlineExpired,
-          whitespaceLimitReached
+          whitespaceLimitReached,
+          brokenRetryPromise
         });
       }
     };
     const stop = () => {
       whitespace?.clear();
+      retries?.clear();
       clearTimeout(timeout);
       stopping ??= command.stop({ stopGraceMs: killGraceMs, confirmMs: DEFAULT_STOP_BOUNDS.confirmMs }).then((observation) => {
         onCommandStop?.(observation);
@@ -27923,17 +28231,23 @@ function collectProcess(command, startedAt, options) {
       } catch {
       }
       stdout.push(chunk);
-      if (whitespace !== null && stopping === void 0) {
+      if ((whitespace !== null || retries !== null) && stopping === void 0) {
+        retries?.observeOutput();
         streamBuffer += chunk;
         const lines = streamBuffer.split(/\r?\n/);
         streamBuffer = lines.pop() ?? "";
         for (const line of lines) {
-          watchLine?.(line, whitespace);
+          if (whitespace !== null) watchLine?.(line, whitespace);
+          retries?.observeLine(line);
+          if (brokenRetryPromise !== void 0) break;
         }
       }
     });
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk) => stderr.push(chunk));
+    child.stderr?.on("data", (chunk) => {
+      retries?.observeOutput();
+      stderr.push(chunk);
+    });
     child.on("error", (error) => {
       processError = error;
       stop();
@@ -27958,67 +28272,50 @@ function collectProcess(command, startedAt, options) {
 }
 
 // src/opencode-engine.ts
+var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OpenCodeCliRunner = class {
   #bin;
   #killGraceMs;
   #env;
   #commands;
+  #declaredRelease;
+  #release;
+  #releaseLookup = Promise.resolve();
   #profileSweep;
+  #retryPromiseSilenceTimeoutMs;
   constructor(bin = "opencode", options = {}) {
     this.#bin = bin;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_STOP_BOUNDS.stopGraceMs;
     this.#env = launchEnvironment("opencode", options.workerEnv);
     this.#commands = options.commands;
+    this.#declaredRelease = options.release;
+    this.#release = options.release;
+    this.#retryPromiseSilenceTimeoutMs = options.retryPromiseSilenceTimeoutMs ?? DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS;
   }
   async run(options) {
-    const args = [
-      "run",
-      "--auto",
-      "--format",
-      "json",
-      "--model",
-      options.providerModel,
-      "--dir",
-      options.cwd,
-      "--title",
-      "ensemble-worker"
-    ];
-    if (options.variant !== void 0) {
-      args.push("--variant", options.variant);
-    }
-    const promptOnStdin = !fitsOneArgument(options.prompt);
-    if (!promptOnStdin) args.push(options.prompt);
-    const signal = options.signal;
+    const { cwd, providerModel, variant, signal } = options;
     if (signal?.aborted) return stoppedBeforeLaunch();
     try {
       this.#profileSweep ??= sweepAbandonedOpenCodeProfiles();
       await this.#profileSweep;
+      const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
-      const launch = await prepareOpenCodeLaunch({
+      const launch = await release.prepareLaunch({
         env: this.#env,
         strip: options.strip ?? [],
         lean: options.lean === true,
-        providerModel: options.providerModel,
-        run: (command, env) => runStreamedCommand({
-          label: `opencode ${command[0]}`,
-          file: this.#bin,
-          args: command,
-          cwd: options.cwd,
-          env,
-          commands: this.#commands,
-          timeoutMs: 3e4,
-          killGraceMs: this.#killGraceMs,
-          signal,
-          onCommandStop: options.onCommandStop
-        })
+        providerModel,
+        cwd,
+        run: (command, env) => this.#command(command, cwd, options, env)
       });
       try {
-        return await runStreamedCommand({
+        const result = await runStreamedCommand({
           label: "opencode run",
           file: this.#bin,
-          args,
-          ...promptOnStdin ? { stdin: options.prompt } : {},
-          cwd: options.cwd,
+          args: release.runArguments({ providerModel, variant, cwd }),
+          // As an argument, a prompt can be too long for the system or read as a flag.
+          stdin: options.prompt,
+          cwd,
           env: launch.env,
           commands: this.#commands,
           timeoutMs: options.timeoutMs,
@@ -28027,29 +28324,42 @@ var OpenCodeCliRunner = class {
           onFirstData: options.onFirstData,
           onData: options.onData,
           onCommandStop: options.onCommandStop,
-          watchLine: watchOpenCodeLine
+          watchLine: watchOpenCodeLine,
+          retryPromises: {
+            silenceTimeoutMs: this.#retryPromiseSilenceTimeoutMs,
+            maxConsecutive: MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES,
+            readLine: openCodeRetrySign
+          }
         });
+        if (result.exitCode !== 0) this.#forgetRelease();
+        return result;
       } finally {
         await launch.close?.();
       }
     } catch (error) {
       if (signal?.aborted) return stoppedBeforeLaunch();
+      this.#forgetRelease();
       throw error;
     }
   }
+  /**
+   * An update to another major release during a long workflow fails its workers
+   * on their arguments, or refuses their strip or lean start before that, so
+   * the next worker asks for the version again.
+   */
+  #forgetRelease() {
+    this.#release = this.#declaredRelease;
+  }
   async exportSession(sessionId, cwd, signal, onCommandStop) {
-    const result = await runStreamedCommand({
-      label: "opencode export",
-      file: this.#bin,
-      args: ["export", sessionId],
-      cwd,
-      env: this.#env,
-      commands: this.#commands,
-      timeoutMs: 3e4,
-      killGraceMs: this.#killGraceMs,
-      signal,
-      onCommandStop
-    });
+    const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
+    let result;
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+    } catch (error) {
+      if (!(error instanceof SubstrateRefusedError)) throw error;
+      return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
+    }
     if (result.exitCode !== 0) {
       return {
         status: "command-failed",
@@ -28059,6 +28369,45 @@ var OpenCodeCliRunner = class {
       };
     }
     return { status: "ok", stdout: result.stdout };
+  }
+  /**
+   * The installed release. An opencode that cannot name its version is
+   * refused as the worker's substrate, before the worker exists. Callers take
+   * turns, so that one asks for the version and opens the data store, each
+   * under its own signal, while the others wait for it.
+   */
+  #installedRelease(cwd, supervision) {
+    const lookup = this.#releaseLookup.then(() => this.#release ?? this.#openRelease(cwd, supervision));
+    this.#releaseLookup = lookup.catch(() => void 0);
+    return lookup;
+  }
+  async #openRelease(cwd, supervision) {
+    const result = await this.#command(["--version"], cwd, supervision, this.#env);
+    if (result.exitCode !== 0) {
+      const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
+      throw new SubstrateRefusedError(`\`opencode --version\` failed: ${cause}`);
+    }
+    const release = openCodeReleaseOf(result.stdout);
+    if (release.openingArguments !== void 0) {
+      const opening = await this.#command([...release.openingArguments], cwd, supervision, this.#env);
+      if (opening.exitCode !== 0) return release;
+    }
+    return this.#release = release;
+  }
+  /** One short opencode command, whose output is read whole. */
+  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`) {
+    return runStreamedCommand({
+      label,
+      file: this.#bin,
+      args,
+      cwd,
+      env,
+      commands: this.#commands,
+      timeoutMs: 3e4,
+      killGraceMs: this.#killGraceMs,
+      signal: supervision.signal,
+      onCommandStop: supervision.onCommandStop
+    });
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -28168,7 +28517,7 @@ var OpenCodeEngineInvocation = class {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const fallback = run.whitespaceLimitReached ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
         attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
@@ -28198,6 +28547,24 @@ var OpenCodeEngineInvocation = class {
         ...evidence
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
+    }
+    if (run.brokenRetryPromise !== void 0) {
+      const retried = lastRetriedError(parsedRun.events);
+      return {
+        text: fallback,
+        resolvedModel: this.#providerModel,
+        attemptFailure: {
+          kind: "opencode-retry-promise-broken",
+          message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
+        },
+        workerExit: { exitCode: run.exitCode, signal: run.signal },
+        deltaText: fallback,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
+        ...retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } }
+      };
     }
     let exportData = null;
     let exportDiagnostic;
@@ -28250,7 +28617,7 @@ var OpenCodeEngineInvocation = class {
     const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
-    const reportedFailure = reportedRunFailure(parsedRun.events, exportData, text);
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, text);
     const lostBeforeAnswer = run.signal !== null && reportedFailure === null && text.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
       return {
@@ -28270,7 +28637,7 @@ var OpenCodeEngineInvocation = class {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
-            ...reportedFailure?.status === void 0 ? {} : { http_status: reportedFailure.status }
+            ...reportedFailure === null ? {} : conditionDiagnostics(reportedFailure)
           }
         }
       };
@@ -28400,7 +28767,7 @@ function sessionIdFromEvent(event) {
     return null;
   }
   const direct = event.sessionID ?? event.sessionId;
-  if (typeof direct === "string") {
+  if (typeof direct === "string" && direct.length > 0) {
     return direct;
   }
   const nested = event.session;
@@ -28421,22 +28788,17 @@ function parseExport(output) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
+function assistantMessages(exportData) {
+  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord) : [];
+  return messages.flatMap((message) => {
+    const fields = isRecord(message.info) ? message.info : message;
+    if ((fields.role ?? fields.type) !== "assistant") return [];
+    const parts = message.parts ?? message.content;
+    return [{ fields, parts: Array.isArray(parts) ? parts.filter(isRecord) : [] }];
+  });
+}
 function finalAssistantText2(exportData) {
-  if (!Array.isArray(exportData.messages)) {
-    return "";
-  }
-  for (let index = exportData.messages.length - 1; index >= 0; index -= 1) {
-    const message = exportData.messages[index];
-    if (!isRecord(message) || !isRecord(message.info) || message.info.role !== "assistant") {
-      continue;
-    }
-    const parts = Array.isArray(message.parts) ? message.parts : [];
-    const text = parts.map((part) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
-    if (text.trim().length > 0) {
-      return text;
-    }
-  }
-  return "";
+  return assistantMessages(exportData).map(({ parts }) => parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("")).findLast((text) => text.trim().length > 0) ?? "";
 }
 function runTextPart(event) {
   if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
@@ -28494,15 +28856,7 @@ function fallbackText(events) {
   return "";
 }
 function usageFromExport(exportData) {
-  const messageTokens = [];
-  if (Array.isArray(exportData.messages)) {
-    for (const message of exportData.messages) {
-      if (isRecord(message) && isRecord(message.info) && message.info.role === "assistant") {
-        messageTokens.push(message.info.tokens);
-      }
-    }
-  }
-  return aggregateOpenCodeUsage(messageTokens) ?? aggregateOpenCodeUsage([exportData.info?.tokens]);
+  return aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens)) ?? aggregateOpenCodeUsage([exportData.info?.tokens]);
 }
 function usageFromStream(events) {
   const stepTokens = [];
@@ -28581,9 +28935,9 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
   };
 }
 function openCodeFailureMessage(run, events) {
-  const eventError = events.map(errorFromEvent).find((message) => message !== null);
-  if (eventError !== void 0 && eventError !== null) {
-    return `opencode run failed: ${eventError.message}`;
+  const reported = streamedFailure(events) ?? outstandingRetryError(events);
+  if (reported !== null) {
+    return `opencode run failed: ${reported.message}`;
   }
   const stderr = run.stderr.trim();
   if (stderr.length > 0) {
@@ -28591,30 +28945,50 @@ function openCodeFailureMessage(run, events) {
   }
   return `opencode run failed with exit code ${run.exitCode ?? `signal ${run.signal ?? "unknown"}`}`;
 }
-function reportedRunFailure(events, exportData, text) {
-  const eventError = events.map(errorFromEvent).find((message) => message !== null);
-  if (eventError !== void 0) {
+function conditionDiagnostics({ status, type }) {
+  return {
+    ...status === void 0 ? {} : { http_status: status },
+    ...type === void 0 ? {} : { error_type: type }
+  };
+}
+function isRetryEvent(event) {
+  return isRecord(event) && event.type === "retry";
+}
+function streamedFailure(events) {
+  return events.filter((event) => !isRetryEvent(event)).map(errorFromEvent).find((failure) => failure !== null) ?? null;
+}
+function lastRetriedError(events) {
+  return errorFromEvent(events.findLast(isRetryEvent));
+}
+function outstandingRetryError(events) {
+  return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
+}
+function reportedRunFailure(run, events, exportData, text) {
+  const eventError = streamedFailure(events);
+  if (eventError !== null) {
     return eventError;
   }
-  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord) : [];
-  const assistantMessages = messages.filter((message) => isRecord(message.info) && message.info.role === "assistant");
-  const lastAssistant = assistantMessages.at(-1);
-  const assistantError = isRecord(lastAssistant?.info) ? errorFromEvent(lastAssistant.info) : null;
-  if (assistantError !== null) {
+  const isTraceOfDeath = (failure) => failure?.type === "aborted" && run.exitCode !== 0;
+  const messages = assistantMessages(exportData);
+  const assistantError = errorFromEvent(messages.at(-1)?.fields);
+  if (assistantError !== null && !isTraceOfDeath(assistantError)) {
     return assistantError;
   }
   if (text.trim().length > 0) {
     return null;
   }
-  const exportedTools = assistantMessages.flatMap((message) => Array.isArray(message.parts) ? message.parts : []).filter((part) => isRecord(part) && part.type === "tool");
+  const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");
   const streamedTools = events.flatMap((event) => isRecord(event) && isRecord(event.part) && event.part.type === "tool" ? [event.part] : []);
   const lastTool = exportedTools.at(-1) ?? streamedTools.at(-1);
-  if (!isRecord(lastTool) || !isRecord(lastTool.state) || lastTool.state.status !== "error") {
+  if (lastTool === void 0 || !isRecord(lastTool.state) || lastTool.state.status !== "error") {
     return null;
   }
-  const tool = typeof lastTool.tool === "string" ? lastTool.tool : "unknown";
-  const error = typeof lastTool.state.error === "string" ? lastTool.state.error : "no diagnostic reported";
-  return { message: `tool ${tool} failed: ${error}` };
+  const error = errorFromEvent(lastTool.state);
+  if (isTraceOfDeath(error)) {
+    return null;
+  }
+  const tool = lastTool.tool ?? lastTool.name;
+  return { message: `tool ${typeof tool === "string" ? tool : "unknown"} failed: ${error?.message ?? "no diagnostic reported"}` };
 }
 function errorFromEvent(event) {
   if (!isRecord(event)) {
@@ -28633,7 +29007,11 @@ function errorFromEvent(event) {
       };
     }
     if (typeof error.message === "string") {
-      return { message: error.message };
+      return {
+        message: error.message,
+        ...typeof error.status === "number" ? { status: error.status } : {},
+        ...typeof error.type === "string" ? { type: error.type } : {}
+      };
     }
     if (typeof error.name === "string") {
       return { message: error.name };
@@ -28658,6 +29036,15 @@ function watchOpenCodeLine(line, whitespace) {
   } else if (isRecord(event) && (event.type === "tool_use" || event.type === "reasoning")) {
     whitespace.observeActivity();
   }
+}
+var OPENCODE_PROGRESS_EVENTS = /* @__PURE__ */ new Set(["text", "reasoning", "tool_use", "step_finish"]);
+function isProgressEvent(event) {
+  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
+}
+function openCodeRetrySign(line) {
+  const event = parseRunEvent(line);
+  if (isRetryEvent(event)) return "promise";
+  return isProgressEvent(event) ? "progress" : null;
 }
 
 // src/zcode-engine.ts
@@ -30306,7 +30693,7 @@ var OpenCodeEngineAdapter = class {
   concurrency;
   capabilities = {
     skills: { route: "config", detail: "opencode's skill permission is denied" },
-    agents: { route: "config", detail: "opencode's task permission is denied" }
+    agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
   };
   leanStart = {
     route: "config",
@@ -30430,7 +30817,8 @@ async function createDefaultEngineRegistry(options) {
         ...options.openCodeBin !== void 0 ? { bin: options.openCodeBin } : {},
         runner: new OpenCodeCliRunner(options.openCodeBin, {
           commands: workerCommands,
-          ...options.workerEnvironment?.opencode !== void 0 ? { workerEnv: options.workerEnvironment.opencode } : {}
+          ...options.workerEnvironment?.opencode !== void 0 ? { workerEnv: options.workerEnvironment.opencode } : {},
+          ...options.retryPromiseSilenceTimeoutMs !== void 0 ? { retryPromiseSilenceTimeoutMs: options.retryPromiseSilenceTimeoutMs } : {}
         }),
         ...options.concurrencyCaps?.opencode !== void 0 ? { concurrency: options.concurrencyCaps.opencode } : {},
         ...options.openCodeModels !== void 0 || options.openCodeModelSource !== void 0 ? { modelRegistry: createOpenCodeModelRegistry(options.openCodeModels ?? [], options.openCodeModelSource) } : {},

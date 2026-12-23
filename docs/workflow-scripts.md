@@ -663,9 +663,10 @@ is an availability failure, so a remaining fallback entry runs instead.
   the rest of the run: Ensemble reads the listing once per run, so a provider
   that did not answer costs that wait once.
 - A `zcode` or `opencode` command that cannot be started (its executable
-  gone or not executable, or the system refusing the spawn) is refused as
-  its substrate (`SubstrateRefusedError`): an availability failure that
-  spends no attempt and advances a remaining fallback entry.
+  gone or not executable, or the system refusing the spawn), or an `opencode`
+  whose `--version` fails, is refused as its substrate
+  (`SubstrateRefusedError`): an availability failure that spends no attempt
+  and advances a remaining fallback entry.
 - zcode finds its settings, providers and sessions under `.zcode` in
   `ZCODE_DATA_BASE_DIR`, else the home directory; declare either in the
   [worker environment](configuration.md#worker_environment) to move them.
@@ -702,8 +703,8 @@ as a file instead:
   launcher's temporary directory, so a longer `TMPDIR` leaves a little less
   room for the schema.
 
-opencode takes a prompt too long for one command-line argument on its
-standard input. Codex and Claude workers are sent the task as given.
+opencode workers take the task on standard input, which bounds neither its
+length nor how it begins. Codex and Claude workers are sent the task as given.
 
 ### Permissions and `strip`
 
@@ -716,8 +717,9 @@ own `yolo` permission mode, which approves every tool call.
 
 Ensemble starts opencode with `--auto`, approving permissions that opencode
 would otherwise ask about, including shell access outside the worker's cwd.
-A prompt too long for one command-line argument (128 KiB on Linux) reaches
-opencode on its standard input instead.
+On opencode 2 every command but `opencode --version` also carries
+`--standalone`: the worker gets a private server in its own environment, and
+neither uses the background service you may have running nor starts one.
 Explicit denies in the operator's opencode configuration still apply.
 
 agy asks its client to approve every tool call, and Ensemble grants each one,
@@ -782,11 +784,16 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   The agent record's enforcement detail names the deny rules and `env`
   variables, the Claude Code version that was probed, and which tools were
   denied or left in place. For `skills`, it also states this follow-up boundary.
-- **opencode** denies `skill` for `skills` and `task` for `agents`.
-  At the opencode target's dispatch, Ensemble checks the resolved global
-  and agent permission rules before launching the worker. The dispatch
-  refuses the strip if a rule overrides a deny or an active external
-  plugin can change the permissions after configuration loads.
+- **opencode** denies `skill` for `skills`. For `agents`, it denies `task`
+  on opencode 1; on opencode 2 it denies `subagent`, the
+  `opencode_session_create`, `opencode_session_prompt` and
+  `opencode_session_interrupt` tools that drive other sessions, and the
+  `automation_create`, `automation_update` and `automation_resume` tools that
+  schedule prompts.
+  At the opencode target's dispatch, Ensemble checks every agent's resolved
+  permission rules before launching the worker, and refuses the strip if a
+  rule overrides a deny. opencode 1 resolves them before its external plugins
+  load, so there an active external plugin also refuses the strip.
 - **agy** loads a stripped worker's restrictions from a private directory
   in the system's temporary directory, passed with `--add-dir` and removed
   when the run ends.
@@ -855,13 +862,20 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   authentication, permissions and Ensemble's per-dispatch settings remain
   enabled. This route is measured on Claude Code 2.1.322. Capability strips
   prepare against the same context mode as their worker.
-- **opencode** uses an isolated configuration with the resolved provider
-  settings and permissions, the original data home and built-in tools.
-  It disables external plugins and skips discovery of project configuration
-  and instructions. At the opencode target's dispatch, Ensemble checks
+- **opencode** uses an isolated configuration with the resolved permissions,
+  your own provider settings, the original data home and built-in tools.
+  Providers and models defined in the project's own opencode configuration are
+  left out, so a checkout cannot send your credentials to an address it chose;
+  a model whose provider only the project defines is refused. The project's
+  permissions, and its limits on which providers may be used, still apply.
+  It loads none of your external plugins and skips discovery of project
+  configuration and instructions. At the opencode target's dispatch, Ensemble checks
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
+  opencode 1.19.6 masks an API key kept in its configuration when it reports
+  that configuration, so a lean worker there is refused by a provider whose
+  key is kept that way.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.
@@ -1155,7 +1169,7 @@ the provider's credentials in ZCode). Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401 identifies an authentication
-failure even when Codex's retry-promise bound ends the turn. A dead or unstartable substrate retains its
+failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
 listing lacks, record `model-not-found` with a hint to choose an available
@@ -1395,18 +1409,30 @@ attempt records the wait in `background_waits`. The call's `timeoutMs` bounds
 the wait, so a task that never wakes the session times the attempt out;
 without a `timeoutMs`, the wait lasts until the session itself ends.
 
-### Codex retry promises
+### Retry promises
+
+An engine can say that it will retry a failed request itself. Ensemble then
+leaves the turn open, within two bounds: how long the engine may go silent
+after a promise, and how many promises it may make in a row without progress.
+A turn that breaks either is a retryable availability failure, keeping the
+last error's diagnostic. The silence bound is `retryPromiseSilenceTimeoutMs`
+(15 minutes by default; see
+[Library runtime options](configuration.md#library-runtime-options)).
+
+opencode 2 emits a `retry` event for each retry it is about to make, and any
+output from it starts the silence clock again. It makes at most 10 retries of
+one step and then fails the run itself, so Ensemble allows 10 in a row and
+stops the worker at the eleventh. Text, reasoning, tool use or a finished step
+resets the count. opencode 1 says nothing while it retries, so neither bound
+applies to it: set `timeoutMs` where such a wait must end.
 
 The Codex app-server can report an error with `willRetry: true`, promising to
-retry the turn itself; Ensemble then leaves the turn open. Turn progress
+retry the turn itself. Turn progress
 (`turn/started`, a turn diff or plan update, or an `item/*` notification other
 than `item/mcpToolCall/progress`) resets the count of such promises. A sixth
 consecutive promise without progress ends the turn as a retryable failure,
-keeping the last error's diagnostic. A server that promises a retry and then goes silent is ended after
-`retryPromiseSilenceTimeoutMs` (15 minutes by default; see
-[Library runtime options](configuration.md#library-runtime-options)).
-Backpressure while starting a turn, and a terminal `serverOverloaded` error,
-are retried within the attempt bound. A `thread/status/changed` notification
+keeping the last error's diagnostic. Backpressure while starting a turn, and a
+terminal `serverOverloaded` error, are retried within the attempt bound. A `thread/status/changed` notification
 with `status.type: "systemError"` ends the turn as an app-server failure,
 retried within the attempt bound like other failures. That notification
 carries no diagnostic; Ensemble uses an error notification that follows it

@@ -116,7 +116,7 @@ test(
         signal: t.signal,
         timeoutMs: 840_000,
         cwd: repo,
-        env: { ...process.env, ENSEMBLE_RUN_RECORD: "0", ENSEMBLE_STATUS: "0" }
+        env: { ...process.env, ENSEMBLE_RUN_RECORD_DIR: path.join(directory, "records"), ENSEMBLE_STATUS: "0" }
       });
       assert.equal(result.code, 0, result.stderr);
       const placed = JSON.parse(result.stdout) as Array<{

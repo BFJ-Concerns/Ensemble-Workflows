@@ -304,8 +304,9 @@ the entry by its route. A key or route that would name two entries is invalid.
 | `variants` | No | The served variants the model accepts as `effort` |
 
 With no `variants` declared, a raw variant request on that model throws before the
-worker spawns. Take variants from the provider's own listing: `opencode run`
-forwards an unknown variant without complaint.
+worker spawns. Take variants from the provider's own listing: opencode 1
+forwards an unknown variant without complaint, and opencode 2 fails the run,
+which settles the call as an effort rejection.
 
 ### `targets`
 
@@ -523,7 +524,7 @@ These options have no flag or environment variable:
 
 | Option | Default | Description |
 |---|---|---|
-| `retryPromiseSilenceTimeoutMs` | 15 minutes | Codex only. How long a turn may stay silent after the app-server promises to retry before the turn is ended |
+| `retryPromiseSilenceTimeoutMs` | 15 minutes | Codex and opencode 2. How long a turn may stay silent after the engine promises to retry before the turn is ended (see [Retry promises](workflow-scripts.md#retry-promises)) |
 | `firstOutputTimeoutMs` | 15 minutes | Codex only. How long a started turn may wait for its first output-bearing frame |
 | `requestTimeoutMs` | 30 seconds | Codex app-server transport request timeout, and the bound on every agy request but a prompt |
 | `claudeSessionStaleAfterMs` | 60 minutes | When a held Claude session is marked stale (see [Sessions](workflow-scripts.md#multi-turn-sessions)) |

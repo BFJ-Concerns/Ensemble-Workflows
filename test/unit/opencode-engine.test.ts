@@ -12,6 +12,7 @@ import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { createWorkerScopes, NoWorkerScopes, waitUntil } from "../../src/worker-scopes.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
+import { OPENCODE_1, OPENCODE_2 } from "../../src/opencode-release.js";
 import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/opencode/models.js";
 import { waitForRunListeners } from "../fixtures/opencode/runner.js";
 
@@ -385,7 +386,7 @@ test("an opencode subprocess stopped by its turn deadline records a timeout", as
     engines: new EngineRegistry([
       new OpenCodeEngineAdapter({
         cwd: directory,
-        runner: new OpenCodeCliRunner(bin, { killGraceMs: 20, commands }),
+        runner: new OpenCodeCliRunner(bin, { killGraceMs: 20, commands, release: OPENCODE_2 }),
         modelRegistry: testOpenCodeModelRegistry
       })
     ]),
@@ -442,7 +443,7 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     const records: RuntimeAgentRecord[] = [];
     const runtime = new EnsembleRuntime({
       engines: new EngineRegistry([new OpenCodeEngineAdapter({
-        runner: new OpenCodeCliRunner(undefined, { commands, killGraceMs: 20 }),
+        runner: new OpenCodeCliRunner(undefined, { commands, killGraceMs: 20, release: OPENCODE_2 }),
         modelRegistry: testOpenCodeModelRegistry
       })]),
       defaultMaxAttempts: 1
@@ -503,7 +504,7 @@ test("an opencode deadline keeps the spend and transcript the stream had already
     engines: new EngineRegistry([
       new OpenCodeEngineAdapter({
         cwd: directory,
-        runner: new OpenCodeCliRunner(bin, { killGraceMs: 20 }),
+        runner: new OpenCodeCliRunner(bin, { killGraceMs: 20, release: OPENCODE_2 }),
         modelRegistry: testOpenCodeModelRegistry
       })
     ]),
@@ -575,7 +576,8 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
   });
   const retryChild = new ChildProcess();
   const retryOutput = new PassThrough();
-  Object.assign(retryChild, { stdout: retryOutput, stderr: new PassThrough() });
+  const retryPrompt = new PassThrough();
+  Object.assign(retryChild, { stdin: retryPrompt, stdout: retryOutput, stderr: new PassThrough() });
   const reach = { kind: "scope" as const, unit: "fixture.scope" };
   const launches: Array<readonly string[]> = [];
   t.mock.method(commands, "contain", async (_name: string, _file: string, args: readonly string[]) => {
@@ -595,7 +597,7 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
   const runtime = new EnsembleRuntime({
     defaultMaxAttempts: 1,
     engines: new EngineRegistry([new OpenCodeEngineAdapter({
-      runner: new OpenCodeCliRunner(undefined, { commands }),
+      runner: new OpenCodeCliRunner(undefined, { commands, release: OPENCODE_2 }),
       modelRegistry: testOpenCodeModelRegistry
     })])
   });
@@ -626,7 +628,7 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
     assert.equal(await pending, "recovered");
     assert.equal(stop.mock.callCount(), 1, "the whitespace bound stops the first run without exporting");
     assert.equal(launches.length, 2);
-    assert.match(launches[1]?.join(" ") ?? "", /previous attempt failed \(WhitespaceStreamError\)/);
+    assert.match(String(retryPrompt.read()), /previous attempt failed \(WhitespaceStreamError\)/);
     const record = runtime.lastAgentRecord();
     assert.equal(record?.status, "complete");
     assert.deepEqual(record.attempts.map(attempt => attempt.attempt), [1, 2]);
@@ -649,7 +651,7 @@ test("an opencode process that exited before its streams close is not timed out"
   t.mock.method(commands, "contain", async () => ({ child, reach: { kind: "scope", unit: "fixture.scope" }, stop }));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    const pending = new OpenCodeCliRunner(undefined, { commands }).run({
+    const pending = new OpenCodeCliRunner(undefined, { commands, release: OPENCODE_2 }).run({
       prompt: "finish", cwd: process.cwd(), providerModel: "fixture/model", timeoutMs: 100
     });
     await started;
@@ -763,7 +765,7 @@ setInterval(() => {}, 1000);
     const adapter = new OpenCodeEngineAdapter({
       modelRegistry: testOpenCodeModelRegistry,
       cwd: directory,
-      runner: new OpenCodeCliRunner(bin, { killGraceMs: 10 })
+      runner: new OpenCodeCliRunner(bin, { killGraceMs: 10, release: OPENCODE_2 })
     });
     const invocation = adapter.createInvocation("hang forever", { model: "glm-5.2" });
     const attempt = invocation.runAttempt({ attempt: 1 });
@@ -1032,6 +1034,7 @@ test("opencode launches with verified strip or lean settings and refuses an unve
   const original = { provider, instructions: ["operator.md"], permission: { "*": "allow" } };
   const dataHome = path.join(dir, "auth");
   const runner = new OpenCodeCliRunner(bin, {
+    release: OPENCODE_1,
     workerEnv: {
       OPENCODE_CONFIG: path.join(dir, "operator.json"),
       OPENCODE_CONFIG_CONTENT: "{}",
@@ -2163,7 +2166,7 @@ setInterval(() => {}, 1000);
   );
   await chmod(bin, 0o755);
 
-  const runner = new OpenCodeCliRunner(bin, { killGraceMs: 50 });
+  const runner = new OpenCodeCliRunner(bin, { killGraceMs: 50, release: OPENCODE_2 });
   const abort = new AbortController();
   const running = runner.run({
     prompt: "hang forever",
@@ -2223,7 +2226,7 @@ test("opencode forwards liveness evidence, fired by the real runner's first stdo
     );
     await chmod(stub, 0o755);
     let fires = 0;
-    const cliRunner = new OpenCodeCliRunner(stub);
+    const cliRunner = new OpenCodeCliRunner(stub, { release: OPENCODE_2 });
     const result = await cliRunner.run({
       prompt: "p",
       cwd: dir,

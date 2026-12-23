@@ -6,6 +6,7 @@ import { appServerDiagnosticOf, CodexSchemaSubsetUnsupportedError } from "../../
 import { classifyAttemptFailure, diagnoseAttemptFailure, settlesWithoutRetry } from "../../src/failure-classification.js";
 
 import type { AttemptFailureEvidence } from "../../src/failure-classification.js";
+import type { JsonObject } from "../../src/types.js";
 
 function evidence(overrides: Partial<AttemptFailureEvidence> & Pick<AttemptFailureEvidence, "engine" | "failure">): AttemptFailureEvidence {
   return { appServerDiagnostic: null, diagnostics: undefined, ...overrides };
@@ -427,4 +428,49 @@ test("echoed worker text inside a provider error is not an effort refusal", () =
   const payload = JSON.stringify({ error: { message: JSON.stringify(provider) } });
   assert.deepEqual(diagnoseAttemptFailure(evidence({ engine: "codex", failure,
     appServerDiagnostic: { code: "other", payload } })), failure);
+});
+
+test("an opencode run error is classed by the condition opencode names, then by its HTTP status", () => {
+  const failure = { kind: "opencode-run-error", message: "opencode run failed: refused" };
+  const classed = (opencode: JsonObject) => {
+    const input = evidence({ engine: "opencode", failure, diagnostics: { opencode } });
+    const diagnosed = diagnoseAttemptFailure(input);
+    return [diagnosed.kind, classifyAttemptFailure({ ...input, failure: diagnosed }).rule];
+  };
+  const kept = "opencode-run-error";
+  for (const [diagnostic, expected] of [
+    // OpenAI reports an exhausted balance as a 429.
+    [{ error_type: "provider.quota", http_status: 429 }, [kept, "opencode.usage-limit"]],
+    [{ error_type: "provider.go-limit" }, [kept, "opencode.usage-limit"]],
+    [{ error_type: "provider.rate-limit" }, [kept, "opencode.rate-limit"]],
+    [{ error_type: "provider.internal" }, [kept, "opencode.provider-internal-error"]],
+    [{ error_type: "provider.auth" }, ["authentication-failure", "opencode.authentication-failure"]],
+    [{ error_type: "provider.auth", http_status: 401 }, ["authentication-failure", "opencode.authentication-failure"]],
+    [{ error_type: "provider.auth", http_status: 403 }, [kept, "opencode.run-error"]],
+    [{ error_type: "provider.no-route" }, [kept, "opencode.run-error"]],
+    [{ http_status: 503 }, [kept, "opencode.provider-internal-error"]]
+  ] as const) {
+    assert.deepEqual(classed(diagnostic), expected, JSON.stringify(diagnostic));
+  }
+});
+
+test("a retry promise opencode broke is an availability failure whatever it was retrying on, save refused credentials", () => {
+  const failure = { kind: "opencode-retry-promise-broken", message: "opencode was silent for 900000ms after a promised retry: refused" };
+  for (const [opencode, kind, rule] of [
+    [{ error_type: "provider.quota", http_status: 429 }, failure.kind, "opencode.retry-promise-broken"],
+    [{ error_type: "provider.transport" }, failure.kind, "opencode.retry-promise-broken"],
+    [{ error_type: "provider.auth", http_status: 401 }, "authentication-failure", "opencode.authentication-failure"]
+  ] as const) {
+    const input = evidence({ engine: "opencode", failure, diagnostics: { opencode } });
+    const diagnosed = diagnoseAttemptFailure(input);
+    assert.equal(diagnosed.kind, kind);
+    assert.deepEqual(classifyAttemptFailure({ ...input, failure: diagnosed }), { class: "availability", rule });
+  }
+});
+
+test("a variant opencode 2 does not offer settles as an effort rejection", () => {
+  const failure = { kind: "opencode-run-error", message: "opencode run failed: Variant unavailable for gateway/gpt-6-luna: bogus" };
+  const diagnosed = diagnoseAttemptFailure(evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.no-route" } } }));
+  assert.deepEqual(diagnosed, { kind: "effort-rejected", message: failure.message });
+  assert.equal(settlesWithoutRetry(diagnosed), true);
 });

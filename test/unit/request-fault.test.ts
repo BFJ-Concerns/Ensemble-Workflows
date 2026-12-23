@@ -28,7 +28,10 @@ const BLAMED = {
     "Unrecognized request argument supplied: foo",
     "foo: Extra inputs are not permitted",
     "metadata.user_id: Input should be a valid string",
-    "Invalid type for 'messages[0].content': expected a string, but got null instead."
+    "Invalid type for 'messages[0].content': expected a string, but got null instead.",
+    "'messages' is a required property",
+    "tool_choice: Input should be a valid dictionary",
+    "tools: Tool names must be unique."
   ],
   "a bound": [
     "max_tokens: 0 is less than the minimum of 1",
@@ -37,6 +40,17 @@ const BLAMED = {
     "'n' must be at least 1",
     "max_tokens must be greater than thinking.budget_tokens",
     "The prompt cannot be empty"
+  ],
+  "parts that may not go together, or must": [
+    "temperature and top_p cannot both be specified for this model.",
+    "`temperature` may only be set to 1 when thinking is enabled.",
+    "tool_choice is incompatible with thinking",
+    "Only one of max_tokens and max_completion_tokens may be given",
+    "response_format and tools are mutually exclusive",
+    "Please ensure that the number of function response parts is equal to the number of function call parts of the function call turn.",
+    "Please ensure that function call turn comes immediately after a user turn or after a function response turn.",
+    "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.",
+    "messages with role 'tool' must be a response to a preceding message with 'tool_calls'."
   ],
   "its length": [
     "prompt is too long: 210000 tokens > 200000 maximum",
@@ -83,9 +97,17 @@ test("the words of an outage do not blame the request", () => {
     "exceeded the maximum number of retries", "exceeds the maximum number of connections", "request rate exceeds the limit",
     "too many requests", "queue is longer than the maximum", "request exceeds the time limit", "input tokens per minute exceeds the limit",
     "Internal error for invalid request id 7",
-    "no available channel for model x", "no healthy upstream", "model x is not available", "model runner has unexpectedly stopped",
+    "no available channel for model x", "no healthy upstream", "model x is not available", "The model does not respond", "model runner has unexpectedly stopped",
+    // What failed is behind the provider, though the words are ones used of a request.
+    "Upstream returned invalid JSON", "upstream sent malformed payload", "Error parsing model output: unexpected value",
+    "Error processing messages: upstream service unavailable", "messages: upstream service unavailable",
+    "failed to forward messages[0]: connection reset by peer", "Failed to validate upstream response: choices.0: Field required",
+    "http: response body too large", "lookup metadata.google.internal: no such host", "Traceback: /srv/app/messages.py line 40",
+    "Error processing messages", "failed to load tools: worker crashed", "write tcp 10.0.0.1:443: invalid argument",
+    "maximum tokens per minute reached", "Failed to store messages in the database", "model runner failed to start",
     "connect: connection refused", "stream: connection reset", "system: out of memory", "model: failed to load",
     "This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:1)."
   ]) assert.equal(blamesRequest(words), false, words);
   assert.equal(blamesRequest(null, null), false);
+  assert.equal(blamesRequest("invalid_request_error", "upstream service unavailable"), true, "a name for the error outranks the words");
 });

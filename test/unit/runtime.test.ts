@@ -3311,7 +3311,7 @@ test("a Codex agents-only strip keeps skills untouched", async () => {
         agents: {
           route: "config",
           detail:
-            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; both settings are read back from the started thread before its first turn"
+            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which refuses the strip where a layer that outranks the thread's own settings turns it on"
         }
       }
     });

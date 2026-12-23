@@ -55,11 +55,15 @@ Workers are threads of one Codex app-server that the run starts and shares.
 - **Schema:** Codex's backend accepts only a subset of JSON Schema. A
   schema outside it returns `null` at once, with no retry. The form that
   every engine accepts is in [script-api.md](script-api.md).
-- **`strip`:** an `agents` strip is read back from the started thread, and
-  the call is refused where an administrator's managed Codex configuration
-  keeps the agent tools on. A `skills` strip denies every skill installed as
-  the worker starts. Codex does not report which skills a worker has, so that
-  strip is set and not read back.
+- **`strip`:** an `agents` strip turns off two Codex settings for the
+  worker's thread. Once the thread has started, the runtime reads
+  `multi_agent_v2` back from it. It reads `agents.enabled` from the
+  configuration of the worker's directory, with the layer that set it, and
+  judges whether that layer outranks the thread's own settings. The call is
+  refused where an administrator's managed Codex configuration keeps the
+  agent tools on. A `skills` strip denies every skill installed as the worker
+  starts. Codex does not report which skills a worker has, so that strip is
+  set and not read back.
 - **One process for the run.** If the app-server dies, the runtime does not
   restart it: every open Codex session is lost, and a later Codex entry in
   a fallback chain cannot answer. Recover from that with an entry on

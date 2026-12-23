@@ -6,6 +6,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
 
+import { resolveAmbientSettings } from "../../src/ambient-settings.js";
+import { inlineCredentialEntries } from "../../src/worker-variables.js";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { liveCodexModel, liveCodexScriptOptions } from "./live-models.js";
 
@@ -54,6 +56,17 @@ function withoutSingleFamilyNotice(stderr: string): string {
   return stderr.replace(notice, "");
 }
 
+// A machine configuration that holds a credential inline is announced before
+// the run's own lines, and one that keeps it in a file is not: the notice is
+// required exactly once on the first machine and absent on the second.
+function withoutInlineCredentialNotice(stderr: string): string {
+  const { workerEnvironment } = resolveAmbientSettings({ env: process.env, cwd: process.cwd() });
+  const notice = /^\[configuration\] \S+ holds what looks like a credential in [^\n]+\n/gm;
+  const matches = stderr.match(notice) ?? [];
+  assert.equal(matches.length, inlineCredentialEntries(workerEnvironment).length > 0 ? 1 : 0, `unexpected inline-credential notices in:\n${stderr}`);
+  return stderr.replace(notice, "");
+}
+
 test(
   "live built CLI salvages completed Codex output and a consumer can recover it from the archive alone",
   { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 300_000 },
@@ -96,7 +109,7 @@ test(
 
       assert.equal(result.code, 1, result.stderr);
       assert.equal(
-        withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr)))),
+        withoutInlineCredentialNotice(withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr))))),
         "WorkflowScriptError: workflow return value must be a JSON value: return value.settlementFailure is a BigInt\n"
       );
       const envelope = JSON.parse(result.stdout) as SalvageEnvelope;

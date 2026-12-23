@@ -487,12 +487,10 @@ ceiling, counts every token class an engine reports, cached input included:
   charged for its own input, plus any total a step reports without a
   breakdown. The calls of a worker's own subagents, and of theirs, are added
   when its attempt ends, one stopped at its deadline included; until then a
-  worker that delegates has spent more than `spent()` shows. Where opencode
-  is asked for them and cannot say, the attempt's
+  worker that delegates has spent more than `spent()` shows. Where some of
+  them could not be read, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says
-  so. A worker that never named its session leaves nothing to ask about: its
-  subagents go uncounted and the attempt has no such entry. An
-  independent session a worker opens on opencode 2, one that is no
+  so. An independent session a worker opens on opencode 2, one that is no
   subagent of its own, is not counted. To keep subagents out of a budget
   altogether, [strip `agents`](#permissions-and-strip).
 - **agy** uses the `totalTokens` reported in each turn's

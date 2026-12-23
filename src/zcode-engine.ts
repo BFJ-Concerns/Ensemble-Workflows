@@ -16,11 +16,12 @@ import {
   attachPartialWorkerText,
   attachWorkerExitStatus,
   failedTurnResultOf,
-  partialWorkerTextOf
+  partialWorkerTextOf,
+  untilDispatched
 } from "./errors.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage } from "./usage-summary.js";
+import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -85,6 +86,8 @@ export interface ZCodeRunOptions {
   disallowedTools?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Called once zcode has started; whatever is thrown before it, no worker ran. */
+  onStarted?: () => void;
   onFirstData?: () => void;
   onData?: (chunk: string) => void;
   onCommandStop?: (stop: CommandStop) => void;
@@ -127,6 +130,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
       timeoutMs: options.timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: options.signal,
+      onStarted: options.onStarted,
       onFirstData: options.onFirstData,
       onData: options.onData,
       onCommandStop: options.onCommandStop,
@@ -482,16 +486,17 @@ class ZCodeEngineInvocation implements EngineInvocation {
   }
 
   async runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume: undefined,
         signal: this.#abort.signal,
-        context
+        context,
+        dispatched
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -562,7 +567,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     const resume = this.#sessionId ?? undefined;
     const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === undefined;
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent: DeliverableMessage = !opening && turnDelivered && failure !== undefined
         ? { message: inSessionCorrection(failure), taskFile: null }
         : await zcodeMessage(prompt, (task) => {
@@ -576,9 +581,10 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         resume,
         signal: this.#abort.signal,
         context,
+        dispatched,
         onPromptDelivered
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -683,6 +689,8 @@ interface ZCodeAttemptRequest {
   resume: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
+  /** Told as the attempt's first run starts. */
+  dispatched: () => void;
   onPromptDelivered?: () => void;
 }
 
@@ -758,6 +766,7 @@ async function runZCodeTurn(
       disallowedTools: disallowedToolsFor(options.strip),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       signal: request.signal,
+      onStarted: request.dispatched,
       ...(context.onLiveEvidence !== undefined ? { onFirstData: context.onLiveEvidence } : {}),
       onData: (chunk) => stream.push(chunk),
       onCommandStop
@@ -860,8 +869,10 @@ class ZCodeStream {
   /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
   #blockReason: string | null = null;
   #firstTextAt: number | null = null;
-  #requests = new Set<string>();
-  #requestTotal: TokenUsageBreakdown | null = null;
+  /** Each completed request's usage, by its id. */
+  #requests = new Map<string, TokenUsageBreakdown>();
+  /** The run's own usage, from its closing result. */
+  #resultUsage: TokenUsageBreakdown | null = null;
   #reported: TokenUsageBreakdown | null = null;
   #liveUsage: TokenUsageEvent[] = [];
   #resolvedModel: string | null = null;
@@ -910,8 +921,8 @@ class ZCodeStream {
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "result") {
       this.#result = event;
-      const usage = isRecord(event.usage) ? usageBreakdown(event.usage) : null;
-      if (usage !== null) this.#report(usage);
+      if (event.usage !== undefined && event.usage !== null) this.#resultUsage = usageBreakdown(event.usage);
+      this.#report();
       return;
     }
     const payload = isRecord(event.payload) ? event.payload : null;
@@ -952,18 +963,23 @@ class ZCodeStream {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage = isRecord(payload.usage) && payload.durationMs !== undefined ? usageBreakdown(payload.usage) : null;
-    if (usage === null || this.#requests.has(payload.requestId as string)) return;
-    this.#requests.add(payload.requestId as string);
-    this.#requestTotal = this.#requestTotal === null ? usage : addUsage(this.#requestTotal, usage);
-    this.#report(this.#requestTotal);
+    if (payload.durationMs === undefined) return;
+    const requestId = payload.requestId as string;
+    const usage = usageBreakdown(payload.usage);
+    if (!tellsMoreUsage(usage, this.#requests.get(requestId) ?? null)) return;
+    this.#requests.set(requestId, usage);
+    this.#report();
   }
 
   /** Reports the run's spend so far, as the delta from what was reported before. */
-  #report(total: TokenUsageBreakdown): void {
+  #report(): void {
+    const requests = [...this.#requests.values()].reduce<TokenUsageBreakdown | null>((sum, usage) => sum === null ? usage : addUsage(sum, usage), null);
+    const total = tellsMoreUsage(requests, this.#resultUsage) ? requests : this.#resultUsage;
+    // Spend of which nothing could be read is no report of any.
+    if (total === null || total.totalTokens === 0) return;
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) return;
     this.#reported = total;
+    if (last.totalTokens === 0 && last.unreadable === undefined) return;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
     observe(() => this.#context.onUsage?.(event));
@@ -1055,23 +1071,29 @@ class ZCodeStream {
 }
 
 /** zcode's usage fields as a breakdown: input includes its cached share, output its reasoning. */
-function usageBreakdown(usage: Record<string, unknown>): TokenUsageBreakdown | null {
-  const input = numberOr0(usage.inputTokens);
-  const output = numberOr0(usage.outputTokens);
-  const cacheRead = numberOr0(usage.cacheReadTokens);
-  const cacheWrite = typeof usage.cacheWriteTokens === "number" ? usage.cacheWriteTokens : undefined;
-  const total = typeof usage.totalTokens === "number" ? usage.totalTokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return null;
+function usageBreakdown(reported: unknown): TokenUsageBreakdown {
+  const usage = isRecord(reported) ? reported : {};
+  const counts = new TokenCountReader();
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share zcode leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const cacheRead = counts.optional(usage.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.optional(usage.cacheWriteTokens);
+  const reasoning = counts.optional(usage.reasoningTokens);
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...(cacheWrite !== undefined ? { cacheCreationInputTokens: cacheWrite } : {}),
     inputTokens: input,
     outputTokens: output,
-    ...(typeof usage.reasoningTokens === "number" ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
-    totalTokens: total
+    ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
+    totalTokens: reportedTotal ?? input + output,
+    ...counts.mark
   };
 }
 
+/** Sums two requests' usage. A class either left out is no part of the sum. */
 function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenUsageBreakdown {
   const creation = left.cacheCreationInputTokens === undefined || right.cacheCreationInputTokens === undefined
     ? undefined : left.cacheCreationInputTokens + right.cacheCreationInputTokens;
@@ -1083,7 +1105,8 @@ function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenU
     inputTokens: left.inputTokens + right.inputTokens,
     outputTokens: left.outputTokens + right.outputTokens,
     ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
-    totalTokens: left.totalTokens + right.totalTokens
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...unreadableMark((left.unreadable ?? 0) + (right.unreadable ?? 0))
   };
 }
 
@@ -1101,9 +1124,6 @@ function parseLine(line: string): unknown {
   }
 }
 
-function numberOr0(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;

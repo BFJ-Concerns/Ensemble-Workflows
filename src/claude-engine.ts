@@ -1392,7 +1392,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #reportUsage(handle: ClaudeSessionHandle, entries: TranscriptEntry[], observers?: AttemptObservers): void {
     const total = this.#unaccountedUsage(handle, entries);
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === undefined) {
       return;
     }
     this.#reportedUsage = total;

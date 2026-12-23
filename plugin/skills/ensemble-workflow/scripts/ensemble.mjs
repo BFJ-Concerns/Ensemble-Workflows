@@ -29,6 +29,10 @@ var __commonJS = (cb, mod) => function __require() {
     throw mod = 0, e;
   }
 };
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
     for (let key of __getOwnPropNames(from))
@@ -14205,6 +14209,101 @@ function builtInServedLevels(identity) {
 }
 
 // src/errors.ts
+var errors_exports = {};
+__export(errors_exports, {
+  AcpExitedError: () => AcpExitedError,
+  AcpProtocolError: () => AcpProtocolError,
+  AcpRequestError: () => AcpRequestError,
+  AcpRequestTimeoutError: () => AcpRequestTimeoutError,
+  AgentCwdRejectedError: () => AgentCwdRejectedError,
+  AgentOptionRejectedError: () => AgentOptionRejectedError,
+  AgentPromptRejectedError: () => AgentPromptRejectedError,
+  AgySubstrateRefusedError: () => AgySubstrateRefusedError,
+  AppServerBackpressureError: () => AppServerBackpressureError,
+  AppServerExitedError: () => AppServerExitedError,
+  AppServerFirstOutputTimeoutError: () => AppServerFirstOutputTimeoutError,
+  AppServerOverloadedError: () => AppServerOverloadedError,
+  AppServerRequestError: () => AppServerRequestError,
+  AppServerRetryPromiseBrokenError: () => AppServerRetryPromiseBrokenError,
+  AppServerStartupTimeoutError: () => AppServerStartupTimeoutError,
+  AppServerSystemError: () => AppServerSystemError,
+  BudgetExceededError: () => BudgetExceededError,
+  CODEX_SCHEMA_REJECTION_REMEDY: () => CODEX_SCHEMA_REJECTION_REMEDY,
+  CapabilityStripUnsupportedError: () => CapabilityStripUnsupportedError,
+  ClaudeBlockedError: () => ClaudeBlockedError,
+  ClaudeCollectionError: () => ClaudeCollectionError,
+  ClaudeCommandNotSkillError: () => ClaudeCommandNotSkillError,
+  ClaudeDeliveryError: () => ClaudeDeliveryError,
+  ClaudeDispatchError: () => ClaudeDispatchError,
+  ClaudeFirstLifeTimeoutError: () => ClaudeFirstLifeTimeoutError,
+  ClaudeHeldWhitespaceStreamError: () => ClaudeHeldWhitespaceStreamError,
+  ClaudePollTimeoutError: () => ClaudePollTimeoutError,
+  ClaudePromptEditorError: () => ClaudePromptEditorError,
+  ClaudeRegistrationTimeoutError: () => ClaudeRegistrationTimeoutError,
+  ClaudeTranscriptError: () => ClaudeTranscriptError,
+  ClaudeValveError: () => ClaudeValveError,
+  ClaudeWorkerDiagnosticError: () => ClaudeWorkerDiagnosticError,
+  ClaudeWorkerError: () => ClaudeWorkerError,
+  ClaudeWorkerLostError: () => ClaudeWorkerLostError,
+  CodexSchemaSubsetUnsupportedError: () => CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError: () => CodexSubstrateRefusedError,
+  CyclicAgentSchemaError: () => CyclicAgentSchemaError,
+  EffortBoundsUnservedError: () => EffortBoundsUnservedError,
+  EngineNotImplementedError: () => EngineNotImplementedError,
+  EngineShutdownError: () => EngineShutdownError,
+  EnsembleError: () => EnsembleError,
+  FallbackTargetRejectedError: () => FallbackTargetRejectedError,
+  HoldRejectedError: () => HoldRejectedError,
+  HoldTimeoutError: () => HoldTimeoutError,
+  InvalidAgentOptionValueError: () => InvalidAgentOptionValueError,
+  InvalidAgentOptionsError: () => InvalidAgentOptionsError,
+  InvalidAgentSchemaError: () => InvalidAgentSchemaError,
+  LeanStartUnsupportedError: () => LeanStartUnsupportedError,
+  MissingEngineError: () => MissingEngineError,
+  MultiTurnUnsupportedError: () => MultiTurnUnsupportedError,
+  NamedTargetRejectedError: () => NamedTargetRejectedError,
+  OpenCodeModelNotRegisteredError: () => OpenCodeModelNotRegisteredError,
+  OpenCodeModelRequiredError: () => OpenCodeModelRequiredError,
+  PreSpawnAuthorError: () => PreSpawnAuthorError,
+  RemovedAgentOptionError: () => RemovedAgentOptionError,
+  RunRecordStartError: () => RunRecordStartError,
+  SessionBusyError: () => SessionBusyError,
+  SessionClosedError: () => SessionClosedError,
+  StopUnconfirmedError: () => StopUnconfirmedError,
+  SubstrateRefusedError: () => SubstrateRefusedError,
+  TallyRejectedError: () => TallyRejectedError,
+  TurnTimeoutError: () => TurnTimeoutError,
+  UnknownEngineError: () => UnknownEngineError,
+  UnreadableAgentOptionError: () => UnreadableAgentOptionError,
+  UnrecognisedAgentOptionError: () => UnrecognisedAgentOptionError,
+  WhitespaceStreamError: () => WhitespaceStreamError,
+  WorkflowScriptReadError: () => WorkflowScriptReadError,
+  WorktreeGitUnavailableError: () => WorktreeGitUnavailableError,
+  WorktreePlacementRejectedError: () => WorktreePlacementRejectedError,
+  ZCodeModelRequiredError: () => ZCodeModelRequiredError,
+  ZCodeSubstrateRefusedError: () => ZCodeSubstrateRefusedError,
+  agentIdentityOf: () => agentIdentityOf,
+  appServerDiagnosticOf: () => appServerDiagnosticOf,
+  attachAgentIdentity: () => attachAgentIdentity,
+  attachAppServerDiagnostic: () => attachAppServerDiagnostic,
+  attachFailedTurnResult: () => attachFailedTurnResult,
+  attachFirstDeltaMs: () => attachFirstDeltaMs,
+  attachPartialTranscript: () => attachPartialTranscript,
+  attachPartialWorkerText: () => attachPartialWorkerText,
+  attachWorkerExitStatus: () => attachWorkerExitStatus,
+  describeError: () => describeError,
+  failedTurnResultOf: () => failedTurnResultOf,
+  firstDeltaMsOf: () => firstDeltaMsOf,
+  isRunEnding: () => isRunEnding,
+  markRunEnding: () => markRunEnding,
+  markUndispatched: () => markUndispatched,
+  partialTranscriptOf: () => partialTranscriptOf,
+  partialWorkerTextOf: () => partialWorkerTextOf,
+  payloadBesideMessage: () => payloadBesideMessage,
+  untilDispatched: () => untilDispatched,
+  wasUndispatched: () => wasUndispatched,
+  workerExitStatusOf: () => workerExitStatusOf
+});
 var EnsembleError = class extends Error {
   constructor(message, options) {
     super(message, options);
@@ -14343,6 +14442,24 @@ function payloadBesideMessage(diagnostic) {
     return diagnostic.payload;
   }
   return rendered === "(the diagnostic above)" ? "" : JSON.stringify(rendered);
+}
+var undispatched = /* @__PURE__ */ new WeakSet();
+async function untilDispatched(run) {
+  let reached = false;
+  try {
+    return await run(() => {
+      reached = true;
+    });
+  } catch (error) {
+    if (!reached) markUndispatched(error);
+    throw error;
+  }
+}
+function markUndispatched(error) {
+  if (error instanceof Error) undispatched.add(error);
+}
+function wasUndispatched(error) {
+  return error instanceof Error && undispatched.has(error);
 }
 function attachWorkerExitStatus(error, exit) {
   const carrier = error;
@@ -14486,6 +14603,8 @@ var UnknownEngineError = class extends AgentOptionRejectedError {
   constructor(engine) {
     super(`Unknown agent engine ${JSON.stringify(engine)}; expected 'codex', 'claude', 'opencode', 'agy', or 'zcode'`);
   }
+};
+var EngineNotImplementedError = class extends EnsembleError {
 };
 var EngineShutdownError = class extends EnsembleError {
   constructor(engine) {
@@ -16770,7 +16889,148 @@ function transcriptContent(events) {
   return events.map(transcriptLine).join("");
 }
 
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject2(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject2(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-subagent-sessions.ts
+function unreadSubagentModels(diagnostics) {
+  const opencode = isObject2(diagnostics) ? diagnostics.opencode : void 0;
+  const account = isObject2(opencode) ? opencode.subagent_sessions : void 0;
+  if (!isObject2(account)) return [];
+  if (account.status === "unavailable") return [null];
+  if (account.status !== "incomplete" || !Array.isArray(account.unread)) return [];
+  return [
+    ...account.unread.map((session) => isObject2(session) && typeof session.model === "string" ? session.model : null),
+    ...account.error === void 0 ? [] : [null]
+  ];
+}
+async function openCode1SubagentSessions(sessionId, get) {
+  const sessions = /* @__PURE__ */ new Map();
+  const unnamed = [];
+  const parents = [sessionId];
+  let failure;
+  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
+    const request = `/session/${encodeURIComponent(parent)}/children`;
+    const answer = await get(request);
+    const children = "failure" in answer ? null : parseList(answer.stdout);
+    if (children === null) {
+      failure ??= "failure" in answer ? answer.failure : `opencode's answer to ${request} is not a JSON list`;
+      continue;
+    }
+    for (const child of children) {
+      if (!isObject2(child) || typeof child.id !== "string") {
+        unnamed.push(isObject2(child) ? child : {});
+        continue;
+      }
+      if (child.id === sessionId || sessions.has(child.id)) continue;
+      sessions.set(child.id, child);
+      parents.push(child.id);
+    }
+  }
+  return { sessions: [...sessions.values(), ...unnamed], ...failure === void 0 ? {} : { failure } };
+}
+var SESSIONS_PER_PAGE = 1e3;
+async function openCode2SubagentSessions(sessionId, get) {
+  const sessions = [];
+  let query = { order: "desc" };
+  let failure;
+  while (true) {
+    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
+    if ("failure" in answer) {
+      failure = answer.failure;
+      break;
+    }
+    const page = parseObject(answer.stdout);
+    if (page === null || !Array.isArray(page.data)) {
+      failure = "opencode's answer to /api/session holds no list of sessions";
+      break;
+    }
+    const listed = page.data.filter(isObject2);
+    sessions.push(...listed);
+    if (listed.length < page.data.length || listed.some(({ parentID }) => parentID !== void 0 && parentID !== null && typeof parentID !== "string")) {
+      failure ??= "opencode listed a session in a form that cannot be read";
+    }
+    const worker = sessions.find(({ id }) => id === sessionId);
+    const started = timeOf(worker, "created");
+    const oldest = timeOf(listed.at(-1), "updated");
+    if (started !== null && oldest !== null && oldest < started) break;
+    const next = isObject2(page.cursor) ? page.cursor.next : void 0;
+    if (page.data.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === void 0) failure ??= `opencode does not list the worker's session ${sessionId}`;
+      else if (page.data.length >= SESSIONS_PER_PAGE) failure ??= "opencode's list of sessions stopped short of the worker's start";
+      break;
+    }
+    query = { cursor: next };
+  }
+  const family = /* @__PURE__ */ new Set([sessionId]);
+  for (const parent of family) {
+    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
+  }
+  const descendants = sessions.filter(({ id, parentID }) => id !== sessionId && family.has(parentID));
+  return {
+    sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()],
+    ...failure === void 0 ? {} : { failure }
+  };
+}
+function timeOf(session, moment) {
+  const time = isObject2(session?.time) ? session.time[moment] : void 0;
+  return typeof time === "number" ? time : null;
+}
+
 // src/usage-summary.ts
+var TokenCountReader = class {
+  #unreadable = false;
+  /** A count the engine always gives, so that one left out is spend untold. */
+  required(value) {
+    if (isTokenCount(value)) return value;
+    this.#unreadable = true;
+    return void 0;
+  }
+  /** A count the engine may leave out, or give as null. */
+  optional(value) {
+    return value === void 0 || value === null ? void 0 : this.required(value);
+  }
+  /** The mark a breakdown made from these counts carries. */
+  get mark() {
+    return unreadableMark(this.#unreadable ? 1 : 0);
+  }
+};
+function unreadableMark(accounts) {
+  return accounts > 0 ? { unreadable: accounts } : {};
+}
+function tellsNothing({ last }) {
+  return last.totalTokens === 0 && last.unreadable !== void 0;
+}
+function isTokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+function tellsMoreUsage(account, than) {
+  if (account === null || than === null) return account !== null;
+  return account.totalTokens > than.totalTokens || account.totalTokens === than.totalTokens && (account.unreadable ?? 0) < (than.unreadable ?? 0);
+}
 function addUsage(total, last) {
   if (total === null) return last;
   const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
@@ -16780,7 +17040,8 @@ function addUsage(total, last) {
     outputTokens: total.outputTokens + last.outputTokens,
     totalTokens: total.totalTokens + last.totalTokens,
     ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
+    ...optional("reasoningOutputTokens"),
+    ...unreadableMark((total.unreadable ?? 0) + (last.unreadable ?? 0))
   };
 }
 function subtractUsage(total, previous) {
@@ -16799,7 +17060,8 @@ function subtractUsage(total, previous) {
     inputTokens: Math.max(0, total.inputTokens - before.inputTokens),
     outputTokens: Math.max(0, total.outputTokens - before.outputTokens),
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    totalTokens: Math.max(0, total.totalTokens - before.totalTokens)
+    totalTokens: Math.max(0, total.totalTokens - before.totalTokens),
+    ...unreadableMark((total.unreadable ?? 0) - (before.unreadable ?? 0))
   };
 }
 var ENGINE_INCLUSION_RULES = {
@@ -16810,7 +17072,7 @@ var ENGINE_INCLUSION_RULES = {
   zcode: { cachedWithinInput: true, reasoningWithinOutput: true }
 };
 function summariseUsage(engine, events) {
-  if (events.length === 0) {
+  if (events.every(tellsNothing)) {
     return null;
   }
   const rules = ENGINE_INCLUSION_RULES[engine];
@@ -16882,13 +17144,18 @@ var TOKEN_ABSENCE_PRECEDENCE = [
   "worker-timed-out",
   "worker-lost",
   "whitespace-stream-stopped",
+  "subagents-unread",
+  "usage-unreadable",
   "engine-reported-no-usage"
 ];
 function leafTokenAbsence(unobserved) {
   return TOKEN_ABSENCE_PRECEDENCE.find((reason) => unobserved.some((entry) => entry.reason === reason)) ?? "substrate-never-started";
 }
-function isRefusedBeforeWorkerKind(kind) {
-  return kind !== void 0 && (kind.endsWith("RefusedError") || kind === "ClaudeDispatchError");
+var PRE_WORKER_ERROR_NAMES = new Set(Object.values(errors_exports).flatMap((value) => typeof value === "function" && (value === PreSpawnAuthorError || value.prototype instanceof PreSpawnAuthorError) ? [value.name] : []));
+var UNSENT_MESSAGE_KIND = "agy-message-too-long";
+function isRefusedBeforeDispatch(kind, dispatched) {
+  if (kind === void 0 || isRunEndingFailureKind(kind)) return false;
+  return !dispatched || PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError") || kind === UNSENT_MESSAGE_KIND;
 }
 var DEADLINE_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "TurnTimeoutError",
@@ -16918,7 +17185,7 @@ function attemptEnding(attempt) {
   if (kind === null) {
     return "settled";
   }
-  if (isRefusedBeforeWorkerKind(kind)) {
+  if (isRefusedBeforeDispatch(kind, attempt.dispatched)) {
     return "refused";
   }
   if (isRunEndingFailureKind(kind)) {
@@ -16954,7 +17221,7 @@ function buildCostRollup(agents) {
     const key = `${engine}\0${model}`;
     let bucket = buckets.get(key);
     if (bucket === void 0) {
-      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [] };
+      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [], unnamedSubagentModels: [] };
       buckets.set(key, bucket);
     }
     return bucket;
@@ -16964,24 +17231,44 @@ function buildCostRollup(agents) {
     for (const attempt of agent.attempts) {
       const borrowed = attempt.settled && attempt.engine === lastReporter ? agent.resolvedModel : null;
       const model = attempt.engine === "codex" && attempt.failureKind === "model-not-found" ? null : attempt.resolvedModel ?? borrowed;
-      const bucket = bucketFor(attempt.engine, model ?? "unresolved");
-      const summary = summariseUsage(attempt.engine, attempt.tokenUsageEvents);
-      if (summary !== null) {
-        bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
-        for (const event of attempt.tokenUsageEvents) {
-          addProviderCost(bucket.cost, event);
-        }
+      const workerBucket = bucketFor(attempt.engine, model ?? "unresolved");
+      const subagentBucket = (named) => named === null ? workerBucket : bucketFor(attempt.engine, named);
+      const measured = /* @__PURE__ */ new Set();
+      let workerReported = false;
+      let workerUsageUnreadable = false;
+      let unnamedSubagentModel = false;
+      for (const event of attempt.tokenUsageEvents) {
+        const bucket = event.subagent === void 0 ? workerBucket : subagentBucket(event.subagent.model);
+        workerUsageUnreadable ||= event.subagent === void 0 && event.last.unreadable !== void 0;
+        if (!bookUsage(bucket, event)) continue;
+        measured.add(bucket);
+        workerReported ||= event.subagent === void 0;
+        unnamedSubagentModel ||= event.subagent?.model === null;
+      }
+      if (unnamedSubagentModel) {
+        workerBucket.unnamedSubagentModels.push({ agent: agent.id, attempt: attempt.attempt });
       }
       const ending = attemptEnding(attempt);
-      if (ending === "refused" || ending === "settled" && summary !== null) {
+      if (ending === "refused") {
         continue;
       }
-      bucket.unobserved.push({
-        agent: agent.id,
-        attempt: attempt.attempt,
-        reason: ending === "settled" ? "engine-reported-no-usage" : UNOBSERVED_REASON[ending],
-        measured: summary === null ? "none" : "partial"
-      });
+      const gaps = /* @__PURE__ */ new Map();
+      const unread = attempt.unreadSubagents.map(subagentBucket);
+      if (ending === "settled") {
+        if (workerUsageUnreadable) gaps.set(workerBucket, "usage-unreadable");
+        for (const bucket of unread) gaps.set(bucket, "subagents-unread");
+        if (!workerReported) gaps.set(workerBucket, "engine-reported-no-usage");
+      } else {
+        for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
+      }
+      for (const [bucket, reason] of gaps) {
+        bucket.unobserved.push({
+          agent: agent.id,
+          attempt: attempt.attempt,
+          reason,
+          measured: measured.has(bucket) ? "partial" : "none"
+        });
+      }
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");
@@ -16995,10 +17282,18 @@ function buildCostRollup(agents) {
       tokens: bucket.tokens ?? { unavailable: leafTokenAbsence(bucket.unobserved) },
       cost: publishedCost(bucket.cost),
       complete: bucket.unobserved.length === 0,
-      unobserved: bucket.unobserved
+      unobserved: bucket.unobserved,
+      ...bucket.unnamedSubagentModels.length === 0 ? {} : { unnamed_subagent_models: bucket.unnamedSubagentModels }
     };
   }
   return rollup;
+}
+function bookUsage(bucket, event) {
+  const summary = summariseUsage(bucket.engine, [event]);
+  if (summary === null) return false;
+  bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
+  addProviderCost(bucket.cost, event);
+  return true;
 }
 function publishedCost(accumulator) {
   if (accumulator.unlike) {
@@ -17512,7 +17807,9 @@ var RunRecordWriter = class _RunRecordWriter {
         resolvedModel: attempt.resolvedModel,
         settled: true,
         failureKind: attempt.failure?.kind ?? null,
-        tokenUsageEvents: attempt.tokenUsageEvents
+        dispatched: attempt.dispatched !== false,
+        tokenUsageEvents: attempt.tokenUsageEvents,
+        unreadSubagents: unreadSubagentModels(attempt.diagnostics)
       }));
       const live = this.#currentAttempts.get(record.id);
       if (live !== void 0 && !attempts.some((attempt) => attempt.attempt === live.attempt)) {
@@ -17522,7 +17819,9 @@ var RunRecordWriter = class _RunRecordWriter {
           resolvedModel: live.resolved_model,
           settled: false,
           failureKind: null,
-          tokenUsageEvents: []
+          dispatched: true,
+          tokenUsageEvents: [],
+          unreadSubagents: []
         });
       }
       return { id: record.id, engine: record.engine, resolvedModel: record.resolvedModel, attempts, mayHaveUnlistedAttempt: false };
@@ -17668,6 +17967,7 @@ var RunRecordWriter = class _RunRecordWriter {
         classification: attempt.classification,
         chain_decision: attempt.chainDecision,
         observed_failure: attempt.observedFailure,
+        ...wasRefused(attempt) ? { dispatched: false } : {},
         worker_exit: attempt.workerExit === null ? null : { exit_code: attempt.workerExit.exitCode, signal: attempt.workerExit.signal },
         app_server_diagnostic: attempt.appServerDiagnostic === null ? null : {
           code: attempt.appServerDiagnostic.code,
@@ -17860,8 +18160,11 @@ function agentUsage(record) {
 }
 function substratesNeverStarted(record) {
   return record.attempts.length > 0 && record.attempts.every(
-    (attempt) => isRefusedBeforeWorkerKind(attempt.failure?.kind)
+    (attempt) => wasRefused(attempt)
   );
+}
+function wasRefused({ failure, dispatched }) {
+  return isRefusedBeforeDispatch(failure?.kind, dispatched !== false);
 }
 async function resolveRunDirectory(storeDir, cwd, runUuid) {
   return runDirectoryFor(storeDir, await deriveNamespace(cwd), runUuid);
@@ -17940,7 +18243,7 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
     try {
       const agentJsonPath = path8.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
-      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject2(agentRecord.abandonment))) {
+      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject3(agentRecord.abandonment))) {
         continue;
       }
       if (agentRecord.schema_version === SCHEMA_VERSION) {
@@ -18018,7 +18321,7 @@ async function abandonedCostRollup(runDir) {
       if (!entry.isDirectory()) continue;
       const record = JSON.parse(await readFile4(path8.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
       const view = rollupViewOfArchivedRecord(record);
-      if (view === null || !isObject2(record) || record.status === "in-progress") return null;
+      if (view === null || !isObject3(record) || record.status === "in-progress") return null;
       views.push(view);
     }
     return buildCostRollup(views);
@@ -18027,7 +18330,7 @@ async function abandonedCostRollup(runDir) {
   }
 }
 function rollupViewOfArchivedRecord(value) {
-  if (!isObject2(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject3(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -18036,7 +18339,7 @@ function rollupViewOfArchivedRecord(value) {
   }
   const views = [];
   for (const attempt of attempts) {
-    if (!isObject2(attempt) || typeof attempt.attempt !== "number" || !isObject2(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
+    if (!isObject3(attempt) || typeof attempt.attempt !== "number" || !isObject3(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
       return null;
     }
     const failure = attempt.failure;
@@ -18045,11 +18348,13 @@ function rollupViewOfArchivedRecord(value) {
       engine: attempt.target.engine,
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
-      failureKind: isObject2(failure) && typeof failure.kind === "string" ? failure.kind : null,
-      tokenUsageEvents: attempt.token_usage_events
+      failureKind: isObject3(failure) && typeof failure.kind === "string" ? failure.kind : null,
+      dispatched: attempt.dispatched !== false,
+      tokenUsageEvents: attempt.token_usage_events,
+      unreadSubagents: unreadSubagentModels(attempt.diagnostics)
     });
   }
-  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject2(value.abandonment));
+  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject3(value.abandonment));
   return {
     id,
     engine,
@@ -18058,7 +18363,7 @@ function rollupViewOfArchivedRecord(value) {
     mayHaveUnlistedAttempt: !writerSettled && views.every((attempt) => attempt.settled)
   };
 }
-function isObject2(value) {
+function isObject3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isEngineName(value) {
@@ -18983,43 +19288,29 @@ var TokenBudget = class {
 function tokenUsageEventFromParams(params) {
   const threadId = params.threadId;
   const turnId = params.turnId;
-  const tokenUsage = params.tokenUsage;
-  if (typeof threadId !== "string" || typeof turnId !== "string" || !isJsonObject(tokenUsage)) {
+  if (typeof threadId !== "string" || typeof turnId !== "string") {
     return null;
   }
-  const last = breakdownFromUnknown(tokenUsage.last);
-  const total = breakdownFromUnknown(tokenUsage.total);
-  if (last === null || total === null) {
-    return null;
-  }
-  return { threadId, turnId, last, total, raw: params };
+  const tokenUsage = isJsonObject(params.tokenUsage) ? params.tokenUsage : {};
+  return { threadId, turnId, last: breakdownFromUnknown(tokenUsage.last), total: breakdownFromUnknown(tokenUsage.total), raw: params };
 }
 function breakdownFromUnknown(value) {
-  if (!isJsonObject(value)) {
-    return null;
-  }
-  const cachedInputTokens = numericField(value, "cachedInputTokens");
-  const inputTokens = numericField(value, "inputTokens");
-  const outputTokens = numericField(value, "outputTokens");
-  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
-  const totalTokens = numericField(value, "totalTokens");
-  if (cachedInputTokens === null || inputTokens === null || outputTokens === null || reasoningOutputTokens === null || totalTokens === null) {
-    return null;
-  }
+  const source = isJsonObject(value) ? value : {};
+  const counts = new TokenCountReader();
+  const cachedInputTokens = counts.required(source.cachedInputTokens) ?? 0;
+  const inputTokens = counts.required(source.inputTokens) ?? 0;
+  const outputTokens = counts.required(source.outputTokens) ?? 0;
+  const reasoningOutputTokens = counts.optional(source.reasoningOutputTokens);
+  const totalTokens = counts.required(source.totalTokens) ?? inputTokens + outputTokens;
+  const unreadable2 = Math.max(counts.mark.unreadable ?? 0, isTokenCount(source.unreadable) ? source.unreadable : 0);
   return {
     cachedInputTokens,
     inputTokens,
     outputTokens,
     ...reasoningOutputTokens === void 0 ? {} : { reasoningOutputTokens },
-    totalTokens
+    totalTokens,
+    ...unreadableMark(unreadable2)
   };
-}
-function numericField(source, key) {
-  const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-function optionalNumericField(source, key) {
-  return source[key] === void 0 ? void 0 : numericField(source, key);
 }
 function isJsonObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -21408,43 +21699,38 @@ function usageSince(entries, fromIndex = 0) {
       counted.add(id);
     }
   }
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheRead = 0;
-  let cacheCreation = 0;
-  let sawUsage = false;
+  const calls = /* @__PURE__ */ new Map();
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === void 0 || entry.type !== "assistant") {
       continue;
     }
-    const usage2 = asRecord(entry.message?.usage);
-    if (usage2 === null) {
+    const { id, usage: usage2, model } = entry.message ?? {};
+    if (typeof id === "string" && counted.has(id) || usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) {
       continue;
     }
-    const id = entry.message?.id;
-    if (typeof id === "string") {
-      if (counted.has(id)) {
-        continue;
-      }
-      counted.add(id);
-    }
-    sawUsage = true;
-    inputTokens += numeric(usage2.input_tokens);
-    outputTokens += numeric(usage2.output_tokens);
-    cacheRead += numeric(usage2.cache_read_input_tokens);
-    cacheCreation += numeric(usage2.cache_creation_input_tokens);
+    const call = typeof id === "string" ? id : index;
+    const told = callUsage(usage2);
+    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
   }
-  if (!sawUsage) {
-    return zeroUsage();
-  }
-  const cachedInputTokens = cacheRead + cacheCreation;
+  let total = null;
+  for (const call of calls.values()) total = addUsage(total, call);
+  return total ?? zeroUsage();
+}
+function callUsage(reported) {
+  const usage2 = asRecord(reported);
+  const counts = new TokenCountReader();
+  const inputTokens = counts.required(usage2?.input_tokens) ?? 0;
+  const outputTokens = counts.required(usage2?.output_tokens) ?? 0;
+  const cacheCreationInputTokens = counts.optional(usage2?.cache_creation_input_tokens) ?? 0;
+  const cachedInputTokens = (counts.optional(usage2?.cache_read_input_tokens) ?? 0) + cacheCreationInputTokens;
   return {
     cachedInputTokens,
-    cacheCreationInputTokens: cacheCreation,
+    ...usage2 === null ? {} : { cacheCreationInputTokens },
     inputTokens,
     outputTokens,
-    totalTokens: inputTokens + cachedInputTokens + outputTokens
+    totalTokens: inputTokens + cachedInputTokens + outputTokens,
+    ...counts.mark
   };
 }
 var BACKGROUND_TASK_STARTS = [
@@ -21625,9 +21911,6 @@ function textFromContent(content) {
 }
 function asRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
-}
-function numeric(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 function zeroUsage() {
   return {
@@ -22389,13 +22672,13 @@ var ClaudeCliControlPlane = class {
     const settled = Promise.withResolvers();
     this.#inFlight.add(settled.promise);
     try {
-      return await this.#dispatch(options, signal);
+      return await untilDispatched((dispatched) => this.#dispatch(options, signal, dispatched));
     } finally {
       this.#inFlight.delete(settled.promise);
       settled.resolve();
     }
   }
-  async #dispatch(options, signal) {
+  async #dispatch(options, signal, dispatched) {
     const { workerEnv } = this.#readEnvironment();
     const args = ["--bg", "--name", options.name, "--dangerously-skip-permissions"];
     if (options.model !== void 0) {
@@ -22440,6 +22723,7 @@ var ClaudeCliControlPlane = class {
     };
     try {
       signal?.throwIfAborted();
+      dispatched();
       const launched = this.#launch(this.#claudeBin, args, { input: "", cwd: options.cwd, signal });
       launch = launched;
       void launched.then((result) => dispatch.result = result);
@@ -22547,6 +22831,7 @@ var ClaudeCliControlPlane = class {
             registered.launchFailure = { message: error.message, diagnostics };
             return acceptHandle(registered);
           }
+          if (!openingStarted && !(error instanceof ClaudeRegistrationTimeoutError)) markUndispatched(error);
         }
         attachFailedTurnResult(error, {
           text: "",
@@ -24382,7 +24667,7 @@ var ClaudeEngineInvocation = class {
   #reportUsage(handle, entries, observers) {
     const total = this.#unaccountedUsage(handle, entries);
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === void 0) {
       return;
     }
     this.#reportedUsage = total;
@@ -26673,9 +26958,9 @@ function selectValues(options) {
   });
 }
 function usageOf(usage2) {
-  const reported = asObject(usage2);
-  if (reported === null) return null;
-  const count = (key) => typeof reported[key] === "number" ? reported[key] : null;
+  if (usage2 === void 0 || usage2 === null) return null;
+  const reported = asObject(usage2) ?? {};
+  const count = (key) => reported[key] ?? null;
   return {
     inputTokens: count("inputTokens"),
     outputTokens: count("outputTokens"),
@@ -28073,18 +28358,22 @@ function safely(observe2) {
   }
 }
 function breakdownOf(usage2) {
-  const cachedRead = usage2.cachedReadTokens ?? 0;
-  const cachedWrite = usage2.cachedWriteTokens;
-  const input = usage2.inputTokens ?? 0;
-  const output = usage2.outputTokens ?? 0;
-  const thought = usage2.thoughtTokens;
+  const counts = new TokenCountReader();
+  const cachedRead = counts.optional(usage2.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.optional(usage2.cachedWriteTokens);
+  const reportedTotal = counts.optional(usage2.totalTokens);
+  const share = (value) => (reportedTotal === void 0 ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage2.inputTokens);
+  const output = share(usage2.outputTokens);
+  const thought = counts.optional(usage2.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
-    ...cachedWrite !== null ? { cacheCreationInputTokens: cachedWrite } : {},
+    ...cachedWrite !== void 0 ? { cacheCreationInputTokens: cachedWrite } : {},
     outputTokens: output,
-    ...thought !== null ? { reasoningOutputTokens: thought } : {},
-    totalTokens: usage2.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
+    ...thought !== void 0 ? { reasoningOutputTokens: thought } : {},
+    totalTokens: reportedTotal ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    ...counts.mark
   };
 }
 var AgyAccount = class {
@@ -28094,11 +28383,18 @@ var AgyAccount = class {
   constructor(onEvent) {
     this.#onEvent = onEvent;
   }
-  /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker, reply, context) {
-    if (reply.usage === null) return null;
-    const last = breakdownOf(reply.usage);
-    if (last.totalTokens === 0) return null;
+  /**
+   * Records the usage of a turn's replies, reports it, and returns its
+   * events: none where no reply carried any. Where another reply did, one
+   * that carried none is spend agy did not tell.
+   */
+  usage(worker, replies, context) {
+    if (replies.every((reply) => reply.usage === null)) return [];
+    return replies.map(({ usage: usage2 }) => this.#reply(worker, usage2 ?? {}, context)).filter((event) => event !== null);
+  }
+  #reply(worker, usage2, context) {
+    const last = breakdownOf(usage2);
+    if (last.totalTokens === 0 && last.unreadable === void 0) return null;
     this.#total = addUsage(this.#total, last);
     this.#turns += 1;
     const threadId = worker.session.id;
@@ -28108,7 +28404,7 @@ var AgyAccount = class {
       turnId,
       model: worker.model,
       tokenUsage: { last: { ...last }, total: { ...this.#total } },
-      usage: { ...reply.usage }
+      usage: { ...usage2 }
     };
     const event = { threadId, turnId, last, total: this.#total, raw };
     safely(() => context.onUsage?.(event));
@@ -28118,7 +28414,7 @@ var AgyAccount = class {
 };
 function turnEvidence(worker, turn, context) {
   const ending = turn.ending;
-  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
+  const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript = {
     filename: "transcript.agy.jsonl",
@@ -28238,11 +28534,11 @@ var AgyEngineInvocation = class {
     this.#options = options;
   }
   runAttempt(context) {
-    const settlement = this.#runAttempt(context);
+    const settlement = untilDispatched((dispatched) => this.#runAttempt(context, dispatched));
     this.#settlement = settlement;
     return settlement;
   }
-  async #runAttempt(context) {
+  async #runAttempt(context, dispatched) {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
     const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
@@ -28258,6 +28554,7 @@ var AgyEngineInvocation = class {
     try {
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+      dispatched();
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
       turn.stops.push(await worker.close());
       const evidence = turnEvidence(worker, turn, context);
@@ -28315,7 +28612,7 @@ var AgyWorkerSession = class {
     const onlyTurn = !this.#mayHoldTurn;
     let unproven = false;
     return {
-      runAttempt: async (context) => {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
@@ -28338,6 +28635,7 @@ var AgyWorkerSession = class {
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (ran.reached) {
           turnDelivered ||= ran.shown;
@@ -28369,7 +28667,7 @@ var AgyWorkerSession = class {
           }
         }
         return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
-      }
+      })
     };
   }
   /**
@@ -28609,6 +28907,7 @@ async function runStreamedCommand(options) {
     } catch (error) {
       throw unstartable(options.label, error);
     }
+    options.onStarted?.();
     if (options.stdin !== void 0) {
       command.child.stdin?.on("error", () => void 0);
       command.child.stdin?.end(options.stdin);
@@ -28798,34 +29097,6 @@ import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path23 from "node:path";
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
-}
-
-// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -28880,7 +29151,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     configFile,
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
       unnamed = await writeUnnamed(path23.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
@@ -29101,9 +29372,9 @@ async function prepareOpenCode2Launch(options) {
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
-  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject2).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
-    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject2).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
     return agents2.length > 0 ? agents2 : refuse("opencode was asked for its agents and named none");
   };
   const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
@@ -29197,13 +29468,13 @@ function overlay(base, over) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
-    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+    merged[key] = isObject2(existing) && isObject2(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }
 function overlayVariants(base, over) {
   const merged = [...base];
-  for (const variant of over.filter(isObject3)) {
+  for (const variant of over.filter(isObject2)) {
     const index = merged.findIndex((entry) => object(entry).id === variant.id);
     if (index < 0) merged.push(variant);
     else merged[index] = overlay(object(merged[index]), variant);
@@ -29234,58 +29505,6 @@ function verifyStrips2(agents, strip) {
       );
     }
   }
-}
-
-// src/opencode-subagent-sessions.ts
-async function openCode1SubagentSessions(sessionId, get) {
-  const sessions = /* @__PURE__ */ new Map();
-  const parents = [sessionId];
-  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
-    const request = `/session/${encodeURIComponent(parent)}/children`;
-    const answer = await get(request);
-    if ("failure" in answer) return answer;
-    const children = parseList(answer.stdout);
-    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
-    for (const child of children.filter(isObject3)) {
-      if (typeof child.id !== "string" || child.id === sessionId || sessions.has(child.id)) continue;
-      sessions.set(child.id, child);
-      parents.push(child.id);
-    }
-  }
-  return { sessions: [...sessions.values()] };
-}
-var SESSIONS_PER_PAGE = 1e3;
-async function openCode2SubagentSessions(sessionId, get) {
-  const sessions = [];
-  let query = { order: "desc" };
-  while (true) {
-    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
-    if ("failure" in answer) return answer;
-    const page = parseObject(answer.stdout);
-    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
-    const listed = page.data.filter(isObject3);
-    sessions.push(...listed);
-    const worker = sessions.find(({ id }) => id === sessionId);
-    const started = timeOf(worker, "created");
-    const oldest = timeOf(listed.at(-1), "updated");
-    if (started !== null && oldest !== null && oldest < started) break;
-    const next = isObject3(page.cursor) ? page.cursor.next : void 0;
-    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
-      break;
-    }
-    query = { cursor: next };
-  }
-  const family = /* @__PURE__ */ new Set([sessionId]);
-  for (const parent of family) {
-    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
-  }
-  family.delete(sessionId);
-  return { sessions: [...new Map(sessions.map((session) => [session.id, session])).values()].filter(({ id }) => family.has(id)) };
-}
-function timeOf(session, moment) {
-  const time = isObject3(session?.time) ? session.time[moment] : void 0;
-  return typeof time === "number" ? time : null;
 }
 
 // src/opencode-release.ts
@@ -29367,7 +29586,10 @@ var OpenCodeCliRunner = class {
   get #env() {
     return this.#readEnvironment();
   }
-  async run(options) {
+  run(options) {
+    return untilDispatched((dispatched) => this.#run(options, dispatched));
+  }
+  async #run(options, onStarted) {
     const { cwd, providerModel, variant, signal } = options;
     if (signal?.aborted) return stoppedBeforeLaunch();
     try {
@@ -29400,6 +29622,7 @@ var OpenCodeCliRunner = class {
           killGraceMs: this.#killGraceMs,
           windUpMs: release.openTurns?.cancelMs,
           signal,
+          onStarted,
           onFirstData: options.onFirstData,
           onData: options.onData,
           onCommandStop: options.onCommandStop,
@@ -29460,16 +29683,21 @@ var OpenCodeCliRunner = class {
   }
   async subagentSessions(sessionId, cwd, signal, onCommandStop) {
     const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
+    let read = { sessions: [] };
     try {
       const release = await this.#installedRelease(cwd, supervision);
       const { apiArguments } = release;
       if (apiArguments !== void 0) {
-        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0));
+        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0).catch((error) => ({ failure: messageOf3(error) })));
       }
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+      const answered = await this.#withServer(cwd, supervision, env, async (get) => {
+        read = await release.subagentSessions(sessionId, get);
+        return read;
+      });
+      return "sessions" in answered ? answered : { ...read, failure: answered.failure };
     } catch (error) {
-      return { failure: error instanceof Error ? error.message : String(error) };
+      return { ...read, failure: messageOf3(error) };
     }
   }
   async deleteSession(sessionId, cwd, onCommandStop) {
@@ -29480,7 +29708,7 @@ var OpenCodeCliRunner = class {
       const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
       return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return messageOf3(error);
     }
   }
   /**
@@ -29542,6 +29770,7 @@ var OpenCodeCliRunner = class {
     const password = randomBytes2(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
+    const ended = new AbortController();
     let printed = "";
     let learnt;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
@@ -29561,8 +29790,11 @@ var OpenCodeCliRunner = class {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === void 0 || learnt !== void 0) return;
-        learnt = converse((request) => fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
+        learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
+    }).finally(async () => {
+      ended.abort();
+      await learnt?.catch(() => void 0);
     });
     if (learnt === void 0 || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
@@ -29679,8 +29911,7 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    const stoppedUsage = stopped ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop) : { usage: streamUsage };
-    reportUsage(sessionId, stoppedUsage.usage);
+    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
@@ -29701,7 +29932,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29711,7 +29942,7 @@ var OpenCodeEngineInvocation = class {
         firstDeltaMs: null,
         items: {},
         ...evidence,
-        ...stoppedUsage.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } }
+        ...subagents.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } } }
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -29729,11 +29960,11 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
-        ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents),
+        ...retried === null && subagents.diagnostic === void 0 ? {} : {
           diagnostics: {
             opencode: {
-              ...stoppedUsage.diagnostic === void 0 ? {} : { subagent_sessions: stoppedUsage.diagnostic },
+              ...subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic },
               ...retried === null ? {} : conditionDiagnostics(retried)
             }
           }
@@ -29742,9 +29973,9 @@ var OpenCodeEngineInvocation = class {
     }
     let exportData = null;
     let exportDiagnostic;
-    let subagents = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
@@ -29765,8 +29996,8 @@ var OpenCodeEngineInvocation = class {
             exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
           }
         }
-        if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
-          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
+        if (exportData === null || writtenText(exportData).length === 0 || startedSubagent(parsedRun.events, exportData)) {
+          subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
         }
       } catch (error) {
         if (error instanceof Error) {
@@ -29786,10 +30017,10 @@ var OpenCodeEngineInvocation = class {
       );
     }
     const exported = assistantMessages(exportData);
-    const exportedText = joinMessageTexts(exported.map(({ text }) => text));
     let written;
     let answer;
-    if (exportedText.trim().length > 0) {
+    const exportedText = writtenText(exportData);
+    if (exportedText.length > 0) {
       answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
       written = exportedText;
     } else {
@@ -29801,10 +30032,10 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+    const usage2 = exportData === null ? streamUsage : usageFromExport(exportData, streamUsage);
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
     const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
@@ -29851,16 +30082,43 @@ var OpenCodeEngineInvocation = class {
     };
   }
   /**
-   * A worker's usage with its subagents' added. opencode runs each subagent in
-   * a session of its own, whose calls the worker's stream and export leave out.
+   * What the worker's subagents spent, announced as it is learnt. opencode
+   * runs each subagent in a session of its own, whose calls the worker's
+   * stream and export leave out and which can be on another model.
    */
-  async #withSubagents(usage2, sessionId, onCommandStop) {
-    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage: usage2 };
+  async #subagentSpend({ events, sessionId }, context, onCommandStop) {
+    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+    if (sessionId === null) {
+      if (!events.some(isProgressEvent)) return { events: [] };
+      return { events: [], diagnostic: {
+        status: "unavailable",
+        error: "opencode did not name the worker's session, so its subagents could not be looked for"
+      } };
+    }
     const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    if ("failure" in read) return { usage: usage2, diagnostic: { status: "unavailable", error: read.failure } };
+    const { failure } = read;
+    if (read.sessions.length === 0) {
+      return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };
+    }
+    const subagents = read.sessions.map((session) => ({
+      session_id: typeof session.id === "string" ? session.id : null,
+      model: sessionModel(session),
+      tokens: session.tokens,
+      cost: session.cost
+    }));
+    const spent = subagents.flatMap(({ session_id, model, tokens, cost }) => {
+      const breakdown = aggregateOpenCodeUsage([tokens]);
+      const event = breakdown === null ? null : this.#usageEvent(session_id ?? this.#syntheticSessionId(), breakdown, breakdown, cost ?? null, { model });
+      return event === null ? [] : [event];
+    });
+    for (const event of spent) {
+      this.#announceUsage(event);
+      context.onUsage?.(event);
+    }
+    const unread = subagents.filter(({ session_id, tokens }) => session_id === null || !isWholeTokenAccount(tokens)).map(({ session_id, model }) => ({ session_id, model }));
     return {
-      usage: read.sessions.map(({ tokens, cost }) => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost })).reduce(addOpenCodeUsage, usage2),
-      ...read.sessions.length === 0 ? {} : { diagnostic: { status: "counted", sessions: read.sessions.length } }
+      events: spent,
+      diagnostic: unread.length === 0 && failure === void 0 ? { status: "counted", sessions: subagents.length } : { status: "incomplete", sessions: subagents.length, unread, ...failure === void 0 ? {} : { error: failure } }
     };
   }
   /**
@@ -29887,11 +30145,11 @@ var OpenCodeEngineInvocation = class {
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
-  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2) {
+  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
-      tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
+      tokenUsageEvents: [...usageEvent === null ? [] : [usageEvent], ...subagents.events],
       transcripts: events.length === 0 ? [] : [{
         filename: OPENCODE_TRANSCRIPT.filename,
         format: "jsonl",
@@ -29922,22 +30180,22 @@ var OpenCodeEngineInvocation = class {
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === void 0) {
       return null;
     }
     this.#reportedUsage = total;
     const event = this.#usageEvent(sessionId, last, total, cost);
-    if (event === null) {
-      return null;
-    }
+    if (event !== null) this.#announceUsage(event);
+    return event;
+  }
+  #announceUsage(event) {
     this.#onEvent?.({
       method: "thread/tokenUsage/updated",
       params: event.raw,
       receivedAt: Date.now()
     });
-    return event;
   }
-  #usageEvent(sessionId, last, total, cost) {
+  #usageEvent(sessionId, last, total, cost, subagent) {
     if (total.totalTokens === 0) {
       return null;
     }
@@ -29951,11 +30209,13 @@ var OpenCodeEngineInvocation = class {
       raw: {
         threadId: sessionId,
         turnId,
-        model: this.#modelKey,
-        providerModel: this.#providerModel,
+        // A subagent's model is opencode's choice, which no registry key names.
+        model: subagent === void 0 ? this.#modelKey : null,
+        providerModel: subagent === void 0 ? this.#providerModel : subagent.model,
         tokenUsage: { last, total },
         cost
-      }
+      },
+      ...subagent === void 0 ? {} : { subagent }
     };
     return event;
   }
@@ -30017,7 +30277,7 @@ function parseExport(output) {
     const value = JSON.parse(output.slice(start));
     return isRecord(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return { ok: false, error: messageOf3(error) };
   }
 }
 function assistantMessages(exportData) {
@@ -30090,32 +30350,46 @@ function streamedAnswer(events) {
   }
   return "";
 }
-function usageFromExport(exportData) {
-  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+function usageFromExport(exportData, streamed) {
+  const cost = exportData.info?.cost ?? null;
   const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
-  return (session?.totalTokens ?? 0) >= (messages?.totalTokens ?? 0) ? session ?? messages : messages;
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const stream = streamed.breakdown;
+  const streamTellsMost = messages === null || stream !== null && (stream.totalTokens > messages.totalTokens || stream.totalTokens === messages.totalTokens && stream.unreadable !== void 0);
+  const calls = streamTellsMost ? stream : messages;
+  if (session !== null && !tellsMoreUsage(calls, session)) return { breakdown: session, cost };
+  return { breakdown: calls, cost: streamTellsMost ? streamed.cost ?? cost : cost };
 }
 function usageFromStream(events) {
   const stepTokens = [];
   let cost = null;
   for (const event of events) {
-    if (!isRecord(event) || event.type !== "step_finish" || !isRecord(event.part) || event.part.type !== "step-finish") {
+    if (!isRecord(event) || event.type !== "step_finish") {
       continue;
     }
-    stepTokens.push(event.part.tokens);
-    const stepCost = numberValue(event.part.cost);
+    const part = object(event.part);
+    stepTokens.push(part.tokens);
+    const stepCost = numberValue(part.cost);
     if (stepCost !== null) {
       cost = (cost ?? 0) + stepCost;
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
-function addOpenCodeUsage(left, right) {
-  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
-  return {
-    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
-    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
-  };
+function writtenText(exportData) {
+  const text = joinMessageTexts(assistantMessages(exportData).map((message) => message.text));
+  return text.trim().length === 0 ? "" : text;
+}
+function sessionModel({ model }) {
+  const names = (name) => typeof name === "string" && name.trim().length > 0;
+  return isRecord(model) && names(model.id) && names(model.providerID) ? `${model.providerID}/${model.id}` : null;
+}
+function isWholeTokenAccount(tokens) {
+  if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
+  return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every(isTokenCount);
+}
+function isTotalAlone(tokens) {
+  return isRecord(tokens) && isTokenCount(tokens.total) && [tokens.input, tokens.output, tokens.reasoning, tokens.cache].every((count) => count === void 0);
 }
 var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
 function startedSubagent(events, exportData) {
@@ -30128,14 +30402,15 @@ function openCodeTokenSnapshot(tokens) {
   if (!isRecord(tokens)) {
     return null;
   }
-  const inputTokens = numberField(tokens, "input");
-  const outputTokens = numberField(tokens, "output");
-  const reasoningOutputTokens = numberField(tokens, "reasoning");
+  const count = (source, key) => isTokenCount(source[key]) ? source[key] : null;
+  const inputTokens = count(tokens, "input");
+  const outputTokens = count(tokens, "output");
+  const reasoningOutputTokens = count(tokens, "reasoning");
   const cache = tokens.cache;
-  const cacheReadTokens = isRecord(cache) ? numberField(cache, "read") : null;
-  const cacheCreationInputTokens = isRecord(cache) ? numberField(cache, "write") : null;
+  const cacheReadTokens = isRecord(cache) ? count(cache, "read") : null;
+  const cacheCreationInputTokens = isRecord(cache) ? count(cache, "write") : null;
   const cachedInputTokens = cacheReadTokens === null && cacheCreationInputTokens === null ? null : (cacheReadTokens ?? 0) + (cacheCreationInputTokens ?? 0);
-  const reportedTotal = numberField(tokens, "total");
+  const reportedTotal = count(tokens, "total");
   if (inputTokens === null && outputTokens === null && reasoningOutputTokens === null && cachedInputTokens === null && reportedTotal === null) {
     return null;
   }
@@ -30150,6 +30425,7 @@ function openCodeTokenSnapshot(tokens) {
   };
 }
 function aggregateOpenCodeUsage(tokenSnapshots) {
+  let unreadable2 = 0;
   let sawUsage = false;
   let cachedInputTokens = 0;
   let cacheCreationInputTokens;
@@ -30158,6 +30434,7 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
   let reasoningOutputTokens = 0;
   let uncategorisedTokens = 0;
   for (const tokens of tokenSnapshots) {
+    if (!isWholeTokenAccount(tokens) && !isTotalAlone(tokens)) unreadable2 += 1;
     const snapshot = openCodeTokenSnapshot(tokens);
     if (snapshot === null) {
       continue;
@@ -30184,7 +30461,8 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     inputTokens,
     outputTokens,
     reasoningOutputTokens,
-    totalTokens
+    totalTokens,
+    ...unreadableMark(unreadable2)
   };
 }
 function openCodeFailureMessage(run, events) {
@@ -30281,8 +30559,8 @@ function errorFromEvent(event) {
   }
   return null;
 }
-function numberField(record, key) {
-  return numberValue(record[key]);
+function messageOf3(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 function numberValue(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -30337,6 +30615,7 @@ var ZCodeCliRunner = class {
       timeoutMs: options.timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: options.signal,
+      onStarted: options.onStarted,
       onFirstData: options.onFirstData,
       onData: options.onData,
       onCommandStop: options.onCommandStop,
@@ -30604,16 +30883,17 @@ var ZCodeEngineInvocation = class {
     this.#onClose = onClose;
   }
   async runAttempt(context) {
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume: void 0,
         signal: this.#abort.signal,
-        context
+        context,
+        dispatched
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -30669,7 +30949,7 @@ var ZCodeWorkerSession = class {
     const resume = this.#sessionId ?? void 0;
     const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === void 0;
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
         if (opening) return openingRunPrompt(task, schema, context.previousFailure);
         const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
@@ -30683,9 +30963,10 @@ ${later}`;
         resume,
         signal: this.#abort.signal,
         context,
+        dispatched,
         onPromptDelivered
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -30808,6 +31089,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
       disallowedTools: disallowedToolsFor(options.strip),
       ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
       signal: request.signal,
+      onStarted: request.dispatched,
       ...context.onLiveEvidence !== void 0 ? { onFirstData: context.onLiveEvidence } : {},
       onData: (chunk) => stream2.push(chunk),
       onCommandStop
@@ -30892,8 +31174,10 @@ var ZCodeStream = class {
   /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
   #blockReason = null;
   #firstTextAt = null;
-  #requests = /* @__PURE__ */ new Set();
-  #requestTotal = null;
+  /** Each completed request's usage, by its id. */
+  #requests = /* @__PURE__ */ new Map();
+  /** The run's own usage, from its closing result. */
+  #resultUsage = null;
   #reported = null;
   #liveUsage = [];
   #resolvedModel = null;
@@ -30934,8 +31218,8 @@ var ZCodeStream = class {
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "result") {
       this.#result = event;
-      const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
-      if (usage2 !== null) this.#report(usage2);
+      if (event.usage !== void 0 && event.usage !== null) this.#resultUsage = usageBreakdown(event.usage);
+      this.#report();
       return;
     }
     const payload = isRecord2(event.payload) ? event.payload : null;
@@ -30971,17 +31255,21 @@ var ZCodeStream = class {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage2 = isRecord2(payload.usage) && payload.durationMs !== void 0 ? usageBreakdown(payload.usage) : null;
-    if (usage2 === null || this.#requests.has(payload.requestId)) return;
-    this.#requests.add(payload.requestId);
-    this.#requestTotal = this.#requestTotal === null ? usage2 : addUsage2(this.#requestTotal, usage2);
-    this.#report(this.#requestTotal);
+    if (payload.durationMs === void 0) return;
+    const requestId = payload.requestId;
+    const usage2 = usageBreakdown(payload.usage);
+    if (!tellsMoreUsage(usage2, this.#requests.get(requestId) ?? null)) return;
+    this.#requests.set(requestId, usage2);
+    this.#report();
   }
   /** Reports the run's spend so far, as the delta from what was reported before. */
-  #report(total) {
+  #report() {
+    const requests = [...this.#requests.values()].reduce((sum, usage2) => sum === null ? usage2 : addUsage2(sum, usage2), null);
+    const total = tellsMoreUsage(requests, this.#resultUsage) ? requests : this.#resultUsage;
+    if (total === null || total.totalTokens === 0) return;
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) return;
     this.#reported = total;
+    if (last.totalTokens === 0 && last.unreadable === void 0) return;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
     observe(() => this.#context.onUsage?.(event));
@@ -31070,20 +31358,24 @@ var ZCodeStream = class {
     };
   }
 };
-function usageBreakdown(usage2) {
-  const input = numberOr0(usage2.inputTokens);
-  const output = numberOr0(usage2.outputTokens);
-  const cacheRead = numberOr0(usage2.cacheReadTokens);
-  const cacheWrite = typeof usage2.cacheWriteTokens === "number" ? usage2.cacheWriteTokens : void 0;
-  const total = typeof usage2.totalTokens === "number" ? usage2.totalTokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return null;
+function usageBreakdown(reported) {
+  const usage2 = isRecord2(reported) ? reported : {};
+  const counts = new TokenCountReader();
+  const reportedTotal = counts.optional(usage2.totalTokens);
+  const share = (value) => (reportedTotal === void 0 ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage2.inputTokens);
+  const output = share(usage2.outputTokens);
+  const cacheRead = counts.optional(usage2.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.optional(usage2.cacheWriteTokens);
+  const reasoning = counts.optional(usage2.reasoningTokens);
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...cacheWrite !== void 0 ? { cacheCreationInputTokens: cacheWrite } : {},
     inputTokens: input,
     outputTokens: output,
-    ...typeof usage2.reasoningTokens === "number" ? { reasoningOutputTokens: usage2.reasoningTokens } : {},
-    totalTokens: total
+    ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
+    totalTokens: reportedTotal ?? input + output,
+    ...counts.mark
   };
 }
 function addUsage2(left, right) {
@@ -31095,7 +31387,8 @@ function addUsage2(left, right) {
     inputTokens: left.inputTokens + right.inputTokens,
     outputTokens: left.outputTokens + right.outputTokens,
     ...reasoning !== void 0 ? { reasoningOutputTokens: reasoning } : {},
-    totalTokens: left.totalTokens + right.totalTokens
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...unreadableMark((left.unreadable ?? 0) + (right.unreadable ?? 0))
   };
 }
 function observe(callback) {
@@ -31112,9 +31405,6 @@ function parseLine2(line) {
   } catch {
     return { type: "raw", text: line };
   }
-}
-function numberOr0(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 function stringOrNull(value) {
   return typeof value === "string" ? value : null;
@@ -32107,7 +32397,10 @@ async function createDefaultEngineRegistry(options) {
     (engine, cwd) => engineResourceRequirements(engine, options.workerEnvironment?.[engine], engine === "codex" ? options.cwd : cwd)
   );
 }
-async function openCodexThread(transport, options, cwd) {
+function openCodexThread(transport, options, cwd) {
+  return untilDispatched(() => startCodexThread(transport, options, cwd));
+}
+async function startCodexThread(transport, options, cwd) {
   try {
     const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
     const threadId = await transport.openThread({
@@ -34408,7 +34701,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const retries = !refused2 && !this.#crossesSpawnBoundary(error) && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
-      attemptRecord(
+      { ...attemptRecord(
         attempt,
         attempts.target,
         "failed",
@@ -34422,7 +34715,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         settlement === null ? null : observed2,
         classification,
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
-      )
+      ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
     return { refused: refused2, failure: observed2, settles };
   }

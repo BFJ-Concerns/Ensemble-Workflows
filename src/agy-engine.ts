@@ -45,12 +45,13 @@ import {
   attachFailedTurnResult,
   attachPartialWorkerText,
   attachWorkerExitStatus,
+  untilDispatched,
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { Scheduler } from "./scheduler.js";
-import { addUsage } from "./usage-summary.js";
+import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
@@ -924,19 +925,24 @@ function safely(observe: () => void): void {
 }
 
 /** Turns a reply's counts into the shared breakdown: agy's input excludes the cached share, and its output includes the thought tokens. */
-function breakdownOf(usage: AcpUsage): TokenUsageBreakdown {
-  const cachedRead = usage.cachedReadTokens ?? 0;
-  const cachedWrite = usage.cachedWriteTokens;
-  const input = usage.inputTokens ?? 0;
-  const output = usage.outputTokens ?? 0;
-  const thought = usage.thoughtTokens;
+function breakdownOf(usage: Partial<AcpUsage>): TokenUsageBreakdown {
+  const counts = new TokenCountReader();
+  const cachedRead = counts.optional(usage.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.optional(usage.cachedWriteTokens);
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share the reply leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const thought = counts.optional(usage.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
-    ...(cachedWrite !== null ? { cacheCreationInputTokens: cachedWrite } : {}),
+    ...(cachedWrite !== undefined ? { cacheCreationInputTokens: cachedWrite } : {}),
     outputTokens: output,
-    ...(thought !== null ? { reasoningOutputTokens: thought } : {}),
-    totalTokens: usage.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
+    ...(thought !== undefined ? { reasoningOutputTokens: thought } : {}),
+    totalTokens: reportedTotal ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    ...counts.mark
   };
 }
 
@@ -954,17 +960,25 @@ class AgyAccount {
     this.#onEvent = onEvent;
   }
 
-  /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker: AgyWorker, reply: AcpPromptResult, context: EngineAttemptContext): TokenUsageEvent | null {
-    if (reply.usage === null) return null;
-    const last = breakdownOf(reply.usage);
-    if (last.totalTokens === 0) return null;
+  /**
+   * Records the usage of a turn's replies, reports it, and returns its
+   * events: none where no reply carried any. Where another reply did, one
+   * that carried none is spend agy did not tell.
+   */
+  usage(worker: AgyWorker, replies: readonly AcpPromptResult[], context: EngineAttemptContext): TokenUsageEvent[] {
+    if (replies.every((reply) => reply.usage === null)) return [];
+    return replies.map(({ usage }) => this.#reply(worker, usage ?? {}, context)).filter((event) => event !== null);
+  }
+
+  #reply(worker: AgyWorker, usage: Partial<AcpUsage>, context: EngineAttemptContext): TokenUsageEvent | null {
+    const last = breakdownOf(usage);
+    if (last.totalTokens === 0 && last.unreadable === undefined) return null;
     this.#total = addUsage(this.#total, last);
     this.#turns += 1;
     const threadId = worker.session.id;
     const turnId = `${threadId}:agy-${this.#turns}`;
     const raw: JsonObject = {
-      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...reply.usage }
+      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...usage }
     };
     const event: TokenUsageEvent = { threadId, turnId, last, total: this.#total, raw };
     safely(() => context.onUsage?.(event));
@@ -980,7 +994,7 @@ class AgyAccount {
  */
 function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptContext): EngineAttemptResult {
   const ending = turn.ending;
-  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
+  const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript: EngineTranscriptArtifact = {
     filename: "transcript.agy.jsonl",
@@ -1159,12 +1173,12 @@ export class AgyEngineInvocation implements EngineInvocation {
   }
 
   runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = this.#runAttempt(context);
+    const settlement = untilDispatched((dispatched) => this.#runAttempt(context, dispatched));
     this.#settlement = settlement;
     return settlement;
   }
 
-  async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+  async #runAttempt(context: EngineAttemptContext, dispatched: () => void): Promise<EngineAttemptResult> {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
     const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
@@ -1181,6 +1195,7 @@ export class AgyEngineInvocation implements EngineInvocation {
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+      dispatched();
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
       // The containment says whose stop this is: one the run's ending
       // made carries no account for the attempt.
@@ -1271,7 +1286,7 @@ class AgyWorkerSession implements EngineWorkerSession {
     /** Whether agy's record is still to show that a message of this turn's, which the model was shown, arrived. */
     let unproven = false;
     return {
-      runAttempt: async (context) => {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
@@ -1301,6 +1316,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         // A message whose turn ended before its check let it through was never
         // shown to the model, though the session holds it: a retry sends it
@@ -1341,7 +1357,7 @@ class AgyWorkerSession implements EngineWorkerSession {
           }
         }
         return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
-      }
+      })
     };
   }
 

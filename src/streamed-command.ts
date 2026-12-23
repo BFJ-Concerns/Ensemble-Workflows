@@ -33,6 +33,8 @@ export interface StreamedCommandOptions {
    * command's own, and no work was cut short.
    */
   finished?: AbortSignal | undefined;
+  /** Called once, as the command starts; whatever is thrown before it, the command never ran. */
+  onStarted?: (() => void) | undefined;
   /** Called once, on the first stdout chunk: the earliest observable sign of worker output. */
   onFirstData?: (() => void) | undefined;
   /** Receives each stdout chunk so live accounting can advance before exit. */
@@ -120,6 +122,7 @@ export async function runStreamedCommand(options: StreamedCommandOptions): Promi
     } catch (error) {
       throw unstartable(options.label, error);
     }
+    options.onStarted?.();
     if (options.stdin !== undefined) {
       // A command that exits without reading its input closes the pipe;
       // its exit, not the write, is the outcome.

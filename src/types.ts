@@ -423,6 +423,13 @@ export interface TokenUsageBreakdown {
    */
   reasoningOutputTokens?: number;
   totalTokens: number;
+  /**
+   * How many of the accounts summed here (a model call's, or a turn's) did
+   * not tell their spend whole: a figure was missing, or was no count of
+   * tokens. What could be read is counted, so the figures are a lower bound.
+   * Absent where every account was read whole.
+   */
+  unreadable?: number;
 }
 
 export interface TokenUsageEvent {
@@ -431,6 +438,12 @@ export interface TokenUsageEvent {
   last: TokenUsageBreakdown;
   total: TokenUsageBreakdown;
   raw: JsonObject;
+  /**
+   * Set where one of the worker's subagents spent this, on a session of its
+   * own. `model` is the served model that session ran on, null where the
+   * engine did not name it. Absent, the spend is the worker's own.
+   */
+  subagent?: { model: string | null };
 }
 
 export interface EngineTranscriptArtifact {

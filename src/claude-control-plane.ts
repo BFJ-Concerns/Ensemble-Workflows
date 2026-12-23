@@ -9,7 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 
 import { claudeConfigDirectory, claudeValveDirectory, temporaryDirectory } from "./engine-resources.js";
 import { launchEnvironment, SANDBOXED_WORKSPACE_VARIABLE } from "./engine-environment.js";
-import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, SubstrateRefusedError } from "./errors.js";
+import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, markUndispatched, SubstrateRefusedError, untilDispatched } from "./errors.js";
 import { HOLD_SCOPE_ENV, resolveHoldScope } from "./holds.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
@@ -674,14 +674,14 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     const settled = Promise.withResolvers<void>();
     this.#inFlight.add(settled.promise);
     try {
-      return await this.#dispatch(options, signal);
+      return await untilDispatched((dispatched) => this.#dispatch(options, signal, dispatched));
     } finally {
       this.#inFlight.delete(settled.promise);
       settled.resolve();
     }
   }
 
-  async #dispatch(options: ClaudeDispatchOptions, signal: AbortSignal): Promise<ClaudeSessionHandle> {
+  async #dispatch(options: ClaudeDispatchOptions, signal: AbortSignal, dispatched: () => void): Promise<ClaudeSessionHandle> {
     const { workerEnv } = this.#readEnvironment();
     const args = ["--bg", "--name", options.name, "--dangerously-skip-permissions"];
     if (options.model !== undefined) {
@@ -741,6 +741,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       // duplicated dispatch-file payload and cold-spawn argument limit.
       // The launch command shares the dispatch's signal, so cancelling ends
       // the command itself within the command bounds.
+      dispatched();
       const launched = this.#launch(this.#claudeBin, args, { input: "", cwd: options.cwd, signal });
       launch = launched;
       void launched.then((result) => (dispatch.result = result));
@@ -884,6 +885,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
             registered.launchFailure = { message: error.message, diagnostics };
             return acceptHandle(registered);
           }
+          // The session was started empty and is gone, and never held the prompt.
+          if (!openingStarted && !(error instanceof ClaudeRegistrationTimeoutError)) markUndispatched(error);
         }
         attachFailedTurnResult(error, {
           text: "", deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],

@@ -20,10 +20,11 @@ import { harnessVersion } from "./harness-version.js";
 import { runLauncherCommand } from "./launcher-command.js";
 import { LIVE_TRANSCRIPTS, transcriptLine } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
+import { unreadSubagentModels } from "./opencode-subagent-sessions.js";
 import { addUsageSummary, summariseUsage } from "./usage-summary.js";
 import {
   buildCostRollup,
-  isRefusedBeforeWorkerKind,
+  isRefusedBeforeDispatch,
   isWorkerLossFailureKind,
   isWhitespaceStreamFailureKind,
   type UnobservedSpendReason,
@@ -211,6 +212,12 @@ export interface RuntimeAgentAttemptRecord {
    * `failure` is already the engine's own account.
    */
   observedFailure: { kind: string; message: string } | null;
+  /**
+   * False where the attempt failed before anything was sent to a model: no
+   * worker existed yet, or a held one was not given the turn. Absent, only
+   * the failure's kind can say so.
+   */
+  dispatched?: false;
   /**
    * How the attempt's worker process died, when the engine observed it —
    * the exit status or terminating signal, so a killed leg is
@@ -1310,7 +1317,9 @@ export class RunRecordWriter {
         resolvedModel: attempt.resolvedModel,
         settled: true,
         failureKind: attempt.failure?.kind ?? null,
-        tokenUsageEvents: attempt.tokenUsageEvents
+        dispatched: attempt.dispatched !== false,
+        tokenUsageEvents: attempt.tokenUsageEvents,
+        unreadSubagents: unreadSubagentModels(attempt.diagnostics)
       }));
       const live = this.#currentAttempts.get(record.id);
       if (live !== undefined && !attempts.some((attempt) => attempt.attempt === live.attempt)) {
@@ -1320,7 +1329,9 @@ export class RunRecordWriter {
           resolvedModel: live.resolved_model,
           settled: false,
           failureKind: null,
-          tokenUsageEvents: []
+          dispatched: true,
+          tokenUsageEvents: [],
+          unreadSubagents: []
         });
       }
       // Every start the runtime announced is in #currentAttempts before any
@@ -1497,6 +1508,7 @@ export class RunRecordWriter {
         classification: attempt.classification,
         chain_decision: attempt.chainDecision,
         observed_failure: attempt.observedFailure,
+        ...(wasRefused(attempt) ? { dispatched: false } : {}),
         worker_exit:
           attempt.workerExit === null
             ? null
@@ -1757,8 +1769,12 @@ function agentUsage(
 /** Every recorded attempt was refused before a worker existed. */
 function substratesNeverStarted(record: RuntimeAgentRecord): boolean {
   return record.attempts.length > 0 && record.attempts.every((attempt) =>
-    isRefusedBeforeWorkerKind(attempt.failure?.kind)
+    wasRefused(attempt)
   );
+}
+
+function wasRefused({ failure, dispatched }: RuntimeAgentAttemptRecord): boolean {
+  return isRefusedBeforeDispatch(failure?.kind, dispatched !== false);
 }
 
 /**
@@ -2112,7 +2128,9 @@ export function rollupViewOfArchivedRecord(value: unknown): RollupAgentView | nu
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
       failureKind: isObject(failure) && typeof failure.kind === "string" ? failure.kind : null,
-      tokenUsageEvents: attempt.token_usage_events as TokenUsageEvent[]
+      dispatched: attempt.dispatched !== false,
+      tokenUsageEvents: attempt.token_usage_events as TokenUsageEvent[],
+      unreadSubagents: unreadSubagentModels(attempt.diagnostics)
     });
   }
   const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject(value.abandonment));

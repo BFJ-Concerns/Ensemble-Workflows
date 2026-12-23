@@ -1,5 +1,15 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+
+/**
+ * The start gate a command passes to be placed before it runs through: a shell that waits on
+ * descriptor 3 for one line, closes it, and execs the command in place, so
+ * the command keeps the shell's pid and nothing of the gate survives into
+ * it. A gate that closes without that line ends the shell (status 125)
+ * before the command ever runs.
+ */
+export const START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 
 export interface LauncherCommandOptions {
   cwd?: string;
@@ -16,6 +26,12 @@ export interface LauncherCommandOptions {
   endsWithTerminalInterrupt?: boolean;
   /** Aborting ends the command as passing a bound does (see `STOP_GRACE_MS`), and the call fails. */
   signal?: AbortSignal;
+  /**
+   * Called with the command's pid while it waits at `START_GATE`, before its
+   * first instruction, and waited for: the moment to put it, and so all it
+   * will ever start, in a cgroup. Must not reject.
+   */
+  beforeStart?: (pid: number) => Promise<void>;
 }
 
 /** Why a launcher command gave no result: it could not start, exited non-zero, was ended by a signal, or passed a bound. */
@@ -87,14 +103,24 @@ export function runLauncherCommand(
   args: readonly string[],
   options: LauncherCommandOptions
 ): Promise<{ stdout: string; stderr: string }> {
-  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal, beforeStart } = options;
   return new Promise((resolve, reject) => {
-    const child = spawn(file, [...args], {
+    const spawnOptions = {
       ...(cwd !== undefined ? { cwd } : {}),
       ...(env !== undefined ? { env } : {}),
-      stdio: ["ignore", "pipe", "pipe"],
       detached: !endsWithTerminalInterrupt
-    });
+    };
+    const child = beforeStart === undefined
+      ? spawn(file, [...args], { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("/bin/sh", ["-c", START_GATE, "ensemble-gate", file, ...args], {
+        ...spawnOptions, stdio: ["ignore", "pipe", "pipe", "pipe"]
+      }) as ChildProcessByStdio<null, Readable, Readable>;
+    if (beforeStart !== undefined && child.pid !== undefined) {
+      const gate = child.stdio[3] as Writable;
+      // A command ended at the gate closes its end; its exit is the account.
+      gate.on("error", () => undefined);
+      void beforeStart(child.pid).then(() => gate.end("go\n"));
+    }
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let cutShort: string | null = null;

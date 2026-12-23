@@ -114,8 +114,8 @@ for (const grouping of ["worker", "run"] as const) {
   });
 }
 
-for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
-  test(`a run ended by ${press} while a worker's worktree is being made leaves none of it and counts the worker cut short`, { timeout: 60_000 }, async () => {
+for (const manager of ["a scope manager", "no scope manager"]) for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
+  test(`with ${manager}, a run ended by ${press} while a worker's worktree is being made leaves none of it and counts the worker cut short`, { timeout: 60_000 }, async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-interrupt-"));
     const repo = path.join(directory, "repo");
     const installing = path.join(directory, "installing");
@@ -127,15 +127,21 @@ for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
       await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "initial");
       await executable(path.join(repo, ".git", "hooks", "post-checkout"), [
         "mkdir node_modules", 'wd="$PWD"', "echo 'installing dependencies...'",
-        // An install that works elsewhere, outlives an interrupt and then writes the worktree back.
-        `(trap '' INT; cd ..; touch '${installing}'; sleep 3; mkdir -p "$wd/node_modules"; touch '${wroteBack}') &`,
+        // An install nothing but its parent ties to the hook: it works
+        // elsewhere with an environment of its own, outlives an interrupt
+        // that ends that parent, and then writes the worktree back.
+        `cd /; env -i wd="$wd" sh -c 'trap "" INT; touch "${installing}"; sleep 3; mkdir -p "$wd/node_modules"; touch "${wroteBack}"' >/dev/null 2>&1 &`,
         "wait"
       ]);
       const script = path.join(directory, "workflow.js");
       await writeFile(script, `export const meta = { name: "worktree-interrupt" };\nreturn await agent("repair", { engine: "codex", isolation: "worktree" });\n`);
+      const bin = path.join(directory, "bin");
+      await mkdir(bin);
+      if (manager === "no scope manager") await executable(path.join(bin, "busctl"), ["exit 1"]);
       const child = spawn(process.execPath, [launcher, script], {
         cwd: repo,
         env: hermeticEstateEnvironment({
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
           ENSEMBLE_RUN_RECORD: "1",
           ENSEMBLE_RUN_RECORD_DIR: path.join(directory, "records"),
           ENSEMBLE_STATUS: "off"
@@ -149,6 +155,8 @@ for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
       const exit = new Promise<number | null>((resolve) => child.once("close", (code) => { running = false; resolve(code); }));
       while (running && !(await exists(installing))) await pause(20);
       assert.ok(running, `the run ended before its worktree was being made\n${stderr}`);
+      // Without a scope the install is known from readings of git's tree.
+      if (manager === "no scope manager") await pause(500);
       if (press === "Ctrl-C") {
         process.kill(-child.pid!, "SIGINT");
         await pause(30);

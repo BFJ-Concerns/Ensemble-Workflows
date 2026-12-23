@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import { WorktreeCreationError } from "../../src/errors.js";
 import { GitWorktreeIsolationManager } from "../../src/worktree-isolation.js";
 
@@ -540,8 +541,8 @@ const LATE_WRITERS: Array<{ name: string; hook: (writer: string) => string[]; li
   { name: "a child in a session of its own", hook: (writer) => ["cd /", `setsid sh ${writer} &`, "wait"] },
   { name: "a child with an empty environment", hook: (writer) => ["cd /", `env -i PATH="$PATH" wd="$wd" sh ${writer} &`, "wait"] }
 ];
-for (const { name, hook, linked } of LATE_WRITERS) {
-  test(`a stopped creation is not written back by ${name}`, { timeout: 30_000 }, async () => {
+for (const manager of ["the machine's scope manager", "no scope manager"]) for (const { name, hook, linked } of LATE_WRITERS) {
+  test(`with ${manager}, a stopped creation is not written back by ${name}`, { timeout: 30_000 }, async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-late-"));
     const repo = path.join(directory, "repo");
     const container = `${repo}.ensemble-workflows-worktrees`;
@@ -554,10 +555,11 @@ for (const { name, hook, linked } of LATE_WRITERS) {
         await mkdir(path.join(directory, "elsewhere"));
         await symlink(path.join(directory, "elsewhere"), container);
       }
+      const scopes = manager === "no scope manager" ? new NoWorkerScopes() : undefined;
       await writeFile(writer, `touch ${ready}\nsleep 3\nmkdir -p "$wd/node_modules"\ntouch ${written}\n`);
       await postCheckoutHook(repo, ['wd="$PWD"', "export wd", ...hook(writer)]);
       const ending = new AbortController();
-      const creating = new GitWorktreeIsolationManager().create(repo, { signal: ending.signal });
+      const creating = new GitWorktreeIsolationManager({}, scopes).create(repo, { signal: ending.signal });
       creating.catch(() => undefined);
       await until(() => access(ready).then(() => true, () => false));
       const readyAt = Date.now();
@@ -572,6 +574,29 @@ for (const { name, hook, linked } of LATE_WRITERS) {
     }
   });
 }
+
+test("what a hook started is ended when the hook fails, and left alone when the worktree is made", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-daemon-"));
+  const repo = path.join(directory, "repo");
+  const pidFile = path.join(directory, "daemon-pid");
+  try {
+    await initialiseRepo(repo);
+    for (const status of [1, 0]) {
+      await postCheckoutHook(repo, [`cd /; env -i sh -c 'echo $$ > "${pidFile}"; exec sleep 20' >/dev/null 2>&1 &`,
+        `until [ -s "${pidFile}" ]; do :; done`, `exit ${status}`]);
+      const manager = new GitWorktreeIsolationManager();
+      const creating = manager.create(repo);
+      if (status === 1) await assert.rejects(creating, WorktreeCreationError);
+      else await manager.finish(await creating);
+      const daemon = Number(await readFile(pidFile, "utf8"));
+      if (status === 1) assert.throws(() => process.kill(daemon, 0), { code: "ESRCH" });
+      else process.kill(daemon, "SIGKILL");
+      await rm(pidFile);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("a failing post-checkout hook leaves nothing of the worktree it refused", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-hook-"));

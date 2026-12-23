@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { CheckoutProcesses } from "./checkout-processes.js";
+import { CheckoutProcesses, createCheckoutScopes } from "./checkout-processes.js";
 import { WorktreeCreationError, WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
 import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
+import type { WorkerScopes } from "./worker-scopes.js";
 
 export interface IsolatedWorktree {
   path: string;
@@ -92,7 +93,11 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
   #repoRoots = new Map<string, Promise<RepositoryRoots>>();
   #worktreeRoots = new Map<string, string>();
 
-  constructor(limits: Partial<WorktreeGitLimits> = {}) {
+  #scopes: Promise<WorkerScopes> | undefined;
+
+  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
+  constructor(limits: Partial<WorktreeGitLimits> = {}, scopes?: WorkerScopes) {
+    if (scopes !== undefined) this.#scopes = Promise.resolve(scopes);
     this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
   }
 
@@ -108,14 +113,15 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     const worktreePath = path.join(repoRoots.container, name);
 
     const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const scopes = await (this.#scopes ??= createCheckoutScopes());
     if (signal?.aborted) {
       throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
     }
 
     await mkdir(repoRoots.container, { recursive: true });
-    const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name));
-    // The checkout's processes are looked up before git is stopped, while
-    // each can still be traced to it through its parents.
+    const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name), scopes);
+    // Without a scope, the checkout's processes are looked up before git is
+    // stopped, while each can still be traced to it through its parents.
     const stop = new AbortController();
     const onAbort = (): void => void processes.running().finally(() => stop.abort());
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -126,8 +132,9 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
         timeoutMs: this.#limits.checkoutMs,
         endsWithTerminalInterrupt: true,
         env: CheckoutProcesses.environment(name),
-        signal: stop.signal
-      });
+        signal: stop.signal,
+        beforeStart: (pid) => processes.own(pid)
+      }).finally(() => processes.unfollow());
       if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
       // Read in the worktree: a hook may have committed there, and those
       // commits are the worker's starting point, not its work.
@@ -169,7 +176,7 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     const attempt = async (step: Promise<unknown>): Promise<void> => {
       await step.catch((error: unknown) => failures.push(error instanceof Error ? error.message : String(error)));
     };
-    const survivors = await processes.end();
+    const running = await processes.end();
     await attempt(rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     // Both fail where git had not got that far. What is there afterwards is
     // what counts, so a failure is only told beside something that remains.
@@ -188,7 +195,7 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
       ...(directoryThere ? [`the directory ${directory}`] : []),
       ...(registered ? [`git's registration of the worktree ${directory}`] : []),
       ...(branchThere ? [`the branch ${branch}`] : []),
-      ...(survivors.length > 0 ? [`processes git's hooks or filters started, which may write there again: ${survivors.join(", ")}`] : [])
+      ...(running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : [])
     ];
     if (remains.length === 0) return null;
     return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
@@ -319,7 +326,7 @@ function inspectedState(observed: { committed: boolean; uncommitted: boolean }):
 async function git(
   cwd: string,
   args: string[],
-  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt" | "env" | "signal">
+  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt" | "env" | "signal" | "beforeStart">
 ): Promise<string> {
   try {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });

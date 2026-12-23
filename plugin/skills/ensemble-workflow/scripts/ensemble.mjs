@@ -16647,6 +16647,7 @@ function harnessVersion(fromUrl = import.meta.url) {
 // src/launcher-command.ts
 import { spawn } from "node:child_process";
 import path7 from "node:path";
+var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 var LauncherCommandError = class extends Error {
   /** The spawn failure's code (`ENOENT`), where the command never started. */
   code;
@@ -16679,14 +16680,22 @@ var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var STOP_GRACE_MS = 2e3;
 var KILL_CONFIRM_MS = 1e3;
 function runLauncherCommand(file, args, options) {
-  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal, beforeStart } = options;
   return new Promise((resolve, reject) => {
-    const child = spawn(file, [...args], {
+    const spawnOptions = {
       ...cwd !== void 0 ? { cwd } : {},
       ...env !== void 0 ? { env } : {},
-      stdio: ["ignore", "pipe", "pipe"],
       detached: !endsWithTerminalInterrupt
+    };
+    const child = beforeStart === void 0 ? spawn(file, [...args], { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] }) : spawn("/bin/sh", ["-c", START_GATE, "ensemble-gate", file, ...args], {
+      ...spawnOptions,
+      stdio: ["ignore", "pipe", "pipe", "pipe"]
     });
+    if (beforeStart !== void 0 && child.pid !== void 0) {
+      const gate = child.stdio[3];
+      gate.on("error", () => void 0);
+      void beforeStart(child.pid).then(() => gate.end("go\n"));
+    }
     const stdout = [];
     const stderr = [];
     let cutShort = null;
@@ -18613,26 +18622,501 @@ import { randomUUID as randomUUID12 } from "node:crypto";
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
 import { stat as stat4 } from "node:fs/promises";
-import path12 from "node:path";
+import path13 from "node:path";
 
 // src/worktree-isolation.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { lstat, mkdir as mkdir5, realpath as realpath2, rm as rm4, rmdir, stat as stat3 } from "node:fs/promises";
-import path11 from "node:path";
+import path12 from "node:path";
 
 // src/checkout-processes.ts
-import { readdir as readdir4, readFile as readFile5, readlink } from "node:fs/promises";
+import { readdir as readdir5, readFile as readFile6, readlink } from "node:fs/promises";
+import path11 from "node:path";
+
+// src/worker-scopes.ts
+import { spawn as spawn2 } from "node:child_process";
+import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
 import path10 from "node:path";
+var PLACEMENT_ATTEMPTS = 3;
+var RUN_SCOPE_GROUP = "run";
+var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
+var SystemdWorkerScopes = class {
+  slice;
+  #label;
+  #busctlBin;
+  #systemdRunBin;
+  #systemctlBin;
+  #env;
+  #procDir;
+  #moveTimeoutMs;
+  #cgroupRoot;
+  #stopBounds;
+  /** The unit each group's processes are placed in now, by group. */
+  #units = /* @__PURE__ */ new Map();
+  /**
+   * Units of each group that no placement joins again: ones the manager
+   * failed, and ones it was asked to create without answering in time. They
+   * stay owned — stopped by `stop()` and `close()` with the group's current
+   * unit — because a process may still be in one, or be moved into one by a
+   * request the manager acts on late.
+   */
+  #abandonedUnits = /* @__PURE__ */ new Map();
+  /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
+  #generations = /* @__PURE__ */ new Map();
+  /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
+  #groupTurns = /* @__PURE__ */ new Map();
+  #closed = false;
+  #closing = null;
+  constructor(options = {}) {
+    this.slice = options.slice ?? null;
+    this.#label = options.label ?? String(process.pid);
+    this.#busctlBin = options.busctlBin ?? "busctl";
+    this.#systemdRunBin = options.systemdRunBin ?? "systemd-run";
+    this.#systemctlBin = options.systemctlBin ?? "systemctl";
+    this.#env = options.env ?? process.env;
+    this.#procDir = options.procDir ?? "/proc";
+    this.#moveTimeoutMs = options.moveTimeoutMs ?? 5e3;
+    this.#cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
+  }
+  /** The unit a group's processes are placed in: `ensemble-<label>-<group>.scope`, the group made unit-name safe. */
+  unitFor(group) {
+    return `ensemble-${unitSafe(this.#label)}-${unitSafe(group)}.scope`;
+  }
+  async place(group, pids) {
+    if (this.#closed) {
+      return { kind: "refused", reason: "the scope manager is closed" };
+    }
+    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#placeInTurn(group, pids));
+    this.#groupTurns.set(group, turn.catch(() => void 0));
+    return turn;
+  }
+  async #placeInTurn(group, requested) {
+    if (this.#closed) {
+      return { kind: "refused", reason: "the scope manager is closed" };
+    }
+    let unplaced = "the processes to place exited while being placed";
+    for (let attempt = 0; attempt < PLACEMENT_ATTEMPTS; attempt += 1) {
+      const pids = requested.filter(isLive);
+      if (pids.length === 0) {
+        return { kind: "refused", reason: "every process to place had already exited" };
+      }
+      const held = this.#units.get(group);
+      const unit = held ?? this.#nextUnit(group);
+      const outcome = held !== void 0 ? await this.#attach(unit, pids, true) : await this.#start(unit, pids, true);
+      if (outcome === null) {
+        this.#units.set(group, unit);
+        if (!await this.#moved(unit, pids)) {
+          return { kind: "refused", reason: `the manager accepted ${unit} but its processes had not moved within ${this.#moveTimeoutMs}ms` };
+        }
+        const state = await this.#activeState(unit);
+        if (state.kind === "unreadable") {
+          return { kind: "refused", reason: `the processes moved into ${unit} but its state could not be read: ${state.reason}` };
+        }
+        if (state.state === "active") {
+          return { kind: "placed", unit, pids };
+        }
+        this.#units.delete(group);
+        this.#abandon(group, unit);
+        unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
+        continue;
+      }
+      if (held === void 0 && outcome.unanswered) {
+        this.#abandon(group, unit);
+      }
+      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
+        unplaced = "the processes to place exited while being placed";
+        continue;
+      }
+      return { kind: "refused", reason: outcome.reason };
+    }
+    return { kind: "refused", reason: unplaced };
+  }
+  /** Keep owning a unit that no later placement joins. */
+  #abandon(group, unit) {
+    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
+  }
+  /**
+   * The unit a group's next scope is created as: `unitFor(group)` the first
+   * time, then that name with `:<generation>` before `.scope`. A scope the
+   * manager failed keeps its name while processes remain in it, so its
+   * replacement cannot take the same one; the colon is never part of a
+   * group the launcher names, so a generation never meets another group.
+   */
+  #nextUnit(group) {
+    const generation = this.#generations.get(group) ?? 0;
+    this.#generations.set(group, generation + 1);
+    const unit = this.unitFor(group);
+    return generation === 0 ? unit : `${unit.slice(0, -".scope".length)}:${generation}.scope`;
+  }
+  /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
+  async #activeState(unit) {
+    try {
+      const { stdout, stderr } = await runLauncherCommand(
+        this.#busctlBin,
+        ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
+        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
+      );
+      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
+      return state !== void 0 ? { kind: "read", state } : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
+  }
+  /**
+   * Create the group's scope around these processes. A unit of that name
+   * already loaded — a leftover of an earlier launcher with this label, or
+   * a concurrent creation — is joined instead. Null on success; otherwise
+   * the manager's refusal. Each route falls back to the other once: the
+   * unit's state can change between the two calls, and a second flip is
+   * reported rather than chased.
+   */
+  async #start(unit, pids, joinExisting) {
+    const properties = [
+      ["PIDs", "au", String(pids.length), ...pids.map(String)],
+      ["Delegate", "b", "true"],
+      ["CollectMode", "s", "inactive-or-failed"],
+      ...this.slice !== null ? [["Slice", "s", this.slice]] : []
+    ];
+    const started = await this.#manager("StartTransientUnit", "ssa(sv)a(sa(sv))", [
+      unit,
+      "fail",
+      String(properties.length),
+      ...properties.flat(),
+      "0"
+    ], this.#moveTimeoutMs);
+    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
+      return started;
+    }
+    return this.#attach(unit, pids, false);
+  }
+  /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
+  async #attach(unit, pids, recreateGone) {
+    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
+    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
+      return attached;
+    }
+    return this.#start(unit, pids, false);
+  }
+  /** Whether every listed process that is still alive sits in the unit, waited for up to the move timeout. */
+  async #moved(unit, pids) {
+    const deadline = Date.now() + this.#moveTimeoutMs;
+    for (; ; ) {
+      const lines = await Promise.all(
+        pids.map((pid) => readFile5(path10.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
+      );
+      if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  /**
+   * The slice a launched command's scope goes in: the parent of the
+   * launcher's own slice, so the command — and a supervisor it starts —
+   * sits outside the box the launcher's slice draws, whether that box is
+   * the slice itself or a scope inside it. A launcher in `agents-run1.slice`
+   * launches into `agents.slice`; one in `agents.slice` or `app.slice`
+   * launches into the user manager's root slice. A root-slice launcher also
+   * launches into the root slice, in a scope separate from its own. Null
+   * where the launcher's slice is unknown: the manager's default applies.
+   */
+  get launchSlice() {
+    return this.slice === null ? null : parentSlice(this.slice);
+  }
+  async launch(file, args, options) {
+    const slice = this.launchSlice;
+    return spawn2(
+      this.#systemdRunBin,
+      [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        ...slice !== null ? [`--slice=${slice}`] : [],
+        `--description=ensemble: ${file} ${args[0] ?? ""}`.trimEnd(),
+        "--",
+        file,
+        ...args
+      ],
+      { ...options, detached: true }
+    );
+  }
+  stop(group, bounds = DEFAULT_STOP_BOUNDS) {
+    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#stopInTurn(group, bounds));
+    this.#groupTurns.set(group, turn);
+    void turn.then(() => {
+      if (this.#groupTurns.get(group) === turn && this.#ownedUnits(group).length === 0) {
+        this.#groupTurns.delete(group);
+      }
+    });
+    return turn;
+  }
+  async #stopInTurn(group, bounds) {
+    const stops = await Promise.all(this.#ownedUnits(group).map(async (unit) => ({ unit, outcome: await this.#stopUnit(unit, bounds) })));
+    const reasons = [];
+    for (const { unit, outcome } of stops) {
+      if (outcome.kind === "stopped") {
+        this.#release(group, unit);
+      } else {
+        reasons.push(outcome.reason);
+      }
+    }
+    return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
+  }
+  /** Every unit the manager owns for a group: the current one and any abandoned since. */
+  #ownedUnits(group) {
+    const current2 = this.#units.get(group);
+    return [...current2 !== void 0 ? [current2] : [], ...this.#abandonedUnits.get(group) ?? []];
+  }
+  /** Give up ownership of a unit confirmed empty. */
+  #release(group, unit) {
+    if (this.#units.get(group) === unit) {
+      this.#units.delete(group);
+    }
+    const abandoned = this.#abandonedUnits.get(group);
+    abandoned?.delete(unit);
+    if (abandoned?.size === 0) {
+      this.#abandonedUnits.delete(group);
+    }
+  }
+  /**
+   * Signal every process in a unit and wait, within the bounds, until its
+   * cgroup reports nothing left. Emptiness is read from the cgroup itself —
+   * `populated 0`, or the cgroup gone because the manager collected the
+   * unit — never inferred from a signal having been sent or a job having
+   * been queued. A unit the manager no longer has loaded holds no process;
+   * a manager that cannot be asked leaves the stop unconfirmed. Never
+   * rejects.
+   */
+  async #stopUnit(unit, bounds) {
+    const cgroup = await this.#controlGroup(unit, bounds.confirmMs);
+    if (cgroup.kind === "unreadable") {
+      return { kind: "unconfirmed", reason: `the manager did not report the processes of ${unit}: ${cgroup.reason}` };
+    }
+    if (cgroup.kind === "unloaded") {
+      return { kind: "stopped" };
+    }
+    const directory = path10.join(this.#cgroupRoot, cgroup.path);
+    if (await cgroupEmpty(directory)) {
+      return { kind: "stopped" };
+    }
+    await this.#manager("KillUnit", "ssi", [unit, "all", "15"], bounds.stopGraceMs);
+    if (await waitUntil(() => cgroupEmpty(directory), bounds.stopGraceMs)) {
+      return { kind: "stopped" };
+    }
+    await this.#manager("KillUnit", "ssi", [unit, "all", "9"], bounds.confirmMs);
+    if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
+      return { kind: "stopped" };
+    }
+    const procs = await readFile5(path10.join(directory, "cgroup.procs"), "utf8").catch(() => "");
+    const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
+    return {
+      kind: "unconfirmed",
+      reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
+    };
+  }
+  /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
+  async #controlGroup(unit, timeoutMs) {
+    try {
+      const { stdout } = await runLauncherCommand(
+        this.#systemctlBin,
+        ["--user", "show", "--property=ControlGroup", "--value", unit],
+        { env: this.#env, timeoutMs }
+      );
+      const reported = stdout.trim();
+      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
+  }
+  close() {
+    this.#closing ??= this.#closeOnce();
+    return this.#closing;
+  }
+  async #closeOnce() {
+    this.#closed = true;
+    await Promise.all([...this.#groupTurns.values()]);
+    this.#groupTurns.clear();
+    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap(
+      (group) => this.#ownedUnits(group).map((unit) => ({ group, unit }))
+    );
+    const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
+    const unconfirmed = [];
+    for (const { group, unit, outcome } of stops) {
+      if (outcome.kind === "stopped") {
+        this.#release(group, unit);
+      } else {
+        unconfirmed.push({ owner: unit, reason: outcome.reason });
+      }
+    }
+    if (unconfirmed.length > 0) {
+      throw new StopUnconfirmedError(unconfirmed);
+    }
+  }
+  /**
+   * One call on the manager object. Null when it succeeded; otherwise the
+   * bounded text of its refusal. A call that outlives `timeoutMs` is
+   * reported as refused and unanswered.
+   */
+  async #manager(method, signature, args, timeoutMs) {
+    try {
+      await runLauncherCommand(
+        this.#busctlBin,
+        [
+          "--user",
+          "--",
+          "call",
+          "org.freedesktop.systemd1",
+          "/org/freedesktop/systemd1",
+          "org.freedesktop.systemd1.Manager",
+          method,
+          signature,
+          ...args
+        ],
+        { env: this.#env, timeoutMs }
+      );
+      return null;
+    } catch (error) {
+      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
+    }
+  }
+};
+var NoWorkerScopes = class {
+  slice = null;
+  async place() {
+    return { kind: "unavailable" };
+  }
+  async launch(file, args, options) {
+    return spawn2(file, [...args], { ...options, detached: true });
+  }
+  async stop() {
+    return { kind: "stopped" };
+  }
+  async close() {
+  }
+};
+async function createWorkerScopes(options = {}) {
+  const { procDir = "/proc", ...systemd } = options;
+  const env = systemd.env ?? process.env;
+  if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
+    return new NoWorkerScopes();
+  }
+  const cgroup = await readFile5(path10.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
+  return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
+}
+function containingSlice(cgroupFile) {
+  const line = cgroupFile.split("\n").find((entry) => entry.startsWith("0::"));
+  if (line === void 0) {
+    return null;
+  }
+  const segments = line.slice("0::".length).split("/").filter((segment) => segment.length > 0);
+  const userManager = segments.findIndex((segment) => /^user@\d+\.service$/.test(segment));
+  if (userManager === -1) {
+    return null;
+  }
+  for (let index = segments.length - 1; index > userManager; index -= 1) {
+    const segment = segments[index];
+    if (segment.endsWith(".slice")) {
+      return segment;
+    }
+  }
+  return "-.slice";
+}
+function parentSlice(slice) {
+  if (slice === "-.slice") return slice;
+  const name = slice.slice(0, -".slice".length);
+  const dash = name.lastIndexOf("-");
+  return dash === -1 ? "-.slice" : `${name.slice(0, dash)}.slice`;
+}
+async function processTree(pid, procDir = "/proc") {
+  const seen = /* @__PURE__ */ new Set([pid]);
+  const queue = [pid];
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    const taskDir = path10.join(procDir, String(parent), "task");
+    const tasks = await readdir4(taskDir).catch(() => []);
+    for (const task of tasks) {
+      const children = await readFile5(path10.join(taskDir, task, "children"), "utf8").catch(() => "");
+      for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
+        if (!seen.has(child)) {
+          seen.add(child);
+          queue.push(child);
+        }
+      }
+    }
+  }
+  return [...seen];
+}
+function userManagerAnswers(busctlBin, env) {
+  return runLauncherCommand(
+    busctlBin,
+    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
+    { env, timeoutMs: 5e3 }
+  ).then(() => true, () => false);
+}
+function commandRefusal(error) {
+  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
+  return boundedEvidence(error instanceof Error ? error.message : String(error));
+}
+async function cgroupEmpty(directory) {
+  try {
+    return /^populated 0$/m.test(await readFile5(path10.join(directory, "cgroup.events"), "utf8"));
+  } catch (error) {
+    return error.code === "ENOENT";
+  }
+}
+async function waitUntil(condition, boundMs) {
+  const deadline = Date.now() + boundMs;
+  for (; ; ) {
+    if (await condition()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+function isLive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function unitObjectPath(unit) {
+  const escaped = [...Buffer.from(unit, "utf8")].map((byte, index) => {
+    const char = String.fromCharCode(byte);
+    return /[A-Za-z]/.test(char) || index > 0 && /[0-9]/.test(char) ? char : `_${byte.toString(16).padStart(2, "0")}`;
+  }).join("");
+  return `/org/freedesktop/systemd1/unit/${escaped}`;
+}
+function unitSafe(text) {
+  return text.replace(/[^A-Za-z0-9:_.-]/g, "_").slice(0, 64);
+}
+
+// src/checkout-processes.ts
 var CHECKOUT_MARKER_VARIABLE = "ENSEMBLE_WORKTREE_CHECKOUT";
 var STOP_GRACE_MS2 = 2e3;
 var KILL_CONFIRM_MS2 = 1e3;
 var RESCAN_MS = 25;
+var FOLLOW_MS = 50;
+function createCheckoutScopes() {
+  return createWorkerScopes({ label: `${process.pid}-checkout` });
+}
 var CheckoutProcesses = class {
   #marker;
   #directory;
   #known = /* @__PURE__ */ new Set();
+  #name;
+  #scopes;
+  #following;
+  #gitEnded = false;
   /** `directory` is the worktree's physical path, as the kernel names a working directory. */
-  constructor(name, directory) {
+  constructor(name, directory, scopes) {
+    this.#name = name;
+    this.#scopes = scopes;
     this.#marker = `${CHECKOUT_MARKER_VARIABLE}=${name}`;
     this.#directory = directory;
   }
@@ -18640,9 +19124,27 @@ var CheckoutProcesses = class {
   static environment(name) {
     return { ...process.env, [CHECKOUT_MARKER_VARIABLE]: name };
   }
-  /** The checkout's processes still running. Each one found is known from here on, whatever it does next. */
+  /** Take charge of a git that has not started yet: `runLauncherCommand`'s `beforeStart`. */
+  async own(pid) {
+    if ((await this.#scopes.place(this.#name, [pid])).kind === "placed" || this.#gitEnded) return;
+    const read = async () => {
+      for (const member of await processTree(pid)) {
+        const ticks = await readProcessStartTicks("/proc", member);
+        if (ticks !== null) this.#known.add(`${member} ${ticks}`);
+      }
+      this.#following?.refresh();
+    };
+    this.#following = setTimeout(() => void read(), FOLLOW_MS);
+  }
+  /** Stop reading git's tree: git has ended. */
+  unfollow() {
+    this.#gitEnded = true;
+    clearTimeout(this.#following);
+    this.#following = void 0;
+  }
+  /** The checkout's processes still running, as far as they can be told outside its scope. Each one found is known from here on, whatever it does next. */
   async running() {
-    const names = await readdir4("/proc").catch(() => []);
+    const names = await readdir5("/proc").catch(() => []);
     const processes = (await Promise.all(names.filter((name) => /^\d+$/.test(name)).map((name) => this.#read(name)))).filter((found) => found !== null);
     const children = /* @__PURE__ */ new Map();
     for (const found of processes) children.set(found.parent, [...children.get(found.parent) ?? [], found]);
@@ -18653,8 +19155,17 @@ var CheckoutProcesses = class {
     }
     return [...belonging].map((found) => found.pid);
   }
-  /** End them all: SIGTERM, then SIGKILL. Resolves within the two graces, with the pids of any still running. */
+  /** End them all: SIGTERM, then SIGKILL. Resolves within bounds, with an account of any still running, or null. */
   async end() {
+    const scope = await this.#scopes.stop(this.#name, { stopGraceMs: STOP_GRACE_MS2, confirmMs: KILL_CONFIRM_MS2 });
+    const outside = await this.#endFound();
+    const accounts = [
+      ...scope.kind === "unconfirmed" ? [scope.reason] : [],
+      ...outside.length > 0 ? [`pids ${outside.join(", ")}`] : []
+    ];
+    return accounts.length === 0 ? null : accounts.join("; ");
+  }
+  async #endFound() {
     const startedAt = Date.now();
     const signalled = /* @__PURE__ */ new Set();
     for (; ; ) {
@@ -18675,19 +19186,19 @@ var CheckoutProcesses = class {
   }
   async #read(name) {
     const pid = Number(name);
-    const stat10 = await readFile5(`/proc/${name}/stat`, "utf8").catch(() => null);
+    const stat10 = await readFile6(`/proc/${name}/stat`, "utf8").catch(() => null);
     if (pid === process.pid || stat10 === null) return null;
     const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
     if (fields[0] === "Z" || fields[0] === "X") return null;
     const [environment, cwd] = await Promise.all([
-      readFile5(`/proc/${name}/environ`, "utf8").catch(() => ""),
+      readFile6(`/proc/${name}/environ`, "utf8").catch(() => ""),
       readlink(`/proc/${name}/cwd`).catch(() => "")
     ]);
     return {
       pid,
       parent: Number(fields[1]),
       identity: `${name} ${fields[19]}`,
-      belongs: environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path10.sep}`)
+      belongs: environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path11.sep}`)
     };
   }
 };
@@ -18702,7 +19213,10 @@ var GitWorktreeIsolationManager = class {
   #counter = 0;
   #repoRoots = /* @__PURE__ */ new Map();
   #worktreeRoots = /* @__PURE__ */ new Map();
-  constructor(limits = {}) {
+  #scopes;
+  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
+  constructor(limits = {}, scopes) {
+    if (scopes !== void 0) this.#scopes = Promise.resolve(scopes);
     this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
   }
   #git(cwd, args) {
@@ -18713,13 +19227,14 @@ var GitWorktreeIsolationManager = class {
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
-    const worktreePath = path11.join(repoRoots.container, name);
+    const worktreePath = path12.join(repoRoots.container, name);
     const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const scopes = await (this.#scopes ??= createCheckoutScopes());
     if (signal?.aborted) {
       throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
     }
     await mkdir5(repoRoots.container, { recursive: true });
-    const processes = new CheckoutProcesses(name, path11.join(await realpath2(repoRoots.container), name));
+    const processes = new CheckoutProcesses(name, path12.join(await realpath2(repoRoots.container), name), scopes);
     const stop = new AbortController();
     const onAbort = () => void processes.running().finally(() => stop.abort());
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -18728,8 +19243,9 @@ var GitWorktreeIsolationManager = class {
         timeoutMs: this.#limits.checkoutMs,
         endsWithTerminalInterrupt: true,
         env: CheckoutProcesses.environment(name),
-        signal: stop.signal
-      });
+        signal: stop.signal,
+        beforeStart: (pid) => processes.own(pid)
+      }).finally(() => processes.unfollow());
       if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
       const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
       this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
@@ -18764,19 +19280,19 @@ var GitWorktreeIsolationManager = class {
     const attempt = async (step) => {
       await step.catch((error) => failures.push(error instanceof Error ? error.message : String(error)));
     };
-    const survivors = await processes.end();
+    const running = await processes.end();
     await attempt(rm4(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
     await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
     const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
-    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path11.basename(line) === path11.basename(directory)), () => true);
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path12.basename(line) === path12.basename(directory)), () => true);
     const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
     await removeEmptyContainer(container);
     const remains = [
       ...directoryThere ? [`the directory ${directory}`] : [],
       ...registered ? [`git's registration of the worktree ${directory}`] : [],
       ...branchThere ? [`the branch ${branch}`] : [],
-      ...survivors.length > 0 ? [`processes git's hooks or filters started, which may write there again: ${survivors.join(", ")}`] : []
+      ...running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : []
     ];
     if (remains.length === 0) return null;
     return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
@@ -18814,7 +19330,7 @@ var GitWorktreeIsolationManager = class {
     await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
     await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
-    await removeEmptyContainer(path11.dirname(worktree.path));
+    await removeEmptyContainer(path12.dirname(worktree.path));
     return {
       ...worktree,
       state,
@@ -18824,7 +19340,7 @@ var GitWorktreeIsolationManager = class {
     };
   }
   async #gitRepoRoots(baseCwd) {
-    const resolvedCwd = path11.resolve(baseCwd);
+    const resolvedCwd = path12.resolve(baseCwd);
     let repoRoots = this.#repoRoots.get(resolvedCwd);
     if (repoRoots === void 0) {
       repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
@@ -18847,8 +19363,8 @@ var GitWorktreeIsolationManager = class {
     const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
     const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
     const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
-    const root = worktree.length > 0 ? path11.resolve(common, worktree) : path11.basename(common) === ".git" ? path11.dirname(common) : common;
-    const container = path11.join(path11.dirname(root), `${path11.basename(root)}.ensemble-workflows-worktrees`);
+    const root = worktree.length > 0 ? path12.resolve(common, worktree) : path12.basename(common) === ".git" ? path12.dirname(common) : common;
+    const container = path12.join(path12.dirname(root), `${path12.basename(root)}.ensemble-workflows-worktrees`);
     return { checkout, container };
   }
   #uniqueName() {
@@ -18891,7 +19407,7 @@ var AgentPlacementManager = class {
   baseCwd;
   #worktreeManager;
   constructor(options) {
-    this.baseCwd = path12.resolve(options.baseCwd);
+    this.baseCwd = path13.resolve(options.baseCwd);
     this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
   }
   async assertUsableCwd(options) {
@@ -18918,7 +19434,7 @@ var AgentPlacementManager = class {
   }
 };
 function resolveAgentCwd(baseCwd, requestedCwd) {
-  return path12.resolve(baseCwd, requestedCwd ?? ".");
+  return path13.resolve(baseCwd, requestedCwd ?? ".");
 }
 function assertDirectory(requestedCwd, read) {
   const reject = (cause) => {
@@ -19206,471 +19722,6 @@ import path15 from "node:path";
 // src/scope-subgroup.ts
 import { mkdir as mkdir6, readFile as readFile7, readdir as readdir6, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
 import path14 from "node:path";
-
-// src/worker-scopes.ts
-import { spawn as spawn2 } from "node:child_process";
-import { readFile as readFile6, readdir as readdir5 } from "node:fs/promises";
-import path13 from "node:path";
-var PLACEMENT_ATTEMPTS = 3;
-var RUN_SCOPE_GROUP = "run";
-var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
-var SystemdWorkerScopes = class {
-  slice;
-  #label;
-  #busctlBin;
-  #systemdRunBin;
-  #systemctlBin;
-  #env;
-  #procDir;
-  #moveTimeoutMs;
-  #cgroupRoot;
-  #stopBounds;
-  /** The unit each group's processes are placed in now, by group. */
-  #units = /* @__PURE__ */ new Map();
-  /**
-   * Units of each group that no placement joins again: ones the manager
-   * failed, and ones it was asked to create without answering in time. They
-   * stay owned — stopped by `stop()` and `close()` with the group's current
-   * unit — because a process may still be in one, or be moved into one by a
-   * request the manager acts on late.
-   */
-  #abandonedUnits = /* @__PURE__ */ new Map();
-  /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
-  #generations = /* @__PURE__ */ new Map();
-  /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
-  #groupTurns = /* @__PURE__ */ new Map();
-  #closed = false;
-  #closing = null;
-  constructor(options = {}) {
-    this.slice = options.slice ?? null;
-    this.#label = options.label ?? String(process.pid);
-    this.#busctlBin = options.busctlBin ?? "busctl";
-    this.#systemdRunBin = options.systemdRunBin ?? "systemd-run";
-    this.#systemctlBin = options.systemctlBin ?? "systemctl";
-    this.#env = options.env ?? process.env;
-    this.#procDir = options.procDir ?? "/proc";
-    this.#moveTimeoutMs = options.moveTimeoutMs ?? 5e3;
-    this.#cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
-    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
-  }
-  /** The unit a group's processes are placed in: `ensemble-<label>-<group>.scope`, the group made unit-name safe. */
-  unitFor(group) {
-    return `ensemble-${unitSafe(this.#label)}-${unitSafe(group)}.scope`;
-  }
-  async place(group, pids) {
-    if (this.#closed) {
-      return { kind: "refused", reason: "the scope manager is closed" };
-    }
-    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#placeInTurn(group, pids));
-    this.#groupTurns.set(group, turn.catch(() => void 0));
-    return turn;
-  }
-  async #placeInTurn(group, requested) {
-    if (this.#closed) {
-      return { kind: "refused", reason: "the scope manager is closed" };
-    }
-    let unplaced = "the processes to place exited while being placed";
-    for (let attempt = 0; attempt < PLACEMENT_ATTEMPTS; attempt += 1) {
-      const pids = requested.filter(isLive);
-      if (pids.length === 0) {
-        return { kind: "refused", reason: "every process to place had already exited" };
-      }
-      const held = this.#units.get(group);
-      const unit = held ?? this.#nextUnit(group);
-      const outcome = held !== void 0 ? await this.#attach(unit, pids, true) : await this.#start(unit, pids, true);
-      if (outcome === null) {
-        this.#units.set(group, unit);
-        if (!await this.#moved(unit, pids)) {
-          return { kind: "refused", reason: `the manager accepted ${unit} but its processes had not moved within ${this.#moveTimeoutMs}ms` };
-        }
-        const state = await this.#activeState(unit);
-        if (state.kind === "unreadable") {
-          return { kind: "refused", reason: `the processes moved into ${unit} but its state could not be read: ${state.reason}` };
-        }
-        if (state.state === "active") {
-          return { kind: "placed", unit, pids };
-        }
-        this.#units.delete(group);
-        this.#abandon(group, unit);
-        unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
-        continue;
-      }
-      if (held === void 0 && outcome.unanswered) {
-        this.#abandon(group, unit);
-      }
-      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
-        unplaced = "the processes to place exited while being placed";
-        continue;
-      }
-      return { kind: "refused", reason: outcome.reason };
-    }
-    return { kind: "refused", reason: unplaced };
-  }
-  /** Keep owning a unit that no later placement joins. */
-  #abandon(group, unit) {
-    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
-  }
-  /**
-   * The unit a group's next scope is created as: `unitFor(group)` the first
-   * time, then that name with `:<generation>` before `.scope`. A scope the
-   * manager failed keeps its name while processes remain in it, so its
-   * replacement cannot take the same one; the colon is never part of a
-   * group the launcher names, so a generation never meets another group.
-   */
-  #nextUnit(group) {
-    const generation = this.#generations.get(group) ?? 0;
-    this.#generations.set(group, generation + 1);
-    const unit = this.unitFor(group);
-    return generation === 0 ? unit : `${unit.slice(0, -".scope".length)}:${generation}.scope`;
-  }
-  /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
-  async #activeState(unit) {
-    try {
-      const { stdout, stderr } = await runLauncherCommand(
-        this.#busctlBin,
-        ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
-        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
-      );
-      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
-      return state !== void 0 ? { kind: "read", state } : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
-    } catch (error) {
-      return { kind: "unreadable", reason: commandRefusal(error) };
-    }
-  }
-  /**
-   * Create the group's scope around these processes. A unit of that name
-   * already loaded — a leftover of an earlier launcher with this label, or
-   * a concurrent creation — is joined instead. Null on success; otherwise
-   * the manager's refusal. Each route falls back to the other once: the
-   * unit's state can change between the two calls, and a second flip is
-   * reported rather than chased.
-   */
-  async #start(unit, pids, joinExisting) {
-    const properties = [
-      ["PIDs", "au", String(pids.length), ...pids.map(String)],
-      ["Delegate", "b", "true"],
-      ["CollectMode", "s", "inactive-or-failed"],
-      ...this.slice !== null ? [["Slice", "s", this.slice]] : []
-    ];
-    const started = await this.#manager("StartTransientUnit", "ssa(sv)a(sa(sv))", [
-      unit,
-      "fail",
-      String(properties.length),
-      ...properties.flat(),
-      "0"
-    ], this.#moveTimeoutMs);
-    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
-      return started;
-    }
-    return this.#attach(unit, pids, false);
-  }
-  /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
-  async #attach(unit, pids, recreateGone) {
-    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
-    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
-      return attached;
-    }
-    return this.#start(unit, pids, false);
-  }
-  /** Whether every listed process that is still alive sits in the unit, waited for up to the move timeout. */
-  async #moved(unit, pids) {
-    const deadline = Date.now() + this.#moveTimeoutMs;
-    for (; ; ) {
-      const lines = await Promise.all(
-        pids.map((pid) => readFile6(path13.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
-      );
-      if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
-        return true;
-      }
-      if (Date.now() >= deadline) {
-        return false;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-  /**
-   * The slice a launched command's scope goes in: the parent of the
-   * launcher's own slice, so the command — and a supervisor it starts —
-   * sits outside the box the launcher's slice draws, whether that box is
-   * the slice itself or a scope inside it. A launcher in `agents-run1.slice`
-   * launches into `agents.slice`; one in `agents.slice` or `app.slice`
-   * launches into the user manager's root slice. A root-slice launcher also
-   * launches into the root slice, in a scope separate from its own. Null
-   * where the launcher's slice is unknown: the manager's default applies.
-   */
-  get launchSlice() {
-    return this.slice === null ? null : parentSlice(this.slice);
-  }
-  async launch(file, args, options) {
-    const slice = this.launchSlice;
-    return spawn2(
-      this.#systemdRunBin,
-      [
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        ...slice !== null ? [`--slice=${slice}`] : [],
-        `--description=ensemble: ${file} ${args[0] ?? ""}`.trimEnd(),
-        "--",
-        file,
-        ...args
-      ],
-      { ...options, detached: true }
-    );
-  }
-  stop(group, bounds = DEFAULT_STOP_BOUNDS) {
-    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#stopInTurn(group, bounds));
-    this.#groupTurns.set(group, turn);
-    void turn.then(() => {
-      if (this.#groupTurns.get(group) === turn && this.#ownedUnits(group).length === 0) {
-        this.#groupTurns.delete(group);
-      }
-    });
-    return turn;
-  }
-  async #stopInTurn(group, bounds) {
-    const stops = await Promise.all(this.#ownedUnits(group).map(async (unit) => ({ unit, outcome: await this.#stopUnit(unit, bounds) })));
-    const reasons = [];
-    for (const { unit, outcome } of stops) {
-      if (outcome.kind === "stopped") {
-        this.#release(group, unit);
-      } else {
-        reasons.push(outcome.reason);
-      }
-    }
-    return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
-  }
-  /** Every unit the manager owns for a group: the current one and any abandoned since. */
-  #ownedUnits(group) {
-    const current2 = this.#units.get(group);
-    return [...current2 !== void 0 ? [current2] : [], ...this.#abandonedUnits.get(group) ?? []];
-  }
-  /** Give up ownership of a unit confirmed empty. */
-  #release(group, unit) {
-    if (this.#units.get(group) === unit) {
-      this.#units.delete(group);
-    }
-    const abandoned = this.#abandonedUnits.get(group);
-    abandoned?.delete(unit);
-    if (abandoned?.size === 0) {
-      this.#abandonedUnits.delete(group);
-    }
-  }
-  /**
-   * Signal every process in a unit and wait, within the bounds, until its
-   * cgroup reports nothing left. Emptiness is read from the cgroup itself —
-   * `populated 0`, or the cgroup gone because the manager collected the
-   * unit — never inferred from a signal having been sent or a job having
-   * been queued. A unit the manager no longer has loaded holds no process;
-   * a manager that cannot be asked leaves the stop unconfirmed. Never
-   * rejects.
-   */
-  async #stopUnit(unit, bounds) {
-    const cgroup = await this.#controlGroup(unit, bounds.confirmMs);
-    if (cgroup.kind === "unreadable") {
-      return { kind: "unconfirmed", reason: `the manager did not report the processes of ${unit}: ${cgroup.reason}` };
-    }
-    if (cgroup.kind === "unloaded") {
-      return { kind: "stopped" };
-    }
-    const directory = path13.join(this.#cgroupRoot, cgroup.path);
-    if (await cgroupEmpty(directory)) {
-      return { kind: "stopped" };
-    }
-    await this.#manager("KillUnit", "ssi", [unit, "all", "15"], bounds.stopGraceMs);
-    if (await waitUntil(() => cgroupEmpty(directory), bounds.stopGraceMs)) {
-      return { kind: "stopped" };
-    }
-    await this.#manager("KillUnit", "ssi", [unit, "all", "9"], bounds.confirmMs);
-    if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
-      return { kind: "stopped" };
-    }
-    const procs = await readFile6(path13.join(directory, "cgroup.procs"), "utf8").catch(() => "");
-    const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
-    return {
-      kind: "unconfirmed",
-      reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
-    };
-  }
-  /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
-  async #controlGroup(unit, timeoutMs) {
-    try {
-      const { stdout } = await runLauncherCommand(
-        this.#systemctlBin,
-        ["--user", "show", "--property=ControlGroup", "--value", unit],
-        { env: this.#env, timeoutMs }
-      );
-      const reported = stdout.trim();
-      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
-    } catch (error) {
-      return { kind: "unreadable", reason: commandRefusal(error) };
-    }
-  }
-  close() {
-    this.#closing ??= this.#closeOnce();
-    return this.#closing;
-  }
-  async #closeOnce() {
-    this.#closed = true;
-    await Promise.all([...this.#groupTurns.values()]);
-    this.#groupTurns.clear();
-    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap(
-      (group) => this.#ownedUnits(group).map((unit) => ({ group, unit }))
-    );
-    const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
-    const unconfirmed = [];
-    for (const { group, unit, outcome } of stops) {
-      if (outcome.kind === "stopped") {
-        this.#release(group, unit);
-      } else {
-        unconfirmed.push({ owner: unit, reason: outcome.reason });
-      }
-    }
-    if (unconfirmed.length > 0) {
-      throw new StopUnconfirmedError(unconfirmed);
-    }
-  }
-  /**
-   * One call on the manager object. Null when it succeeded; otherwise the
-   * bounded text of its refusal. A call that outlives `timeoutMs` is
-   * reported as refused and unanswered.
-   */
-  async #manager(method, signature, args, timeoutMs) {
-    try {
-      await runLauncherCommand(
-        this.#busctlBin,
-        [
-          "--user",
-          "--",
-          "call",
-          "org.freedesktop.systemd1",
-          "/org/freedesktop/systemd1",
-          "org.freedesktop.systemd1.Manager",
-          method,
-          signature,
-          ...args
-        ],
-        { env: this.#env, timeoutMs }
-      );
-      return null;
-    } catch (error) {
-      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
-    }
-  }
-};
-var NoWorkerScopes = class {
-  slice = null;
-  async place() {
-    return { kind: "unavailable" };
-  }
-  async launch(file, args, options) {
-    return spawn2(file, [...args], { ...options, detached: true });
-  }
-  async stop() {
-    return { kind: "stopped" };
-  }
-  async close() {
-  }
-};
-async function createWorkerScopes(options = {}) {
-  const { procDir = "/proc", ...systemd } = options;
-  const env = systemd.env ?? process.env;
-  if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
-    return new NoWorkerScopes();
-  }
-  const cgroup = await readFile6(path13.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
-  return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
-}
-function containingSlice(cgroupFile) {
-  const line = cgroupFile.split("\n").find((entry) => entry.startsWith("0::"));
-  if (line === void 0) {
-    return null;
-  }
-  const segments = line.slice("0::".length).split("/").filter((segment) => segment.length > 0);
-  const userManager = segments.findIndex((segment) => /^user@\d+\.service$/.test(segment));
-  if (userManager === -1) {
-    return null;
-  }
-  for (let index = segments.length - 1; index > userManager; index -= 1) {
-    const segment = segments[index];
-    if (segment.endsWith(".slice")) {
-      return segment;
-    }
-  }
-  return "-.slice";
-}
-function parentSlice(slice) {
-  if (slice === "-.slice") return slice;
-  const name = slice.slice(0, -".slice".length);
-  const dash = name.lastIndexOf("-");
-  return dash === -1 ? "-.slice" : `${name.slice(0, dash)}.slice`;
-}
-async function processTree(pid, procDir = "/proc") {
-  const seen = /* @__PURE__ */ new Set([pid]);
-  const queue = [pid];
-  while (queue.length > 0) {
-    const parent = queue.shift();
-    const taskDir = path13.join(procDir, String(parent), "task");
-    const tasks = await readdir5(taskDir).catch(() => []);
-    for (const task of tasks) {
-      const children = await readFile6(path13.join(taskDir, task, "children"), "utf8").catch(() => "");
-      for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
-        if (!seen.has(child)) {
-          seen.add(child);
-          queue.push(child);
-        }
-      }
-    }
-  }
-  return [...seen];
-}
-function userManagerAnswers(busctlBin, env) {
-  return runLauncherCommand(
-    busctlBin,
-    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
-    { env, timeoutMs: 5e3 }
-  ).then(() => true, () => false);
-}
-function commandRefusal(error) {
-  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
-  return boundedEvidence(error instanceof Error ? error.message : String(error));
-}
-async function cgroupEmpty(directory) {
-  try {
-    return /^populated 0$/m.test(await readFile6(path13.join(directory, "cgroup.events"), "utf8"));
-  } catch (error) {
-    return error.code === "ENOENT";
-  }
-}
-async function waitUntil(condition, boundMs) {
-  const deadline = Date.now() + boundMs;
-  for (; ; ) {
-    if (await condition()) return true;
-    if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-function isLive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function unitObjectPath(unit) {
-  const escaped = [...Buffer.from(unit, "utf8")].map((byte, index) => {
-    const char = String.fromCharCode(byte);
-    return /[A-Za-z]/.test(char) || index > 0 && /[0-9]/.test(char) ? char : `_${byte.toString(16).padStart(2, "0")}`;
-  }).join("");
-  return `/org/freedesktop/systemd1/unit/${escaped}`;
-}
-function unitSafe(text) {
-  return text.replace(/[^A-Za-z0-9:_.-]/g, "_").slice(0, 64);
-}
-
-// src/scope-subgroup.ts
 async function enterScopeSubgroup(unit, name, pid, options = {}) {
   const procDir = options.procDir ?? "/proc";
   const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
@@ -20036,7 +20087,6 @@ async function windUp(child, boundMs) {
   });
   clearTimeout(bound);
 }
-var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 async function spawnGated(file, args, options) {
   const executable = await resolveExecutable(file, args, options);
   const child = spawn3("/bin/sh", ["-c", START_GATE, "ensemble-contained", executable, ...args], {

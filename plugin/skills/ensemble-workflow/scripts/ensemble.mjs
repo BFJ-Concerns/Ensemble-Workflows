@@ -38994,9 +38994,10 @@ function validateWorkflowDefaults(value, openCodeModelRegistry) {
   return defaults;
 }
 var WORKFLOW_WRAPPER_SUFFIX = "\n};";
-function buildWrappedSource(workflow) {
+var WORKFLOW_BINDINGS_LINE = `const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;`;
+function buildWrappedSource(workflow, { bindHooks = true } = {}) {
   return `export default async (__ensembleHooks) => {
-const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;
+${bindHooks ? WORKFLOW_BINDINGS_LINE : " ".repeat(WORKFLOW_BINDINGS_LINE.length)}
 ${workflow.bodySource}${WORKFLOW_WRAPPER_SUFFIX}`;
 }
 var registeredWorkflowModules = /* @__PURE__ */ new Map();
@@ -39077,6 +39078,9 @@ async function importWorkflowBody(workflow, filename) {
     if (!(error instanceof SyntaxError)) {
       throw error;
     }
+    if (redeclaredRuntimeName(error, workflow) !== null) {
+      throw workflowSyntaxError(error, workflow, filename);
+    }
     const bodyWithoutDefaultsExport = workflow.bodySource.replace(
       /\bexport(?=\s+const\s+defaults\s*=)/g,
       "      "
@@ -39116,8 +39120,10 @@ function workflowSyntaxError(error, workflow, filename) {
   const pointsPastBody = wrappedPosition !== null && (wrappedPosition.line > bodyEnd.line || wrappedPosition.line === bodyEnd.line && wrappedPosition.column >= bodyEnd.column);
   const earlyClose = prematureWrapperClose(wrappedSource, bodyEndOffset, origin);
   const authorPosition = earlyClose ?? (pointsPastBody ? positionAt(workflow.source, workflow.source.trimEnd().length) : wrappedPosition === null ? null : authorPositionOf(origin, wrappedPosition.line, wrappedPosition.column));
+  const runtimeName = redeclaredRuntimeName(error, workflow);
+  const reason = runtimeName === null ? error.message : `'${runtimeName}' is a name the runtime provides to every workflow script, so the script cannot declare it; choose another name. The runtime provides: ${HOOK_BINDING_NAMES.join(", ")}`;
   if (authorPosition === null) {
-    return new WorkflowScriptError(`Syntax error in ${filename}: ${error.message}`, { cause: error });
+    return new WorkflowScriptError(`Syntax error in ${filename}: ${reason}`, { cause: error });
   }
   const sourceLine = workflow.source.split(/\r\n|[\r\n\u2028\u2029]/)[authorPosition.line - 1] ?? "";
   const start = Math.max(0, authorPosition.column - 1 - 72);
@@ -39126,13 +39132,33 @@ function workflowSyntaxError(error, workflow, filename) {
   const suffix = end < sourceLine.length ? "\u2026" : "";
   const snippet = `${prefix}${sourceLine.slice(start, end)}${suffix}`;
   const caret = `${" ".repeat(prefix.length + authorPosition.column - 1 - start)}^`;
-  const message = earlyClose !== null ? "Unexpected closing '}' in workflow body" : pointsPastBody ? "Unexpected end of workflow body" : error.message;
+  const message = earlyClose !== null ? "Unexpected closing '}' in workflow body" : pointsPastBody ? "Unexpected end of workflow body" : reason;
   return new WorkflowScriptError(
     `Syntax error in ${filename}:${authorPosition.line}:${authorPosition.column}: ${message}
   ${snippet}
   ${caret}`,
     { cause: error }
   );
+}
+function redeclaredRuntimeName(error, workflow) {
+  const name = /^Identifier '([^']+)' has already been declared$/.exec(error.message)?.[1];
+  if (name === void 0 || !HOOK_BINDING_NAMES.includes(name)) {
+    return null;
+  }
+  const bound = redeclarationOffset(buildWrappedSource(workflow), error.message);
+  const unbound = redeclarationOffset(buildWrappedSource(workflow, { bindHooks: false }), error.message);
+  return bound !== null && bound === unbound ? null : name;
+}
+function redeclarationOffset(wrappedSource, v8Message) {
+  try {
+    parse3(wrappedSource, { ecmaVersion: "latest", sourceType: "module" });
+  } catch (parseError) {
+    const offset2 = parseError.pos;
+    if (parseError instanceof SyntaxError && parseError.message.startsWith(v8Message) && typeof offset2 === "number") {
+      return offset2;
+    }
+  }
+  return null;
 }
 function prematureWrapperClose(wrappedSource, bodyEndOffset, origin) {
   try {
@@ -40379,9 +40405,6 @@ async function runEnsembleCli(argv, options = {}) {
 `);
         finalRecord.result = JSON.parse(serialised);
       }
-      if (statusWriter !== null) {
-        await statusWriter.close();
-      }
       teardownError ??= judgeLateEnding();
       try {
         if (runRecordWriter !== null) {
@@ -40414,7 +40437,13 @@ async function runEnsembleCli(argv, options = {}) {
           manifest: manifestAttestation(runRecordWriter, recordingEnabled)
         });
       } finally {
-        ending.dispose();
+        try {
+          if (statusWriter !== null) {
+            await statusWriter.close();
+          }
+        } finally {
+          ending.dispose();
+        }
       }
     }
   }

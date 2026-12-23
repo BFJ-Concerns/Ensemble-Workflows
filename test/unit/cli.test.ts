@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";
 import { programNameFor, runEnsembleCli } from "../../src/cli.js";
+import { CompletionSentinel } from "../../src/completion-sentinel.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
 import { AppServerExitedError, AppServerSystemError, CodexSubstrateRefusedError, EngineShutdownError, StopUnconfirmedError } from "../../src/errors.js";
@@ -20,7 +21,7 @@ import { EnsembleRuntime } from "../../src/runtime.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
 import { Scheduler } from "../../src/scheduler.js";
 import { TokenBudget } from "../../src/budget.js";
-import { isStatusFileName } from "../../src/status-file.js";
+import { isStatusFileName, StatusFileWriter } from "../../src/status-file.js";
 import { ChainEngine, claudeRefusal } from "./chain-engine-fakes.js";
 import { holdWorkflowDeadline } from "../workflow-deadline-hold.js";
 
@@ -3130,6 +3131,74 @@ test("CLI removes the live status snapshot after a run", async () => {
 
   assert.equal(exitCode, 0, stderr.text());
   // The run's own file is gone: nothing published remains in the directory.
+  assert.deepEqual((await readdir(statusDir)).filter(isStatusFileName), []);
+});
+
+test("CLI removes the live status file only after the completion sentinel is written", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-handoff-"));
+  const statusDir = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-handoff-dir-"));
+  const runRecordDir = path.join(directory, "store");
+  const script = path.join(directory, "workflow.js");
+  await writeFile(script, 'export const meta = { name: "status-handoff" }; return "ok";');
+
+  const statusFiles = async () => (await readdir(statusDir)).filter(isStatusFileName);
+  const sentinelPresent = async (stderrText: string) => {
+    const sentinelPath = stderrText.match(/\[sentinel\] will write (\S+) when the run ends/)?.[1];
+    assert.ok(sentinelPath, `no sentinel announced:\n${stderrText}`);
+    return access(sentinelPath).then(() => true, () => false);
+  };
+  const stderr = new CaptureStream();
+  const writeTerminal = CompletionSentinel.prototype.writeTerminal;
+  const close = StatusFileWriter.prototype.close;
+  let statusDuringSentinelWrite = null as Array<ProgressSnapshot["state"]> | null;
+  let sentinelAtStatusRemoval = null as boolean | null;
+  CompletionSentinel.prototype.writeTerminal = async function (this: CompletionSentinel, ...args) {
+    statusDuringSentinelWrite = await Promise.all(
+      (await statusFiles()).map(async (name) => (JSON.parse(await readFile(path.join(statusDir, name), "utf8")) as ProgressSnapshot).state)
+    );
+    return writeTerminal.apply(this, args);
+  };
+  StatusFileWriter.prototype.close = async function (this: StatusFileWriter) {
+    sentinelAtStatusRemoval = await sentinelPresent(stderr.text());
+    return close.apply(this);
+  };
+  try {
+    const exitCode = await runEnsembleCli([script], { cwd: directory, stderr, statusDir, runRecordDir });
+    assert.equal(exitCode, 0, stderr.text());
+  } finally {
+    CompletionSentinel.prototype.writeTerminal = writeTerminal;
+    StatusFileWriter.prototype.close = close;
+  }
+
+  assert.deepEqual(statusDuringSentinelWrite, ["finished"], "the finished run's status file is present while the sentinel is written");
+  assert.equal(sentinelAtStatusRemoval, true, "the sentinel is on disk before the status file is removed");
+  assert.deepEqual(await statusFiles(), []);
+});
+
+test("CLI still removes the live status file when the sentinel write fails", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-sentinel-fail-"));
+  const statusDir = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-sentinel-fail-dir-"));
+  const script = path.join(directory, "workflow.js");
+  await writeFile(script, 'export const meta = { name: "status-sentinel-fail" }; return "ok";');
+
+  const stderr = new CaptureStream();
+  const writeTerminal = CompletionSentinel.prototype.writeTerminal;
+  CompletionSentinel.prototype.writeTerminal = async (_outcome, _exitCode, onError) => {
+    onError(new Error("the sentinel store refused the write"));
+  };
+  try {
+    const exitCode = await runEnsembleCli([script], {
+      cwd: directory,
+      stderr,
+      statusDir,
+      runRecordDir: path.join(directory, "store")
+    });
+    // A failed sentinel write is reported and never fails the run.
+    assert.equal(exitCode, 0, stderr.text());
+  } finally {
+    CompletionSentinel.prototype.writeTerminal = writeTerminal;
+  }
+  assert.match(stderr.text(), /\[sentinel\] the sentinel store refused the write/);
   assert.deepEqual((await readdir(statusDir)).filter(isStatusFileName), []);
 });
 

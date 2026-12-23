@@ -55,6 +55,13 @@ are all available alongside the hooks below. Static `import` statements do
 not work, because the body is a function body rather than a module's top
 level. `meta` is bound read-only.
 
+The runtime declares the hooks below, `meta` and `require` in the body's own
+scope, so the body cannot declare any of those names again at its top level:
+`const log = …` there fails at load, before any worker spawns, with an error
+at the author's line saying the name is one the runtime provides and listing
+them all. A function or block nested in the body may still declare one, and
+shadows the runtime's within it.
+
 A free identifier that is neither a Node global, a hook, nor a binding in the
 script fails at load, before any worker spawns, and the error names it. A
 `typeof X` probe is fine. Syntax errors name the script's own line and column

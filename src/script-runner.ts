@@ -585,10 +585,11 @@ function validateWorkflowDefaults(value: unknown, openCodeModelRegistry?: OpenCo
 }
 
 const WORKFLOW_WRAPPER_SUFFIX = "\n};";
+const WORKFLOW_BINDINGS_LINE = `const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;`;
 
-function buildWrappedSource(workflow: ExtractedWorkflow): string {
+function buildWrappedSource(workflow: ExtractedWorkflow, { bindHooks = true } = {}): string {
   return `export default async (__ensembleHooks) => {
-const { ${HOOK_BINDING_NAMES.join(", ")} } = __ensembleHooks;
+${bindHooks ? WORKFLOW_BINDINGS_LINE : " ".repeat(WORKFLOW_BINDINGS_LINE.length)}
 ${workflow.bodySource}${WORKFLOW_WRAPPER_SUFFIX}`;
 }
 
@@ -751,6 +752,12 @@ async function importWorkflowBody(workflow: ExtractedWorkflow, filename: string)
     if (!(error instanceof SyntaxError)) {
       throw error;
     }
+    // A runtime name's collision is its own diagnosis whatever else the body
+    // holds: text resembling a defaults export (in a comment or a string)
+    // must not turn it into an inconclusive placement report.
+    if (redeclaredRuntimeName(error, workflow) !== null) {
+      throw workflowSyntaxError(error, workflow, filename);
+    }
 
     const bodyWithoutDefaultsExport = workflow.bodySource.replace(
       /\bexport(?=\s+const\s+defaults\s*=)/g,
@@ -816,8 +823,14 @@ function workflowSyntaxError(error: SyntaxError, workflow: ExtractedWorkflow, fi
       : wrappedPosition === null
         ? null
         : authorPositionOf(origin, wrappedPosition.line, wrappedPosition.column));
+  const runtimeName = redeclaredRuntimeName(error, workflow);
+  const reason = runtimeName === null
+    ? error.message
+    : `'${runtimeName}' is a name the runtime provides to every workflow script, ` +
+      "so the script cannot declare it; choose another name. " +
+      `The runtime provides: ${HOOK_BINDING_NAMES.join(", ")}`;
   if (authorPosition === null) {
-    return new WorkflowScriptError(`Syntax error in ${filename}: ${error.message}`, { cause: error });
+    return new WorkflowScriptError(`Syntax error in ${filename}: ${reason}`, { cause: error });
   }
 
   const sourceLine = workflow.source.split(/\r\n|[\r\n\u2028\u2029]/)[authorPosition.line - 1] ?? "";
@@ -831,12 +844,50 @@ function workflowSyntaxError(error: SyntaxError, workflow: ExtractedWorkflow, fi
     ? "Unexpected closing '}' in workflow body"
     : pointsPastBody
       ? "Unexpected end of workflow body"
-      : error.message;
+      : reason;
   return new WorkflowScriptError(
     `Syntax error in ${filename}:${authorPosition.line}:${authorPosition.column}: ${message}\n` +
       `  ${snippet}\n  ${caret}`,
     { cause: error }
   );
+}
+
+/**
+ * The runtime name a body's top-level declaration collided with, or `null`.
+ * V8 reports the collision as a redeclaration at the author's own line,
+ * which leaves the other declaration — the wrapper's binding — unseen. The
+ * collision is the runtime's unless the same body, parsed without the
+ * wrapper's bindings, reports the same redeclaration at the same place:
+ * then the body declares the name twice itself (in a nested scope, say)
+ * and keeps V8's own message. A body that both collides with the runtime
+ * and redeclares the name again later is reported at the first collision.
+ */
+function redeclaredRuntimeName(error: SyntaxError, workflow: ExtractedWorkflow): string | null {
+  const name = /^Identifier '([^']+)' has already been declared$/.exec(error.message)?.[1];
+  if (name === undefined || !(HOOK_BINDING_NAMES as readonly string[]).includes(name)) {
+    return null;
+  }
+  const bound = redeclarationOffset(buildWrappedSource(workflow), error.message);
+  const unbound = redeclarationOffset(buildWrappedSource(workflow, { bindHooks: false }), error.message);
+  return bound !== null && bound === unbound ? null : name;
+}
+
+/**
+ * Where acorn reports the redeclaration V8 described, or `null` when acorn
+ * reports none. Acorn words a redeclaration as V8 does, with its position
+ * appended. Omitting the bindings leaves spaces of the same length in
+ * their place, so offsets compare between the bound and unbound sources.
+ */
+function redeclarationOffset(wrappedSource: string, v8Message: string): number | null {
+  try {
+    acorn.parse(wrappedSource, { ecmaVersion: "latest", sourceType: "module" });
+  } catch (parseError) {
+    const offset = (parseError as { pos?: unknown }).pos;
+    if (parseError instanceof SyntaxError && parseError.message.startsWith(v8Message) && typeof offset === "number") {
+      return offset;
+    }
+  }
+  return null;
 }
 
 /** Find an author brace that closed the wrapper before its own suffix did. */

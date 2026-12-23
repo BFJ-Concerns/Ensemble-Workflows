@@ -4,7 +4,7 @@ A run can leave three kinds of file behind or alongside it:
 
 | Artefact | Lifetime | Purpose |
 |---|---|---|
-| Live status file (`ensemble.<run-uuid>.local.json`) | While the run is active and during its close window; removed when the status writer closes | Watch what a run is doing right now |
+| Live status file (`ensemble.<run-uuid>.local.json`) | From the run's start until its completion sentinel is written; removed after that write | Watch what a run is doing right now |
 | Completion sentinel (`completion-sentinel.json`) | Permanent | Learn that a run has ended, and how |
 | Durable run record (the archive) | Permanent; on by default | Audit or evaluate a run after the fact |
 
@@ -55,7 +55,15 @@ overrides and machine settings are described in [Configuration](configuration.md
 
 Each run has its own file, so concurrent runs sharing a status directory are each
 visible for their whole lifetime: a later run never overwrites an earlier
-run's view, and a run that ends removes only its own file. A file left by a
+run's view, and a run that ends removes only its own file. A run's lifetime
+ends at its completion sentinel. When a run ends, the launcher stops its
+workers, prints the result, seals the archive and writes the sentinel, and
+only then removes the status file, whose last snapshot shows the finished
+run. A supervisor watching the run therefore finds the status file, the
+sentinel, or both, and never neither. Where the sentinel write fails, or no
+sentinel is written for the run, the file is removed after that attempt; a
+failed write of either file is reported on stderr and never fails the run.
+A file left by a
 killed run stays until the next run publishing to the same status directory
 starts; its startup sweep removes any file whose writer is provably dead (below).
 Atomic-write temp files carry the writer's pid and process start ticks as
@@ -123,9 +131,10 @@ Each status file contains one JSON object with these fields:
 - `archiveDir`: string or `null`, the run archive directory when published.
 - `workflow`: string or `null`, from `meta.name` when present, published
   before the script body starts.
-- `state`: `"running"` or `"finished"`. A finished snapshot may exist briefly
-  while the writer closes; `close()` then removes the file. Readers should treat
-  absence as no active run and tolerate `"finished"` during that close window.
+- `state`: `"running"` or `"finished"`. A finished snapshot stays while the
+  launcher seals the archive and writes the completion sentinel, and the file
+  is removed after that. Readers should treat absence as no active run and
+  tolerate `"finished"` in that window.
   The launcher marks the run finished after worker teardown and hold
   withdrawal; finished snapshots contain no queued or running workers or open
   decision holds.

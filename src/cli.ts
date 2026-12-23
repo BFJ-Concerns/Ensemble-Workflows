@@ -875,9 +875,6 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stdout.write(`${serialised}\n`);
         finalRecord.result = JSON.parse(serialised);
       }
-      if (statusWriter !== null) {
-        await statusWriter.close();
-      }
       teardownError ??= judgeLateEnding();
       // The seal runs even when worker teardown failed: close() rejects by
       // design when a cancellation cause must surface, and skipping the seal
@@ -931,9 +928,19 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           manifest: manifestAttestation(runRecordWriter, recordingEnabled)
         });
       } finally {
-        // The run's terminal work is done: the handlers come off so a
-        // library caller's process keeps its own signal behaviour.
-        ending.dispose();
+        try {
+          // The live status file goes only once the sentinel is written (or
+          // its write has failed), so a supervisor watching the run always
+          // finds one or the other: never neither, which is what a run that
+          // vanished looks like. Its last snapshot is the finished run's.
+          if (statusWriter !== null) {
+            await statusWriter.close();
+          }
+        } finally {
+          // The run's terminal work is done: the handlers come off so a
+          // library caller's process keeps its own signal behaviour.
+          ending.dispose();
+        }
       }
     }
   }

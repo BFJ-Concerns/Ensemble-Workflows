@@ -1738,6 +1738,121 @@ test("a syntax error names the author's file, line, and column, with the offendi
   );
 });
 
+test("a script that declares a name the runtime provides is told to choose another", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-runtime-name-"));
+  const scriptPath = path.join(directory, "workflow.js");
+  for (const { declaration, name, column } of [
+    { declaration: "const log = (line) => console.log(line);", name: "log", column: 7 },
+    { declaration: "function phase(label) { return label; }", name: "phase", column: 10 },
+    { declaration: "let { agent } = { agent: null };", name: "agent", column: 7 },
+    { declaration: "class parallel {}", name: "parallel", column: 7 },
+    { declaration: "const { log } = console;\nfunction log(message) { console.log(message); }", name: "log", column: 9 },
+    { declaration: "var session = 1;\nvar session = 2;", name: "session", column: 5 }
+  ]) {
+    const source = ['export const meta = { name: "runtime-name" };', declaration, "return 1;", ""].join("\n");
+    await assert.rejects(
+      runWorkflowScript({ filename: scriptPath, runtime, log: () => {}, source }),
+      (error: unknown) => {
+        assert.ok(error instanceof WorkflowScriptError);
+        assert.ok(
+          error.message.startsWith(
+            `Syntax error in ${scriptPath}:2:${column}: '${name}' is a name the runtime provides to every workflow script, ` +
+              "so the script cannot declare it; choose another name. The runtime provides: agent, session, "
+          ),
+          `${declaration}: ${error.message}`
+        );
+        assert.ok(error.message.includes(`\n  ${declaration.split("\n")[0]}\n`), error.message);
+        return true;
+      }
+    );
+  }
+});
+
+test("text resembling a defaults export does not hide a runtime name's collision", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-runtime-name-defaults-text-"));
+  const scriptPath = path.join(directory, "workflow.js");
+  for (const { lines, name, line } of [
+    { lines: ["// export const defaults = {};", "const log = console.log;"], name: "log", line: 3 },
+    { lines: ['const note = "export const defaults = {}";', "function phase() {}"], name: "phase", line: 3 },
+    { lines: ["const agent = 1;", "/* export const defaults = {}; */"], name: "agent", line: 2 }
+  ]) {
+    const source = ['export const meta = { name: "runtime-name-defaults-text" };', ...lines, "return 1;", ""].join("\n");
+    await assert.rejects(
+      runWorkflowScript({ filename: scriptPath, runtime, log: () => {}, source }),
+      (error: unknown) => {
+        assert.ok(error instanceof WorkflowScriptError);
+        assert.ok(
+          error.message.startsWith(`Syntax error in ${scriptPath}:${line}:`) &&
+            error.message.includes(`'${name}' is a name the runtime provides to every workflow script`),
+          `${lines.join(" / ")}: ${error.message}`
+        );
+        return true;
+      }
+    );
+  }
+});
+
+test("a composed workflow that declares a runtime name is told so", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-runtime-name-child-"));
+  const child = path.join(directory, "child.js");
+  await writeFile(
+    child,
+    [
+      'export const meta = { name: "runtime-name-child" };',
+      "// export const defaults = {};",
+      "const tally = 0;",
+      "function tally() {}",
+      "return tally;",
+      ""
+    ].join("\n")
+  );
+  const source = ['export const meta = { name: "runtime-name-parent" };', "return await workflow({ scriptPath: \"./child.js\" });", ""].join("\n");
+  await assert.rejects(
+    runWorkflowScript({ filename: path.join(directory, "parent.js"), runtime, log: () => {}, source }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(
+        error.message.includes(`${child}:3:`) && error.message.includes("'tally' is a name the runtime provides"),
+        error.message
+      );
+      return true;
+    }
+  );
+});
+
+test("a body that declares its own name twice keeps the engine's redeclaration message", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-own-redeclaration-"));
+  const scriptPath = path.join(directory, "workflow.js");
+  for (const { body, line, name } of [
+    { body: "const total = 1;\nconst total = 2;", line: 3, name: "total" },
+    { body: "{\n  const log = 1;\n  const log = 2;\n}", line: 4, name: "log" }
+  ]) {
+    const source = ['export const meta = { name: "own-redeclaration" };', body, "return 1;", ""].join("\n");
+    await assert.rejects(
+      runWorkflowScript({ filename: scriptPath, runtime, log: () => {}, source }),
+      (error: unknown) => {
+        assert.ok(error instanceof WorkflowScriptError);
+        assert.match(error.message, new RegExp(`:${line}:\\d+: Identifier '${name}' has already been declared\n`));
+        assert.doesNotMatch(error.message, /runtime provides/);
+        return true;
+      }
+    );
+  }
+});
+
+test("a nested declaration may shadow a name the runtime provides", async () => {
+  const source = [
+    'export const meta = { name: "runtime-name-shadow" };',
+    "const lines = [];",
+    "{ const log = (line) => lines.push(line); log(\"inner\"); }",
+    "function format(agent) { return `agent ${agent}`; }",
+    "return [lines, format(1)];",
+    ""
+  ].join("\n");
+  const result = await runWorkflowScript({ filename: "/tmp/runtime-name-shadow.js", runtime, log: () => {}, source });
+  assert.deepEqual(result.result, [["inner"], "agent 1"]);
+});
+
 test("an unfinished body points to its own end rather than the wrapper's closing brace", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-syntax-end-"));
   for (const { name, source, line, column, sourceLine } of [

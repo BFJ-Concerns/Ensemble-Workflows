@@ -964,6 +964,7 @@ export class AgyEngineInvocation implements EngineInvocation {
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
+      await renewStrip(options);
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
@@ -1009,6 +1010,11 @@ function strippedBy({ strip = [], preparedStrip }: EngineTurnOptions): Pick<AgyW
     throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
   }
   return { customisation: preparedStrip.customisation };
+}
+
+/** Hides from a stripped worker, just before it is sent a message, any skill added since its strip was last confirmed. */
+async function renewStrip({ preparedStrip }: EngineTurnOptions): Promise<void> {
+  if (isPreparedAgyStrip(preparedStrip)) await preparedStrip.renew();
 }
 
 interface AgySessionOptions {
@@ -1067,6 +1073,7 @@ class AgyWorkerSession implements EngineWorkerSession {
           : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
+        await renewStrip(this.#options.options);
         if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
@@ -1298,6 +1305,8 @@ export class AgyEngineAdapter implements EngineAdapter {
   async close(): Promise<void> {
     this.#closed = true;
     this.#scheduler.close(new EngineShutdownError(this.name));
+    // An attempt may be waiting on its strip.
+    this.#strips.abort();
     await Promise.allSettled([
       ...[...this.#invocations].map((invocation) => invocation.close()),
       ...[...this.#sessions].map((session) => session.close()),

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -33,6 +33,7 @@ interface AgentScript {
   counter?: string;
   record?: { bound: number | number[]; modelMessage?: string };
   skills?: string[];
+  skillsFrom?: string;
   unhideable?: string[];
   agentsFail?: true | "signed-in";
   launches?: string;
@@ -446,12 +447,50 @@ test("a stripped agy worker runs as an agent without subagent tools, and with ev
 
   assert.equal(await runtime.agent("again", { engine: "agy", strip: ["skills", "agents"] }), "two");
   const started = await launches();
-  assert.deepEqual(started.map(({ gateway }) => gateway), [true, true, false, false], "one preparation serves both calls, and no worker keeps its gateway");
-  assert.deepEqual(started[2]?.args, started[1]?.args, "the worker loads what the preparation confirmed");
-  const directory = started[2]!.args.at(-1)!;
+  assert.ok(started.slice(0, 2).every(({ gateway }) => gateway), "the strip is confirmed before any worker starts");
+  const workers = started.filter(({ gateway }) => !gateway);
+  assert.equal(workers.length, 2, "no worker keeps the stand-in gateway");
+  for (const { args } of started) assert.deepEqual(args, workers[0]!.args, "every worker loads what was confirmed");
+  const directory = workers[0]!.args.at(-1)!;
   assert.ok(existsSync(directory));
   await adapter.close();
   assert.ok(!existsSync(directory), "the strip's directory goes with the adapter");
+});
+
+test("a skill added during the run is hidden from each later message to a stripped agy worker", async (t) => {
+  const skillsFrom = await mkdtemp(path.join(tmpdir(), "ensemble-agy-skills-"));
+  t.after(() => rm(skillsFrom, { recursive: true, force: true }));
+  const add = (name: string): Promise<unknown> => mkdir(path.join(skillsFrom, name));
+  const LIST = [{ listSkills: true }];
+  for (const strip of [["skills"], ["skills", "agents"]] as const) {
+    const { runtime } = await launchedRuntime(t, { skillsFrom, turns: [LIST, LIST, [say("not json")], LIST, LIST, LIST] });
+    const go = (options = {}): Promise<unknown> => runtime.agent("go", { engine: "agy", strip: [...strip], ...options });
+    await add(`first-${strip.length}`);
+    assert.equal(await go(), "skills:");
+    await add(`later-${strip.length}`);
+    assert.equal(await go(), "skills:");
+    assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", new RegExp(`later-${strip.length}`));
+
+    const session = runtime.createWorkerSession({ engine: "agy", strip: [...strip] });
+    t.after(() => session.close());
+    assert.equal(await session.send("one"), "not json");
+    await add(`held-${strip.length}`);
+    assert.equal(await session.send("two"), "skills:");
+  }
+});
+
+test("a skill agy cannot hide, added during the run, refuses a stripped worker's next message", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("one")], [say("two")]] });
+  const prepared = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const refusal = new CapabilityStripUnsupportedError("agy", "skills", "agy still lists one");
+  let refuse = false;
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip: { ...prepared, renew: async () => { if (refuse) throw refusal; } } as typeof prepared });
+  assert.equal((await session.beginTurn("first", {}).runAttempt({ attempt: 1 })).text, "one");
+  refuse = true;
+  await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), refusal);
+  refuse = false;
+  assert.equal((await session.beginTurn("third", {}).runAttempt({ attempt: 1 })).text, "two");
+  await session.close();
 });
 
 test("a held agy worker is stripped when it opens", async (t) => {

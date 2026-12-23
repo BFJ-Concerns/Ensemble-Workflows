@@ -26019,6 +26019,7 @@ function asObject(value) {
 
 // src/agy-strip-preparation.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
+import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path19 from "node:path";
@@ -26099,55 +26100,75 @@ function agyPromptSurface(requests) {
 }
 var AgyStripPreparer = class {
   #options;
-  #entries = /* @__PURE__ */ new Map();
+  #strips = /* @__PURE__ */ new Map();
   #directories = [];
   #abort = new AbortController();
   constructor(options) {
     this.#options = options;
   }
-  prepare(requested, cwd) {
-    if (this.#abort.signal.aborted) return Promise.reject(new EngineShutdownError("agy"));
-    const strip = [...new Set(requested)].sort();
-    const key = JSON.stringify([cwd, strip]);
-    let entry = this.#entries.get(key);
-    if (entry === void 0) {
-      entry = this.#prepare(strip, cwd);
-      this.#entries.set(key, entry);
-      entry.catch(() => this.#entries.delete(key));
+  async prepare(requested, cwd) {
+    if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
+    const requestedOnce = [...new Set(requested)].sort();
+    const key = JSON.stringify([cwd, requestedOnce]);
+    const made = this.#strips.get(key);
+    let strip;
+    if (made === void 0) {
+      const making = this.#make(requestedOnce, cwd);
+      this.#strips.set(key, making);
+      making.catch(() => this.#strips.delete(key));
+      strip = await making;
+    } else {
+      strip = await made;
+      await this.#renew(strip);
     }
-    return entry;
+    return {
+      engine: "agy",
+      requested: requestedOnce,
+      enforcement: enforcementOf(strip),
+      customisation: strip.customisation,
+      renew: () => this.#renew(strip)
+    };
+  }
+  /** Ends every look in flight as the engine's shutdown, and refuses any later one. */
+  abort() {
+    this.#abort.abort();
   }
   async close() {
-    this.#abort.abort();
-    await Promise.allSettled(this.#entries.values());
+    this.abort();
+    await Promise.allSettled(this.#strips.values());
     await Promise.all(this.#directories.splice(0).map(removeSealed));
   }
-  async #prepare(strip, cwd) {
+  async #make(requested, cwd) {
+    const strip = {
+      requested,
+      cwd,
+      customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
+      excludedSkills: requested.includes("skills") ? /* @__PURE__ */ new Set() : null
+    };
+    await this.#confirm(strip);
+    return strip;
+  }
+  /** What a worker can call is fixed by its agent; only the skills agy lists change under it. */
+  async #renew(strip) {
+    if (strip.excludedSkills !== null) await this.#confirm(strip);
+  }
+  /**
+   * Looks at what agy sends a model under the strip, excludes each skill it
+   * finds and looks again, until agy lists nothing left to exclude; then
+   * refuses the strip if anything it should have removed is still there.
+   */
+  async #confirm(strip) {
     const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
-    const probe = async (customisation) => {
-      const surface = await this.#options.probe(cwd, customisation, signal);
-      if (surface === null) throw unsupported(strip, "agy sent no model request whose tools could be read");
-      return surface;
-    };
     try {
-      const excluded = strip.includes("skills") ? await this.#skillNames((await probe()).skillDirectories, cwd) : null;
-      const customisation = await this.#write(strip.includes("agents"), excluded);
-      confirm(strip, await probe(customisation));
-      const enforcement = {};
-      if (customisation.agent !== null) {
-        enforcement.agents = {
-          route: "config",
-          detail: `agy custom agent whose built-in tools are ${KEPT_TOOLS.join(", ")}; no subagent tool among those agy sends a model`
-        };
+      for (; ; ) {
+        const surface = await this.#options.probe(strip.cwd, strip.customisation, signal);
+        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
+        if (strip.excludedSkills === null || !await this.#exclude(strip.excludedSkills, surface, strip)) {
+          refuseWhatIsLeft(strip.requested, surface);
+          return;
+        }
       }
-      if (excluded !== null) {
-        enforcement.skills = {
-          route: "config",
-          detail: `agy skills.json excluding ${excluded.join(", ")}; no skill listed in the prompt agy sends a model`
-        };
-      }
-      return { engine: "agy", requested: strip, enforcement, customisation };
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
@@ -26156,19 +26177,25 @@ var AgyStripPreparer = class {
     }
   }
   /**
-   * Every skill to exclude, by directory name: those agy lists, and all it
+   * Excludes every skill the surface lists, by directory name, and all agy
    * ships with, since which of its own it offers can differ between the
-   * probe's session and a signed-in one.
+   * probe's session and a signed-in one. Returns whether any was new.
    */
-  async #skillNames(listed, cwd) {
+  async #exclude(excluded, surface, { cwd, customisation }) {
     const bundled = path19.join(agyHome(this.#options.env, cwd), "builtin", "skills");
     const shipped = await readdir8(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    return [.../* @__PURE__ */ new Set([...listed.map((directory) => path19.basename(directory)), ...shipped])].sort();
+    const before = excluded.size;
+    for (const name of [...surface.skillDirectories.map((directory) => path19.basename(directory)), ...shipped]) excluded.add(name);
+    if (excluded.size === before) return false;
+    const manifest = path19.join(customisation.directory, ".agents", "skills.json");
+    writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded].sort() }));
+    renameSync(`${manifest}.next`, manifest);
+    return true;
   }
-  async #write(withoutAgents, excludedSkills) {
+  async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path19.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID6().slice(0, 8)}`;
@@ -26191,12 +26218,28 @@ var AgyStripPreparer = class {
         skills: [markerDirectory]
       }));
     }
-    if (excludedSkills !== null) await writeFile7(path19.join(root, "skills.json"), JSON.stringify({ exclude: excludedSkills }));
     await seal(directory);
+    if (withoutSkills) await chmod(root, 448);
     return { directory, agent: withoutAgents ? name : null, marker };
   }
 };
-function confirm(strip, surface) {
+function enforcementOf(strip) {
+  return {
+    ...strip.customisation.agent !== null ? {
+      agents: {
+        route: "config",
+        detail: `agy custom agent whose built-in tools are ${KEPT_TOOLS.join(", ")}; no subagent tool among those agy sends a model`
+      }
+    } : {},
+    ...strip.excludedSkills !== null ? {
+      skills: {
+        route: "config",
+        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again before every message`
+      }
+    } : {}
+  };
+}
+function refuseWhatIsLeft(strip, surface) {
   const agentTools = surface.tools.filter((tool) => AGENT_TOOLS.includes(tool));
   if (strip.includes("agents") && agentTools.length > 0) {
     throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
@@ -26987,6 +27030,7 @@ var AgyEngineInvocation = class {
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
+      await renewStrip(options);
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
@@ -27026,6 +27070,9 @@ function strippedBy({ strip = [], preparedStrip }) {
   }
   return { customisation: preparedStrip.customisation };
 }
+async function renewStrip({ preparedStrip }) {
+  if (isPreparedAgyStrip(preparedStrip)) await preparedStrip.renew();
+}
 var AgyWorkerSession = class {
   #options;
   #worker = null;
@@ -27057,6 +27104,7 @@ var AgyWorkerSession = class {
         const sent = turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
+        await renewStrip(this.#options.options);
         if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
@@ -27258,6 +27306,7 @@ var AgyEngineAdapter = class {
   async close() {
     this.#closed = true;
     this.#scheduler.close(new EngineShutdownError(this.name));
+    this.#strips.abort();
     await Promise.allSettled([
       ...[...this.#invocations].map((invocation) => invocation.close()),
       ...[...this.#sessions].map((session) => session.close()),

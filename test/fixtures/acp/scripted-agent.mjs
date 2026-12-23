@@ -8,7 +8,7 @@
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
-//     skills?: path[], unhideable?: path[], agentsFail?: true | "signed-in",
+//     skills?: path[], skillsFrom?: path, unhideable?: path[], agentsFail?: true | "signed-in",
 //     launches?: path }
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
@@ -29,12 +29,14 @@
 // of a session without a stand-in gateway. Started with AGY_LLM_GATEWAY_URL,
 // a prompt posts a title request and then one carrying its tools and the
 // skills it lists, and the refusal ends the turn in a notice. `skills` are
-// the skill directories the session finds, hidden by a skills.json that
-// excludes their names; `unhideable` ones are listed regardless. `launches`
-// is a file that gains one JSON line per start: its arguments, and whether a
+// the skill directories the session finds, and `skillsFrom` a directory whose
+// entries are more, read at each turn with skills.json; a skills.json that
+// excludes their names hides them. `unhideable` ones are listed regardless.
+// `launches` is a file that gains one JSON line per start: its arguments, and whether a
 // gateway was set.
 //   { update: {...} }           send one session/update
 //   { permission: toolCallId }  ask approval, then report the answer received
+//   { listSkills: true }        send the names of the skills listed this turn
 //   { echo: true }              send the prompt's text back as a message chunk
 //   { raw: "..." }              write a line as it stands
 //   { stderr: "..." }           write to stderr
@@ -67,14 +69,18 @@ const DEFAULT_TOOLS = [
 ];
 const gateway = process.env.AGY_LLM_GATEWAY_URL;
 const argument = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
-const surface = loadSurface(argument("--agent"), argument("--add-dir"));
+const loadedSurface = () => loadSurface(argument("--agent"), argument("--add-dir"));
+const surface = loadedSurface();
 if (script.launches !== undefined) {
   appendFileSync(script.launches, `${JSON.stringify({ args: process.argv.slice(2), gateway: gateway !== undefined })}\n`);
 }
 
 /** The commands, tools and skills a session has under the agent and directory it was started with. */
 function loadSurface(agent, directory) {
-  const loaded = { commands: ["goal", "swarm"], tools: DEFAULT_TOOLS, skills: script.skills ?? [] };
+  const loaded = { commands: ["goal", "swarm"], tools: DEFAULT_TOOLS, skills: [
+    ...(script.skills ?? []),
+    ...(script.skillsFrom !== undefined && existsSync(script.skillsFrom) ? readdirSync(script.skillsFrom).map((name) => path.join(script.skillsFrom, name)) : [])
+  ] };
   if (directory !== undefined) {
     const root = path.join(directory, ".agents");
     if (existsSync(path.join(root, "skills"))) loaded.commands.push(...readdirSync(path.join(root, "skills")));
@@ -97,12 +103,13 @@ function loadSurface(agent, directory) {
 /** Sends a turn's model requests to the stand-in gateway and ends the turn as its refusal does. */
 async function playGatewayTurn(id, sessionId) {
   const post = (body) => globalThis.fetch(`${gateway}/v1beta/models/m:streamGenerateContent`, { method: "POST", body: JSON.stringify(body) });
-  const listing = surface.skills.map((skill) => `- ${path.basename(skill)} (${skill}/SKILL.md): Does something.\n`).join("");
+  const { skills, tools } = loadedSurface();
+  const listing = skills.map((skill) => `- ${path.basename(skill)} (${skill}/SKILL.md): Does something.\n`).join("");
   await post({ contents: [], systemInstruction: { parts: [{ text: "Name this conversation." }] } });
   await post({
     contents: [],
     systemInstruction: { parts: [{ text: `<identity>\n</identity>\n${listing === "" ? "" : `<skills>\nAvailable skills:\n${listing}</skills>\n`}` }] },
-    tools: [{ functionDeclarations: surface.tools.map((name) => ({ name })) }]
+    tools: [{ functionDeclarations: tools.map((name) => ({ name })) }]
   });
   process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: "notice", content: { type: "text", text: "\n⚠ refused\n" } }));
   send({ id, result: { stopReason: "end_turn" } });
@@ -180,6 +187,10 @@ async function playTurn(id, sessionId, prompt, steps) {
   let stopReason = "end_turn";
   for (const step of steps) {
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
+    if (step.listSkills === true) {
+      const text = `skills: ${loadedSurface().skills.map((skill) => path.basename(skill)).join(" ")}`;
+      process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }));
+    }
     if (step.echo === true) {
       const text = (prompt ?? []).map((block) => block.text ?? "").join("");
       process.stdout.write(update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }));

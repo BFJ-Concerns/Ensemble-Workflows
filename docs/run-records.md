@@ -959,7 +959,7 @@ The fields present throughout a record's lifetime are:
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
   agy's `agents` detail names the built-in tools the worker kept, and its
-  `skills` detail every skill excluded.
+  `skills` detail every skill excluded when the call was prepared.
 - `lean`: `{ requested: true, route, detail }` for a lean worker, recording
   the dispatching engine's route, or `null` when no lean start was requested.
   A missing `lean` field means the context mode is unrecorded.

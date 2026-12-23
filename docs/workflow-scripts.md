@@ -800,13 +800,23 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   two short agy sessions whose model provider is a stand-in on this
   machine, reads the tools and skills agy would have sent a model, and
   refuses the strip if one it should have removed is there. No model is
-  called. The result is kept for the run, for each directory and set of
-  strips. If agy cannot start or is signed out, that is an availability
-  failure and a remaining fallback entry is tried. Every stripped worker is
-  then checked again as it opens, and is stopped before its prompt if agy
-  did not load the restrictions. The worker sees the private directory,
-  which is read-only, as a second workspace. Its shell can still run `agy`
-  itself.
+  called. Later calls in that directory with the same strips share the
+  restrictions. If agy cannot start or is signed out, that is an
+  availability failure and a remaining fallback entry is tried. Every
+  stripped worker is checked as it opens, and is stopped before its prompt
+  if agy did not load the restrictions.
+
+  agy reads its skills afresh at every turn, so a `skills` strip is
+  confirmed again in the same way before every message: each call, each
+  retry and each turn of a held worker. This adds between half a second and
+  two seconds. A skill added since is excluded too, or the message is
+  refused, unsent, if agy cannot hide it. One gap remains. agy can only
+  exclude a skill that exists, so one added while a worker's turn is running
+  is listed to that worker if agy then follows up by itself on a background
+  command.
+
+  The worker sees the private directory as a second workspace, whose top
+  level is read-only. Its shell can still run `agy` itself.
 - **zcode** withholds whole tools for the run with `--disallowed-tools`: a
   `skills` strip withholds the `Skill` tool, an `agents` strip the `Agent`
   subagent tool and the `CreateWorkflow` dynamic-workflow tool. A withheld

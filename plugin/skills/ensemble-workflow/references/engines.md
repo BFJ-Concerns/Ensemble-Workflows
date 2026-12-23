@@ -133,7 +133,10 @@ Each worker is one session of Google's Antigravity CLI.
 - **No `lean`:** it is refused before the worker spawns.
 - **`strip`:** a `skills` strip is refused where `agy` still lists a skill
   its exclusions do not reach: one in `~/.gemini/antigravity-cli/skills`,
-  `~/.gemini/skills` or a plugin. The error names the skill. An `agents`
+  `~/.gemini/skills` or a plugin. The error names the skill. The strip is
+  confirmed again before every message, so a skill added during the run is
+  hidden from later calls and turns, though not from a turn already
+  running. An `agents`
   strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …

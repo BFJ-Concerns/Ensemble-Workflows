@@ -16622,8 +16622,8 @@ function readHarnessPackageMetadata(fromUrl) {
 
 // src/harness-version.ts
 function harnessVersion(fromUrl = import.meta.url) {
-  if ("0.4.1".trim().length > 0) {
-    return "0.4.1".trim();
+  if ("0.4.2".trim().length > 0) {
+    return "0.4.2".trim();
   }
   const version2 = readHarnessPackageMetadata(fromUrl).version;
   return typeof version2 === "string" && version2.trim().length > 0 ? version2.trim() : "0.0.0";

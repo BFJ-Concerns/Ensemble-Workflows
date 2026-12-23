@@ -1179,7 +1179,8 @@ The fields present throughout a record's lifetime are:
     can carry that server's exit evidence even though no worker thread
     started for the attempt.
   - `background_waits`: the background tasks the worker started and Ensemble
-    waited on (including Claude native `Workflow` tasks), each
+    waited on in this attempt (including Claude native `Workflow` tasks, and
+    tasks an earlier attempt or turn of the session started), each
     `{ task_id, description, observed_at, ended_at }`
     (`ended_at` is `null` where the attempt ended before the task woke the
     session); empty for engines without background tasks.
@@ -1314,6 +1315,7 @@ on the same target.
 | `codex.retry-promise-broken` | `availability` | The provider promised a retry and then stayed silent past the bound |
 | `codex.schema-rejected` | `unclassified` | Codex refused the authored schema before generation; *settles* |
 | `codex.provider-request-rejected` | `unclassified` | Codex forwarded a provider `invalid_request_error` as `other` |
+| `codex.turn-ended` | `unclassified` | Codex's completion notice said the turn failed or was interrupted, and gave no error (kind `AppServerTurnEndedError`) |
 | `codex.first-output-deadline` | `unclassified` | A started turn produced no output within its bound |
 | `codex.deadline` | `unclassified` | The call's `timeoutMs` ended the turn |
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |

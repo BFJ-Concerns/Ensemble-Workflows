@@ -320,6 +320,8 @@ const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
   ["CodexSchemaSubsetUnsupportedError", { class: "unclassified", rule: "codex.schema-rejected" }],
   // A started turn that never produced output before the transport's bound.
   ["AppServerFirstOutputTimeoutError", { class: "unclassified", rule: "codex.first-output-deadline" }],
+  // Codex's completion notice named an ending other than completed and gave no error.
+  ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
 

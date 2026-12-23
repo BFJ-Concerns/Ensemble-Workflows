@@ -14227,6 +14227,7 @@ __export(errors_exports, {
   AppServerRetryPromiseBrokenError: () => AppServerRetryPromiseBrokenError,
   AppServerStartupTimeoutError: () => AppServerStartupTimeoutError,
   AppServerSystemError: () => AppServerSystemError,
+  AppServerTurnEndedError: () => AppServerTurnEndedError,
   BudgetExceededError: () => BudgetExceededError,
   CODEX_SCHEMA_REJECTION_REMEDY: () => CODEX_SCHEMA_REJECTION_REMEDY,
   CapabilityStripUnsupportedError: () => CapabilityStripUnsupportedError,
@@ -14525,6 +14526,8 @@ var AppServerOverloadedError = class extends AppServerRequestError {
 var AppServerRetryPromiseBrokenError = class extends AppServerRequestError {
 };
 var AppServerSystemError = class extends AppServerRequestError {
+};
+var AppServerTurnEndedError = class extends AppServerRequestError {
 };
 var AcpRequestError = class extends EnsembleError {
   method;
@@ -20821,6 +20824,8 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["CodexSchemaSubsetUnsupportedError", { class: "unclassified", rule: "codex.schema-rejected" }],
   // A started turn that never produced output before the transport's bound.
   ["AppServerFirstOutputTimeoutError", { class: "unclassified", rule: "codex.first-output-deadline" }],
+  // Codex's completion notice named an ending other than completed and gave no error.
+  ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
 var CLAUDE_AVAILABILITY_STATUSES = /* @__PURE__ */ new Map([
@@ -22198,15 +22203,11 @@ var TASK_NOTIFICATION_STATUS = /<status>([^<]+)<\/status>/;
 var TASK_NOTIFICATION_EVENT = /<event>([\s\S]*?)<\/event>/;
 var TASK_ENDED_STATUSES = /* @__PURE__ */ new Set(["completed", "failed", "killed", "stopped"]);
 var MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/;
-function outstandingBackgroundTasks(entries, fromIndex = 0) {
+function outstandingBackgroundTasks(entries) {
   const toolCalls = /* @__PURE__ */ new Map();
   const outstanding = /* @__PURE__ */ new Map();
   const notified = /* @__PURE__ */ new Set();
-  for (let index = Math.max(0, fromIndex); index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === void 0) {
-      continue;
-    }
+  for (const entry of entries) {
     if (entry.type === "assistant") {
       for (const id of notified) {
         outstanding.delete(id);
@@ -22217,23 +22218,11 @@ function outstandingBackgroundTasks(entries, fromIndex = 0) {
       }
       continue;
     }
-    for (const result of toolResultBlocks(entry.message?.content)) {
-      const call = toolCalls.get(result.toolUseId);
-      if (call === void 0) {
-        continue;
-      }
-      for (const start of BACKGROUND_TASK_STARTS) {
-        const started = start.from(call) ? start.pattern.exec(result.text)?.[1] : void 0;
-        if (started !== void 0) {
-          outstanding.set(started, { id: started, description: call.description });
-        }
-      }
-      if (call.stops) {
-        const stopped = TASK_STOP_RESULT.exec(result.text)?.[1];
-        if (stopped !== void 0 && outstanding.has(stopped)) {
-          notified.add(stopped);
-        }
-      }
+    for (const task of startedTasks(entry, toolCalls)) {
+      outstanding.set(task.id, task);
+    }
+    for (const id of stoppedTasks(entry, toolCalls)) {
+      if (outstanding.has(id)) notified.add(id);
     }
     for (const notification of deliveredNotifications(entry)) {
       if (notification.ended && outstanding.has(notification.id)) {
@@ -22242,6 +22231,52 @@ function outstandingBackgroundTasks(entries, fromIndex = 0) {
     }
   }
   return [...outstanding.values()];
+}
+function startedTasks(entry, toolCalls) {
+  const tasks = [];
+  for (const result of toolResults(entry)) {
+    const call = toolCalls.get(result.toolUseId);
+    if (call === void 0) continue;
+    for (const start of BACKGROUND_TASK_STARTS) {
+      const id = start.from(call) ? start.pattern.exec(result.text)?.[1] : void 0;
+      if (id !== void 0) tasks.push({ id, description: call.description });
+    }
+  }
+  return tasks;
+}
+function stoppedTasks(entry, toolCalls) {
+  return toolResults(entry).flatMap(({ toolUseId, text }) => {
+    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
+    return stopped === void 0 ? [] : [stopped];
+  });
+}
+function repliesToTurn(entries, turnFrom, nudges) {
+  const toolCalls = /* @__PURE__ */ new Map();
+  const earlierTasks = /* @__PURE__ */ new Set();
+  const ownTasks = /* @__PURE__ */ new Set();
+  let replied = false;
+  let elsewhere = false;
+  return entries.map((entry, index) => {
+    if (entry.type === "assistant") {
+      for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
+      if (elsewhere) return {};
+      if (index >= turnFrom) replied = turnComplete([entry]);
+      return entry;
+    }
+    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
+    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
+    const notifications = deliveredNotifications(entry);
+    const submitted = submittedUserText(entry);
+    if (submitted !== null && !nudges.has(submitted)) {
+      replied = false;
+      elsewhere = false;
+    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
+      elsewhere = false;
+    } else if (notifications.length > 0 && entry.type === "user" && replied) {
+      elsewhere = true;
+    }
+    return entry;
+  });
 }
 var BACKGROUNDING_TOOLS = {
   Bash: (input) => input?.run_in_background === true,
@@ -22266,8 +22301,9 @@ function toolUseBlocks(content) {
   }
   return calls;
 }
-function toolResultBlocks(content) {
-  if (!Array.isArray(content)) {
+function toolResults(entry) {
+  const content = entry.message?.content;
+  if (entry.type !== "user" || !Array.isArray(content)) {
     return [];
   }
   const results = [];
@@ -24289,6 +24325,15 @@ var ClaudeEngineInvocation = class {
    * the message is queued, and 0 before its receipt has been read.
    */
   #answerMark = 0;
+  /**
+   * Where the current turn's prompt reached the session: its receipt, or the
+   * submission's mark until that is read. It stays put across the turn's
+   * retries, so a task an earlier attempt started is still this turn's.
+   * `null` while no copy of the prompt has been accepted.
+   */
+  #turnFrom = null;
+  /** The recovery nudges the session accepted, as typed: each resumes whatever was blocked, an earlier turn's work included. */
+  #nudgeTexts = /* @__PURE__ */ new Set();
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued = [];
   #pollIntervalMs;
@@ -24336,6 +24381,7 @@ var ClaudeEngineInvocation = class {
     this.#turnPrompt = prompt;
     this.#turnSchema = turn.schema;
     this.#turn = "unsent";
+    this.#turnFrom = null;
     this.#deliveryFailure = null;
     this.#refused = null;
     if (this.#pending !== null) {
@@ -24634,11 +24680,13 @@ var ClaudeEngineInvocation = class {
    */
   #accept(submission) {
     this.#pending = { ...submission, answersTurn: true };
+    if (submission.resumes === true) this.#nudgeTexts.add(submission.message);
     if (submission.carriesTurn) {
       if (this.#turn === "unsent") {
         this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
       }
       this.#turn = "accepted";
+      this.#turnFrom ??= submission.mark;
       this.#deliveryFailure = null;
       this.#collectFrom(submission.mark);
     }
@@ -24648,14 +24696,32 @@ var ClaudeEngineInvocation = class {
     this.#collectionMark = mark;
     this.#answerMark = 0;
   }
+  /** Note where a submission reached the model: what it asks for is written after that. */
+  #receivedAt(submission, at2) {
+    if (submission.resumes !== true) this.#answerMark = at2;
+    if (submission.carriesTurn && this.#turnFrom === submission.mark) this.#turnFrom = at2;
+  }
+  /** The session never took this submission in, so where it carried the turn, the turn has yet to begin there. */
+  #neverReceived(submission) {
+    if (submission.carriesTurn && this.#turnFrom === submission.mark) this.#turnFrom = null;
+  }
   /** Where the answer itself can start in a window opened at `fromIndex`. */
   #answerFrom(fromIndex) {
     return Math.max(fromIndex, this.#answerMark);
   }
-  /** Whether the transcript holds a settled answer, with no message still waiting to be taken in and no background task outstanding. */
+  /** The transcript without what the worker wrote about background tasks an earlier turn started. */
+  #ownReplies(entries) {
+    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
+  }
+  /**
+   * Whether the transcript holds a settled answer, with no message still
+   * waiting to be taken in, no background task of the session outstanding,
+   * and nothing still being written about one that ended.
+   */
   #answered(entries, fromIndex) {
     const answerFrom = this.#answerFrom(fromIndex);
-    return this.#queued.length === 0 && (endsInSyntheticReply(entries, answerFrom) || turnComplete(entries, answerFrom) && outstandingBackgroundTasks(entries, fromIndex).length === 0);
+    const replies = this.#ownReplies(entries);
+    return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom));
   }
   /**
    * Require an accepted submission's receipt, whichever of the launch and
@@ -24705,6 +24771,7 @@ var ClaudeEngineInvocation = class {
   /** The failure of a queued message the model never saw. Nothing is left pending, so the next attempt sends it again. */
   #untakenFailure(submission, how) {
     if (this.#isPending(submission)) this.#pending = null;
+    this.#neverReceived(submission);
     return new ClaudeDeliveryError(
       `${submission.what} was submitted and queued behind the running turn, but ${how} before the worker received it: sent ${textIdentity(submission.message)}`
     );
@@ -24730,7 +24797,7 @@ var ClaudeEngineInvocation = class {
     if (receipt.state === "verified") {
       const answersTurn = !this.#isPending(submission) || this.#pending?.answersTurn === true;
       if (this.#isPending(submission) && answersTurn) this.#pending = null;
-      if (submission.resumes !== true) this.#answerMark = receipt.at;
+      this.#receivedAt(submission, receipt.at);
       if (submission.carriesTurn && answersTurn) {
         this.#turn = "verified";
         this.#deliveryFailure = null;
@@ -24841,11 +24908,14 @@ var ClaudeEngineInvocation = class {
     const receipt = submissionReceipt(seen.entries, pending.mark, pending.message);
     if (receipt.state === "missing") {
       this.#pending = null;
+      this.#neverReceived(pending);
       return null;
     }
     if (receipt.state === "queued") this.#queued.unshift(pending);
-    if (pending.resumes !== true) {
-      this.#answerMark = receipt.state === "verified" ? receipt.at : receipt.state === "queued" ? NOT_YET_RECEIVED : 0;
+    if (receipt.state === "verified") {
+      this.#receivedAt(pending, receipt.at);
+    } else if (pending.resumes !== true) {
+      this.#answerMark = receipt.state === "queued" ? NOT_YET_RECEIVED : 0;
     }
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
@@ -24899,6 +24969,12 @@ var ClaudeEngineInvocation = class {
    * it; the session leaving the roster still ends the turn, as it ends any
    * turn. A task that never wakes the session times the attempt out under
    * the ordinary retry rule.
+   *
+   * The wait covers every task the session started, so a task left running
+   * by an attempt or a turn that ran out of time holds the ones after it.
+   * Where an earlier turn started the task, the worker's reply to this
+   * turn's message is still the answer, and what it writes on that task's
+   * wake is not (`repliesToTurn`).
    *
    * `state: blocked` still drives bounded valve recovery, and a transient
    * roster-query failure reports `present: false` only after
@@ -24955,9 +25031,9 @@ var ClaudeEngineInvocation = class {
           }
         }
         await this.#settleQueued(handle, transcript.entries, observers);
-        const answerFrom = this.#answerFrom(fromIndex);
-        if (this.#queued.length === 0 && endsInSyntheticReply(transcript.entries, answerFrom)) return transcript;
-        const outstanding = outstandingBackgroundTasks(transcript.entries, fromIndex);
+        const answered = this.#answered(transcript.entries, fromIndex);
+        const outstanding = outstandingBackgroundTasks(transcript.entries);
+        if (answered && outstanding.length > 0) return transcript;
         const current2 = this.#noteWaits(outstanding);
         awaitingTask = current2 !== null;
         if ((current2?.taskId ?? null) !== waitingOn) {
@@ -24967,9 +25043,7 @@ var ClaudeEngineInvocation = class {
           } catch {
           }
         }
-        if (this.#queued.length === 0 && turnComplete(transcript.entries, answerFrom) && !awaitingTask) {
-          return transcript;
-        }
+        if (answered) return transcript;
         for (const output of streamOutputSince(transcript.entries, observedEntries)) {
           if (output === null) {
             whitespace.observeActivity();
@@ -25123,11 +25197,12 @@ var ClaudeEngineInvocation = class {
       const receipt = submissionReceipt(entries, pending.mark, pending.message);
       if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
-      if (pending.resumes !== true) this.#answerMark = receipt.at;
+      this.#receivedAt(pending, receipt.at);
       this.#queued = [];
     }
-    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(entries, this.#answerFrom(fromIndex))) return null;
-    this.#noteWaits(outstandingBackgroundTasks(entries, fromIndex));
+    const answerFrom = this.#answerFrom(fromIndex);
+    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
+    this.#noteWaits(outstandingBackgroundTasks(entries));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
   }
@@ -25137,14 +25212,15 @@ var ClaudeEngineInvocation = class {
   #buildResult(handle, transcript, collectionMark) {
     const entries = transcript.entries;
     const fromIndex = this.#answerFrom(collectionMark);
-    const text = finalAssistantText(entries, fromIndex) ?? "";
-    if (endsInSyntheticReply(entries, fromIndex)) {
+    const replies = this.#ownReplies(entries);
+    const text = finalAssistantText(replies, fromIndex) ?? "";
+    if (endsInSyntheticReply(replies, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
         text.length > 0 ? text : "the session produced no model reply"
       );
     }
-    const resolvedModel = resolvedModelSince(entries, fromIndex);
-    const resolvedEffort = effortSince(entries, fromIndex);
+    const resolvedModel = resolvedModelSince(replies, fromIndex);
+    const resolvedEffort = effortSince(replies, fromIndex);
     const usage2 = this.#unaccountedUsage(handle, entries);
     this.#reportUsage(handle, entries);
     const usageEvent = this.#usageEvent(handle, usage2, usage2);
@@ -25166,7 +25242,7 @@ var ClaudeEngineInvocation = class {
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
           content: transcript.text,
-          ...transcriptPartial(entries, fromIndex) ? { partial: true } : {}
+          ...transcriptPartial(entries, replies, fromIndex) ? { partial: true } : {}
         }
       ]
     };
@@ -25213,14 +25289,15 @@ var ClaudeEngineInvocation = class {
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
+    const replies = this.#ownReplies(transcript.entries);
     return {
       handle,
       transcript,
-      partial: transcriptPartial(transcript.entries, fromIndex),
-      resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
-      resolvedEffort: effortSince(transcript.entries, fromIndex),
+      partial: transcriptPartial(transcript.entries, replies, fromIndex),
+      resolvedModel: resolvedModelSince(replies, fromIndex),
+      resolvedEffort: effortSince(replies, fromIndex),
       usage: this.#unaccountedUsage(handle, transcript.entries),
-      apiError: apiErrorSince(transcript.entries, fromIndex),
+      apiError: apiErrorSince(replies, fromIndex),
       backgroundWaits: this.#waits.map((wait) => ({ ...wait }))
     };
   }
@@ -25233,11 +25310,11 @@ var ClaudeEngineInvocation = class {
   }
   #attachWorkerText(error, evidence, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const transcript = evidence.transcript;
-    if (endsInSyntheticReply(transcript.entries, fromIndex)) {
+    const replies = this.#ownReplies(evidence.transcript.entries);
+    if (endsInSyntheticReply(replies, fromIndex)) {
       return;
     }
-    const text = finalAssistantText(transcript.entries, fromIndex);
+    const text = finalAssistantText(replies, fromIndex);
     if (text !== null) {
       attachPartialWorkerText(error, text);
     }
@@ -25309,6 +25386,8 @@ var ClaudeEngineInvocation = class {
     this.#pending = null;
     this.#refused = null;
     this.#turn = "unsent";
+    this.#turnFrom = null;
+    this.#nudgeTexts.clear();
     this.#deliveryFailure = null;
     this.#queued = [];
     this.#collectFrom(0);
@@ -25433,8 +25512,11 @@ function failedTurnResult(error, evidence, usageEvent) {
     }
   };
 }
-function transcriptPartial(entries, fromIndex) {
-  return !turnComplete(entries, fromIndex) || !finishedReply(entries, fromIndex) || endsInSyntheticReply(entries, fromIndex) || outstandingBackgroundTasks(entries, fromIndex).length > 0;
+function sessionAtRest(entries, from) {
+  return (turnComplete(entries, from) || endsInSyntheticReply(entries, from)) && outstandingBackgroundTasks(entries).length === 0;
+}
+function transcriptPartial(entries, replies, from) {
+  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(entries, from);
 }
 function claudeAttemptFailure(error) {
   if (error instanceof WhitespaceStreamError) {
@@ -25642,6 +25724,7 @@ function readBoundedLines(stream, options) {
 
 // src/app-server.ts
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
+var SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal systemError without a diagnostic";
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
 var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
 var STDIN_CLOSE_EXIT_GRACE_MS = 500;
@@ -26469,12 +26552,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         return;
       }
       turn.completedAt = now;
-      turn.endedShort = completionEndsShort(params);
-      if (turn.systemErrorDiagnosticGraceDeadline !== void 0) {
-        this.#rejectTurn(threadId, turn, turn.systemErrorDiagnosticFallback);
-        return;
+      const failure = failureFromCompletion(params, turn.systemErrorDiagnosticFallback);
+      if (failure === null) {
+        this.#completeTurn(threadId, turn);
+      } else {
+        this.#rejectTurn(threadId, turn, failure, { over: true });
       }
-      this.#completeTurn(threadId, turn);
       return;
     }
     if (method === "error") {
@@ -26642,7 +26725,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     const diagnostic = {
       code: void 0,
-      message: "Codex app-server reported terminal systemError without a diagnostic",
+      message: SYSTEM_ERROR_WITHOUT_DIAGNOSTIC,
       data: statusParams
     };
     turn.systemErrorDiagnosticFallback = attachAppServerDiagnostic(
@@ -26712,9 +26795,10 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
    * systemError, per-turn timeout, transport close, process death — comes
    * through here, so the terminalisation invariant is enforced once: the
    * worker's accumulated text rides the rejection instead of being deleted
-   * with the turn state.
+   * with the turn state. Codex is asked to stop the turn unless it has
+   * itself said the turn is `over`.
    */
-  #rejectTurn(threadId, turn, error) {
+  #rejectTurn(threadId, turn, error, { over = false } = {}) {
     this.#turns.delete(threadId);
     if (error instanceof AppServerRequestError && error.code === "modelNotFound") {
       const identity = this.#transcripts.get(threadId);
@@ -26747,7 +26831,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (turn.turnId !== void 0) {
+    if (over) {
+    } else if (turn.turnId !== void 0) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused") {
       if (turn.start === "unanswered") {
@@ -26783,8 +26868,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId),
-          ...turn.endedShort ? { partial: true } : {}
+          content: this.#transcriptText(threadId)
         }
       ]
     };
@@ -26841,7 +26925,6 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
-      endedShort: false,
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
@@ -26946,14 +27029,33 @@ function appServerErrorFromPayload(method, errorPayload) {
   return attachAppServerDiagnostic(error, diagnostic);
 }
 function appServerErrorFromNotification(params) {
-  const errorPayload = errorPayloadFromNotification(params);
+  return appServerTurnError("turn notification", errorPayloadFromNotification(params));
+}
+function appServerTurnError(method, errorPayload) {
   if (errorPayload.code === "serverOverloaded") {
     return attachAppServerDiagnostic(
-      new AppServerOverloadedError("turn notification", errorPayload),
+      new AppServerOverloadedError(method, errorPayload),
       appServerDiagnosticFromPayload(errorPayload)
     );
   }
-  return appServerErrorFromPayload("turn notification", errorPayload);
+  return appServerErrorFromPayload(method, errorPayload);
+}
+function failureFromCompletion(params, systemError) {
+  const turn = asJsonObject(params.turn);
+  const error = asJsonObject(turn?.error);
+  const status = turn?.status;
+  const endedShort = status !== void 0 && status !== "completed";
+  if (!endedShort && (error === null || systemError === void 0)) return systemError ?? null;
+  const ending = `Codex ended the turn as ${typeof status === "string" ? status : renderPayloadSafely(status)}`;
+  const notice = { threadId: params.threadId, turnId: turn?.id, status, error: turn?.error ?? null };
+  if (error === null) {
+    const reported = systemError === void 0 ? "" : `${SYSTEM_ERROR_WITHOUT_DIAGNOSTIC}. `;
+    const payload2 = { code: void 0, message: `${reported}${ending} and gave no error`, data: notice };
+    const TurnError = systemError === void 0 ? AppServerTurnEndedError : AppServerSystemError;
+    return attachAppServerDiagnostic(new TurnError("turn/completed", payload2), appServerDiagnosticFromPayload(payload2));
+  }
+  const payload = errorPayloadFromNotification(notice);
+  return appServerTurnError("turn/completed", endedShort ? { ...payload, message: `${ending}: ${payload.message}` } : payload);
 }
 function appServerDiagnosticFromPayload(payload) {
   return {
@@ -27038,10 +27140,6 @@ function turnIdFromParams(params) {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : void 0;
-}
-function completionEndsShort(params) {
-  const status = asJsonObject(params.turn)?.status;
-  return status !== void 0 && status !== "completed";
 }
 var MAX_INBOUND_PAYLOAD_DEPTH = 64;
 function payloadContainsInvalidJsonSchema(value, depth = 0) {

@@ -598,7 +598,7 @@ test("outstandingBackgroundTasks reads a foreground command Claude Code moved to
   assert.deepEqual(outstandingBackgroundTasks(parseTranscriptText(quoted.join("\n"))), []);
 });
 
-test("outstandingBackgroundTasks reads Monitor starts, falls back to the command or tool name, and honours fromIndex", () => {
+test("outstandingBackgroundTasks reads Monitor starts, and falls back to the command or tool name, whichever turn started the task", () => {
   const earlier = [
     assistant([toolUse("toolu_old", "Bash", { command: "make", run_in_background: true })], { stop: "tool_use" }),
     toolResult("toolu_old", "Command running in background with ID: oldtask1."),
@@ -613,17 +613,14 @@ test("outstandingBackgroundTasks reads Monitor starts, falls back to the command
   ];
   const entries = parseTranscriptText([...earlier, ...later].join("\n"));
 
-  // From the start, every task the session ever started is outstanding.
   assert.deepEqual(
-    outstandingBackgroundTasks(entries).map((task) => task.id),
-    ["oldtask1", "mon00001", "cmd00002"]
+    outstandingBackgroundTasks(entries),
+    [
+      { id: "oldtask1", description: "make" },
+      { id: "mon00001", description: "errors in deploy.log" },
+      { id: "cmd00002", description: "npm run build --long" }
+    ]
   );
-  // From the later turn's mark, the earlier turn's task is not this turn's wait.
-  const thisTurn = outstandingBackgroundTasks(entries, earlier.length);
-  assert.deepEqual(thisTurn, [
-    { id: "mon00001", description: "errors in deploy.log" },
-    { id: "cmd00002", description: "npm run build --long" }
-  ]);
   // No tasks, no waits.
   assert.deepEqual(outstandingBackgroundTasks(parseTranscriptText(assistant([textBlock("plain answer")]))), []);
 });
@@ -819,4 +816,18 @@ test("unrunCommand reads Claude Code's account of an opening command that ran no
   assert.equal(unrunCommand([unknown, skill], 1, "/frobnicate-xyz"), null);
   // A model's quoted text is not Claude Code's notice.
   assert.equal(unrunCommand([{ type: "assistant", message: { role: "assistant", content: "Unknown command: /frobnicate-xyz" } }], 0, "/frobnicate-xyz"), null);
+});
+
+test("a request body Claude Code records after a task ended does not start the task again", () => {
+  const started = toolResult("toolu_bg", "Command running in background with ID: old00001.");
+  const rows = [
+    assistant([toolUse("toolu_bg", "Bash", { command: "make", run_in_background: true })], { stop: "tool_use" }),
+    started,
+    assistant([textBlock("waiting")]),
+    JSON.stringify({ type: "user", origin: { kind: "task-notification" }, message: { role: "user", content:
+      "<task-notification>\n<task-id>old00001</task-id>\n<status>completed</status>\n</task-notification>" } }),
+    assistant([textBlock("built")]),
+    JSON.stringify({ ...JSON.parse(started) as object, type: "api-request-blob" })
+  ];
+  assert.deepEqual(outstandingBackgroundTasks(parseTranscriptText(rows.join("\n"))), []);
 });

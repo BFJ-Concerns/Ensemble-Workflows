@@ -632,9 +632,10 @@ const TASK_ENDED_STATUSES = new Set(["completed", "failed", "killed", "stopped"]
 const MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/;
 
 /**
- * The background tasks the session started at or after `fromIndex` whose
- * ending has not yet reached the model — the evidence that a turn ending in
- * `end_turn` is an interim message, not the answer.
+ * The background tasks the session started, in whichever turn, whose ending
+ * has not yet reached the model — the evidence that a turn ending in
+ * `end_turn` is an interim message, not the answer, or that the session has
+ * more to write about an earlier turn's work.
  *
  * Claude Code backgrounds a long command (`run_in_background`), a Monitor,
  * a native Workflow, or — on its own — a foreground command that outlives
@@ -660,18 +661,14 @@ const MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/
  * tool call's own (`description`, else a bounded `command`, else the tool
  * name), matched to the result by `tool_use_id`.
  */
-export function outstandingBackgroundTasks(entries: TranscriptEntry[], fromIndex = 0): BackgroundTask[] {
+export function outstandingBackgroundTasks(entries: TranscriptEntry[]): BackgroundTask[] {
   const toolCalls = new Map<string, ToolCall>();
   const outstanding = new Map<string, BackgroundTask>();
   // Tasks whose ending has reached the model — delivered, or reported by its
   // own TaskStop — but is not yet answered: they leave the outstanding set
   // at the next assistant entry, the model's reply.
   const notified = new Set<string>();
-  for (let index = Math.max(0, fromIndex); index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === undefined) {
-      continue;
-    }
+  for (const entry of entries) {
     if (entry.type === "assistant") {
       for (const id of notified) {
         outstanding.delete(id);
@@ -682,28 +679,11 @@ export function outstandingBackgroundTasks(entries: TranscriptEntry[], fromIndex
       }
       continue;
     }
-    for (const result of toolResultBlocks(entry.message?.content)) {
-      // A start result must come from a tool that can produce it. A worker
-      // reading a file quoting the phrase has started nothing, and its
-      // `cat` must not hold the turn open.
-      const call = toolCalls.get(result.toolUseId);
-      if (call === undefined) {
-        continue;
-      }
-      for (const start of BACKGROUND_TASK_STARTS) {
-        const started = start.from(call) ? start.pattern.exec(result.text)?.[1] : undefined;
-        if (started !== undefined) {
-          outstanding.set(started, { id: started, description: call.description });
-        }
-      }
-      // Likewise only TaskStop's own result ends a task: the success line
-      // quoted by any other tool's result — a `cat` of this file — ends nothing.
-      if (call.stops) {
-        const stopped = TASK_STOP_RESULT.exec(result.text)?.[1];
-        if (stopped !== undefined && outstanding.has(stopped)) {
-          notified.add(stopped);
-        }
-      }
+    for (const task of startedTasks(entry, toolCalls)) {
+      outstanding.set(task.id, task);
+    }
+    for (const id of stoppedTasks(entry, toolCalls)) {
+      if (outstanding.has(id)) notified.add(id);
     }
     for (const notification of deliveredNotifications(entry)) {
       if (notification.ended && outstanding.has(notification.id)) {
@@ -712,6 +692,86 @@ export function outstandingBackgroundTasks(entries: TranscriptEntry[], fromIndex
     }
   }
   return [...outstanding.values()];
+}
+
+/**
+ * The tasks a row reports started. A start result must come from a call that
+ * can produce it: a worker reading a file that quotes the phrase has started
+ * nothing, and its `cat` must not hold the turn open.
+ */
+function startedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, ToolCall>): BackgroundTask[] {
+  const tasks: BackgroundTask[] = [];
+  for (const result of toolResults(entry)) {
+    const call = toolCalls.get(result.toolUseId);
+    if (call === undefined) continue;
+    for (const start of BACKGROUND_TASK_STARTS) {
+      const id = start.from(call) ? start.pattern.exec(result.text)?.[1] : undefined;
+      if (id !== undefined) tasks.push({ id, description: call.description });
+    }
+  }
+  return tasks;
+}
+
+/**
+ * The tasks a row reports the model stopped. Only TaskStop's own result ends
+ * a task: the success line quoted by any other tool's result — a `cat` of
+ * this file — ends nothing.
+ */
+function stoppedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, ToolCall>): string[] {
+  return toolResults(entry).flatMap(({ toolUseId, text }) => {
+    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : undefined;
+    return stopped === undefined ? [] : [stopped];
+  });
+}
+
+/**
+ * The transcript with the assistant rows that answer an earlier turn's
+ * background tasks blanked, every row keeping its index, so that whatever
+ * reads the turn's reply reads only what the worker wrote for this turn.
+ *
+ * A held session's turn can begin, at `turnFrom`, while a task an earlier
+ * turn started is still running. The worker replies to the turn's message,
+ * and when the task ends Claude Code opens a native turn of its own for the
+ * notification, in which the worker writes about that task. Such a native
+ * turn is the earlier turn's: one opened, once the turn's latest message has
+ * a finished reply, by a notification naming only tasks from before
+ * `turnFrom` or from another such native turn. It lasts until a submitted
+ * message, the notification of any other task, or the result of a `TaskStop`
+ * on a task this turn started reaches the model. A message in `nudges` only
+ * resumes the work it finds blocked, so it ends no such native turn. A
+ * notification the model takes in while still working on this turn opens
+ * nothing, and the reply that follows is this turn's.
+ *
+ * Ownership is read from `turnFrom` on whichever attempt is asking, so a
+ * retry knows the tasks that began in such a native turn before it.
+ */
+export function repliesToTurn(entries: TranscriptEntry[], turnFrom: number, nudges: ReadonlySet<string>): TranscriptEntry[] {
+  const toolCalls = new Map<string, ToolCall>();
+  const earlierTasks = new Set<string>();
+  const ownTasks = new Set<string>();
+  let replied = false;
+  let elsewhere = false;
+  return entries.map((entry, index) => {
+    if (entry.type === "assistant") {
+      for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
+      if (elsewhere) return {};
+      if (index >= turnFrom) replied = turnComplete([entry]);
+      return entry;
+    }
+    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
+    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
+    const notifications = deliveredNotifications(entry);
+    const submitted = submittedUserText(entry);
+    if (submitted !== null && !nudges.has(submitted)) {
+      replied = false;
+      elsewhere = false;
+    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
+      elsewhere = false;
+    } else if (notifications.length > 0 && entry.type === "user" && replied) {
+      elsewhere = true;
+    }
+    return entry;
+  });
 }
 
 /** The tools whose call can background work: Bash with `run_in_background`, and Monitor always. */
@@ -757,8 +817,14 @@ function toolUseBlocks(content: unknown): ToolCall[] {
   return calls;
 }
 
-function toolResultBlocks(content: unknown): Array<{ toolUseId: string; text: string }> {
-  if (!Array.isArray(content)) {
+/**
+ * The tool results a row gave the model. Only a `user` row gives any: Claude
+ * Code also writes request bodies (`api-request-blob`), which repeat results
+ * from earlier in the session and would start an ended task again.
+ */
+function toolResults(entry: TranscriptEntry): Array<{ toolUseId: string; text: string }> {
+  const content = entry.message?.content;
+  if (entry.type !== "user" || !Array.isArray(content)) {
     return [];
   }
   const results: Array<{ toolUseId: string; text: string }> = [];

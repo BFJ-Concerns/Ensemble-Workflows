@@ -137,7 +137,10 @@ Workers are Claude Code background sessions.
   turn since: the retry then takes that turn's answer or failure and
   sends nothing. Without the session or `tmux` a one-shot call dispatches its task afresh, and a held session, which is
   never restarted, fails the turn.
-  The message gives one of three accounts. For an editor that was still
+  The message gives one of four accounts. For an editor already open on the
+  prompt before the delivery, which the runtime leaves open, it names the
+  editor's command and says that closing it lets the message through. For
+  one that opened during the delivery and was still
   open, it names the command Claude Code ran. For one that had already
   exited or could not be started, it says that Claude Code came back from
   its prompt editor without the one Ensemble set having run, and quotes the
@@ -507,7 +510,8 @@ Each turn is one headless run of the ZCode CLI.
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.
 The two refused `opencode` starts throw there as well, whatever fallback
-chain the call has. The other rows are availability failures. A fallback
+chain the call has, unless an earlier entry of that chain had a worker: the
+call then resolves `null`. The other rows are availability failures. A fallback
 chain with an entry remaining moves past one, and with none the call fails
 or throws as [failures.md](failures.md) describes. When the user cannot
 repair an engine now and the run should proceed on another, move the

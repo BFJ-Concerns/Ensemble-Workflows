@@ -2,6 +2,7 @@ import {
   BudgetExceededError,
   CODEX_SCHEMA_REJECTION_REMEDY,
   CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError,
   EngineShutdownError,
   HoldTimeoutError,
   PreSpawnAuthorError,
@@ -213,6 +214,13 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
       lines.push(`thread: ${bounded(deadline.threadId)}`);
     }
     return lines;
+  }
+  if (error instanceof CodexSubstrateRefusedError) {
+    // Its message already holds the dead server's diagnosis, laid out by
+    // this seam where the refusal was raised. Kept whole here too, because
+    // the server's own last words come at the end of it, where a bounded
+    // excerpt would lose them.
+    return [`${error.name}: ${stripControl(error.message)}`];
   }
   if (error instanceof HoldTimeoutError || error instanceof PreSpawnAuthorError) {
     // Already clean-line families; the caller's formatError owns them.

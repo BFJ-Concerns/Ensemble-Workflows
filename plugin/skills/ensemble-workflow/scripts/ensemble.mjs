@@ -18876,6 +18876,9 @@ function diagnose(error, context) {
     }
     return lines;
   }
+  if (error instanceof CodexSubstrateRefusedError) {
+    return [`${error.name}: ${stripControl(error.message)}`];
+  }
   if (error instanceof HoldTimeoutError || error instanceof PreSpawnAuthorError) {
     return null;
   }
@@ -21727,6 +21730,10 @@ function expandedCommand(content) {
   return command === null ? null : { name: command[1] ?? "", args: command[2] ?? "" };
 }
 function submittedUserText(entry) {
+  if (entry.type === "attachment") {
+    const attachment = asRecord(entry.attachment);
+    return attachment?.type === "queued_command" && attachment.commandMode === "prompt" && typeof attachment.prompt === "string" ? attachment.prompt : null;
+  }
   if (entry.type !== "user" || entry.isMeta || entry.isCompactSummary || entry.origin?.kind === "task-notification") return null;
   const content = entry.message?.content;
   if (typeof content !== "string") return null;
@@ -21741,7 +21748,8 @@ function commandReceives(content, message) {
   const separator = message.length - command.name.length - command.args.length;
   return separator > 0 && message.startsWith(command.name) && message.endsWith(command.args) && /^\s+$/.test(message.slice(command.name.length, command.name.length + separator));
 }
-function submissionReceipt(entries, mark, message) {
+function submissionReceipt(entries, mark, message, ahead = []) {
+  const queued = isQueued(entries, mark, message);
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const received = entry === void 0 ? null : submittedUserText(entry);
@@ -21749,9 +21757,21 @@ function submissionReceipt(entries, mark, message) {
       continue;
     }
     const content = entry?.message?.content;
-    return received === message || content === message || typeof content === "string" && commandReceives(content, message) ? { state: "verified" } : { state: "differing", received };
+    if (received === message || content === message || typeof content === "string" && commandReceives(content, message)) {
+      return { state: "verified", at: index };
+    }
+    if (!queued && !ahead.includes(received)) return { state: "differing", received };
   }
-  return { state: "missing" };
+  return { state: queued ? "queued" : "missing" };
+}
+function isQueued(entries, mark, message) {
+  let queued = false;
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.operation === "enqueue") queued = true;
+    if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
+  }
+  return queued;
 }
 function openingCommand(message) {
   const command = /^(\/[a-zA-Z0-9_][a-zA-Z0-9:_-]*)(?:\s|$)/.exec(message);
@@ -22372,6 +22392,7 @@ function previousFailureNotice(failure) {
   return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
 }
 function inSessionCorrection(failure) {
+  if (failure.turnLimitMs !== void 0) return timeLimitCorrection(failure.turnLimitMs);
   switch (failure.kind) {
     case "schema-validation":
       return `Your final JSON did not satisfy the required schema. Validation errors: ${failure.message}. Reply with a corrected JSON value that conforms to the schema. You may surround the value with prose or markdown fences.`;
@@ -22381,11 +22402,29 @@ function inSessionCorrection(failure) {
       return "Your last turn produced no final answer. Please complete the task and output your final answer now.";
     case "WhitespaceStreamError":
       return "Your last turn was stopped because it had streamed nothing but whitespace for two minutes. The work you had already done stands. Please continue the task from where it stopped and output your final answer.";
-    case "TurnTimeoutError":
-      return `Your last turn was stopped at its time limit before it gave a final answer (${failure.message}). The work you had already done stands. Please finish what remains and output your final answer; this turn has the same limit.`;
     default:
       return `Your last turn did not complete (${failure.kind}: ${failure.message}). Please complete the task and output your final answer now.`;
   }
+}
+function timeLimitCorrection(turnLimitMs) {
+  const limit = durationInWords(turnLimitMs);
+  return `Your last turn ran out of time: its limit of ${limit} passed before you gave a final answer. The work you have already done stands. A command you started may still be running, so check on it before you start it again. This message begins a new turn with the same limit of ${limit}: finish what remains and give your final answer within it.`;
+}
+var DURATION_UNITS = [
+  ["hour", 36e5],
+  ["minute", 6e4],
+  ["second", 1e3],
+  ["millisecond", 1]
+];
+function durationInWords(milliseconds) {
+  const parts = [];
+  let rest = milliseconds;
+  for (const [name, size] of DURATION_UNITS) {
+    const count = Math.floor(rest / size);
+    rest -= count * size;
+    if (count > 0) parts.push(`${count} ${name}${count === 1 ? "" : "s"}`);
+  }
+  return parts.length === 0 ? "0 milliseconds" : parts.join(" ");
 }
 function taskFilePointer(file) {
   return [
@@ -23242,6 +23281,8 @@ var ClaudeCliControlPlane = class {
         fs.copyFileSync(${JSON.stringify(payload)}, process.argv.at(-1));
         fs.writeFileSync(${JSON.stringify(copied)}, "complete", { mode: 0o600 });
       `, { mode: 448 });
+      const drafting = await this.#editorOnTerminal(handle, editor, signal);
+      if (drafting !== null) return { submitted: false, otherEditor: true, reason: openEditorAccount(drafting) };
       for (let attachment = 1; ; attachment += 1) {
         const created = await this.#launch(this.#tmuxBin, [
           ...server,
@@ -23261,6 +23302,10 @@ var ClaudeCliControlPlane = class {
         await delay(this.#valveAttachSettleMs, signal);
         const copyDeadline = Date.now() + this.#valveDeliveryTimeoutMs;
         if (attachment === 1) {
+          const windowed = (await this.#otherPromptEditors(handle, editor))[0];
+          if (windowed !== void 0 && await this.#promptLent(server, valve, signal)) {
+            return { submitted: false, otherEditor: true, reason: openEditorAccount(windowed.command) };
+          }
           const awaiting = status.waitingFor !== void 0 ? (await this.poll(handle)).waitingFor : void 0;
           if (awaiting !== void 0) {
             const cancelled = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "Escape"]);
@@ -23369,9 +23414,34 @@ var ClaudeCliControlPlane = class {
     for (const pid of /* @__PURE__ */ new Set([...await this.#findTaggedProcesses(handle.name), ...onTerminal])) {
       const command = await commandOf(pid);
       if (command === "" || command === own || command.includes(helper)) continue;
-      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command });
+      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command, onTerminal: onTerminal.has(pid) });
     }
     return editors;
+  }
+  /**
+   * The command of an editor that holds the session's terminal, or null. It
+   * takes every key typed at the session, so no message can reach the
+   * prompt while it is open. Two looks must find the same process, since an
+   * editor on its way out is no obstacle.
+   */
+  async #editorOnTerminal(handle, helper, signal) {
+    const look = async () => (await this.#otherPromptEditors(handle, helper)).filter(({ onTerminal }) => onTerminal);
+    const first = await look();
+    if (first.length === 0) return null;
+    await delay(PROMPT_EDITOR_CHECK_MS, signal);
+    const pids = new Set(first.map(({ pid }) => pid));
+    const holding = (await look()).filter(({ pid }) => pids.has(pid));
+    return (holding.find(({ command }) => PROMPT_EDITOR_FILE.test(command)) ?? holding[0])?.command ?? null;
+  }
+  /** Whether the attached session shows that it is waiting for an editor with a window of its own to close. */
+  async #promptLent(server, valve, signal) {
+    const timeout = AbortSignal.timeout(VALVE_PANE_CAPTURE_TIMEOUT_MS);
+    const capture = await this.#run(
+      this.#tmuxBin,
+      [...server, "capture-pane", "-p", "-t", valve],
+      signal === void 0 ? timeout : AbortSignal.any([signal, timeout])
+    );
+    return capture.ok && capture.stdout.search(PROMPT_EDITOR_OPEN) !== -1;
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
@@ -23848,6 +23918,9 @@ async function promptEditorNotice(screen, signal) {
     signal?.throwIfAborted();
   }
 }
+function openEditorAccount(command) {
+  return `an editor is already open on the session's prompt (${boundedEvidence(command, 200)}); Ensemble left it open and typed nothing. Closing it lets the message through`;
+}
 function otherEditorAccount(miss, notice, closed) {
   const opened = miss.kind === "none" ? "Claude Code found no prompt editor to open, although Ensemble had set one" : miss.kind === "open" ? `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(miss.command, 200)})` : "Claude Code came back from its prompt editor without the one Ensemble set having run " + (notice === null ? "(it gave no reason)" : `(it said: ${boundedEvidence(notice, 200)})`);
   const tried = closed ? "and did so again when Ensemble attached to the session afresh" : "and Ensemble could not close it";
@@ -23944,6 +24017,7 @@ function claudeNativeEffort(effort) {
 }
 var dispatchCounter = 0;
 var SETTLED_CONFIRMATION_POLLS = 5;
+var NOT_YET_RECEIVED = Infinity;
 var CLAUDE_TASK_END_LINE = "(This line only marks where the task above ends; any whitespace before it belongs to the task.)";
 var ClaudeEngineInvocation = class {
   #cwd;
@@ -23989,6 +24063,16 @@ var ClaudeEngineInvocation = class {
   #deliveryFailure = null;
   /** Start of the current answer's work; recovery-nudge receipts never move it. */
   #collectionMark = 0;
+  /**
+   * Where the message this attempt is collecting an answer to reached the
+   * model, once its receipt is verified. A worker still on earlier work can
+   * finish it between the submission and that point, and what it says there
+   * answers the earlier work, never this message. `NOT_YET_RECEIVED` while
+   * the message is queued, and 0 before its receipt has been read.
+   */
+  #answerMark = 0;
+  /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
+  #queued = [];
   #pollIntervalMs;
   #receiptTimeoutMs;
   #firstLifeTimeoutMs;
@@ -24070,6 +24154,7 @@ var ClaudeEngineInvocation = class {
     this.#usageAtSettlement = null;
     this.#waits = [];
     this.#nudges = 0;
+    this.#queued = [];
     let fromIndex = this.#multiTurn && this.#handle !== null ? null : 0;
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
@@ -24097,7 +24182,7 @@ var ClaudeEngineInvocation = class {
         const mark = latest.entries.length;
         const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
-        const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0);
+        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -24294,7 +24379,7 @@ var ClaudeEngineInvocation = class {
     }
   }
   async #correctInSession(handle, previousFailure, fromIndex, observers) {
-    this.#collectionMark = fromIndex;
+    this.#collectFrom(fromIndex);
     this.#deliveryFailure = null;
     const message = inSessionCorrection(previousFailure);
     await this.#deliver(handle, { message, mark: fromIndex, what: "the correction", carriesTurn: false }, observers);
@@ -24303,14 +24388,13 @@ var ClaudeEngineInvocation = class {
   }
   /**
    * The one way a message enters a live session: submit it through the
-   * valve, then require its receipt. Returns only when the transcript shows
-   * the session holding the message exactly as sent. The valve did not
+   * valve, then require its receipt (`#requireReceipt`). The valve did not
    * submit → `ClaudeValveError`: nothing reached the session and nothing is
    * pending.
    */
   async #deliver(handle, submission, observers) {
     if (this.#lost !== null) throw new ClaudeWorkerLostError(this.#lost.reason);
-    if (submission.carriesTurn) this.#collectionMark = submission.mark;
+    if (submission.carriesTurn) this.#collectFrom(submission.mark);
     const onInputClosed = submission.onInputClosed ?? (openingCommand(submission.message) === null ? (closed) => closedPromptPreface(closed, submission.message) : void 0);
     const textFor = (closed) => closed !== void 0 && onInputClosed !== void 0 ? onInputClosed(closed) : submission.message;
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== void 0 ? { onInputClosed } : {});
@@ -24338,13 +24422,30 @@ var ClaudeEngineInvocation = class {
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
-      this.#collectionMark = submission.mark;
+      this.#collectFrom(submission.mark);
     }
+  }
+  /** Open the window an answer is collected from; the message it answers has yet to reach the model. */
+  #collectFrom(mark) {
+    this.#collectionMark = mark;
+    this.#answerMark = 0;
+  }
+  /** Where the answer itself can start in a window opened at `fromIndex`. */
+  #answerFrom(fromIndex) {
+    return Math.max(fromIndex, this.#answerMark);
+  }
+  /** Whether the transcript holds a settled answer, with no message still waiting to be taken in and no background task outstanding. */
+  #answered(entries, fromIndex) {
+    const answerFrom = this.#answerFrom(fromIndex);
+    return this.#queued.length === 0 && (endsInSyntheticReply(entries, answerFrom) || turnComplete(entries, answerFrom) && outstandingBackgroundTasks(entries, fromIndex).length === 0);
   }
   /**
    * Require an accepted submission's receipt, whichever of the launch and
-   * the valve submitted it. Returns only when the transcript shows the
-   * session holding the message exactly as sent.
+   * the valve submitted it. Returns when the transcript shows the session
+   * holding the message exactly as sent, or shows Claude Code keeping it for
+   * the running turn to take in. A queued message is not lost, and only the
+   * turn's own limits bound the wait for it, so `#runToCompletion` watches
+   * for the rest of its receipt (`#settleQueued`).
    *
    * - The receipt differs → `ClaudeDeliveryError`. The session took a turn
    *   on text nobody sent. In a held session that turn is followed to its
@@ -24362,13 +24463,57 @@ var ClaudeEngineInvocation = class {
    */
   async #requireReceipt(handle, submission, observers) {
     const receipt = await this.#awaitReceipt(handle, submission, observers);
+    if (receipt.state === "queued") {
+      this.#queued.push(submission);
+      if (submission.resumes !== true) this.#answerMark = NOT_YET_RECEIVED;
+      return;
+    }
+    await this.#settleReceipt(handle, submission, receipt, observers);
+  }
+  /**
+   * Read the receipts of the queued messages again, oldest first, as Claude
+   * Code takes them in that order. One it took off the queue without giving
+   * it to the model fails the attempt, and may be sent again.
+   */
+  async #settleQueued(handle, entries, observers) {
+    for (let next = this.#queued[0]; next !== void 0; next = this.#queued[0]) {
+      const receipt = this.#receiptOf(entries, next);
+      if (receipt.state === "queued") return;
+      this.#queued.shift();
+      if (receipt.state === "missing") throw this.#untakenFailure(next, "Claude Code dropped it from its queue");
+      await this.#settleReceipt(handle, next, receipt, observers);
+    }
+  }
+  /** The failure of a queued message the model never saw. Nothing is left pending, so the next attempt sends it again. */
+  #untakenFailure(submission, how) {
+    if (this.#isPending(submission)) this.#pending = null;
+    return new ClaudeDeliveryError(
+      `${submission.what} was submitted and queued behind the running turn, but ${how} before the worker received it: sent ${textIdentity(submission.message)}`
+    );
+  }
+  /** Whether `submission` is the one `#pending` holds; a nudge can be queued behind it. */
+  #isPending(submission) {
+    return this.#pending !== null && this.#pending.mark === submission.mark && this.#pending.message === submission.message;
+  }
+  /** The transcript's word on a submission: its receipt, or that the command its turn opens with ran no skill. */
+  #receiptOf(entries, submission) {
+    const ahead = this.#queued.filter((queued) => queued !== submission).map((queued) => queued.message);
+    const receipt = submissionReceipt(entries, submission.mark, submission.message, ahead);
+    const command = submission.carriesTurn ? openingCommand(submission.message) : null;
+    const ran = receipt.state === "verified" || command === null ? null : unrunCommand(entries, submission.mark, command);
+    return ran !== null && command !== null ? { state: "command-not-skill", command, ran } : receipt;
+  }
+  /** Act on a receipt that has said all it will: return where the message arrived as sent, and throw otherwise. */
+  async #settleReceipt(handle, submission, receipt, observers) {
     if (receipt.state === "command-not-skill") {
       this.#pending = null;
       throw new ClaudeCommandNotSkillError(commandNotSkillAccount(submission.what, receipt.command, receipt.ran));
     }
     if (receipt.state === "verified") {
-      this.#pending = null;
-      if (submission.carriesTurn) {
+      const answersTurn = !this.#isPending(submission) || this.#pending?.answersTurn === true;
+      if (this.#isPending(submission) && answersTurn) this.#pending = null;
+      if (submission.resumes !== true) this.#answerMark = receipt.at;
+      if (submission.carriesTurn && answersTurn) {
         this.#turn = "verified";
         this.#deliveryFailure = null;
       }
@@ -24378,6 +24523,7 @@ var ClaudeEngineInvocation = class {
       receipt.state === "differing" ? `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, receipt.received)}` : `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
     );
     if (receipt.state === "differing" && this.#deliveryFailure === null) this.#deliveryFailure = failure;
+    if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
       await this.#runToCompletion(handle, this.#collectionMark, observers);
       this.#pending = null;
@@ -24397,11 +24543,7 @@ var ClaudeEngineInvocation = class {
     for (; ; ) {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      const receipt = transcript === null ? { state: "missing" } : submissionReceipt(transcript.entries, submission.mark, submission.message);
-      const ran = receipt.state === "verified" || transcript === null || command === null ? null : unrunCommand(transcript.entries, submission.mark, command);
-      if (ran !== null && command !== null) {
-        return { state: "command-not-skill", command, ran };
-      }
+      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
       let status = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -24466,6 +24608,8 @@ var ClaudeEngineInvocation = class {
    * - Verified, and it answers the turn in progress → it was delivered
    *   after all, only late. Its reply is this attempt's result, and nothing
    *   is sent.
+   * - Queued → Claude Code still has it for the running turn to take in. It
+   *   is waited for, and then judged as a verified one is.
    * - Anything else — it arrived as different text, or it belongs to a turn
    *   that has already settled — is a turn nobody is waiting on. It is
    *   followed to its end and the attempt fails with its text and spend, so
@@ -24481,6 +24625,10 @@ var ClaudeEngineInvocation = class {
       this.#pending = null;
       return null;
     }
+    if (receipt.state === "queued") this.#queued.unshift(pending);
+    if (pending.resumes !== true) {
+      this.#answerMark = receipt.state === "verified" ? receipt.at : receipt.state === "queued" ? NOT_YET_RECEIVED : 0;
+    }
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
         this.#turn = "verified";
@@ -24493,7 +24641,7 @@ var ClaudeEngineInvocation = class {
     }
     const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
     this.#pending = null;
-    if (receipt.state === "verified" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
+    if (receipt.state !== "differing" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
       return this.#buildResult(handle, transcript, this.#collectionMark);
     }
     if (pending.answersTurn && this.#deliveryFailure !== null) throw this.#deliveryFailure;
@@ -24588,7 +24736,9 @@ var ClaudeEngineInvocation = class {
           } catch {
           }
         }
-        if (endsInSyntheticReply(transcript.entries, fromIndex)) return transcript;
+        await this.#settleQueued(handle, transcript.entries, observers);
+        const answerFrom = this.#answerFrom(fromIndex);
+        if (this.#queued.length === 0 && endsInSyntheticReply(transcript.entries, answerFrom)) return transcript;
         const outstanding = outstandingBackgroundTasks(transcript.entries, fromIndex);
         const current2 = this.#noteWaits(outstanding);
         awaitingTask = current2 !== null;
@@ -24599,7 +24749,7 @@ var ClaudeEngineInvocation = class {
           } catch {
           }
         }
-        if (turnComplete(transcript.entries, fromIndex) && !awaitingTask) {
+        if (this.#queued.length === 0 && turnComplete(transcript.entries, answerFrom) && !awaitingTask) {
           return transcript;
         }
         for (const output of streamOutputSince(transcript.entries, observedEntries)) {
@@ -24667,26 +24817,36 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0) {
-          return latest;
-        }
+        if (this.#answered(latest.entries, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
         const mark = latest.entries.length;
-        await this.#deliver(handle, {
-          message: BLOCKED_NUDGE,
-          onInputClosed: closedPromptNudge,
-          mark,
-          what: "the blocked-worker nudge",
-          carriesTurn: false
-        }, observers);
+        const waiting = this.#queued.length > 0 ? this.#pending : null;
+        try {
+          await this.#deliver(handle, {
+            message: BLOCKED_NUDGE,
+            onInputClosed: closedPromptNudge,
+            mark,
+            what: "the blocked-worker nudge",
+            carriesTurn: false,
+            resumes: true
+          }, observers);
+        } finally {
+          if (waiting !== null) this.#pending = waiting;
+        }
         continue;
       }
-      if (sawLife && !awaitingTask && (status.state === "done" || status.status === "idle")) {
+      const queued = this.#queued[0];
+      if (sawLife && (!awaitingTask || queued !== void 0) && (status.state === "done" || status.status === "idle")) {
         settledPolls += 1;
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
+          if (queued !== void 0) {
+            const latest = await this.#tryReadTranscript(handle, observers);
+            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            throw this.#untakenFailure(queued, "the session settled");
+          }
           throw new ClaudeCollectionError(
             "session settled but its transcript never proved the turn complete"
           );
@@ -24695,7 +24855,7 @@ var ClaudeEngineInvocation = class {
         settledPolls = 0;
       }
       if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
+        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` + (queued === void 0 ? "" : `, and ${queued.what} was still queued behind its running turn`));
       }
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
@@ -24739,13 +24899,16 @@ var ClaudeEngineInvocation = class {
   #collectAtShutdown(evidence, fromIndex) {
     const handle = this.#handle;
     const entries = evidence.transcript.entries;
-    if (handle === null || !evidence.completed || this.#lost !== null || this.#deliveryFailure !== null || endsInSyntheticReply(entries, fromIndex)) return null;
+    if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
-      if (!pending.answersTurn || submissionReceipt(entries, pending.mark, pending.message).state !== "verified") return null;
+      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
+      if (pending.resumes !== true) this.#answerMark = receipt.at;
+      this.#queued = [];
     }
-    if (this.#turn !== "verified") return null;
+    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(entries, this.#answerFrom(fromIndex))) return null;
     this.#noteWaits(outstandingBackgroundTasks(entries, fromIndex));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
@@ -24753,8 +24916,9 @@ var ClaudeEngineInvocation = class {
   #firstLifeFailure(handle, message) {
     return handle.launchFailure === void 0 ? new ClaudeFirstLifeTimeoutError(message) : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
-  #buildResult(handle, transcript, fromIndex) {
+  #buildResult(handle, transcript, collectionMark) {
     const entries = transcript.entries;
+    const fromIndex = this.#answerFrom(collectionMark);
     const text = finalAssistantText(entries, fromIndex) ?? "";
     if (endsInSyntheticReply(entries, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
@@ -24817,7 +24981,8 @@ var ClaudeEngineInvocation = class {
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(fromIndex, error) {
+  async #tryFailureEvidence(collectionMark, error) {
+    const fromIndex = this.#answerFrom(collectionMark);
     let handle = this.#handle;
     let transcript;
     if (this.#handle === null) {
@@ -24847,7 +25012,8 @@ var ClaudeEngineInvocation = class {
     }
     return this.#usageEvent(evidence.handle, evidence.usage, evidence.usage);
   }
-  #attachWorkerText(error, evidence, fromIndex) {
+  #attachWorkerText(error, evidence, collectionMark) {
+    const fromIndex = this.#answerFrom(collectionMark);
     const transcript = evidence.transcript;
     if (endsInSyntheticReply(transcript.entries, fromIndex)) {
       return;
@@ -24925,7 +25091,8 @@ var ClaudeEngineInvocation = class {
     this.#refused = null;
     this.#turn = "unsent";
     this.#deliveryFailure = null;
-    this.#collectionMark = 0;
+    this.#queued = [];
+    this.#collectFrom(0);
     if (handle === null) {
       return;
     }
@@ -25378,6 +25545,14 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #threadIdentity = /* @__PURE__ */ new Map();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = /* @__PURE__ */ new Set();
+  /**
+   * Each thread's turns given up while their `turn/start` was unanswered.
+   * Codex may be running one, under an id nothing has said yet, so until a
+   * later turn on the thread is named, a frame there could be either's.
+   */
+  #unnamedTurns = /* @__PURE__ */ new Map();
+  /** What to do with the answer to a request that outlived its own deadline, by request id. */
+  #lateAnswers = /* @__PURE__ */ new Map();
   #stderrTail = [];
   #exitStatus = null;
   #hasExited = false;
@@ -25724,12 +25899,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         params,
         recordedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      await this.#request("turn/start", params, this.#requestTimeoutMs, (result) => {
-        const startedTurn = asJsonObject(asJsonObject(result)?.turn);
-        if (typeof startedTurn?.id === "string") {
-          state.turnId = startedTurn.id;
-        }
-      });
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) => this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
       if (this.#turns.get(threadId) === state) {
@@ -25789,14 +25959,19 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     this.#sendNotification("initialized", {});
   }
-  /** Sends a request. `onResult` sees the result before any later frame is handled. */
-  #request(method, params, timeoutMs = this.#requestTimeoutMs, onResult) {
+  /**
+   * `onAnswer` is handed the app-server's answer as it is read, before any
+   * frame behind it, and also where the answer comes after the deadline
+   * has already rejected the request.
+   */
+  #request(method, params, timeoutMs = this.#requestTimeoutMs, onAnswer) {
     const id = this.#nextId + 1;
     this.#nextId = id;
     const payload = JSON.stringify({ id, method, params });
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.#pending.delete(id);
+        if (onAnswer !== void 0) this.#lateAnswers.set(id, onAnswer);
         reject(
           new TurnTimeoutError(`${method} request ${id} timed out after ${timeoutMs}ms`, {
             kind: "request",
@@ -25805,11 +25980,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           })
         );
       }, timeoutMs);
-      const settle = (result) => {
-        onResult?.(result);
-        resolve(result);
-      };
-      this.#pending.set(id, { method, resolve: settle, reject, timeout });
+      this.#pending.set(id, { method, resolve, reject, timeout, onAnswer });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error) => {
         this.#pending.delete(id);
@@ -25934,10 +26105,14 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #handleResponse(id, message) {
     const pending = this.#pending.get(id);
     if (pending === void 0) {
+      const late = this.#lateAnswers.get(id);
+      this.#lateAnswers.delete(id);
+      late?.(message);
       return;
     }
     this.#pending.delete(id);
     clearTimeout(pending.timeout);
+    pending.onAnswer?.(message);
     if (message.error !== void 0) {
       pending.reject(appServerErrorFromPayload(pending.method, asRpcError(message.error)));
       return;
@@ -25958,6 +26133,25 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     });
     const turn = this.#turns.get(threadId);
     if (turn === void 0) {
+      const turnId = turnIdFromParams(params);
+      if (turnId !== void 0 && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
+      return;
+    }
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+  }
+  #applyToTurn(threadId, turn, frame) {
+    if (turn.start === "refused") return;
+    const { method, params, receivedAt: now } = frame;
+    const turnId = turnIdFromParams(params);
+    if (turn.turnId === void 0 && turnId !== void 0 && recordsPromptOf(turn, params)) {
+      this.#nameTurn(threadId, turn, turnId);
+      if (this.#turns.get(threadId) !== turn) return;
+    }
+    if (this.#ownerUndecided(threadId, turn)) {
+      if (turnId !== void 0 && !this.#settledTurnIds.has(turnId)) turn.undecided.push(frame);
+      return;
+    }
+    if (this.#namesAnotherTurn(threadId, turn, turnId)) {
       return;
     }
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
@@ -25972,7 +26166,6 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         }
       }
     }
-    const now = Date.now();
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
@@ -26023,7 +26216,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           turn.whitespace.observeText(item.text);
         }
       }
-      if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
+      if (recordsPromptOf(turn, params)) {
         try {
           turn.onPromptRecorded?.();
         } catch {
@@ -26100,11 +26293,15 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
-   * transport has already settled is never learned: a straggler arriving in
-   * that window would otherwise teach the live turn the abandoned turn's
-   * identity, and every later straggler would correlate.
+   * transport has already settled is never learned, and nor is any id while
+   * an unnamed earlier turn could own it (`#ownerUndecided`): a straggler
+   * arriving in that window would otherwise teach the live turn the
+   * abandoned turn's identity, and every later straggler would correlate.
    */
   #correlatesWithTurn(turn, params) {
+    if (this.#ownerUndecided(turn.threadId, turn)) {
+      return false;
+    }
     const turnId = turnIdFromParams(params);
     if (turnId === void 0) {
       return true;
@@ -26119,17 +26316,78 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     return turn.turnId === turnId;
   }
   /** Remember a settled turn's id so its stragglers can never be learned as a later turn's identity. */
-  #rememberSettledTurn(turn) {
-    if (turn.turnId === void 0) {
+  #rememberSettledTurn(turnId) {
+    if (turnId === void 0) {
       return;
     }
-    this.#settledTurnIds.add(turn.turnId);
+    this.#settledTurnIds.add(turnId);
     if (this.#settledTurnIds.size > MAX_REMEMBERED_SETTLED_TURN_IDS) {
       const oldest = this.#settledTurnIds.values().next().value;
       if (oldest !== void 0) {
         this.#settledTurnIds.delete(oldest);
       }
     }
+  }
+  /**
+   * Whether a frame on this thread could be the live turn's or an earlier
+   * turn's that was given up unnamed. Only the live turn's own name settles
+   * it: its `turn/start` answer, or the item recording its prompt.
+   */
+  #ownerUndecided(threadId, turn) {
+    return turn.turnId === void 0 && turn.start === "unanswered" && this.#unnamedTurns.has(threadId);
+  }
+  /** Whether an id names a turn other than the live one: one already settled, or, on a thread with an unnamed earlier turn, any other. */
+  #namesAnotherTurn(threadId, turn, turnId) {
+    if (turnId === void 0 || turnId === turn.turnId) return false;
+    if (this.#settledTurnIds.has(turnId)) return true;
+    if (turn.turnId === void 0 || !this.#unnamedTurns.has(threadId)) return false;
+    this.#stopGivenUpTurn(threadId, turnId);
+    return true;
+  }
+  /** Give the live turn its id, where one is known, and judge the frames that were waiting for it. */
+  #nameTurn(threadId, turn, turnId) {
+    if (turnId !== void 0) turn.turnId = turnId;
+    for (const frame of turn.undecided.splice(0)) {
+      if (this.#turns.get(threadId) !== turn) return;
+      this.#applyToTurn(threadId, turn, frame);
+    }
+  }
+  /**
+   * The answer to a turn's `turn/start`, in time or late. It names the live
+   * turn. For one already given up it is the first word that the turn runs,
+   * so the turn is stopped by name.
+   */
+  #turnStartAnswered(threadId, turn, answer) {
+    turn.start = answer.error === void 0 ? "accepted" : "refused";
+    const id = asJsonObject(asJsonObject(answer.result)?.turn)?.id;
+    const turnId = typeof id === "string" ? id : void 0;
+    if (this.#turns.get(threadId) === turn) {
+      if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
+      return;
+    }
+    const unnamed = this.#unnamedTurns.get(threadId);
+    if (unnamed?.delete(turn) !== true) return;
+    if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
+    if (turnId !== void 0) this.#stopGivenUpTurn(threadId, turnId);
+    const live = this.#turns.get(threadId);
+    if (live !== void 0 && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, void 0);
+  }
+  /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
+  #stopGivenUpTurn(threadId, turnId) {
+    if (this.#settledTurnIds.has(turnId) || this.#turns.get(threadId)?.turnId === turnId) return;
+    this.#rememberSettledTurn(turnId);
+    this.#interruptTurn(threadId, turnId);
+  }
+  /**
+   * Ask Codex to stop a turn, best-effort: neither write completion nor the
+   * app-server's answer may delay the turn's failure and its replacement.
+   * `#writeLine` enters stdin.write synchronously, so the request goes ahead
+   * of any later `turn/start`. An empty id stops whichever turn the thread
+   * is running (observed on codex-cli 0.177.1, which refuses a wrong id).
+   */
+  #interruptTurn(threadId, turnId) {
+    void this.#sendUnacknowledgedRequest("turn/interrupt", { threadId, turnId }).catch(() => {
+    });
   }
   /** Resolves an inbound frame's params to the live turn they speak for, if any. */
   #turnCorrelatedBy(params) {
@@ -26259,24 +26517,26 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       });
     }
     this.#transcripts.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
+    turn.undecided = [];
     if (turn.turnId !== void 0) {
-      void this.#sendUnacknowledgedRequest("turn/interrupt", {
-        threadId,
-        turnId: turn.turnId
-      }).catch(() => {
-      });
+      this.#interruptTurn(threadId, turn.turnId);
+    } else if (turn.start !== "refused") {
+      if (turn.start === "unanswered") {
+        this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? /* @__PURE__ */ new Set()).add(turn));
+      }
+      this.#interruptTurn(threadId, "");
     }
     turn.reject(attachPartialWorkerText(error, turn.written.all));
   }
   #completeTurn(threadId, turn) {
     this.#turns.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -26346,6 +26606,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       whitespace: new WhitespaceStream(startedAt, () => this.#rejectTurn(threadId, state, new WhitespaceStreamError())),
       threadId,
       turnId: void 0,
+      start: "unanswered",
+      undecided: [],
       startedAt,
       firstDeltaAt: null,
       firstOutputSeen: false,
@@ -26449,6 +26711,8 @@ ${this.#stderrTail.join("\n")}` : "";
     }
     this.#turns.clear();
     this.#transcripts.clear();
+    this.#unnamedTurns.clear();
+    this.#lateAnswers.clear();
   }
 };
 function appServerErrorFromPayload(method, errorPayload) {
@@ -26535,6 +26799,10 @@ function isTurnProgressNotification(method) {
   // resuming — the reset set's rationale. Counting it would let a
   // promise/heartbeat alternation defeat the consecutive-promise bound.
   method.startsWith("item/") && method !== "item/mcpToolCall/progress";
+}
+function recordsPromptOf(turn, params) {
+  const item = asJsonObject(params.item);
+  return turn.promptId !== void 0 && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
 function isOutputBearingTurnFrame(method) {
   return method !== "turn/started";
@@ -32247,7 +32515,7 @@ var CodexWorkerSession = class {
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    const message = promptRecorded && context.previousFailure !== void 0 ? previousFailureNotice(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
+    const message = promptRecorded && context.previousFailure !== void 0 ? inSessionCorrection(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
         onPromptRecorded,
@@ -33443,6 +33711,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       lastTurnEndedAt: null,
       inFlight: false,
       records: [],
+      worker: { spawned: false },
       effortResolution: null,
       pendingTurn: null,
       closed: false,
@@ -33555,6 +33824,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
             targets,
             { label: options.label ?? null, phase },
             options.maxAttempts,
+            state.worker,
             agentId,
             agentRecord,
             queuedAt,
@@ -33600,24 +33870,17 @@ var EnsembleRuntime = class _EnsembleRuntime {
     agentRecord.resolvedCwd = state.placement.cwd;
     this.progress.noteAgentWorktree(agentId, state.placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    let preparedStrip;
-    const preparationStartedAt = Date.now();
-    try {
+    const attempts = { target, ledger, chainRemains };
+    const { cwd } = state.placement;
+    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
       if (state.engineSession === null) {
         state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, options);
       }
       target.effortResolution = state.effortResolution;
-      preparedStrip = state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, state.placement.cwd) : void 0;
-    } catch (error) {
-      if (error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord,
-        agentId,
-        error,
-        preparationStartedAt,
-        { target, ledger, chainRemains }
-      )) return { status: "refused" };
-      throw error;
-    }
+      return state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd) : void 0;
+    });
+    if ("outcome" in preparation) return preparation.outcome;
+    const preparedStrip = preparation.prepared;
     if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -33661,7 +33924,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
       ...options.model !== void 0 ? { model: options.model } : {}
     };
-    const attempts = { target, ledger, chainRemains };
     let outcome;
     try {
       if (turn.schema !== void 0) {
@@ -33780,6 +34042,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       chainTargets(engine.name, options, chain, agentRecord.namedTarget?.name ?? null, remap),
       { label: options.label ?? null, phase: agentRecord.phase },
       options.maxAttempts,
+      { spawned: false },
       agentId,
       agentRecord,
       queuedAt,
@@ -33801,12 +34064,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * invocation, bounded attempts — resolving `refused` to hand the chain
    * on.
    */
-  async #runChained(engine, targets, identity, maxAttempts, agentId, agentRecord, initialQueuedAt, runTarget) {
+  async #runChained(engine, targets, identity, maxAttempts, worker, agentId, agentRecord, initialQueuedAt, runTarget) {
     let queuedAt = initialQueuedAt;
     const ledger = {
       maxAttempts: maxAttempts ?? this.#defaultMaxAttempts,
       dispatched: 0,
-      answered: 0
+      answered: 0,
+      worker
     };
     const position = { next: 0 };
     let admittedEngine = engine;
@@ -33818,7 +34082,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         agentId,
         agentRecord,
         queuedAt,
-        () => this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, async () => {
+        () => this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, worker, async () => {
           for (; position.next < targets.length; position.next += 1) {
             const target = targets[position.next];
             if (target.engine !== admittedEngine.name) {
@@ -33919,7 +34183,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       throw error;
     }
   }
-  async #executeAgent(engineName, identity, agentId, agentRecord, queuedAt, run) {
+  async #executeAgent(engineName, identity, agentId, agentRecord, queuedAt, worker, run) {
     const executionStartedAt = Date.now();
     this.progress.startAgent(agentId);
     const executingRecords = this.#executingAgentRecords.get(engineName) ?? /* @__PURE__ */ new Set();
@@ -33966,9 +34230,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.rawOutput = lastRawOutput(agentRecord);
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
-      if (this.#crossesSpawnBoundary(error) || agentRecord.attempts.length === 0) {
+      if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
         if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
-          this.#announceFailure(engineName, identity, agentId, agentRecord, error);
+          this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
           markRunEnding(error);
@@ -33985,19 +34249,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   /**
-   * The two throws the attempt loops never retry and `#executeAgent` never
-   * resolves as a value, judged from the error alone: a member of the
-   * pre-spawn author family (raised before any worker existed — a rejected
-   * option, a strip found unenforceable as the thread is configured, a
-   * substrate that refused the dispatch), and the run's own settlement (the
-   * run ending is not the worker failing). Every other thrown failure is a
-   * dispatched worker's, consumes an attempt, and retries within the bound
-   * like an empty answer does — one rule on every engine. The third
-   * boundary throw, a rejection that reached `#executeAgent` with no attempt
-   * on the record, is the record's to judge, not the error's.
+   * The throws the attempt loops never retry and `#executeAgent` never
+   * resolves as a value: the run's own settlement (the run ending is not
+   * the worker failing); a member of the pre-spawn author family met before
+   * the call had a worker (a rejected option, a strip found unenforceable
+   * as the thread is configured, a substrate that refused the dispatch);
+   * and a session its own script closed under a turn that had yet to start,
+   * which is the script's call ordering whenever it is met. Every other
+   * thrown failure, a refusal met once a worker has existed included,
+   * consumes an attempt and retries within the bound like an empty answer
+   * does — one rule on every engine. One more boundary throw, a rejection
+   * that reached `#executeAgent` with no attempt on the record, is judged
+   * there.
    */
-  #crossesSpawnBoundary(error) {
-    return error instanceof PreSpawnAuthorError || this.#runSettlementCause(error) !== null;
+  #crossesSpawnBoundary(error, worker) {
+    return this.#runSettlementCause(error) !== null || error instanceof SessionClosedError || error instanceof PreSpawnAuthorError && !worker.spawned;
   }
   /** The last settled agent record, or null before any settlement. */
   lastAgentRecord() {
@@ -34024,12 +34290,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * targets the call reached — the call's own target and one more per
    * advance, read from the attempts' own decisions — so an exhausted chain
    * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared.
+   * failure of its own. Null where no chain was declared. `unanswered`
+   * marks a call leaving as the refusal of its last target, which spent no
+   * attempt.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown) {
+  #announceFailure(engine, identity, agentId, agentRecord, thrown, unanswered = false) {
     const failure = settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
-    const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -34523,7 +34791,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * moves on, the refused target's placement already closed here).
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
-    const placement = await this.#openPlacement(options, agentId, agentRecord);
+    const attempts = { target, ledger, chainRemains };
+    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentId, agentRecord));
+    if ("outcome" in placed) return placed.outcome;
+    const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -34531,19 +34802,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#recordLeanRouteFor(agentRecord, engine, options.lean);
     let invocation;
     let completion;
-    const attempts = { target, ledger, chainRemains };
-    const preparationStartedAt = Date.now();
     try {
-      const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
-      target.effortResolution = effortResolution;
-      const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
-      if (this.#closed) throw new EngineShutdownError(engine.name);
-      invocation = engine.createInvocation(prompt, {
-        ...this.#engineTurnOptions(options, placement.cwd),
-        ...effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution },
-        ...preparedStrip !== void 0 ? { preparedStrip } : {}
+      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
+        const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
+        target.effortResolution = effortResolution;
+        const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
+        if (this.#closed) throw new EngineShutdownError(engine.name);
+        return engine.createInvocation(prompt, {
+          ...this.#engineTurnOptions(options, placement.cwd),
+          ...effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution },
+          ...preparedStrip !== void 0 ? { preparedStrip } : {}
+        });
       });
-      if (options.schema !== void 0) {
+      if ("outcome" in preparation) {
+        completion = { ok: true, execution: preparation.outcome };
+      } else if (options.schema !== void 0) {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runSchemaAgent(
@@ -34556,19 +34830,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
           )
         };
       } else {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runTextAgent(engine.name, invocation, options, agentId, agentRecord, attempts)
         };
       }
     } catch (error) {
-      completion = invocation === void 0 && error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord,
-        agentId,
-        error,
-        preparationStartedAt,
-        attempts
-      ) ? { ok: true, execution: { status: "refused" } } : { ok: false, error };
+      completion = { ok: false, error };
     } finally {
       try {
         try {
@@ -34699,7 +34968,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
-      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
+      if (previousFailure !== void 0 || lastThrown !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -34711,6 +34980,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...previousFailure !== void 0 ? { previousFailure } : {}
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -34743,13 +35013,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
           return { status: "failed", value: null, cause: error };
         }
-        previousFailure = thrown.failure;
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -34769,7 +35039,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
-      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
+      if (previousFailure !== void 0 || lastThrown !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -34781,6 +35051,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...previousFailure !== void 0 ? { previousFailure } : {}
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -34835,13 +35106,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
           return { status: "failed", value: null, cause: error };
         }
-        previousFailure = thrown.failure;
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -34929,13 +35200,15 @@ var EnsembleRuntime = class _EnsembleRuntime {
         chainDecisionAfter(attempts, classification, !refused2 && !settles && boundRemains(attempts.ledger))
       )
     );
-    return { failure, refused: refused2, settles };
+    const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
+    return { failure: carriedToRetry(failure, timeLimit), refused: refused2, settles };
   }
   /**
    * A thrown failure (the Codex transport's shape, and any engine's
    * unexpected rejection): recorded with the terminalisation invariant's
    * evidence and its class. A run-settlement cause is never a refusal —
-   * the run is ending, not the target.
+   * the run is ending, not the target. `leaves` says the loop rethrows it
+   * (`#crossesSpawnBoundary`).
    */
   #recordThrownFailure(record, attempt, error, startedAt, attempts) {
     const observed2 = diagnoseAttemptFailure({
@@ -34961,7 +35234,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const appServerDiagnostic = appServerDiagnosticOf(error);
     const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused2 = settlement === null && classification.class === "availability" && attempts.chainRemains;
-    if (!refused2 && !(error instanceof SubstrateRefusedError)) {
+    if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
+    const leaves = !refused2 && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
+    if (!refused2 && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
     }
     const partialTranscript = partialTranscriptOf(error);
@@ -34970,8 +35245,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...partialTranscript !== null ? { transcripts: [partialTranscript] } : {},
       ...firstDeltaMs !== null ? { firstDeltaMs } : {}
     } : null);
-    const settles = settlesWithoutRetry(failure);
-    const retries = !refused2 && !this.#crossesSpawnBoundary(error) && !settles && boundRemains(attempts.ledger);
+    const settles = settlesWithoutRetry(failure) || error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError);
+    const retries = !refused2 && !leaves && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
       { ...attemptRecord(
@@ -34990,13 +35265,35 @@ var EnsembleRuntime = class _EnsembleRuntime {
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
       ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
-    return { refused: refused2, failure: observed2, settles };
+    const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
+    return { refused: refused2, leaves, failure: carriedToRetry(observed2, timeLimit), settles };
   }
-  /** A probe substrate refused before a requested worker could be constructed. */
-  #recordPreparationFailure(record, agentId, error, startedAt, attempts) {
-    const attempt = ++attempts.ledger.dispatched;
-    this.progress.noteAttempt(agentId, attempt);
-    return this.#recordThrownFailure(record, attempt, error, startedAt, attempts).refused;
+  /**
+   * What a target needs before its attempts can run: a placement, a resolved
+   * effort, a verified strip. A refusal here is an attempt of its own on two
+   * accounts. A substrate's is recorded with its class, so the chain can
+   * take the call. And once the call has had a worker, any refusal is
+   * recorded and settled or retried as a failed attempt is, since the call
+   * is then owed a value. Everything else is thrown whole.
+   */
+  async #prepareTarget(record, agentId, attempts, prepare) {
+    const { ledger } = attempts;
+    for (; ; ) {
+      const startedAt = Date.now();
+      try {
+        return { prepared: await prepare() };
+      } catch (error) {
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || !(ledger.worker.spawned || error instanceof SubstrateRefusedError)) throw error;
+        const attempt = ++ledger.dispatched;
+        this.progress.noteAttempt(agentId, attempt);
+        const thrown = this.#recordThrownFailure(record, attempt, error, startedAt, attempts);
+        if (thrown.refused) return { outcome: { status: "refused" } };
+        if (thrown.leaves) throw error;
+        if (thrown.settles || !boundRemains(ledger)) return { outcome: { status: "failed", value: null, cause: error } };
+        await this.#recordAttemptBeforeRetry(record, attempt, ledger);
+        this.#announceRetry(attempts.target.engine, record);
+      }
+    }
   }
   /**
    * The idle gap at which a held worker on this engine and model reads
@@ -35289,6 +35586,9 @@ function requireTransport(transport) {
     throw new Error("EnsembleRuntime requires either engines or a Codex transport");
   }
   return transport;
+}
+function carriedToRetry(failure, turnLimitMs) {
+  return { kind: failure.kind, message: failure.message, ...turnLimitMs === null ? {} : { turnLimitMs } };
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;

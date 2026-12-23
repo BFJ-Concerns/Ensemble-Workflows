@@ -38,13 +38,13 @@ test("a held Codex session's retry shows the model each turn's prompt exactly on
     const shown = surfaces.map(({ inputText }) => ({
       one: occurrences(inputText, "held-task-one"),
       two: occurrences(inputText, "held-task-two"),
-      notices: occurrences(inputText, "A previous attempt failed (")
+      corrections: occurrences(inputText, "Your last turn did not complete (")
     }));
     assert.deepEqual(shown, [
-      { one: 1, two: 0, notices: 0 },
-      { one: 1, two: 0, notices: 1 },
-      { one: 1, two: 1, notices: 1 },
-      { one: 1, two: 1, notices: 2 }
+      { one: 1, two: 0, corrections: 0 },
+      { one: 1, two: 0, corrections: 1 },
+      { one: 1, two: 1, corrections: 1 },
+      { one: 1, two: 1, corrections: 2 }
     ]);
   } finally {
     await provider.close();

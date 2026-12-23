@@ -258,8 +258,9 @@ Logs and diagnostics go to stderr. These lines are written there:
   workflow worker that failed, with its cause. A single `ensemble agent` run
   reports its failure in its own final diagnostic instead. When a fallback chain was used, the line
   reads `failed after N answered attempts, R refused targets across M chain
-  targets — the last target's failure: <cause>`. Refusals that advance the
-  chain and terminal substrate refusals consume no answered attempt.
+  targets — the last target's failure: <cause>`. A refusal that advances the
+  chain, or that leaves the call with no worker ever started, consumes no
+  answered attempt.
 - `[<engine>] agent <id> (<label>) answered by fallback entry <n> …` — a
   fallback entry answered. Each refused target is named with its engine,
   model, classification rule and diagnostic; quoted engine stderr is labelled
@@ -379,8 +380,9 @@ named with its remedy in either diagnostic.
 Engine homes and scratch directories are checked just before that engine's
 first attempt, because a script's engines are known only as it runs; a new
 worker placement with different resolved resources is checked separately.
-An engine refusal is a run failure or advances the call's fallback chain,
-with the denied path and its setting named in the diagnostic.
+An engine refusal advances the call's fallback chain, or fails the run where
+the call has had no worker and the script does not catch it, or is a failed
+attempt of a call that has had one, with the denied path and its setting named in the diagnostic.
 
 ## How a run ends
 

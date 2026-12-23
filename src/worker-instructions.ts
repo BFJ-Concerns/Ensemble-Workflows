@@ -99,13 +99,16 @@ export function previousFailureNotice(failure: PreviousAttemptFailure): string {
 
 /**
  * What the worker is told when its own last turn failed and the session is
- * still open. The kinds named here are the ones every engine shares: the
- * three answer failures the runtime's check returns, and the two stops an
- * engine makes of a turn it can cancel without losing the session. Any
- * other failure, an engine's own kinds included, is reported as the harness
- * observed it.
+ * still open. A turn its call's time limit ended has words of its own
+ * (`timeLimitCorrection`), whatever kind the engine gives that ending. The
+ * kinds named here are the other failures every engine shares: the three
+ * answer failures the runtime's check returns, and the stop an engine makes
+ * of a turn that streams only whitespace. Any other failure, an engine's
+ * own kinds and a deadline that was not the call's limit included, is
+ * reported as the harness observed it.
  */
 export function inSessionCorrection(failure: PreviousAttemptFailure): string {
+  if (failure.turnLimitMs !== undefined) return timeLimitCorrection(failure.turnLimitMs);
   switch (failure.kind) {
     case "schema-validation":
       return (
@@ -124,17 +127,63 @@ export function inSessionCorrection(failure: PreviousAttemptFailure): string {
         "Your last turn was stopped because it had streamed nothing but whitespace for two minutes. " +
         "The work you had already done stands. Please continue the task from where it stopped and output your final answer."
       );
-    case "TurnTimeoutError":
-      return (
-        `Your last turn was stopped at its time limit before it gave a final answer (${failure.message}). ` +
-        "The work you had already done stands. Please finish what remains and output your final answer; this turn has the same limit."
-      );
     default:
       return (
         `Your last turn did not complete (${failure.kind}: ${failure.message}). ` +
         "Please complete the task and output your final answer now."
       );
   }
+}
+
+/**
+ * What a worker is told when the call's own time limit ended its last turn:
+ * that the limit ran out, that its work stands, that a command it started
+ * may still be running, and the limit of the turn this message begins.
+ *
+ * One text serves every engine, so each sentence is true however the engine
+ * ends a turn at its limit. Some interrupt or end the worker's turn; on
+ * Claude the worker is not stopped at all, Ensemble only stops waiting for
+ * it, and this message can reach it while it is still working, a command of
+ * its own still in flight. So the text says the turn ran out of time and
+ * never that the turn or the worker was stopped, and it asks the worker to
+ * finish what remains, which holds whether the work was cut off or is
+ * still going.
+ *
+ * It repeats nothing of the harness's own account of the failure, which
+ * adds only the limit in milliseconds and, on some engines, an identifier
+ * the worker never sees. It is therefore far shorter than the correction
+ * an engine judges its prompt bound with (`LONGEST_CARRIED_FAILURE`).
+ */
+function timeLimitCorrection(turnLimitMs: number): string {
+  const limit = durationInWords(turnLimitMs);
+  return (
+    `Your last turn ran out of time: its limit of ${limit} passed before you gave a final answer. ` +
+    "The work you have already done stands. A command you started may still be running, so check on it before you start it again. " +
+    `This message begins a new turn with the same limit of ${limit}: finish what remains and give your final answer within it.`
+  );
+}
+
+const DURATION_UNITS: ReadonlyArray<readonly [name: string, milliseconds: number]> = [
+  ["hour", 3_600_000],
+  ["minute", 60_000],
+  ["second", 1_000],
+  ["millisecond", 1]
+];
+
+/**
+ * A whole number of milliseconds as a worker reads it: every unit that has
+ * a share, largest first (`1 minute 30 seconds`), and exact, since the
+ * worker plans its turn by it.
+ */
+function durationInWords(milliseconds: number): string {
+  const parts: string[] = [];
+  let rest = milliseconds;
+  for (const [name, size] of DURATION_UNITS) {
+    const count = Math.floor(rest / size);
+    rest -= count * size;
+    if (count > 0) parts.push(`${count} ${name}${count === 1 ? "" : "s"}`);
+  }
+  return parts.length === 0 ? "0 milliseconds" : parts.join(" ");
 }
 
 /**

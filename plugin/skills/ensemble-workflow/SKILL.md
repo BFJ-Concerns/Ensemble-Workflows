@@ -238,8 +238,11 @@ What the format requires:
   in the body's own scope, so the body cannot declare one of those names
   again at its top level. `const log = …` there fails at load, before any
   worker spawns, with an error at that line listing the names the runtime
-  provides: choose another name. A function or block nested in the body may
-  declare one, which shadows the runtime's inside it.
+  provides: choose another name. A `var` fails the same way wherever it is
+  written outside a nested function, because it belongs to the whole body.
+  A `let` or `const` in a nested block may take one of those names, and so
+  may any declaration inside a nested function; it shadows the runtime's
+  inside that block or function.
 - Return plain JSON data. Await every call the script starts: a script that
   returns while a worker is still running ends the run, and that worker is
   stopped. End with `return`, never `process.exit`, which is intercepted and
@@ -295,10 +298,13 @@ git worktrees.
 
 Pin a model and an effort for every engine a script uses, in `defaults` or
 on the call, and on every single-worker dispatch. Take each of the two from
-the user's request, or from the operator's or the project's own guidance; a
-named target the machine binds also gives a model. Choose a model or an
-effort for the work only where none of these gives that one, and pin what
-you chose.
+the user's request, or from the operator's or the project's own guidance. A
+named target the machine binds gives a model as well, but only where its
+binding carries one, and a call that names `target` cannot pass `model`
+beside it: where the binding carries none, the model is the one `defaults`
+gives for the engine the name is bound to, or else that engine's own
+default. Choose a model or an effort for the work only where none of these
+gives that one, and pin what you chose.
 
 A named target never gives an effort: a binding holds an engine, an
 optional model and an optional fallback chain, and nothing else. So a call
@@ -327,8 +333,10 @@ them first. A call with no effort is refused before it spawns only where a
 bound applies to it, one set for its model, for its engine, or for every
 call: a ceiling set for `codex` alone refuses no `claude` call. Where no
 bound applies, the call runs at the engine's own default, except on `zcode`,
-where it runs at the model's highest listed level. The run record shows the
-level requested and the level served.
+where it runs at the highest level of this vocabulary that ZCode lists for
+the model, or at the last level ZCode lists for it where it lists none of
+them (only `disabled` and `enabled`, say). The run record shows the level
+requested and the level served.
 
 Effort buys search. Where neither the user's request nor the operator's or
 the project's guidance gives a level, choose one by how much the prompt

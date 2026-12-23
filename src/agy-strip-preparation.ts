@@ -174,7 +174,7 @@ export class AgyStripGuard {
   #watcher: AgyStripWatcher | null = null;
   /**
    * The worker's own conversation, how the last turn agy started in it since
-   * the last message fared, and how many steps it held as the first call let
+   * the last message fared, and how many steps it held as the first turn let
    * through since then began: the message's answer is at that step or later.
    */
   #own: { conversation: string; lastTurn: "none" | "checking" | "stopped" | "ran"; from: number | null } | null = null;
@@ -333,12 +333,12 @@ export class AgyStripGuard {
     }
     this.#ranUnder = excluded;
     tellOwn("ran");
+    if (own !== null) own.from ??= steps;
     return this.#letThrough(conversation, steps);
   }
 
   #letThrough(conversation: string, steps: number): true {
     this.#passed.set(conversation, [...this.#passed.get(conversation) ?? [], steps]);
-    if (this.#own?.conversation === conversation) this.#own.from ??= steps;
     return true;
   }
 }

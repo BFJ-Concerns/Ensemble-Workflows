@@ -120,7 +120,7 @@ export interface AgyModelCalls {
    * or null where none has: agy ends a turn on a response that called no tool.
    */
   ended: number | null;
-  /** Whether a message of agy's own follows that response, so another turn has started and not ended. */
+  /** Where there is such a response, whether a message of agy's own follows it, so another turn has started and not ended. */
   followedUp: boolean;
   /** The conversations of those agents. */
   started: string[];
@@ -132,8 +132,13 @@ const AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the followi
 const WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 /** What agy tells a `swarm` worker started from another's conversation, after the copy of that conversation's steps. */
 const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-/** Such a line: the first line of the agent's prompt, how it ended, its conversation, and the start of its answer, which can read like any of them. */
-const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)/gm;
+/**
+ * Such a line: the first line of the agent's prompt, cut to 60 characters,
+ * then how it ended, its conversation, and its answer or error. The prompt
+ * and the answer can each hold text that reads like the part between them, so
+ * this takes the first and the last conversation that can be the agent's.
+ */
+const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
 
 /**
  * Reads every model call a conversation's record shows, whether or not agy
@@ -167,7 +172,6 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
     if (type === "USER_INPUT" && typeof at === "number") {
       after = at;
       calls.ended = null;
-      calls.followedUp = false;
     }
     if (type === "SYSTEM_MESSAGE") calls.followedUp = true;
     if (type === "PLANNER_RESPONSE" && typeof at === "number") {
@@ -183,7 +187,7 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]!);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]!));
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].flatMap(([, first, last]) => [first!, last!]));
     }
   }
   return calls;

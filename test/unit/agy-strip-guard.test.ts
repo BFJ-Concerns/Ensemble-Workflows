@@ -178,12 +178,14 @@ test("an answer waits for its own model call to reach the record", async (t) => 
   const result = step(2, "GENERIC", "a tool's result");
   for (const [begun, late, what] of [
     [asked(0) + toolCalled(1) + result, said(3), "the last call of a turn"],
-    [asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "done"), said(3), "a follow-up"]
+    [asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "done"), said(3), "a follow-up"],
+    [asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "done") + toolCalled(3), said(4), "a follow-up that calls a tool"]
   ] as const) {
     const { guard, call } = await guarded();
     const recordOf = await records(t, { [OWN]: begun });
     guard.sending(OWN);
     await call(OWN, 1);
+    if (what === "a follow-up that calls a tool") await call(OWN, 2);
     const judged = guard.unproven(recordOf, ANSWERED);
     await delay(60);
     await appendFile(recordOf(OWN), late);
@@ -227,23 +229,26 @@ test("a call cancelled before it was answered vouches for no later message", asy
   assert.deepEqual(checked.guard.enforcement, HELD);
 });
 
-test("a workflow's agent is found whatever its prompt and answer read like, and nothing they name is taken for one", async (t) => {
-  const other = "3903ed13-c5c6-43a8-b0da-b31fecd2bb69";
-  const line = `- [agent:self] Look: done (b): "ok": done (${AGENT_ID}): "Tests: passed (unit), last run: done (${other})"`;
-  const unchecked = asked(0) + said(1);
-  const first = "3bf88cc0-271c-4c22-8c1c-dfe5817e0c59";
+test("each agent of a workflow is found whatever its prompt and answer read like, and nothing an answer names is taken for one", async (t) => {
+  const [first, quoting, brief, earlier, other] = ["3bf88cc0-271c-4c22-8c1c-dfe5817e0c59", "e8c81e8a-3870-4fc1-a787-3028af3b42e1", "39f7b494-70ac-4b06-9156-d131958a0c88", "b143605c-dd7a-4214-9292-996f651c48f7", "3903ed13-c5c6-43a8-b0da-b31fecd2bb69"] as const;
+  const agents = [first, AGENT_ID, quoting, brief];
+  const lines = [
+    `- [agent:self] First: done (${first}): "Tests: passed (unit), last run: done (${other})"`,
+    `- [agent:self] ${"\u{1f600}".repeat(59)}…: done (${AGENT_ID}): {"k":"v"}`,
+    `- [agent:self] Redo: done (${earlier}): error (${quoting}): failed to run agent "${quoting}"`,
+    `- [agent:self] Go: done (${brief}): "x: done (${earlier})"`
+  ];
   const recordOf = await records(t, {
-    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n- [agent:self] First: done (${first}): "ok"\n${line}\nLog: x`) + said(3),
-    [first]: unchecked, [AGENT_ID]: unchecked, [other]: unchecked
+    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${lines.join("\n")}\nLog: x`) + said(3),
+    ...Object.fromEntries([...agents, other].map((agent) => [agent, asked(0) + said(1)]))
   });
-  for (const hooked of [true, false]) {
+  for (const unhooked of [null, ...agents]) {
     const { guard, call } = await guarded();
     guard.sending(OWN);
     await call(OWN, 1);
-    await call(first, 1);
-    if (hooked) await call(AGENT_ID, 1);
+    for (const agent of agents) if (agent !== unhooked) await call(agent, 1);
     await call(OWN, 2);
-    assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", hooked ? /^proven$/ : /called its model without running the hook/);
+    assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", unhooked === null ? /^proven$/ : /called its model without running the hook/, unhooked ?? "all hooked");
   }
 });
 
@@ -257,6 +262,21 @@ test("a checked turn still running as agy replies does not hold the answer back"
   assert.equal(await guard.unproven(recordOf, ANSWERED), null);
   await appendFile(recordOf(OWN), toolCalled(3));
   assert.equal(await guard.unproven(recordOf, ANSWERED), null, "nor once it has called a tool");
+});
+
+test("a check begun before a message was sent does not mark where its answer may start", async (t) => {
+  const look = Promise.withResolvers<void>();
+  let looks = 0;
+  const { guard, call } = await guarded(() => (looks += 1) === 2 ? look.promise : Promise.resolve());
+  const recordOf = await records(t, { [OWN]: asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "a swarm worker is done") + said(3) });
+  guard.sending(OWN);
+  await call(OWN, 1);
+  const late = call(OWN, 2);
+  guard.sending(OWN);
+  look.resolve();
+  assert.equal(await late, true);
+  await call(OWN, 5);
+  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/);
 });
 
 test("a cancelled message's response is not taken for the next message's answer", async (t) => {

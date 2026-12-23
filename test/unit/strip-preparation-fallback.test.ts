@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
-import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudeRegistrationTimeoutError, SubstrateRefusedError } from "../../src/errors.js";
+import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, SubstrateRefusedError } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { ChainEngine } from "./chain-engine-fakes.js";
 
@@ -23,7 +23,7 @@ class FallbackEngine extends ChainEngine {
 
 for (const held of [false, true]) {
   for (const schema of [false, true]) {
-    for (const mode of ["dispatch", "registration", "deadline", "unreadable", "unenforced", "missing"] as const) {
+    for (const mode of ["dispatch", "registration", "prompt-editor", "deadline", "unreadable", "unenforced", "missing"] as const) {
       test(`${held ? "held" : "one-shot"} ${schema ? "schema" : "text"} preparation ${mode} preserves the capability/availability boundary`, async () => {
         let requestedWorkers = 0;
         const plane: ClaudeControlPlane = {
@@ -36,6 +36,7 @@ for (const held of [false, true]) {
             if (mode === "dispatch") throw new ClaudeDispatchError("probe substrate refused");
             if (mode === "deadline") throw new SubstrateRefusedError("probe preparation deadline expired");
             if (mode === "registration") throw new ClaudeRegistrationTimeoutError("probe did not register");
+            if (mode === "prompt-editor") throw new ClaudePromptEditorError("probe prompt went to another editor");
             if (mode === "unreadable") throw new Error("unreadable capture");
             return { cliVersion: "test", source: "test capture", tools: [{ name: "Agent", exposure: "loaded" as const }] };
           } })
@@ -57,7 +58,7 @@ for (const held of [false, true]) {
         const session = held ? runtime.createWorkerSession(options) : null;
         try {
           const pending = session ? session.send("restricted", shape) : runtime.agent("restricted", { ...options, ...shape });
-          if (mode === "dispatch" || mode === "registration" || mode === "deadline") {
+          if (mode === "dispatch" || mode === "registration" || mode === "prompt-editor" || mode === "deadline") {
             assert.deepEqual(await pending, schema ? { answer: "fallback" } : "fallback");
             const record = runtime.lastAgentRecord()!;
             assert.equal(record.attempts.length, 2);

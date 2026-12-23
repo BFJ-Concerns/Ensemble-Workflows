@@ -238,6 +238,10 @@ test("a Claude worker that could not start or never showed life is availability;
     { class: "availability", rule: "claude.no-registration" }
   );
   assert.deepEqual(
+    classifyAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-prompt-editor", message: "another editor" } })),
+    { class: "availability", rule: "claude.prompt-editor" }
+  );
+  assert.deepEqual(
     classifyAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-first-life-timeout", message: "no transcript" } })),
     { class: "availability", rule: "claude.no-first-life" }
   );

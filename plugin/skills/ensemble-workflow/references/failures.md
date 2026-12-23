@@ -75,7 +75,7 @@ Every failed attempt is classified from the engine's own diagnostic.
 
 | Class | Covers | What the runtime does |
 |---|---|---|
-| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit or overload that outlasted the engine's own retries, missing or rejected credentials, a process that died or never started, a directory the engine could not use | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
+| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit or overload that outlasted the engine's own retries, missing or rejected credentials, a process that died or never started, a directory the engine could not use, a Claude session whose opening prompt could not be submitted | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
 | output | An empty, unparseable or off-schema answer, or a turn that streamed only whitespace for two minutes | Retries on the same target, telling the worker what was wrong |
 | unclassified | Everything else: a deadline, a schema Codex rejected, a request the provider rejected, a bad model name, a diagnostic no rule recognised | Retries on the same target, and leaves any fallback chain unconsulted |
 

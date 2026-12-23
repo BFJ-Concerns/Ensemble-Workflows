@@ -125,6 +125,7 @@ export interface EngineAttemptFailure {
     | "claude-poll-timeout"
     | "claude-first-life-timeout"
     | "claude-registration-timeout"
+    | "claude-prompt-editor"
     | "claude-blocked"
     | "claude-valve-error"
     | "claude-delivery-error"

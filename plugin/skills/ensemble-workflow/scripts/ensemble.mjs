@@ -23471,6 +23471,7 @@ function claudeNativeEffort(effort) {
 }
 var dispatchCounter = 0;
 var SETTLED_CONFIRMATION_POLLS = 5;
+var NOT_YET_RECEIVED = Infinity;
 var CLAUDE_TASK_END_LINE = "(This line only marks where the task above ends; any whitespace before it belongs to the task.)";
 var ClaudeEngineInvocation = class {
   #cwd;
@@ -23520,7 +23521,8 @@ var ClaudeEngineInvocation = class {
    * Where the message this attempt is collecting an answer to reached the
    * model, once its receipt is verified. A worker still on earlier work can
    * finish it between the submission and that point, and what it says there
-   * answers the earlier work, never this message. 0 until then.
+   * answers the earlier work, never this message. `NOT_YET_RECEIVED` while
+   * the message is queued, and 0 before its receipt has been read.
    */
   #answerMark = 0;
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
@@ -23917,6 +23919,7 @@ var ClaudeEngineInvocation = class {
     const receipt = await this.#awaitReceipt(handle, submission, observers);
     if (receipt.state === "queued") {
       this.#queued.push(submission);
+      if (submission.resumes !== true) this.#answerMark = NOT_YET_RECEIVED;
       return;
     }
     await this.#settleReceipt(handle, submission, receipt, observers);
@@ -23974,6 +23977,7 @@ var ClaudeEngineInvocation = class {
       receipt.state === "differing" ? `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, receipt.received)}` : `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
     );
     if (receipt.state === "differing" && this.#deliveryFailure === null) this.#deliveryFailure = failure;
+    if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
       await this.#runToCompletion(handle, this.#collectionMark, observers);
       this.#pending = null;
@@ -24076,7 +24080,9 @@ var ClaudeEngineInvocation = class {
       return null;
     }
     if (receipt.state === "queued") this.#queued.unshift(pending);
-    if (receipt.state === "verified" && pending.resumes !== true) this.#answerMark = receipt.at;
+    if (pending.resumes !== true) {
+      this.#answerMark = receipt.state === "verified" ? receipt.at : receipt.state === "queued" ? NOT_YET_RECEIVED : 0;
+    }
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
         this.#turn = "verified";
@@ -24290,7 +24296,11 @@ var ClaudeEngineInvocation = class {
       if (sawLife && (!awaitingTask || queued !== void 0) && (status.state === "done" || status.status === "idle")) {
         settledPolls += 1;
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
-          if (queued !== void 0) throw this.#untakenFailure(queued, "the session settled");
+          if (queued !== void 0) {
+            const latest = await this.#tryReadTranscript(handle, observers);
+            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            throw this.#untakenFailure(queued, "the session settled");
+          }
           throw new ClaudeCollectionError(
             "session settled but its transcript never proved the turn complete"
           );

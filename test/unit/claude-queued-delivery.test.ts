@@ -64,7 +64,12 @@ class ScriptedSession implements ClaudeControlPlane {
     this.messages.push(message);
     await this.onMessage(this, message, this.messages.length - 1);
   }
-  async poll(): Promise<ClaudeSessionStatus> { return { ...this.status, present: true }; }
+  /** Something that happens while the roster is being asked. */
+  onPoll: () => Promise<void> = async () => {};
+  async poll(): Promise<ClaudeSessionStatus> {
+    await this.onPoll();
+    return { ...this.status, present: true };
+  }
   async transcriptPath(): Promise<string> { return this.#path; }
   async stop(): Promise<void> {}
   async close(): Promise<void> {}
@@ -136,7 +141,7 @@ for (const [name, rows] of [["the running turn", absorbed], ["a turn of its own"
 test("a turn that runs out of time with its message still queued sends nothing more, and its retry takes the answer", async () => {
   await withSession(async (session, message, index) => {
     if (index === 0) return session.write(says("on it", "tool_use"));
-    await session.write(enqueued(message));
+    await session.write(enqueued(message), says("the late answer to the first turn"));
     session.later(async () => {
       await session.write(...absorbed(message), says("the second answer"));
       session.status = IDLE;
@@ -144,7 +149,9 @@ test("a turn that runs out of time with its message still queued sends nothing m
   }, SHORT_TURN_MS, async (session, plane) => {
     assert.equal(failed(await session.beginTurn("first", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
     const second = session.beginTurn("second", {});
-    const timedOut = failed(await second.runAttempt({ attempt: 1 }));
+    const unanswered = await second.runAttempt({ attempt: 1 });
+    assert.equal(unanswered.text, "", "the first turn's answer was kept as the second's");
+    const timedOut = failed(unanswered);
     assert.deepEqual(timedOut, {
       kind: "claude-poll-timeout", message: `worker did not complete within ${SHORT_TURN_MS}ms, and the follow-up turn was still queued behind its running turn`
     });
@@ -186,6 +193,28 @@ for (const [name, account, end] of [
     });
   });
 }
+
+test("a queued message answered while the roster is being asked whether the session is at rest is not taken for undelivered", async () => {
+  await withSession(async (session, message, index) => {
+    if (index === 0) {
+      session.status = IDLE;
+      return session.write(says("first answer"));
+    }
+    await session.write(enqueued(message));
+    // The fifth reading of a session at rest is the one that settles it.
+    let polls = 0;
+    session.onPoll = async () => {
+      polls += 1;
+      if (polls === 5) await session.write(...absorbed(message), says("second answer"));
+    };
+  }, TURN_MS, async (session, plane) => {
+    assert.equal((await session.beginTurn("first", {}).runAttempt({ attempt: 1 })).text, "first answer");
+    const result = await session.beginTurn("second", {}).runAttempt({ attempt: 1 });
+    assert.equal(result.attemptFailure, undefined);
+    assert.equal(result.text, "second answer");
+    assert.equal(plane.messages.length, 2);
+  });
+});
 
 test("a nudge the blocked turn takes in is delivered, and the answer it resumed is taken", async () => {
   await withSession(async (session, message, index) => {

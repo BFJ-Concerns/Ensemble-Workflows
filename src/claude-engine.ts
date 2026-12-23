@@ -157,6 +157,9 @@ let dispatchCounter = 0;
 // bound exists to remove.
 const SETTLED_CONFIRMATION_POLLS = 5;
 
+/** Where a message still queued behind earlier work reached the model: past every entry so far, so none of them answers it. */
+const NOT_YET_RECEIVED = Infinity;
+
 /**
  * The line that follows a task ending in whitespace when nothing else
  * would, so Claude's trimming of the message's end leaves the task whole.
@@ -307,7 +310,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * Where the message this attempt is collecting an answer to reached the
    * model, once its receipt is verified. A worker still on earlier work can
    * finish it between the submission and that point, and what it says there
-   * answers the earlier work, never this message. 0 until then.
+   * answers the earlier work, never this message. `NOT_YET_RECEIVED` while
+   * the message is queued, and 0 before its receipt has been read.
    */
   #answerMark = 0;
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
@@ -796,6 +800,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const receipt = await this.#awaitReceipt(handle, submission, observers);
     if (receipt.state === "queued") {
       this.#queued.push(submission);
+      if (submission.resumes !== true) this.#answerMark = NOT_YET_RECEIVED;
       return;
     }
     await this.#settleReceipt(handle, submission, receipt, observers);
@@ -866,6 +871,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         : `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
     );
     if (receipt.state === "differing" && this.#deliveryFailure === null) this.#deliveryFailure = failure;
+    // The turn to follow is whatever the session made of the text it got.
+    if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
       await this.#runToCompletion(handle, this.#collectionMark, observers);
       this.#pending = null;
@@ -988,7 +995,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       return null;
     }
     if (receipt.state === "queued") this.#queued.unshift(pending);
-    if (receipt.state === "verified" && pending.resumes !== true) this.#answerMark = receipt.at;
+    if (pending.resumes !== true) {
+      this.#answerMark = receipt.state === "verified" ? receipt.at : receipt.state === "queued" ? NOT_YET_RECEIVED : 0;
+    }
     if (pending.answersTurn) {
       if (pending.carriesTurn && receipt.state === "verified") {
         // Preserve this task receipt before following work that may itself
@@ -1253,7 +1262,13 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       if (sawLife && (!awaitingTask || queued !== undefined) && (status.state === "done" || status.status === "idle")) {
         settledPolls += 1;
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
-          if (queued !== undefined) throw this.#untakenFailure(queued, "the session settled");
+          if (queued !== undefined) {
+            // The session can take the message, and settle on its answer,
+            // while the roster is being asked.
+            const latest = await this.#tryReadTranscript(handle, observers);
+            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            throw this.#untakenFailure(queued, "the session settled");
+          }
           throw new ClaudeCollectionError(
             "session settled but its transcript never proved the turn complete"
           );

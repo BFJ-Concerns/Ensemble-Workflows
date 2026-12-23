@@ -187,7 +187,10 @@ Each worker is one session of Google's Antigravity CLI.
   `~/.gemini/skills` or a plugin. The error names the skill. The strip is
   confirmed again as each turn starts, `agy`'s automatic follow-ups and
   subagents included, which adds about a second. A skill added during the
-  run is hidden, or the call is refused if `agy` cannot hide it. An `agents`
+  run is hidden, or the call is refused if `agy` cannot hide it. The call is
+  also refused, and the answer dropped, where `agy`'s own record shows a turn
+  that ran without the check or cannot be read; a held session is then
+  refused every later message, so open a new one. An `agents`
   strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …

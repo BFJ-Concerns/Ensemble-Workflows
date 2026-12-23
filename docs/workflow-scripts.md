@@ -832,7 +832,15 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   shows; the task is not sent twice. If agy cannot hide the new skill, the
   worker's turn is stopped there and the call is refused, naming the skill.
   A strip is also refused where agy does not run the hook or does not heed
-  it, which is tried before the first worker starts.
+  it. This is tried before the first worker starts. agy lets a turn go ahead
+  when its hook does not run, so Ensemble also checks before it takes an
+  answer: agy's own record of the conversation, and of each subagent, `swarm`
+  worker or workflow agent it started, must show no model call the hook did
+  not ask about. An answer with an unchecked turn behind it is refused, and so
+  is one whose record cannot be read. In a held session every later message
+  is refused too, because the unchecked turn stays in the conversation. The
+  error for a strip that fails while a worker runs says the worker had
+  started.
 
   The worker sees the private directory as a second workspace, whose top
   level is read-only. Its shell can still run `agy` itself.

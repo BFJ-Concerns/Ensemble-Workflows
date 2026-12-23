@@ -283,7 +283,8 @@ export interface EngineAdapter {
    * target, after the placement opens and before the invocation or
    * session is created. That covers each chain target and a held
    * session's creating turn; retries reuse the result and later turns keep
-   * it. The record's strip entry takes the returned `enforcement`, and
+   * it. The record's strip entry takes the returned `enforcement`, until a
+   * turn reports its own (`TurnResult.stripEnforcement`), and
    * `EngineTurnOptions.preparedStrip` carries the object to the dispatch.
    * A rejection with `CapabilityStripUnsupportedError` refuses the worker
    * before it spawns. A substrate refusal is recorded as an availability

@@ -16,6 +16,7 @@ import {
   isPreparedAgyStrip,
   type AgyCustomisation,
   type AgyPromptSurface,
+  type AgyRepliedTurn,
   type AgyStripGuard,
   type AgySurfaceRequest
 } from "./agy-strip-preparation.js";
@@ -127,7 +128,8 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   before the worker starts (`agy-strip-preparation.ts`), and a worker that
  *   does not show it loaded is stopped before its first prompt. While it
  *   runs, every turn agy starts in it waits for a check that nothing the
- *   strip removes is back (`AgyStripGuard`).
+ *   strip removes is back, and no answer is taken while agy's record shows a
+ *   turn that ran without one (`AgyStripGuard`).
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -289,22 +291,22 @@ class AgyWorker {
   #listener: ((update: AcpSessionUpdate) => void) | null = null;
   #exitListener: ((exit: AcpExit) => void) | undefined;
   #stop: Promise<CommandStop> | null = null;
-  /** agy's own record of this session's conversation. */
-  #record: string;
+  /** Where agy keeps its own record of a conversation. */
+  #recordOf: (conversation: string) => string;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
   /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
   #unjudged = false;
 
   private constructor(
-    client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, record: string,
+    client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
     guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
   ) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
-    this.#record = record;
+    this.#recordOf = recordOf;
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -350,8 +352,8 @@ class AgyWorker {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
-      const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, settings.guard ?? null, (worker) => {
+      const recordOf = (conversation: string): string => agyConversationRecordPath(launch.env, settings.cwd, conversation);
+      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
@@ -400,6 +402,15 @@ class AgyWorker {
   async wroteLast(message: string): Promise<boolean> {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
+  }
+
+  /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
+  async unprovenStrip(turn: AgyRepliedTurn): Promise<Error | null> {
+    return await this.guard?.unproven(this.#recordOf, turn) ?? null;
+  }
+
+  get #record(): string {
+    return this.#recordOf(this.session.id);
   }
 
   /** Notes a turn that ended without a reply to judge. */
@@ -613,11 +624,48 @@ function trackCommand(commands: Set<string>, { name, toolCallId, status }: JsonO
 }
 
 /**
+ * One wait, after a message's reply, for the turn agy starts by itself. Every
+ * timer armed for the wait is its own and ends with it, so none reaches the
+ * message sent next or a later turn.
+ */
+class FollowUpWait {
+  #outcome = Promise.withResolvers<AcpExit | null>();
+  #timers = new Map<"settle" | "silence" | "restart", NodeJS.Timeout>();
+  #over = false;
+
+  /** Resolves as the wait ends: with the worker's exit where that ended it, else null. */
+  get ended(): Promise<AcpExit | null> {
+    return this.#outcome.promise;
+  }
+
+  get over(): boolean {
+    return this.#over;
+  }
+
+  /** Arms a timer in place of the last of its name. */
+  arm(name: "settle" | "silence" | "restart", ms: number, act: () => void): void {
+    this.disarm(name);
+    if (!this.#over) this.#timers.set(name, setTimeout(act, ms));
+  }
+
+  disarm(...names: ("settle" | "silence" | "restart")[]): void {
+    for (const name of names) clearTimeout(this.#timers.get(name));
+  }
+
+  end(exit: AcpExit | null = null): void {
+    this.#over = true;
+    this.disarm(...this.#timers.keys());
+    this.#outcome.resolve(exit);
+  }
+}
+
+/**
  * Holds the attempt open across agy's out-of-turn command updates and
  * automatic response. The deadline and whitespace bound still apply, and
  * silence after the prompt reply has a bound of its own. A stripped worker
  * also answers to its guard: a turn it stopped for listing a new skill is
- * taken up again, and a strip that can no longer be delivered ends the turn.
+ * taken up again, a strip that can no longer be delivered ends the turn, and
+ * a reply is an answer only once every turn behind it is known to be checked.
  */
 async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
   const { message, taskFile } = sent;
@@ -632,15 +680,12 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   };
   let stopping: AgyTurnStop | null = null;
   let grace: NodeJS.Timeout | undefined;
-  let settleFollowUp: NodeJS.Timeout | undefined;
-  let silence: NodeJS.Timeout | undefined;
-  let restart: NodeJS.Timeout | undefined;
+  /** The wait in force, from a reply that leaves agy at work until its follow-up settles. */
+  let wait: FollowUpWait | null = null;
   const stop = (reason: AgyTurnStop): void => {
     if (stopping !== null) return;
     stopping = reason;
-    clearTimeout(settleFollowUp);
-    clearTimeout(silence);
-    clearTimeout(restart);
+    wait?.disarm("settle", "silence", "restart");
     worker.session.cancel();
     // The stop is the caller's to account: it finds the worker closed.
     grace = setTimeout(() => { void worker.close(); }, CANCEL_GRACE_MS);
@@ -648,20 +693,24 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const whitespace = new WhitespaceStream(startedAt, () => stop({ kind: "whitespace" }));
   const deadline = timeoutMs === undefined ? undefined : setTimeout(() => stop({ kind: "deadline" }), timeoutMs);
   const commands = new Set<string>();
-  const resetSilence = (): void => {
-    clearTimeout(silence);
-    silence = setTimeout(() => stop({ kind: "background-silence", commands: [...commands] }), FOLLOW_UP_SILENCE_MS);
+  const { guard } = worker;
+  const resetSilence = (waiting: FollowUpWait): void => {
+    waiting.arm("silence", FOLLOW_UP_SILENCE_MS, () => stop({ kind: "background-silence", commands: [...commands] }));
   };
-  let followUp = Promise.withResolvers<AcpExit | null>();
-  let waiting = false;
   /**
-   * Ends the turn on a notice that came while shell commands still ran,
-   * unless the words are the worker's own. agy may follow up on the commands
-   * later, but the request the notice stands for has failed; cancelling ends
-   * them, so a held session does not answer its next message with them.
+   * Ends the turn on a notice that came while agy was still at work, unless
+   * the words are the worker's own. agy may follow up on its commands later,
+   * but the request the notice stands for has failed; cancelling ends them,
+   * so a held session does not answer its next message with them. Reading
+   * whose words they are takes time, so the notice counts for nothing once
+   * its wait is over or it is `superseded` by something later.
    */
-  const failOn = async (notice: string): Promise<void> => {
-    if (!await worker.wroteLast(notice)) stop({ kind: "notice", notice });
+  const failOn = async (notice: string, waiting: FollowUpWait, superseded: () => boolean): Promise<void> => {
+    const own = await worker.wroteLast(notice);
+    if (own || waiting.over || stopping !== null || superseded()) return;
+    stop({ kind: "notice", notice });
+    // With no command left to cancel, nothing would show that the cancel took.
+    if (commands.size === 0) waiting.end();
   };
   let seen = false;
   let messageId: unknown;
@@ -671,9 +720,10 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       seen = true;
       safely(() => context.onLiveEvidence?.());
     }
+    const waiting = wait;
     const text = update.kind === "agent_message_chunk" ? acpUpdateText(update) : null;
     if (text !== null) {
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       turn.firstDeltaAt ??= update.receivedAt;
       turn.allText += text;
       turn.finalText += text;
@@ -684,79 +734,80 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       // agy sends no usage after a notice that ends the automatic follow-up.
       const { notice } = turn;
-      if (notice !== null && waiting && stopping === null) {
-        settleFollowUp = setTimeout(() => {
-          if (commands.size === 0) followUp.resolve(null);
-          else void failOn(notice);
-        }, FOLLOW_UP_SETTLE_MS);
+      if (notice !== null && waiting !== null && stopping === null) {
+        // Only words sent with nothing left running can be the follow-up itself.
+        const last = commands.size === 0;
+        waiting.arm("settle", FOLLOW_UP_SETTLE_MS, () => {
+          if (last) waiting.end();
+          else void failOn(notice, waiting, () => turn.notice !== notice);
+        });
       }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       // News of a running command does not put off a notice's check.
-      if (update.kind === "tool_call" || turn.notice === null) clearTimeout(settleFollowUp);
+      if (update.kind === "tool_call" || turn.notice === null) waiting?.disarm("settle");
       const { toolCallId, status } = update.body;
       const backgroundCommand = typeof toolCallId === "string" && commands.has(toolCallId);
       trackCommand(commands, update.body);
       // After end_turn, cancel can end a background command without a second
       // prompt reply. A failed update for the last outstanding command is
       // evidence of cancellation; an unrelated tool failure is not.
-      if (waiting && stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) {
-        followUp.resolve(null);
-      }
+      if (stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) waiting?.end();
       turn.finalText = "";
       // A command that ends after a notice is no word from the model.
       if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       whitespace.observeActivity();
     } else if (update.kind === "usage_update") {
       // The model spoke last, so its words are not a notice.
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       turn.notice = null;
     }
-    if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
-      // The automatic response has no RPC reply. After its text and usage
-      // update, leave room for a tool announcement from the same model step.
-      clearTimeout(settleFollowUp);
-      settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
+    if (waiting !== null && !waiting.over && stopping === null) {
+      if (update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
+        // The automatic response has no RPC reply. After its text and usage
+        // update, leave room for a tool announcement from the same model
+        // step, and for another turn still being checked.
+        waiting.arm("settle", FOLLOW_UP_SETTLE_MS, () => { if (guard?.checking !== true) waiting.end(); });
+      }
+      resetSilence(waiting);
     }
-    if (waiting && stopping === null) resetSilence();
     safely(() => context.onOutput?.());
-  }, (exit) => followUp.resolve(exit));
-  const { guard } = worker;
-  /** Ends the wait for a follow-up the guard stopped, unless agy starts it again by itself. */
-  const awaitRestart = (): void => {
-    clearTimeout(restart);
-    if (waiting && stopping === null) restart = setTimeout(() => followUp.resolve(null), STOPPED_TURN_RESTART_MS);
+  }, (exit) => wait?.end(exit));
+  /** Ends the wait for a follow-up that was stopped, unless agy starts it again by itself. */
+  const awaitRestart = (waiting: FollowUpWait): void => {
+    if (stopping === null) waiting.arm("restart", STOPPED_TURN_RESTART_MS, () => waiting.end());
+    else if (commands.size === 0) waiting.end();
   };
   guard?.watch({
-    onTurnStart: () => {
-      clearTimeout(restart);
-      // A follow-up starting now has nothing to show until it is answered.
-      clearTimeout(settleFollowUp);
-    },
-    onTurnStopped: awaitRestart,
+    // A follow-up starting now has nothing to show until it is answered.
+    onTurnStart: () => wait?.disarm("restart", "settle"),
+    onTurnStopped: () => { if (wait !== null) awaitRestart(wait); },
     onRefused: (error) => stop({ kind: "strip-refused", error })
   });
   const converse = async (text: string): Promise<AcpPromptResult> => {
+    wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: new Date().toISOString(), text }));
     guard?.sending(worker.session.id);
     let left: string | null = null;
     const reply = await worker.session.prompt(text, (reply) => {
       turn.replies.push(reply);
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
-      if (stopping === null && reply.stopReason === "end_turn" && commands.size > 0) {
+      if (stopping === null && reply.stopReason === "end_turn" && (commands.size > 0 || guard?.checking === true)) {
         left = turn.notice;
         turn.finalText = "";
         turn.notice = null;
-        waiting = true;
-        resetSilence();
-        if (guard?.leftStopped === true) awaitRestart();
+        wait = new FollowUpWait();
+        resetSilence(wait);
+        if (guard?.leftStopped === true) awaitRestart(wait);
       }
     });
-    if (left !== null) await failOn(left);
-    if (waiting) {
-      const exit = await followUp.promise;
+    // Set as the reply was read, which the compiler does not see.
+    const waiting = wait as FollowUpWait | null;
+    if (waiting !== null) {
+      if (left !== null) await failOn(left, waiting, () => false);
+      const exit = await waiting.ended;
       if (exit !== null) {
         const error = new AcpExitedError(describeExit(exit));
         throw attachWorkerExitStatus(error, { exitCode: exit.exitCode, signal: exit.signal });
@@ -767,14 +818,10 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   try {
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
-      waiting = false;
-      followUp = Promise.withResolvers();
       turn.finalText = "";
+      // Whitespace the stopped turn showed says nothing of the message that takes it up.
+      whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
-    }
-    if (guard?.unasked === true && reply.usage !== null) {
-      stopping ??= { kind: "strip-refused", error: new CapabilityStripUnsupportedError("agy", "skills",
-        "agy called its model without running the hook that stops a turn listing a skill added during the run") };
     }
     turn.ending = stopping ?? { kind: "replied", reply };
   } catch (error) {
@@ -794,9 +841,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   } finally {
     clearTimeout(deadline);
     clearTimeout(grace);
-    clearTimeout(settleFollowUp);
-    clearTimeout(silence);
-    clearTimeout(restart);
+    (wait as FollowUpWait | null)?.end();
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);
@@ -810,6 +855,11 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     // A timer or subagent the failed turn left would wake the session during its next message.
     if (turn.notice !== null) worker.session.cancel();
+    const unproven = await worker.unprovenStrip({
+      answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
+      metered: turn.replies.some(({ usage }) => usage !== null)
+    });
+    if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
     worker.leaveUnjudged();
     if (ending.kind === "notice") turn.notice = ending.notice;
@@ -903,8 +953,10 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
     ...(ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true })
   };
   const model = worker.model;
+  const { guard } = worker;
   return {
     text: turn.finalText,
+    ...(guard !== null ? { stripEnforcement: ending.kind === "strip-refused" ? {} : guard.enforcement } : {}),
     ...(model !== null ? { resolvedModel: model } : {}),
     ...(worker.effort !== null ? { resolvedEffort: worker.effort } : {}),
     deltaText: turn.allText,

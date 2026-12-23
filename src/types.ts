@@ -1,6 +1,6 @@
 import type { EffortPolicy } from "./effort-resolution.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
-import type { StrippableCapability } from "./capability-stripping.js";
+import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
 import type { DispatchRemap } from "./dispatch-remap.js";
 import type { MachineFallback } from "./fallback-source.js";
 import type { NamedTargets } from "./named-targets.js";
@@ -518,6 +518,13 @@ export interface TurnResult {
    * omission means the runtime has no observation to record.
    */
   transcriptCapture?: "retained" | "lost";
+  /**
+   * How the worker's strip was enforced up to the end of this turn, in place
+   * of what its preparation recorded; empty where the turn showed the strip
+   * did not hold. Only an engine whose enforcement can change while a worker
+   * runs reports it.
+   */
+  stripEnforcement?: Partial<Record<StrippableCapability, DischargedEnforcement>>;
   /** Engine-specific operational evidence retained by the durable attempt record. */
   diagnostics?: JsonObject;
 }

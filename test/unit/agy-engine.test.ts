@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { ChildProcess, execFileSync } from "node:child_process";
+import { closeSync, constants, existsSync, openSync } from "node:fs";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 
 import { AcpClient } from "../../src/acp-client.js";
+import { agyConversationRecordPath } from "../../src/agy-conversation-record.js";
 import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../src/agy-engine.js";
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
@@ -42,6 +43,8 @@ interface AgentScript {
   agentsFail?: true | "signed-in";
   stillOffers?: string[];
   hooks?: "never" | "unheeded" | "signed-out";
+  unhooked?: number[];
+  keepsNoRecord?: true;
   addsFirst?: string;
   afterReply?: Record<string, unknown>[];
   onCancel?: Record<string, unknown>[];
@@ -532,31 +535,187 @@ test("a stopped follow-up is taken up while a command agy already replied for st
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"], timeoutMs: 20_000 }), NOTHING_LISTED);
 });
 
+/** A guard whose checks the test plays, and the prepared strip that carries it. */
+function scriptedGuard(): { guard: { checking: boolean; leftStopped: boolean }; preparedStrip: PreparedStrip; watcher: () => AgyStripWatcher } {
+  let watching: AgyStripWatcher | null = null;
+  const guard = {
+    env: {}, enforcement: {}, checking: false, leftStopped: false, close: () => undefined, unproven: async () => null,
+    watch: (given: AgyStripWatcher | null) => { watching = given; },
+    sending: () => { guard.leftStopped = false; }
+  };
+  const customisation = { directory: "/strip", agent: null, marker: "loaded" };
+  return {
+    guard, watcher: () => watching!,
+    preparedStrip: { engine: "agy", requested: ["skills"], enforcement: {}, customisation, guard: async () => guard } as unknown as PreparedStrip
+  };
+}
+
+/** Shows a stripped worker's strip loaded, and waits for its first message. */
+const untilPrompted = (agent: ReturnType<typeof inProcessAgent>): Promise<void> => until(() => {
+  agent.update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "loaded" }] });
+  return agent.prompts.length === 1;
+});
+
+const command = (toolCallId: string): Record<string, unknown> => ({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
+const ended = (toolCallId: string): Record<string, unknown> => ({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+const OCCUPANCY = { sessionUpdate: "usage_update", used: 500, size: 1000 };
+
+test("the silence bound of a wait does not run on through the message that takes up its stopped turn", async (t) => {
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const { guard, preparedStrip, watcher } = scriptedGuard();
+  const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+  await untilPrompted(agent);
+  agent.update(command("short"));
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update(ended("short"));
+  await flush();
+  watcher().onTurnStart();
+  guard.leftStopped = true;
+  watcher().onTurnStopped();
+  t.mock.timers.tick(2_000);
+  await until(() => agent.prompts.length === 2);
+  t.mock.timers.tick(20 * 60_000);
+  assert.equal(agent.cancels(), 0);
+  agent.update(say("Done.").update);
+  agent.prompts[1]?.answer("end_turn");
+  assert.equal((await pending).text, "Done.");
+});
+
+test("a restarted turn still being checked when agy replies is waited for, and its follow-up is the answer", async (t) => {
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const { guard, preparedStrip, watcher } = scriptedGuard();
+  let settled = false;
+  const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 })
+    .finally(() => { settled = true; });
+  await untilPrompted(agent);
+  agent.update(say("Waiting on it.").update);
+  guard.checking = true;
+  watcher().onTurnStart();
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  // The usage of the words before it can come after the check began.
+  agent.update(say("Still waiting.").update);
+  agent.update(OCCUPANCY);
+  await flush();
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(agent.prompts.length, 1, "no blank message is sent beside the restart");
+  guard.checking = false;
+  agent.update(tool("t1").update as Record<string, unknown>);
+  agent.update(say("Done.").update);
+  agent.update(OCCUPANCY);
+  await flush();
+  t.mock.timers.tick(1_000);
+  assert.equal((await pending).text, "Done.");
+});
+
+/** An in-process agent whose worker keeps agy's record of its conversation in a directory of the test's. */
+async function recordedAgent(t: TestContext): Promise<{ agent: ReturnType<typeof inProcessAgent>; adapter: AgyEngineAdapter; record: string }> {
+  const home = await skillsDirectory(t);
+  const record = agyConversationRecordPath({ HOME: home }, home, "held");
+  await mkdir(path.dirname(record), { recursive: true });
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands, workerEnv: { HOME: home } });
+  t.after(() => adapter.close());
+  return { agent, adapter, record };
+}
+
+test("a worker's own warning line does not end the wait when its last command ends just after it", async (t) => {
+  const { agent, adapter, record } = await recordedAgent(t);
+  const warning = notice("Nearly there.");
+  await writeFile(record, `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", content: warning.update.content.text })}\n`);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  let settled = false;
+  const pending = adapter.createInvocation("go", { cwd: process.cwd() }).runAttempt({ attempt: 1 }).finally(() => { settled = true; });
+  await until(() => agent.prompts.length === 1);
+  agent.update(command("long"));
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update(warning.update);
+  agent.update(ended("long"));
+  await flush();
+  t.mock.timers.tick(250);
+  await new Promise((resolve) => setImmediate(() => void readFile(record).then(resolve)));
+  for (let turns = 0; turns < 20; turns += 1) await flush();
+  assert.equal(settled, false);
+  agent.update(say("All done.").update);
+  agent.update(OCCUPANCY);
+  await flush();
+  t.mock.timers.tick(250);
+  assert.equal((await pending).text, "All done.");
+});
+
+test("a notice whose words are still being looked up when its turn ends does not cancel the next turn", async (t) => {
+  const { agent, adapter, record } = await recordedAgent(t);
+  // Reading a named pipe lasts until its writer closes it.
+  const pipe = path.join(path.dirname(record), "pipe");
+  execFileSync("mkfifo", [pipe]);
+  await link(pipe, record);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const session = adapter.createSession({ cwd: process.cwd() }, { onLost: () => assert.fail("the held session was lost") });
+  const first = session.beginTurn("one", {}).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 1);
+  agent.update(command("long"));
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update(notice("Nearly there.").update);
+  await flush();
+  t.mock.timers.tick(250);
+  let writer: number | undefined;
+  await until(() => {
+    try { writer ??= openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK); } catch { /* Nobody reads it yet. */ }
+    return writer !== undefined;
+  });
+  await rm(record);
+  await writeFile(record, "");
+  agent.update(ended("long"));
+  agent.update(say("One.").update);
+  agent.update(OCCUPANCY);
+  await flush();
+  t.mock.timers.tick(250);
+  assert.equal((await first).text, "One.");
+
+  const second = session.beginTurn("two", {}).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 2);
+  agent.update(command("another"));
+  closeSync(writer!);
+  await readFile(record);
+  for (let turns = 0; turns < 20; turns += 1) await flush();
+  assert.equal(agent.cancels(), 0);
+  agent.update(ended("another"));
+  agent.update(say("Two.").update);
+  agent.prompts[1]?.answer("end_turn");
+  assert.equal((await second).text, "Two.");
+});
+
 for (const restarts of [false, true]) {
   test(`a follow-up stopped after agy's reply ${restarts ? "is agy's to start again" : "is taken up by a blank message where agy leaves it"}`, async (t) => {
     const agent = inProcessAgent(t);
     const adapter = new AgyEngineAdapter({ commands: agent.commands });
     t.after(() => adapter.close());
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
-    let watcher: AgyStripWatcher | null = null;
-    const guard = { env: {}, unasked: false, leftStopped: false, close: () => undefined, watch: (given: AgyStripWatcher | null) => { watcher = given; }, sending: () => { guard.leftStopped = false; } };
-    const preparedStrip = { engine: "agy", requested: ["skills"], enforcement: {}, customisation: { directory: "/strip", agent: null, marker: "loaded" }, guard: async () => guard } as unknown as PreparedStrip;
+    const { guard, preparedStrip, watcher } = scriptedGuard();
     const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
-    await until(() => {
-      agent.update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "loaded" }] });
-      return agent.prompts.length === 1;
-    });
+    await untilPrompted(agent);
     agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId: "short", status: "in_progress" });
     agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
     await flush();
     agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
     await flush();
-    watcher!.onTurnStart();
+    watcher().onTurnStart();
     guard.leftStopped = true;
-    watcher!.onTurnStopped();
+    watcher().onTurnStopped();
     t.mock.timers.tick(1_000);
     if (restarts) {
-      watcher!.onTurnStart();
+      watcher().onTurnStart();
       guard.leftStopped = false;
     }
     t.mock.timers.tick(5_000);
@@ -599,6 +758,7 @@ test("a skill agy cannot hide, added while a stripped worker runs, ends the turn
   const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
   await assert.rejects(session.beginTurn("first", {}).runAttempt({ attempt: 1 }), (error: unknown) =>
     error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message)
+    && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message)
     && failedTurnResultOf(error)?.deltaText === "so far" && failedTurnResultOf(error)?.transcripts?.length === 1);
   await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError, "while it is there");
   await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
@@ -619,6 +779,49 @@ test("an agy that does not stop a turn at the hook a skills strip needs is refus
   assert.match(unheeded.message, /did not heed the hook/);
   assert.equal(signedOut.workers, 1);
   assert.match(signedOut.message, /called its model without running the hook/);
+});
+
+for (const [kind, script, messages] of [
+  ["a first message, whose reply carries no usage", { unhooked: [0], turns: [[say("unguarded"), UNMETERED]] }, 1],
+  ["a later message", { unhooked: [1], turns: [[say("guarded")], [say("unguarded")]] }, 2],
+  ["an automatic follow-up", { unhooked: [1], turns: [[tool("t1"), { turn: true }, say("unguarded")]] }, 1],
+  ["a subagent's", { unhooked: [1], turns: [[{ turn: tmpdir() }, say("told by an unguarded subagent")]] }, 1]
+] as [string, AgentScript, number][]) {
+  test(`a stripped agy worker's answer is refused where the hook did not run for a turn: ${kind}`, async (t) => {
+    const { runtime } = await scriptedRuntime(t, script);
+    const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
+    t.after(() => session.close());
+    for (let guarded = 1; guarded < messages; guarded += 1) assert.equal(await session.send("go"), "guarded");
+    await assert.rejects(session.send("go"), (error: unknown) => error instanceof CapabilityStripUnsupportedError
+      && /called its model without running the hook/.test(error.message)
+      && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message));
+    assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} }, "the record claims no strip");
+    await assert.rejects(session.send("again"), CapabilityStripUnsupportedError, "the unguarded turn is still in the conversation");
+  });
+}
+
+test("a stripped agy worker's answer is refused where agy's record does not show its model call", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { keepsNoRecord: true, turns: [[say("who knows")]] });
+  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["skills"] }), /record of the conversation \(.*transcript_full\.jsonl\) does not show/);
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"] }), "who knows", "an agents strip rests on the agent agy loaded");
+});
+
+test("a stripped agy worker's record names the skills hidden while it ran", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { runtime } = await scriptedRuntime(t, { skillsFrom, turns: [[tool("t1"), { add: path.join(skillsFrom, "mid-turn") }, { turn: true }, say("one")], [say("two")], [{ exit: 1 }]] });
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills", "agents"] });
+  t.after(() => session.close());
+  const detail = (): string => runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "";
+  assert.equal(await session.send("one"), "one");
+  assert.match(detail(), /excluding mid-turn;/);
+  await mkdir(path.join(skillsFrom, "between-turns"));
+  assert.equal(await session.send("two"), "two");
+  assert.match(detail(), /excluding between-turns, mid-turn;/);
+  for (const lost of ["three", "four"]) {
+    assert.equal(await session.send(lost), null);
+    assert.match(detail(), /excluding between-turns, mid-turn;/, "a turn the worker never took keeps the account of those it did");
+  }
+  assert.equal(runtime.lastAgentRecord()?.strip?.enforcement.agents?.route, "config");
 });
 
 test("a skill agy ships and offers only a signed-in session is hidden from the worker", async (t) => {

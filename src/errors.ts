@@ -895,18 +895,22 @@ export class LeanStartUnsupportedError extends AgentOptionRejectedError {
   }
 }
 
+/** How far a worker had got when its strip was found not to hold. */
+export type StripRefusalPoint = "before-dispatch" | "while-running";
+
 /**
- * Thrown before any worker spawns when a requested capability strip cannot
- * be enforced through the target engine's own configuration surface. A
+ * Thrown when a requested capability strip cannot be enforced through the
+ * target engine's own configuration surface: before any worker spawns, or,
+ * where only a running worker shows it, in place of the worker's answer. A
  * restriction the author asked for and did not get is exactly the silent
- * no-op the options invariant exists to prevent — the worker must not
- * dispatch unrestricted.
+ * no-op the options invariant exists to prevent.
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
-  constructor(engine: string, capability: string, detail: string) {
+  constructor(engine: string, capability: string, detail: string, found: StripRefusalPoint = "before-dispatch") {
     super(
       `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` +
-        "The worker was not dispatched. Remove the strip request, or use an engine that can enforce it."
+        (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") +
+        "Remove the strip request, or use an engine that can enforce it."
     );
   }
 }

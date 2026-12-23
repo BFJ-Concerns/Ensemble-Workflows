@@ -10,6 +10,7 @@
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
 //     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
+//     unhooked?: number[], keepsNoRecord?: true,
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
@@ -23,6 +24,10 @@
 // `USER_INPUT` step in $HOME/.gemini/antigravity-cli/brain/<session id>/
 // .system_generated/logs/transcript_full.jsonl, its text wrapped in agy's
 // sections and cut past `bound` bytes with agy's `<truncated N bytes>` mark.
+// A session with an added directory keeps its record too, unless
+// `keepsNoRecord`. Each turn that goes ahead adds a `PLANNER_RESPONSE` step,
+// an automatic one a `SYSTEM_MESSAGE` step before it, and a subagent's turn
+// a `GENERIC` step naming its conversation, whose record is its own.
 // A list of bounds gives the nth turn (counted as `turns` are) the nth, the
 // last serving the rest.
 // It loads `--agent` and `--add-dir` as agy 1.6.2 does. A session started
@@ -44,7 +49,9 @@
 // As agy 1.6.2 does, the agent starts a stopped `turn` again at once, except
 // under a named agent; there, as where a prompt began the turn, it replies
 // `end_turn` with no more, and the steps left are played at the next prompt.
-// `hooks` makes it run none, heed none, or run none without a gateway. `addsFirst` is a skill directory a session without a
+// `hooks` makes it run none, heed none, or run none without a gateway;
+// `unhooked` lists the turns, counted from 0 as this process starts them, that
+// run none. A cancel kills the hook a turn waits on. `addsFirst` is a skill directory a session without a
 // gateway creates just before its first prompt.
 // `launches` is a file that gains one JSON line per start: its arguments, and whether a
 // gateway was set.
@@ -126,17 +133,21 @@ const surface = loadedSurface();
 
 /** Starts a turn: gathers its skills, then runs its hook. Returns what it gathered, or null where the hook stopped it. */
 async function startTurn(conversationId, workspaces = furtherDirectories) {
+  const turn = turnsStarted++;
   const gathered = loadedSurface(workspaces);
   const manifest = path.join(argument("--add-dir") ?? "", ".agents", "hooks.json");
-  const runs = script.hooks !== "never" && !(script.hooks === "signed-out" && gateway === undefined);
+  const runs = !(gateway === undefined && script.unhooked?.includes(turn)) && script.hooks !== "never" && !(script.hooks === "signed-out" && gateway === undefined);
   if (argument("--add-dir") === undefined || !existsSync(manifest) || !runs) return gathered;
   const [{ command }] = Object.values(JSON.parse(readFileSync(manifest, "utf8")))[0].PreInvocation;
-  const child = spawn("sh", ["-c", command], { stdio: ["pipe", "pipe", "ignore"] });
+  const child = spawn("sh", ["-c", `exec ${command}`], { stdio: ["pipe", "pipe", "ignore"] });
+  const session = sessions.get(conversationId);
+  if (session !== undefined) session.hook = child;
   child.stdin.end(JSON.stringify({
-    hookEventName: "PreInvocation", invocationNum: 0, conversationId, cwd: process.cwd(), workspacePaths: [process.cwd(), ...workspaces]
+    hookEventName: "PreInvocation", invocationNum: 0, initialNumSteps: stepsOf(conversationId).length, conversationId, cwd: process.cwd(), workspacePaths: [process.cwd(), ...workspaces]
   }));
   let output = "";
   for await (const chunk of child.stdout) output += chunk;
+  if (output === "") return null;
   return JSON.parse(output).terminationBehavior === "terminate" && script.hooks !== "unheeded" ? null : gathered;
 }
 
@@ -161,6 +172,7 @@ const sessions = new Map();
 const awaitingClient = new Map();
 let nextRequestId = 0;
 let turnsPlayed = 0;
+let turnsStarted = 0;
 /** The index in `turns` of the turn being played. */
 let turnIndex = 0;
 
@@ -204,6 +216,20 @@ function setConfigOption(id, session, { configId, value }) {
   send({ id, result: { configOptions: configOptions(session) } });
 }
 
+const recordPath = (conversationId) =>
+  path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs", "transcript_full.jsonl");
+const stepsOf = (conversationId) => (existsSync(recordPath(conversationId)) ? readFileSync(recordPath(conversationId), "utf8").split("\n").filter(Boolean) : []);
+const keepsRecord = script.record !== undefined || (argument("--add-dir") !== undefined && gateway === undefined && script.keepsNoRecord !== true);
+
+/** Adds a step to agy's record of a conversation, where the session keeps one. */
+function record(conversationId, source, type, content) {
+  if (!keepsRecord) return;
+  mkdirSync(path.dirname(recordPath(conversationId)), { recursive: true });
+  const step = { step_index: stepsOf(conversationId).length, source, type, status: "DONE", created_at: new Date().toISOString(), content };
+  appendFileSync(recordPath(conversationId), `${JSON.stringify(step)}\n`);
+}
+const recordResponse = (conversationId) => record(conversationId, "MODEL", "PLANNER_RESPONSE", script.record?.modelMessage ?? "Planned.");
+
 /** Keeps the prompt as agy's record of the conversation keeps it. */
 function recordUserInput(sessionId, prompt, bound) {
   const text = (prompt ?? []).map((block) => block.text ?? block.resource?.text ?? "").join("");
@@ -213,15 +239,7 @@ function recordUserInput(sessionId, prompt, bound) {
   const content = wrapped.length <= bound ? wrapped.toString() :
     `${wrapped.subarray(0, bound).toString()}\n<truncated ${wrapped.length - bound} bytes>\n\n` +
     "NOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.";
-  const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
-  mkdirSync(logs, { recursive: true });
-  const record = path.join(logs, "transcript_full.jsonl");
-  const steps = existsSync(record) ? readFileSync(record, "utf8").split("\n").filter(Boolean).length : 0;
-  const at = new Date().toISOString();
-  appendFileSync(record, [
-    { step_index: steps, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content },
-    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: script.record.modelMessage ?? "Planned." }
-  ].map((step) => `${JSON.stringify(step)}\n`).join(""));
+  record(sessionId, "USER_EXPLICIT", "USER_INPUT", content);
 }
 
 const sendUpdates = (sessionId, steps) => steps.forEach((step) => process.stdout.write(update(sessionId, step.update)));
@@ -235,12 +253,20 @@ async function playTurn(id, sessionId, prompt, steps) {
   };
   let gathered = await startTurn(sessionId);
   if (gathered === null) return leave(steps);
+  recordResponse(sessionId);
   for (const [index, step] of steps.entries()) {
     if (step.add !== undefined) mkdirSync(step.add, { recursive: true });
     if (step.turn !== undefined) {
-      const start = () => (step.turn === true ? startTurn(sessionId) : startTurn(`${sessionId}-subagent`, [step.turn]));
+      const conversation = step.turn === true ? sessionId : `${sessionId}-subagent`;
+      if (step.turn !== true) {
+        record(sessionId, "MODEL", "GENERIC", "Created At: 2026-12-23T06:10:56Z\nCompleted At: 2026-12-23T06:10:56Z\n" +
+          `Created the following subagent:\n{\n  "conversationId": "${conversation}",\n  "workspaceUris": []\n}`);
+      }
+      const start = () => (step.turn === true ? startTurn(conversation) : startTurn(conversation, [step.turn]));
       do gathered = await start(); while (gathered === null && argument("--agent") === undefined && !session.cancelRequested);
       if (gathered === null) return leave(steps.slice(index + 1), { usage: USAGE });
+      record(conversation, "SYSTEM", "SYSTEM_MESSAGE", "The following is a <SYSTEM_MESSAGE> not actually sent by the user.");
+      recordResponse(conversation);
     }
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
     if (step.listSkills === true) {
@@ -302,7 +328,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id, error: { code: -32000, message: "Authentication required" } });
     }
     // agy names a session by a UUID; with a record, ids differ across agents as agy's do.
-    const sessionId = script.record === undefined ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`;
+    const sessionId = !keepsRecord ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`;
     const session = { model: "tiered-model", level: "high", cancelled: undefined };
     sessions.set(sessionId, session);
     // One write, so the update can reach the client in the same read as the reply.
@@ -321,14 +347,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (session !== undefined) session.cancelRequested = false;
     const steps = session?.left ?? nextTurn();
     if (session !== undefined) session.left = undefined;
-    if (script.record !== undefined) {
-      const bounds = [script.record.bound].flat();
+    if (keepsRecord) {
+      const bounds = [script.record?.bound ?? Infinity].flat();
       recordUserInput(params.sessionId, params.prompt, bounds[Math.min(turnIndex, bounds.length - 1)]);
     }
     return void playTurn(id, params.sessionId, params.prompt, steps);
   }
   if (method === "session/cancel") {
     if (session !== undefined) session.cancelRequested = true;
+    session?.hook?.kill("SIGKILL");
     sendUpdates(params.sessionId, script.onCancel ?? []);
     return session?.cancelled?.();
   }

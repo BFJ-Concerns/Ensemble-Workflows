@@ -14611,9 +14611,9 @@ var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
   }
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, capability, detail) {
+  constructor(engine, capability, detail, found = "before-dispatch") {
     super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. Remove the strip request, or use an engine that can enforce it.`
+      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` + (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") + "Remove the strip request, or use an engine that can enforce it."
     );
   }
 };
@@ -26101,6 +26101,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path19 from "node:path";
+import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
 import { readFile as readFile10 } from "node:fs/promises";
@@ -26148,6 +26149,40 @@ async function readAgyConversationRecord(record, judged) {
   }
   return { steps: Math.max(judged, lines.length), cut, modelMessage };
 }
+var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
+var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
+var COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
+var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*: \w+ \(([\w-]+)\)/gm;
+async function readAgyModelCalls(record) {
+  let text;
+  try {
+    text = await readFile10(record, "utf8");
+  } catch {
+    return null;
+  }
+  const calls = { responses: [], started: [] };
+  let after = -1;
+  for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof step !== "object" || step === null) continue;
+    const { type, content, step_index: at2 } = step;
+    if (type === "PLANNER_RESPONSE" && typeof at2 === "number") {
+      calls.responses.push({ step: at2, after });
+      after = at2;
+    } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
+      const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
+      if (agent !== null) calls.started.push(agent[1]);
+      if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]));
+    }
+  }
+  return calls;
+}
 
 // src/agy-turn-gate.ts
 import { randomUUID as randomUUID6 } from "node:crypto";
@@ -26160,21 +26195,19 @@ let answer = { terminationBehavior: "terminate" };
 try {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { invocationNum, conversationId, cwd, workspacePaths } = JSON.parse(input);
-  if (invocationNum > 0) {
-    answer = {};
-  } else {
-    const [port, pass] = process.env.${PASS_VARIABLE}.split(":");
-    const socket = net.connect(Number(port), "127.0.0.1");
-    socket.setTimeout(${ANSWER_MS}, () => socket.destroy(new Error("no answer")));
-    const workspaces = [cwd, ...(workspacePaths ?? [])].filter((directory) => typeof directory === "string");
-    socket.write(JSON.stringify({ pass, conversation: conversationId, workspaces }) + "\\n");
-    let reply = "";
-    for await (const chunk of socket) reply += chunk;
-    if (reply === "go") answer = {};
-  }
+  const { invocationNum, initialNumSteps, conversationId, cwd, workspacePaths } = JSON.parse(input);
+  if (invocationNum > 0) answer = {};
+  const [port, pass] = process.env.${PASS_VARIABLE}.split(":");
+  const socket = net.connect(Number(port), "127.0.0.1");
+  socket.setTimeout(${ANSWER_MS}, () => socket.destroy(new Error("no answer")));
+  const workspaces = [cwd, ...(workspacePaths ?? [])].filter((directory) => typeof directory === "string");
+  const call = { conversation: conversationId, invocation: invocationNum, steps: initialNumSteps, workspaces };
+  socket.write(JSON.stringify({ pass, ...call }) + "\\n");
+  let reply = "";
+  for await (const chunk of socket) reply += chunk;
+  if (reply === "go") answer = {};
 } catch {
-  // Nobody answered, so the turn stops.
+  // Nobody answered, so a turn that was starting stops.
 }
 process.stdout.write(JSON.stringify(answer) + "\\n");
 `;
@@ -26220,20 +26253,30 @@ var AgyTurnGate = class {
   }
   #serve(socket) {
     this.#sockets.add(socket);
-    socket.on("close", () => this.#sockets.delete(socket));
+    const gone = new AbortController();
+    let answered = false;
+    socket.on("close", () => {
+      this.#sockets.delete(socket);
+      if (!answered) gone.abort();
+    });
     socket.on("error", () => void 0);
     socket.setEncoding("utf8");
     let question = "";
     socket.on("data", (chunk) => {
       const complete = question.includes("\n");
       question += chunk;
-      if (!complete && question.includes("\n")) void this.#answer(question).then((go) => socket.end(go ? "go" : "stop"));
+      if (!complete && question.includes("\n")) {
+        void this.#answer(question, gone.signal).then((go) => {
+          answered = true;
+          socket.end(go ? "go" : "stop");
+        });
+      }
     });
   }
-  async #answer(question) {
+  async #answer(question, gone) {
     try {
-      const { pass, ...start } = JSON.parse(question);
-      return await this.#judges.get(pass)?.(start) ?? false;
+      const { pass, ...call } = JSON.parse(question);
+      return await this.#judges.get(pass)?.(call, gone) ?? false;
     } catch {
       return false;
     }
@@ -26270,34 +26313,52 @@ function agyPromptSurface(requests) {
   }
   return null;
 }
+var RECORD_MS = 1e3;
 var AgyStripGuard = class {
   #excluded;
   #confirm;
+  #enforcementOf;
   /** How many names were excluded when the worker started: the fewest any of its turns gathered under. */
   #excludedAtStart;
   /** The fewest names each conversation's next turn can have gathered under. */
   #gatheredUnder = /* @__PURE__ */ new Map();
+  /** How many names were excluded for the last turn let through. */
+  #ranUnder;
+  /** For each conversation, how many steps it held as each model call let through began. */
+  #passed = /* @__PURE__ */ new Map();
+  /** The last response of the worker's own conversation an earlier message was answered with. */
+  #provenStep = -1;
   #pass = null;
   #watcher = null;
   /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
   #own = null;
-  constructor(excluded, confirm) {
+  constructor(excluded, confirm, enforcementOf2) {
     this.#excluded = excluded;
     this.#confirm = confirm;
+    this.#enforcementOf = enforcementOf2;
     this.#excludedAtStart = excluded.size;
+    this.#ranUnder = excluded.size;
   }
   async open(gate) {
-    this.#pass = await gate.admit((start) => this.#judge(start));
+    this.#pass = await gate.admit((call, gone) => this.#judge(call, gone));
     return this;
   }
   /** The variables the worker's agy is started with. */
   get env() {
     return this.#pass?.env ?? {};
   }
+  /** How the strip has been enforced so far, naming every skill the worker's turns ran without. */
+  get enforcement() {
+    return this.#enforcementOf([...this.#excluded].slice(0, this.#ranUnder));
+  }
   /** Notes that a message is about to be sent. */
   sending(conversation) {
     this.#own = { conversation, lastTurn: "none" };
     this.#gatheredUnder.set(conversation, this.#excluded.size);
+  }
+  /** Whether a turn agy is starting in the worker's own conversation still waits for the guard's answer. */
+  get checking() {
+    return this.#own?.lastTurn === "checking";
   }
   /**
    * Whether agy left the conversation at a turn the guard stopped. agy 1.6.2
@@ -26308,33 +26369,99 @@ var AgyStripGuard = class {
   get leftStopped() {
     return this.#own?.lastTurn === "stopped";
   }
-  /** Whether agy started no turn it put to the guard since the last message. */
-  get unasked() {
-    return this.#own?.lastTurn === "none";
-  }
   watch(watcher) {
     this.#watcher = watcher;
   }
   close() {
     this.#pass?.close();
   }
-  async #judge({ conversation, workspaces }) {
+  /**
+   * Why the worker's last message cannot be answered under the strip, or null
+   * where every model call made for it was let through. `recordOf` gives the
+   * path of a conversation's record. An unchecked call stays in the
+   * conversation, so no later message of the worker is answered either.
+   */
+  async unproven(recordOf, { answered, metered }) {
+    if (this.#own === null) return null;
+    const { conversation, lastTurn } = this.#own;
+    const unchecked = refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
+    if (lastTurn === "none" && (answered || metered)) return unchecked;
+    const own = await this.#ownCalls(recordOf(conversation), answered);
+    const last = own?.responses.at(-1)?.step ?? -1;
+    if (answered && last <= this.#provenStep) {
+      return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
+    }
+    const conversations = /* @__PURE__ */ new Set([conversation, ...this.#passed.keys()]);
+    for (const each of conversations) {
+      const calls = each === conversation ? own : await readAgyModelCalls(recordOf(each));
+      for (const response of calls?.responses ?? []) {
+        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked;
+      }
+      for (const started of calls?.started ?? []) conversations.add(started);
+    }
+    this.#provenStep = Math.max(this.#provenStep, last);
+    return null;
+  }
+  /** The model calls of the worker's own conversation, waiting for an answer's to reach the record. */
+  async #ownCalls(record, answered) {
+    const until = Date.now() + RECORD_MS;
+    for (; ; ) {
+      const calls = await readAgyModelCalls(record);
+      if (!answered || (calls?.responses.at(-1)?.step ?? -1) > this.#provenStep || Date.now() >= until) return calls;
+      await delay3(20);
+    }
+  }
+  async #judge({ conversation, invocation, steps, workspaces }, gone) {
+    if (invocation > 0) return this.#letThrough(conversation, steps);
     const own = this.#own?.conversation === conversation ? this.#own : null;
-    if (own !== null) this.#watcher?.onTurnStart();
+    const watcher = this.#watcher;
+    const tell = (news) => {
+      if (watcher !== null && watcher === this.#watcher) news(watcher);
+    };
+    const tellOwn = (lastTurn, news) => {
+      if (own === null) return;
+      own.lastTurn = lastTurn;
+      if (news !== void 0) tell(news);
+    };
+    tellOwn("checking", (turn) => turn.onTurnStart());
     try {
-      await this.#confirm(workspaces);
+      await untilGone(this.#confirm(workspaces), gone);
     } catch (error) {
-      if (!(error instanceof EngineShutdownError)) this.#watcher?.onRefused(error);
-      throw error;
+      if (!(error instanceof EngineShutdownError)) tell((turn) => turn.onRefused(error));
+      tellOwn("stopped", (turn) => turn.onTurnStopped());
+      return false;
+    }
+    if (gone.aborted) {
+      tellOwn("stopped", (turn) => turn.onTurnStopped());
+      return false;
     }
     const excluded = this.#excluded.size;
     const clean = (this.#gatheredUnder.get(conversation) ?? this.#excludedAtStart) === excluded;
     this.#gatheredUnder.set(conversation, excluded);
-    if (own !== null) own.lastTurn = clean ? "ran" : "stopped";
-    if (own !== null && !clean) this.#watcher?.onTurnStopped();
-    return clean;
+    if (!clean) {
+      tellOwn("stopped", (turn) => turn.onTurnStopped());
+      return false;
+    }
+    this.#ranUnder = excluded;
+    tellOwn("ran");
+    return this.#letThrough(conversation, steps);
+  }
+  #letThrough(conversation, steps) {
+    this.#passed.set(conversation, [...this.#passed.get(conversation) ?? [], steps]);
+    return true;
   }
 };
+async function untilGone(work, gone) {
+  const left = Promise.withResolvers();
+  const leave = () => left.resolve();
+  if (gone.aborted) leave();
+  gone.addEventListener("abort", leave, { once: true });
+  try {
+    await Promise.race([work, left.promise]);
+  } finally {
+    gone.removeEventListener("abort", leave);
+  }
+}
 var AgyStripPreparer = class {
   #options;
   #strips = /* @__PURE__ */ new Map();
@@ -26365,9 +26492,13 @@ var AgyStripPreparer = class {
     return {
       engine: "agy",
       requested: requestedOnce,
-      enforcement: enforcementOf(strip),
+      enforcement: enforcementOf(customisation, excludedSkills),
       customisation,
-      guard: async () => excludedSkills === null ? null : new AgyStripGuard(excludedSkills, (workspaces) => this.#confirm(strip, workspaces)).open(this.#gate)
+      guard: async () => excludedSkills === null ? null : new AgyStripGuard(
+        excludedSkills,
+        (workspaces) => this.#confirm(strip, workspaces, "while-running"),
+        (excluded) => enforcementOf(customisation, excluded)
+      ).open(this.#gate)
     };
   }
   /** Ends every look in flight as the engine's shutdown, and refuses any later one. */
@@ -26396,16 +26527,16 @@ var AgyStripPreparer = class {
    * its skills; then refuses the strip if anything it should have removed is
    * still there.
    */
-  #confirm(strip, workspaces = []) {
+  #confirm(strip, workspaces = [], found = "before-dispatch") {
     const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
-    return this.#bounded(async (signal) => {
+    return this.#bounded(found, async (signal) => {
       for (; ; ) {
         const before = strip.excludedSkills?.size;
         const surface = await this.#look(strip, further, signal, async () => true);
-        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
+        if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read", found);
         if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
         if (strip.excludedSkills?.size === before) {
-          refuseWhatIsLeft(strip.requested, surface);
+          refuseWhatIsLeft(strip.requested, surface, found);
           return;
         }
       }
@@ -26413,7 +26544,7 @@ var AgyStripPreparer = class {
   }
   /** Shows that agy asks before a turn, and calls no model for one it is told to stop; refuses the strip otherwise. */
   #proveStop(strip) {
-    return this.#bounded(async (signal) => {
+    return this.#bounded("before-dispatch", async (signal) => {
       let asked = false;
       const surface = await this.#look(strip, [], signal, async () => {
         asked = true;
@@ -26424,7 +26555,7 @@ var AgyStripPreparer = class {
     });
   }
   /** Runs looks within one bound, and says why where they fail. */
-  async #bounded(looks) {
+  async #bounded(found, looks) {
     const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
     try {
@@ -26433,7 +26564,7 @@ var AgyStripPreparer = class {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
-      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker: ${reason}`, error instanceof Error ? error : void 0);
+      throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : void 0);
     }
   }
   async #look({ cwd, customisation }, workspaces, signal, judge) {
@@ -26499,34 +26630,37 @@ var AgyStripPreparer = class {
     return { directory, agent: withoutAgents ? name : null, marker };
   }
 };
-function enforcementOf(strip) {
+function enforcementOf(customisation, excluded) {
   return {
-    ...strip.customisation.agent !== null ? {
+    ...customisation.agent !== null ? {
       agents: {
         route: "config",
         detail: `agy custom agent whose built-in tools are ${KEPT_TOOLS.join(", ")}; no subagent tool among those agy sends a model`
       }
     } : {},
-    ...strip.excludedSkills !== null ? {
+    ...excluded !== null ? {
       skills: {
         route: "config",
-        detail: `agy skills.json excluding ${[...strip.excludedSkills].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again as each turn starts`
+        detail: `agy skills.json excluding ${[...excluded].sort().join(", ")}; no skill listed in the prompt agy sends a model, checked again as each turn starts`
       }
     } : {}
   };
 }
-function refuseWhatIsLeft(strip, surface) {
+function refuseWhatIsLeft(strip, surface, found) {
   const agentTools = surface.tools.filter((tool) => AGENT_TOOLS.includes(tool));
   if (strip.includes("agents") && agentTools.length > 0) {
-    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
+    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`, found);
   }
   if (strip.includes("skills") && surface.listsSkills) {
     const left = surface.skillDirectories.length > 0 ? surface.skillDirectories.join(", ") : "skills this version of Ensemble cannot read";
-    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`);
+    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project`, found);
   }
 }
-function unsupported(strip, detail) {
-  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
+function unsupported(strip, detail, found) {
+  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail, found);
+}
+function refusedWhileRunning(detail) {
+  return unsupported(["skills"], detail, "while-running");
 }
 function frontmatter(fields) {
   return `---
@@ -26749,18 +26883,18 @@ var AgyWorker = class _AgyWorker {
   #listener = null;
   #exitListener;
   #stop = null;
-  /** agy's own record of this session's conversation. */
-  #record;
+  /** Where agy keeps its own record of a conversation. */
+  #recordOf;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
   /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
   #unjudged = false;
-  constructor(client, session, effort, account, record, guard, route) {
+  constructor(client, session, effort, account, recordOf, guard, route) {
     this.client = client;
     this.session = session;
     this.effort = effort;
     this.account = account;
-    this.#record = record;
+    this.#recordOf = recordOf;
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -26805,8 +26939,8 @@ var AgyWorker = class _AgyWorker {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
-      const record = agyConversationRecordPath(launch.env, settings.cwd, session.id);
-      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), record, settings.guard ?? null, (worker) => {
+      const recordOf = (conversation) => agyConversationRecordPath(launch.env, settings.cwd, conversation);
+      return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
@@ -26850,6 +26984,13 @@ var AgyWorker = class _AgyWorker {
   async wroteLast(message) {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
+  }
+  /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
+  async unprovenStrip(turn) {
+    return await this.guard?.unproven(this.#recordOf, turn) ?? null;
+  }
+  get #record() {
+    return this.#recordOf(this.session.id);
   }
   /** Notes a turn that ended without a reply to judge. */
   leaveUnjudged() {
@@ -26996,6 +27137,31 @@ function trackCommand(commands, { name, toolCallId, status }) {
     commands.add(toolCallId);
   }
 }
+var FollowUpWait = class {
+  #outcome = Promise.withResolvers();
+  #timers = /* @__PURE__ */ new Map();
+  #over = false;
+  /** Resolves as the wait ends: with the worker's exit where that ended it, else null. */
+  get ended() {
+    return this.#outcome.promise;
+  }
+  get over() {
+    return this.#over;
+  }
+  /** Arms a timer in place of the last of its name. */
+  arm(name, ms, act) {
+    this.disarm(name);
+    if (!this.#over) this.#timers.set(name, setTimeout(act, ms));
+  }
+  disarm(...names) {
+    for (const name of names) clearTimeout(this.#timers.get(name));
+  }
+  end(exit = null) {
+    this.#over = true;
+    this.disarm(...this.#timers.keys());
+    this.#outcome.resolve(exit);
+  }
+};
 async function runTurn(worker, sent, timeoutMs, context) {
   const { message, taskFile } = sent;
   const startedAt = Date.now();
@@ -27015,15 +27181,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
   };
   let stopping = null;
   let grace;
-  let settleFollowUp;
-  let silence;
-  let restart;
+  let wait = null;
   const stop = (reason) => {
     if (stopping !== null) return;
     stopping = reason;
-    clearTimeout(settleFollowUp);
-    clearTimeout(silence);
-    clearTimeout(restart);
+    wait?.disarm("settle", "silence", "restart");
     worker.session.cancel();
     grace = setTimeout(() => {
       void worker.close();
@@ -27032,14 +27194,15 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const whitespace = new WhitespaceStream(startedAt, () => stop({ kind: "whitespace" }));
   const deadline = timeoutMs === void 0 ? void 0 : setTimeout(() => stop({ kind: "deadline" }), timeoutMs);
   const commands = /* @__PURE__ */ new Set();
-  const resetSilence = () => {
-    clearTimeout(silence);
-    silence = setTimeout(() => stop({ kind: "background-silence", commands: [...commands] }), FOLLOW_UP_SILENCE_MS);
+  const { guard } = worker;
+  const resetSilence = (waiting) => {
+    waiting.arm("silence", FOLLOW_UP_SILENCE_MS, () => stop({ kind: "background-silence", commands: [...commands] }));
   };
-  let followUp = Promise.withResolvers();
-  let waiting = false;
-  const failOn = async (notice) => {
-    if (!await worker.wroteLast(notice)) stop({ kind: "notice", notice });
+  const failOn = async (notice, waiting, superseded) => {
+    const own = await worker.wroteLast(notice);
+    if (own || waiting.over || stopping !== null || superseded()) return;
+    stop({ kind: "notice", notice });
+    if (commands.size === 0) waiting.end();
   };
   let seen = false;
   let messageId;
@@ -27049,9 +27212,10 @@ async function runTurn(worker, sent, timeoutMs, context) {
       seen = true;
       safely(() => context.onLiveEvidence?.());
     }
+    const waiting = wait;
     const text = update.kind === "agent_message_chunk" ? acpUpdateText(update) : null;
     if (text !== null) {
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       turn.firstDeltaAt ??= update.receivedAt;
       turn.allText += text;
       turn.finalText += text;
@@ -27060,69 +27224,72 @@ async function runTurn(worker, sent, timeoutMs, context) {
       messageId = update.body.messageId;
       turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       const { notice } = turn;
-      if (notice !== null && waiting && stopping === null) {
-        settleFollowUp = setTimeout(() => {
-          if (commands.size === 0) followUp.resolve(null);
-          else void failOn(notice);
-        }, FOLLOW_UP_SETTLE_MS);
+      if (notice !== null && waiting !== null && stopping === null) {
+        const last = commands.size === 0;
+        waiting.arm("settle", FOLLOW_UP_SETTLE_MS, () => {
+          if (last) waiting.end();
+          else void failOn(notice, waiting, () => turn.notice !== notice);
+        });
       }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
-      if (update.kind === "tool_call" || turn.notice === null) clearTimeout(settleFollowUp);
+      if (update.kind === "tool_call" || turn.notice === null) waiting?.disarm("settle");
       const { toolCallId, status } = update.body;
       const backgroundCommand = typeof toolCallId === "string" && commands.has(toolCallId);
       trackCommand(commands, update.body);
-      if (waiting && stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) {
-        followUp.resolve(null);
-      }
+      if (stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) waiting?.end();
       turn.finalText = "";
       if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       whitespace.observeActivity();
     } else if (update.kind === "usage_update") {
-      clearTimeout(settleFollowUp);
+      waiting?.disarm("settle");
       turn.notice = null;
     }
-    if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
-      clearTimeout(settleFollowUp);
-      settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
+    if (waiting !== null && !waiting.over && stopping === null) {
+      if (update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
+        waiting.arm("settle", FOLLOW_UP_SETTLE_MS, () => {
+          if (guard?.checking !== true) waiting.end();
+        });
+      }
+      resetSilence(waiting);
     }
-    if (waiting && stopping === null) resetSilence();
     safely(() => context.onOutput?.());
-  }, (exit) => followUp.resolve(exit));
-  const { guard } = worker;
-  const awaitRestart = () => {
-    clearTimeout(restart);
-    if (waiting && stopping === null) restart = setTimeout(() => followUp.resolve(null), STOPPED_TURN_RESTART_MS);
+  }, (exit) => wait?.end(exit));
+  const awaitRestart = (waiting) => {
+    if (stopping === null) waiting.arm("restart", STOPPED_TURN_RESTART_MS, () => waiting.end());
+    else if (commands.size === 0) waiting.end();
   };
   guard?.watch({
-    onTurnStart: () => {
-      clearTimeout(restart);
-      clearTimeout(settleFollowUp);
+    // A follow-up starting now has nothing to show until it is answered.
+    onTurnStart: () => wait?.disarm("restart", "settle"),
+    onTurnStopped: () => {
+      if (wait !== null) awaitRestart(wait);
     },
-    onTurnStopped: awaitRestart,
     onRefused: (error) => stop({ kind: "strip-refused", error })
   });
   const converse = async (text) => {
+    wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: (/* @__PURE__ */ new Date()).toISOString(), text }));
     guard?.sending(worker.session.id);
     let left = null;
     const reply = await worker.session.prompt(text, (reply2) => {
       turn.replies.push(reply2);
       turn.transcript.push(JSON.stringify({ type: "reply", at: (/* @__PURE__ */ new Date()).toISOString(), reply: reply2.reply }));
-      if (stopping === null && reply2.stopReason === "end_turn" && commands.size > 0) {
+      if (stopping === null && reply2.stopReason === "end_turn" && (commands.size > 0 || guard?.checking === true)) {
         left = turn.notice;
         turn.finalText = "";
         turn.notice = null;
-        waiting = true;
-        resetSilence();
-        if (guard?.leftStopped === true) awaitRestart();
+        wait = new FollowUpWait();
+        resetSilence(wait);
+        if (guard?.leftStopped === true) awaitRestart(wait);
       }
     });
-    if (left !== null) await failOn(left);
-    if (waiting) {
-      const exit = await followUp.promise;
+    const waiting = wait;
+    if (waiting !== null) {
+      if (left !== null) await failOn(left, waiting, () => false);
+      const exit = await waiting.ended;
       if (exit !== null) {
         const error = new AcpExitedError(describeExit(exit));
         throw attachWorkerExitStatus(error, { exitCode: exit.exitCode, signal: exit.signal });
@@ -27133,17 +27300,9 @@ async function runTurn(worker, sent, timeoutMs, context) {
   try {
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
-      waiting = false;
-      followUp = Promise.withResolvers();
       turn.finalText = "";
+      whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
-    }
-    if (guard?.unasked === true && reply.usage !== null) {
-      stopping ??= { kind: "strip-refused", error: new CapabilityStripUnsupportedError(
-        "agy",
-        "skills",
-        "agy called its model without running the hook that stops a turn listing a skill added during the run"
-      ) };
     }
     turn.ending = stopping ?? { kind: "replied", reply };
   } catch (error) {
@@ -27163,9 +27322,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   } finally {
     clearTimeout(deadline);
     clearTimeout(grace);
-    clearTimeout(settleFollowUp);
-    clearTimeout(silence);
-    clearTimeout(restart);
+    wait?.end();
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);
@@ -27177,6 +27334,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
     turn.promptCut = cut;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
+    const unproven = await worker.unprovenStrip({
+      answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
+      metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
+    });
+    if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
     worker.leaveUnjudged();
     if (ending.kind === "notice") turn.notice = ending.notice;
@@ -27259,8 +27421,10 @@ function turnEvidence(worker, turn, context) {
     ...ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true }
   };
   const model = worker.model;
+  const { guard } = worker;
   return {
     text: turn.finalText,
+    ...guard !== null ? { stripEnforcement: ending.kind === "strip-refused" ? {} : guard.enforcement } : {},
     ...model !== null ? { resolvedModel: model } : {},
     ...worker.effort !== null ? { resolvedEffort: worker.effort } : {},
     deltaText: turn.allText,
@@ -31910,6 +32074,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } else {
       outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
     }
+    if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (outcome.status === "refused") {
       const refused2 = state.engineSession;
       state.engineSession = null;
@@ -33522,6 +33687,9 @@ function recordTurnMetadata(record, result) {
   }
   if (result.transcriptCapture !== void 0) {
     record.transcriptCapture = result.transcriptCapture;
+  }
+  if (result.stripEnforcement !== void 0 && record.strip !== null) {
+    record.strip = { ...record.strip, enforcement: result.stripEnforcement };
   }
 }
 function failureFromError(error) {

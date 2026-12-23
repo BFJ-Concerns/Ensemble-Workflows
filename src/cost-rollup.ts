@@ -96,9 +96,10 @@ export interface UnobservedSpend {
  * - `whitespace-stream-stopped`: the whitespace bound ended the attempt
  *   before final usage was observed.
  * - `worker-lost`: the native worker disappeared before reporting final usage.
- * - `subagents-unread`: the attempt settled and its worker's own usage was
- *   reported, but the spend of a subagent, or whether it had any, could not
- *   be read.
+ * - `subagents-unread`: the spend of a subagent, or whether the attempt had
+ *   any, could not be read. An attempt that was cut short names it beside
+ *   the reason that says so; one that settled names it where its worker's
+ *   own usage was reported.
  * - `usage-unreadable`: the attempt settled and its engine reported usage, but
  *   the spend of a model call or turn was missing from it or could not be
  *   read whole, so only the rest is counted.
@@ -134,7 +135,7 @@ export type TokenAbsenceReason = UnobservedSpendReason | "substrate-never-starte
  * `engine-reported-no-usage` only when every attempt with spend to account
  * for settled on its engine's account without usage. The order otherwise
  * follows the agent record's own reasons. The full account stays in
- * `unobserved`, one entry per attempt.
+ * `unobserved`.
  */
 const TOKEN_ABSENCE_PRECEDENCE: readonly UnobservedSpendReason[] = [
   "record-unsettled",
@@ -448,11 +449,14 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
         // A subagent may have been cut off in the middle of a call too.
         for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
       }
-      for (const [bucket, reason] of gaps) {
+      const leaveOut = (bucket: Bucket, reason: UnobservedSpendReason): void => {
         bucket.unobserved.push({
           agent: agent.id, attempt: attempt.attempt, reason, measured: measured.has(bucket) ? "partial" : "none"
         });
-      }
+      };
+      for (const [bucket, reason] of gaps) leaveOut(bucket, reason);
+      // That the worker was cut short does not say a subagent went unread.
+      if (ending !== "settled") for (const bucket of new Set(unread)) leaveOut(bucket, "subagents-unread");
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");

@@ -492,6 +492,18 @@ test("an attempt cut short leaves its subagents' leaves incomplete with its own"
   }
 });
 
+test("an attempt cut short says beside that where a subagent's spend was not read", () => {
+  const [cut, unread] = [{ agent: 1, attempt: 1, reason: "worker-interrupted" }, { agent: 1, attempt: 1, reason: "subagents-unread" }];
+  const leaves = (overrides: Partial<RollupAttemptView>) =>
+    buildCostRollup([agent(1, [attempt(1, { failureKind: "run-interrupted", ...overrides })])]).codex;
+  const unnamed = leaves({ tokenUsageEvents: [], unreadSubagents: [null, null] });
+  assert.deepEqual(unnamed?.["gpt-6-luna"]?.unobserved, [{ ...cut, measured: "none" }, { ...unread, measured: "none" }]);
+  assert.deepEqual(unnamed?.["gpt-6-luna"]?.tokens, { unavailable: "worker-interrupted" });
+  const named = leaves({ unreadSubagents: ["claude-haiku-5-5"] });
+  assert.deepEqual(named?.["gpt-6-luna"]?.unobserved, [{ ...cut, measured: "partial" }]);
+  assert.deepEqual(named?.["claude-haiku-5-5"]?.unobserved, [{ ...cut, measured: "none" }, { ...unread, measured: "none" }]);
+});
+
 test("an archived attempt's subagents are read from its usage events and diagnostics", () => {
   const read = (subagent_sessions: unknown) => rollupViewOfArchivedRecord(archivedRecord("complete", [{
     ...archivedAttempt("complete"), token_usage_events: [usage, spentBy("claude-haiku-5-5")],

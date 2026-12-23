@@ -489,7 +489,8 @@ ceiling, counts every token class an engine reports, cached input included:
   summed over the worker's steps, each of which is a call to the provider
   charged for its own input, plus any total a step reports without a
   breakdown. The calls of a worker's own subagents, and of theirs, are added
-  when its attempt ends, one stopped at its deadline included; until then a
+  when its attempt ends, one stopped at its deadline or by the run's ending
+  included; until then a
   worker that delegates has spent more than `spent()` shows. Where some of
   them could not be read, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says
@@ -1376,10 +1377,15 @@ to sign in through `agy`. Codex, Claude, opencode and zcode record
 on Codex, `claude auth login`, `opencode auth login`, or configuring
 the provider's credentials in ZCode). For a lean opencode worker the step is
 to drop `lean`, since signing in may not supply what the lean start withheld.
+Where Codex finds the variable its model provider takes a key from unset, the
+message names that variable. Where the machine configuration declares a credential for the engine's workers,
+the message names [that entry](configuration.md#when-a-declared-key-is-refused)
+ahead of any other step.
 Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
-chain entry. An explicit provider HTTP 401 identifies an authentication
+chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
+the credential itself is refused, identifies an authentication
 failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its

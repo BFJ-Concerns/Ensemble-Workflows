@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -34,6 +34,65 @@ export function readWorkerVariables(
 export function valueFilePath(file: string): string | null {
   if (file.startsWith("~/")) return path.join(homedir(), file.slice(2));
   return path.isAbsolute(file) ? file : null;
+}
+
+/** The words that name a credential in a variable: `OPENAI_API_KEY`, `GATEWAY_AUTH`. */
+const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)(_|\d|$)/i;
+
+/** The variables Claude Code signs its model requests with. */
+const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK"
+]);
+
+/** Headers Claude Code sends beside whatever it signs with, which a gateway can read a credential from. */
+const CLAUDE_HEADERS = "ANTHROPIC_CUSTOM_HEADERS";
+
+/** A credential declared for an engine's workers: where it is kept, and never its value. */
+export interface DeclaredCredential {
+  /** The declaration, as a `worker_environment` key. */
+  entry: string;
+  /** The file the value is read from, as declared; null for a value written inline. */
+  file: string | null;
+  /** Whether the engine is known to sign with it. Otherwise the provider may read another entry, or none. */
+  certain: boolean;
+}
+
+/**
+ * The declarations that may be the credential an engine's workers sign their
+ * model requests with, the likeliest first. Claude Code fixes those
+ * variables' names. On the other engines the model provider's own
+ * configuration chooses the variable and can call it anything, so every
+ * declaration is returned that is not plainly some other setting. A variable
+ * declared empty supplies nothing.
+ */
+export function declaredCredentials(
+  engine: EngineName,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined
+): DeclaredCredential[] {
+  const signedWith = (name: string) => engine === "claude" && CLAUDE_CREDENTIALS.has(name);
+  const named = (name: string, value: WorkerVariable) => typeof value !== "string" || CREDENTIAL_NAME.test(name);
+  const found = Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude"
+    ? signedWith(name) || name === CLAUDE_HEADERS
+    : named(name, value) || !isPlainSetting(value as string)));
+  return [...found.filter((entry) => named(...entry)), ...found.filter((entry) => !named(...entry))].map(([name, value]) => ({
+    entry: `worker_environment.${engine}.${name}`,
+    file: typeof value === "string" ? null : value.file,
+    certain: signedWith(name)
+  }));
+}
+
+/**
+ * Whether a value is plainly a switch, a path or an address. An address can
+ * carry a credential before an `@` or after a `?`, and a key can start with
+ * a slash, as base64 does, so an absolute path is one that is there.
+ */
+function isPlainSetting(value: string): boolean {
+  return /^(?:true|false|(?:~|\.{1,2})\/.*|[a-z][a-z0-9+.-]*:\/\/[^\s@?]+)$/i.test(value) || (value.startsWith("/") && existsSync(value));
 }
 
 /**

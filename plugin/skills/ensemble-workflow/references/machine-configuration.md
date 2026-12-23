@@ -215,13 +215,23 @@ why it was refused, so do not print the file or the inline value to look.
 A provider can quote the key it refuses, in the words the message carries
 after `Engine diagnostic:`. Ensemble puts the entry's name there in place
 of the value, as in `Invalid API key: <worker_environment.codex.<VARIABLE>>`,
-and does the same in the record of the failed attempt and in the
-transcripts it archives. Read that marker as the place where the provider
-quoted the key: the worker was sent the real value, not the marker. The
-marker names the entry whose value the provider quoted, so point the user
-to that entry first. A value shorter than 8 characters is not replaced, so
-a diagnostic can still show a short key. Do not copy one into anything you
-write.
+and does the same in the record of the failed attempt and in what a
+retry is told of the failure. Read that marker as the place where the
+entry's value appeared: the worker was sent the real value, not the
+marker. Where the key is one part of a value, as in a header, a URL or
+JSON, the marker can stand for that part alone, and the entry it names
+holds the whole.
+
+In a failed attempt the replacement covers every declared value that
+could be a key, and an ordinary setting's value can be one of those. A
+marker is therefore a quoted key only where the provider's words around
+it say so, and that entry is then the one to point the user to first. A
+marker anywhere else shows only that the diagnostic carried that entry's
+value. The transcripts Ensemble archives from attempts that did not fail
+are marked more sparingly: only a value likely to be a key is replaced
+there. A very short value is never replaced, so a diagnostic can still
+show a short key. Do not copy into anything you write a value that a
+diagnostic gives as a key.
 
 Which entries the message names, and what follows them, depends on the
 engine:
@@ -231,26 +241,29 @@ engine:
   `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
   `ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. A
   declared one of those is what the worker signed with, so the message
-  names it and offers no sign-in. Do not offer one either. The message
-  also names `ANTHROPIC_CUSTOM_HEADERS` where its value is kept in a file
-  or holds an authorisation, API key or token header. Claude Code sends
-  those headers beside whatever it signs with, so the headers may not be
-  what the provider refused. Where the headers are the only entry named,
-  the message still offers no sign-in: give the user the entry, and say
-  that Claude Code's own sign-in went with the headers and may be what
-  was refused.
+  takes the first form, names it and offers no sign-in. Do not offer one
+  either. The message also names `ANTHROPIC_CUSTOM_HEADERS`, written
+  inline or kept in a file, where one of its headers could be a
+  credential. Claude Code sends those headers beside whatever it signs
+  with, so the headers may not be what the provider refused. Where the
+  headers are the only entry named, the message takes the second form,
+  and Claude Code's sign-in step follows after `Otherwise:`. Give the
+  user both in the message's order: the headers entry, as a place a
+  credential may be declared and not as one known to be wrong, then the
+  sign-in step, since Claude Code's own sign-in went with the headers
+  and may be what was refused.
 - **Every other engine:** the model provider's own configuration chooses
-  the variable it reads, and the runtime cannot see which. The message
-  names every declared entry that could hold a credential: one whose
-  value is kept in a file, one with a word such as `KEY`, `TOKEN`,
-  `SECRET`, `PASSWORD` or `AUTH` in its name, and one whose inline value
-  has 16 or more characters and is no URL, path, number or boolean. Being
-  named does not make an entry a key. It may be for a worker's tools or
-  an ordinary setting, and the provider may read none of them, so the
-  engine's sign-in step follows after `Otherwise:`. Give the user both in
-  the message's order: the entries, as the places a key may be declared
-  and not as keys known to be wrong, then the sign-in step for a provider
-  that reads none of them.
+  the variable it reads and can call it anything, and the runtime cannot
+  see which. The message names every declared entry that is not plainly
+  another setting, such as a switch, a small number, a path that exists
+  or a URL with no credential in it. Those named like a credential or
+  kept in a file come first. Being named does not make an entry a key.
+  It may be for a worker's tools or an ordinary setting, and the provider
+  may read none of them, so the engine's sign-in step follows after
+  `Otherwise:`. Give the user both in the message's order: the entries,
+  as the places a key may be declared and not as keys known to be wrong,
+  then the sign-in step for a provider that reads none of them. A name
+  that says nothing can still be the key's, so leave no entry out.
 - **A lean `opencode` worker:** what follows `Otherwise:` is to drop
   `lean`, and no sign-in step is named. The entries still come first. A
   declared variable reaches a worker lean or not, so dropping `lean`

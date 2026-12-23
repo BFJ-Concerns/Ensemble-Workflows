@@ -68,7 +68,10 @@ version 1:
     "dir": "/path/to/existing/status-directory"
   },
   "worker_environment": {
-    "claude": { "ANTHROPIC_BASE_URL": "https://gateway.example" },
+    "claude": {
+      "ANTHROPIC_BASE_URL": "https://gateway.example",
+      "ANTHROPIC_AUTH_TOKEN": { "file": "~/.config/ensemble/keys/gateway" }
+    },
     "codex": { "OPENAI_BASE_URL": "https://codex-gateway.example" }
   },
   "opencode_models": {
@@ -110,7 +113,7 @@ version 1:
 | `run_record.dir` | string | The record store's data home (see below) |
 | `status.enabled` | boolean | Whether runs publish a live status file |
 | `status.dir` | string | Directory for live status files; must already exist while status is on |
-| `worker_environment.<engine>` | object of strings | Environment variables injected into that engine's workers |
+| `worker_environment.<engine>` | object | Environment variables injected into that engine's workers, each a string or `{ "file": "<path>" }` naming the file that holds the value (see [`worker_environment`](#worker_environment)) |
 | `opencode_models` | object | The models opencode workers may use |
 | `effort` | object | Machine bounds and per-model native level maps (see [effort](#effort)); no flag or environment variable |
 | `targets` | object | Your own names for an engine, with or without a model and a fallback chain |
@@ -134,10 +137,69 @@ Injected values override inherited ones for that engine's workers, apart from
 two variables Ensemble sets on every Claude worker itself
 (`CLAUDE_CODE_SANDBOXED` and `ENSEMBLE_CLAUDE_WORKER`). Everything undeclared
 is still inherited from the launching process, apart from the run settings
-withheld from Claude processes (below). Values must be
-strings, and unknown engines or non-string values fail the run. This section
-exists only in the file — there is no environment variable or flag for it —
-so that it holds even for runs whose parent environment cannot be relied on.
+withheld from Claude processes (below). A value is a string, or an object
+naming the file that holds it; unknown engines and any other value fail the
+run. This section exists only in the configuration file — there is no
+environment variable or flag for it — so that it holds even for runs whose
+parent environment cannot be relied on.
+
+#### Keep a key in a file of its own
+
+An agent that prints the configuration to read a setting sends whatever the
+file holds to its model provider, and the run record keeps the transcript. So
+write no key in it. Give the variable the path of a file that holds the key:
+
+```json
+"worker_environment": {
+  "claude": { "ANTHROPIC_AUTH_TOKEN": { "file": "~/.config/ensemble/keys/gateway" } }
+}
+```
+
+The path is absolute or starts with `~/`; any other path fails the run. The
+value is the file's text without the line endings that close it. Any variable
+can be kept this way, for any engine.
+
+Ensemble reads the file when it dispatches a worker, so a replaced key reaches
+the next worker without a new run. Codex workers are the exception: they share
+one app-server, which keeps the values it was started with. The files are also
+read before each later turn of a
+[held session](workflow-scripts.md#multi-turn-sessions). A file that is
+missing, unreadable, empty, not a regular file or holds a NUL byte refuses the
+dispatch before the engine starts. The error names the entry and the file, and
+never the contents. The refusal advances the call's fallback chain, as for any
+engine that cannot be reached, and a run that never uses that engine does not
+need the file.
+
+To move a key that is written inline without printing it, put your own engine
+and variable in both `jq` commands:
+
+```sh
+cd ~/.config/ensemble && (
+  umask 077
+  mkdir -p keys &&
+  jq -er '.worker_environment.claude.ANTHROPIC_AUTH_TOKEN' config.json > keys/gateway &&
+  jq '.worker_environment.claude.ANTHROPIC_AUTH_TOKEN = {"file": "~/.config/ensemble/keys/gateway"}' config.json > config.json.new &&
+  mv config.json.new config.json
+)
+```
+
+Every copy of Ensemble on the machine reads this one file, and one too old to
+know the `file` form refuses every run over it, so upgrade the others first.
+Replace, as well as move, a key that has already been printed into a
+transcript.
+
+A key written inline goes on working. While one is there, each run says so on
+stderr, naming the entry and never the value:
+
+```text
+[configuration] <path> holds what looks like a credential in worker_environment.claude.ANTHROPIC_AUTH_TOKEN, so printing the file shows it; …
+```
+
+An entry is taken for a credential when its name ends in `KEY`, `TOKEN`,
+`SECRET` or `PASSWORD` and its value is at least 16 characters with no space,
+and does not start like a path.
+
+#### How the values reach a worker
 
 Claude workers are served by Claude Code's per-user background daemon, whose
 environment predates the run. Ensemble therefore delivers their declarations
@@ -531,7 +593,7 @@ These options have no flag or environment variable:
 | `codexSessionStaleAfterMs` | 60 minutes | When a held Codex session is marked stale |
 | `agySessionStaleAfterMs` | 5 minutes | When a held agy session is marked stale |
 | `zcodeSessionStaleAfterMs` | None | When a held zcode session is marked stale, in milliseconds keyed by the model's provider; a provider absent from it leaves its sessions unmarked. Pass the resolved [`zcode_providers`](#zcode_providers) thresholds explicitly |
-| `workerEnvironment` | None | Per-engine variables injected above inherited values; pass the resolved `worker_environment` map explicitly |
+| `workerEnvironment` | None | Per-engine variables injected above inherited values, each a string or `{ file }` naming a file Ensemble reads when it dispatches; pass the resolved `worker_environment` map explicitly |
 | `openCodeModels` | None | The models opencode workers may name, in the registry entry shape; the library reads no machine configuration, so without this option every opencode call is refused |
 | `effortPolicy` | None | Machine effort policy `{ section, source }`, with the [effort](#effort) section and the file it came from; pass it explicitly because the library reads no machine configuration |
 | `modelFamilies` | None | The [`model_families`](#model_families) map, outranking Ensemble's grouping of model names wherever a family is judged |
@@ -568,7 +630,8 @@ try {
 Run this example from a built source checkout. The CLI forwards this map
 itself. A library worker reporting a missing credential variable while the
 CLI succeeds from the same home can indicate that the library caller omitted
-`workerEnvironment`. Resolve and forward the map without logging its contents.
+`workerEnvironment`. Resolve and forward the map without logging its contents: a value written
+inline is in it, while one kept in a file appears only as the file's path.
 
 ## `effort`
 

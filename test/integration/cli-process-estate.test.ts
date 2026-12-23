@@ -2031,13 +2031,11 @@ test("built CLI interrupts and settles a turn that times out before any turn not
   }
 });
 
-// The 20 s cap is the mutation backstop, not a fit to the ~4.4 s this test
-// takes when it passes: under mutation the deadline never fires, and this cap
-// is what converts that hang into a failure. Trimming it toward the observed
-// runtime removes the only thing that makes the mutation legible, and leaves
-// no margin on a loaded machine. The fixture's own timings are scaled with it
-// (ratios unchanged, deadline:kill-switch still 1:5).
-test("built bundle times out an output-silent worker while its tool remains active", { timeout: 20_000 }, async () => {
+// Only the two turn deadlines are under test. Every other limit here is a hang
+// guard, far above the ~4.4 s a pass takes on an idle machine: a deadline that
+// never fires ends at the launcher's guard, and a loaded machine that is slow
+// to start the stand-in app-server or the launcher does not reach one.
+test("built bundle times out an output-silent worker while its tool remains active", { timeout: 180_000 }, async () => {
   // Manufactured-condition exception: a live engine cannot be made to emit
   // tool progress while withholding all further worker output on cue. The
   // recording app-server fixture supplies exactly that condition. The direct
@@ -2059,8 +2057,8 @@ test("built bundle times out an output-silent worker while its tool remains acti
         ENSEMBLE_FAKE_CODEX_TOOL_ACTIVE_OUTPUT_SILENT: "1",
         ENSEMBLE_FAKE_CODEX_TOOL_PROGRESS_INTERVAL_MS: "60"
       },
-      requestTimeoutMs: 1_000,
-      startupHandshakeTimeoutMs: 1_000,
+      requestTimeoutMs: 60_000,
+      startupHandshakeTimeoutMs: 60_000,
       clientName: "ensemble-process-estate",
       clientVersion: "0.0.0",
       onEvent: (event) => {
@@ -2104,7 +2102,7 @@ test("built bundle times out an output-silent worker while its tool remains acti
         ENSEMBLE_RUN_RECORD: "1",
         ENSEMBLE_RUN_RECORD_DIR: recordStore
       },
-      15_000
+      60_000
     );
 
     assert.equal(result.code, 0, `tool-active run must settle when its deadline fires\n${result.stderr}`);

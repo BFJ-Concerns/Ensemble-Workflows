@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { access, glob, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, glob, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -10,6 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import "../without-inherited-git-settings.js";
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";
 import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";
@@ -23,6 +24,7 @@ import { Scheduler } from "../../src/scheduler.js";
 import { TokenBudget } from "../../src/budget.js";
 import { isStatusFileName, StatusFileWriter } from "../../src/status-file.js";
 import { ChainEngine, claudeRefusal } from "./chain-engine-fakes.js";
+import { waitForCondition } from "../wait-for-condition.js";
 import { holdWorkflowDeadline } from "../workflow-deadline-hold.js";
 
 import type { ProgressSnapshot } from "../../src/progress.js";
@@ -4958,7 +4960,7 @@ test("a raising CLI announces holds and every rejected answer without polling th
   const holdsDir = path.join(directory, "holds");
   let runtime: EnsembleRuntime | undefined;
   const running = runEnsembleCli([script], {
-    cwd: directory, stdout, stderr, programName: "capture", timeoutMs: 5000,
+    cwd: directory, stdout, stderr, programName: "capture", timeoutMs: 300_000,
     runRecordDir: path.join(directory, "records"), statusDir: null,
     env: { XDG_CONFIG_HOME: path.join(directory, "config") },
     createRuntime: async (options) => {
@@ -4969,11 +4971,8 @@ test("a raising CLI announces holds and every rejected answer without polling th
   const notices = (): Array<Record<string, unknown>> => stderr.text().split("\n")
     .filter((line) => line.startsWith("[hold] ")).map((line) => JSON.parse(line.slice(7)) as Record<string, unknown>);
   const waitForNotice = async (count: number): Promise<void> => {
-    for (let attempt = 0; attempt < 1000; attempt += 1) {
-      if (notices().length >= count) return;
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-    assert.fail(`missing hold notice ${count}: ${stderr.text()}`);
+    await waitForCondition(() => notices().length >= count, `hold notice ${count}`, 60_000, 2)
+      .catch((error: unknown) => assert.fail(`${String(error)}: ${stderr.text()}`));
   };
   try {
     await waitForNotice(1);
@@ -4982,24 +4981,29 @@ test("a raising CLI announces holds and every rejected answer without polling th
     assert.deepEqual(raised.verdicts, verdicts);
     const record = (await enumerateHolds(holdsDir)).holds[0]!.record;
     assert.equal(raised.hold_id, record.hold_id);
+    // Moved into place whole: a write caught half-way through is rejected as malformed.
+    const answer = async (content: string): Promise<void> => {
+      await writeFile(`${record.decision_path}.partial`, content);
+      await rename(`${record.decision_path}.partial`, record.decision_path);
+    };
     const commands = raised.answer_commands as string[];
     assert.equal(commands.length, verdicts.length);
     for (const [index, command] of commands.entries()) {
       const captured = await execFileAsync("bash", ["-c", `capture() { printf '%s\\0' "$@"; }\n${command}`]);
       assert.deepEqual(captured.stdout.split("\0"), ["holds", "answer", record.hold_id, `--verdict=${verdicts[index]}`, ""]);
     }
-    await writeFile(record.decision_path, JSON.stringify({ nonce: "stale", verdict: "approve", answered_by: "decider-1" }));
+    await answer(JSON.stringify({ nonce: "stale", verdict: "approve", answered_by: "decider-1" }));
     await waitForNotice(2);
-    await writeFile(record.decision_path, JSON.stringify({ nonce: record.nonce, verdict: "maybe", answered_by: "decider-2" }));
+    await answer(JSON.stringify({ nonce: record.nonce, verdict: "maybe", answered_by: "decider-2" }));
     await waitForNotice(3);
-    await writeFile(record.decision_path, "not-json");
+    await answer("not-json");
     await waitForNotice(4);
     assert.deepEqual(notices().slice(1).map((notice) => [notice.hold_id, notice.event, notice.reason, notice.answered_by]), [
       [record.hold_id, "answer-rejected", "stale-nonce", "decider-1"],
       [record.hold_id, "answer-rejected", "invalid-verdict", "decider-2"],
       [record.hold_id, "answer-rejected", "malformed", null]
     ]);
-    await writeFile(record.decision_path, JSON.stringify({ nonce: record.nonce, verdict: "approve" }));
+    await answer(JSON.stringify({ nonce: record.nonce, verdict: "approve" }));
     assert.equal(await running, 0, stderr.text());
     assert.doesNotMatch(stdout.text(), /\[hold\]/);
     const archive = announcedRunRecord(stderr.text());

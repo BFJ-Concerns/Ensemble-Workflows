@@ -64,7 +64,7 @@ test("suite runner runs every pattern it is given, and refuses the whole run whe
   }
 });
 
-test("suite runner withholds the invoking shell's run settings from the tests it runs", async () => {
+test("suite runner withholds the invoking shell's run settings and git variables from the tests it runs", async () => {
   assertNotInsideSuiteSpawningTest();
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-suite-run-settings-estate-"));
   try {
@@ -73,7 +73,7 @@ test("suite runner withholds the invoking shell's run settings from the tests it
 import { tmpdir } from "node:os";
 import test from "node:test";
 test("the invoker's run settings are absent", () => {
-  for (const name of ["ENSEMBLE_HOLD_SCOPE", "ENSEMBLE_CALLER_IDENTITY", "ENSEMBLE_STATUS_DIR", "ENSEMBLE_AGENT_CEILING", "ENSEMBLE_CONCURRENCY_CLAUDE"]) {
+  for (const name of ["ENSEMBLE_HOLD_SCOPE", "ENSEMBLE_CALLER_IDENTITY", "ENSEMBLE_STATUS_DIR", "ENSEMBLE_AGENT_CEILING", "ENSEMBLE_CONCURRENCY_CLAUDE", "GIT_DIR", "GIT_CONFIG_COUNT"]) {
     assert.equal(process.env[name], undefined, name);
   }
   assert.notEqual(process.env.ENSEMBLE_RUN_RECORD_DIR, ${JSON.stringify(invokerStore)});
@@ -90,6 +90,8 @@ test("the invoker's run settings are absent", () => {
       ENSEMBLE_AGENT_CEILING: "1",
       ENSEMBLE_CONCURRENCY_CLAUDE: "1",
       ENSEMBLE_RUN_RECORD_DIR: invokerStore,
+      GIT_DIR: path.join(directory, "invoker.git"),
+      GIT_CONFIG_COUNT: "0",
       ENSEMBLE_LIVE_CODEX_MODEL: "kept-for-live-legs"
     });
     assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);

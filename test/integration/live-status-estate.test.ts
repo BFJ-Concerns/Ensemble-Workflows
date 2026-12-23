@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
+import "../without-inherited-git-settings.js";
 import { executablePath, runNode } from "./estate-process.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");

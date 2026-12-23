@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { archivedAgent, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexScriptOptions, liveOpenCodeModel } from "./live-models.js";
+import { initialiseLiveRepository, liveGit } from "./live-repository.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
-const execFileAsync = promisify(execFile);
 
 /** The engines a placement journey covers, each with the `agent()` options its leg passes. */
 const engines: Array<{ name: string; scriptOptions: string }> = [
@@ -133,8 +131,8 @@ test(
         const committed =
           worktree === null
             ? null
-            : await execFileAsync("git", ["show", `${worktree.branch}:placement-${engine.name}.txt`], { cwd: repo }).then(
-                ({ stdout }) => stdout.trimEnd(),
+            : await liveGit(repo, ["show", `${worktree.branch}:placement-${engine.name}.txt`]).then(
+                (content) => content.trimEnd(),
                 () => null
               );
         checks.push(
@@ -155,14 +153,8 @@ test(
 
 async function initialiseRepo(repo: string): Promise<void> {
   await mkdir(repo, { recursive: true });
-  await git(repo, ["init"]);
-  await git(repo, ["config", "user.email", "ensemble-workflows@example.invalid"]);
-  await git(repo, ["config", "user.name", "Ensemble Workflows Test"]);
+  await initialiseLiveRepository(repo);
   await writeFile(path.join(repo, "README.md"), "uniform placement fixture\n");
-  await git(repo, ["add", "README.md"]);
-  await git(repo, ["commit", "-m", "initial"]);
-}
-
-async function git(cwd: string, args: string[]): Promise<void> {
-  await execFileAsync("git", args, { cwd });
+  await liveGit(repo, ["add", "README.md"]);
+  await liveGit(repo, ["commit", "-m", "initial"]);
 }

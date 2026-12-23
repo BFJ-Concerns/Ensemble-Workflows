@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
+import { initialiseLiveRepository, liveGit } from "./live-repository.js";
 
-const exec = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 
 test("live Claude edits its placed checkout, subdirectory and Ensemble worktree", {
@@ -22,10 +20,8 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
   const root = await mkdtemp(path.join(tmpdir(), "claude-placed-edits-"));
   const repo = path.join(root, "repo");
   await mkdir(repo);
-  const git = async (cwd: string, args: string[]): Promise<string> => (await exec("git", args, { cwd })).stdout.trim();
-  await git(repo, ["init", "-b", "main"]);
-  await git(repo, ["config", "user.name", "Ensemble Placement Test"]);
-  await git(repo, ["config", "user.email", "ensemble@example.invalid"]);
+  const git = async (cwd: string, args: string[]): Promise<string> => (await liveGit(cwd, args)).trim();
+  await initialiseLiveRepository(repo);
   await writeFile(path.join(repo, "README.md"), "placement fixture\n");
   await git(repo, ["add", "."]);
   await git(repo, ["commit", "-m", "initial"]);

@@ -7,7 +7,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { removeTestDirectory } from "../failure-evidence.js";
-import { runNode, runProcess } from "../integration/estate-process.js";
+import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
 import type { HeldProbe } from "./held-worker-probes.js";
@@ -15,6 +15,7 @@ import { liveCodexModel } from "./live-models.js";
 import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import type { DepartureSource } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
+import { initialiseLiveRepository, liveGit } from "./live-repository.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const consumer = path.resolve("test/consumers/read-live-status.mjs");
@@ -41,10 +42,8 @@ for (const engine of ["claude", "codex"] as const) {
     let testFailed = false;
     try {
       await mkdir(repo);
-      const init = await runProcess("git", ["-C", repo, "init", "--initial-branch=main"]);
-      assert.equal(init.code, 0, init.stderr);
-      const commit = await runProcess("git", ["-C", repo, "-c", "user.name=Ensemble test", "-c", "user.email=ensemble@example.invalid", "commit", "--allow-empty", "-m", "initialise test repository"]);
-      assert.equal(commit.code, 0, commit.stderr);
+      await initialiseLiveRepository(repo);
+      await liveGit(repo, ["commit", "--allow-empty", "-m", "initialise test repository"]);
       // Exercise status under the data home with and without a project namespace.
       if (engine === "claude") await mkdir(path.join(repo, ".claude"));
       const dataHome = process.env.XDG_DATA_HOME ?? path.join(process.env.HOME!, ".local", "share");

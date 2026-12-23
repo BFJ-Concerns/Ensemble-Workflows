@@ -1,5 +1,5 @@
-import { failureEvidenceMarker, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
-import { reportFailureEvidence } from "../dist/test/suite-evidence.js";
+import { failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
+import { declareUnreportedEvidence, reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
 
@@ -106,7 +106,7 @@ const child = spawn(
   {
     cwd: repositoryRoot,
     env: {
-      ...withoutRunScopedSettings(process.env),
+      ...withoutLaunchingShellSettings(process.env),
       ENSEMBLE_RUN_RECORD_DIR: recordStoreDirectory,
       [suiteEvidenceVariable]: evidenceDirectory,
       TMPDIR: suiteDirectory,
@@ -148,6 +148,9 @@ let cleaning = false;
 async function finish(code, signal) {
   if (cleaning) return;
   cleaning = true;
+  // The tests alone decide the exit code, before any step that can fail.
+  const failed = code !== 0 || signal !== null;
+  process.exitCode = failed ? code || 1 : 0;
   await setupComplete;
   if (signal !== null && child.exitCode === null && child.signalCode === null) {
     try {
@@ -159,13 +162,32 @@ async function finish(code, signal) {
   if (child.exitCode === null && child.signalCode === null) {
     await childClosed.catch(() => undefined);
   }
-  const failed = code !== 0 || signal !== null;
-  if (failed) await reportFailureEvidence(temporaryRoot, evidenceDirectory);
-  await removeTestDirectory(temporaryRoot, failed);
+  if (failed) {
+    try {
+      await reportFailureEvidence(temporaryRoot, evidenceDirectory);
+    } catch (error) {
+      sayFault("could not finish reporting the failed tests' evidence", error);
+      await declareUnreportedEvidence(temporaryRoot, evidenceDirectory)
+        .catch((fault) => sayFault("could not find everything the failed tests kept", fault));
+    }
+  }
+  try {
+    await removeTestDirectory(temporaryRoot, failed);
+  } catch (error) {
+    sayFault(`could not finish clearing ${temporaryRoot}`, error);
+    // The marker keeps a later suite from clearing what this one was to keep.
+    if (failed && keepsFailureEvidence()) {
+      await writeFile(path.join(temporaryRoot, failureEvidenceMarker), "Evidence retained after a test failure. Remove this directory after inspection.\n")
+        .catch((fault) => sayFault(`could not mark ${temporaryRoot} as kept`, fault));
+    }
+  }
   if (signal !== null) {
     process.kill(process.pid, signal);
   }
-  process.exitCode = code ?? 1;
+}
+
+function sayFault(what, error) {
+  process.stderr.write(`Suite runner ${what}: ${error?.stack ?? error}\n`);
 }
 
 childExited.then(async ([code, signal]) => {
@@ -244,9 +266,12 @@ async function patternMatchesAFile(pattern) {
 // identity, record and status locations, ceilings — belong to the invoking
 // shell's own runs. A gate started from inside a build run inherits that
 // run's, and a test result must not depend on where the gate was started, so
-// the test child never sees them; a test that wants one declares it.
-function withoutRunScopedSettings(environment) {
-  return Object.fromEntries(Object.entries(environment).filter(([name]) => !isRunScopedEnvironmentVariable(name)));
+// the test child never sees them; a test that wants one declares it. The same
+// holds for git's own variables: a gate started from a git alias or hook has a
+// GIT_DIR, which would send the commits of tests, and of the workers of a
+// Claude daemon the live setup starts, into the caller's repository.
+function withoutLaunchingShellSettings(environment) {
+  return Object.fromEntries(Object.entries(environment).filter(([name]) => !isRunScopedEnvironmentVariable(name) && !name.startsWith("GIT_")));
 }
 
 async function recoverFinishedSuites(directory) {

@@ -7,6 +7,7 @@ import { Writable } from "node:stream";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import "../without-inherited-git-settings.js";
 import { runEnsembleCli } from "../../src/cli.js";
 import { assertSalvageEnvelope, hermeticEstateEnvironment } from "./estate-process.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";

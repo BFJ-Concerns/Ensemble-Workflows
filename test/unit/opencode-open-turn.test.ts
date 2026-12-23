@@ -191,3 +191,68 @@ for (const lost of [false, true]) {
     assert.match(stop?.reason ?? "", /the store is locked.*`opencode --standalone session delete ses_open`/);
   });
 }
+
+const lostServer = { type: "unknown", message: "Transport: ECONNRESET: The socket connection was closed unexpectedly." };
+const refused = { type: "provider.auth", message: "refused", status: 401 };
+const idle = (error?: object) => ({ type: "idle", outcome: error === undefined ? "succeeded" : "failed", ...(error === undefined ? {} : { error }) });
+for (const { ending, printed, messages, deleted } of [
+  { ending: "lost its server in the middle of the turn", printed: lostServer, messages: [{ type: "user" }], deleted: true },
+  { ending: "lost its server while a subagent worked on after the turn", printed: lostServer, messages: [idle()], deleted: true },
+  { ending: "lost its server while a subagent worked on after the turn failed", printed: lostServer, messages: [idle(refused)], deleted: true },
+  { ending: "left a session that cannot be read", printed: refused, messages: null, deleted: true },
+  { ending: "ended with its turn's failure", printed: refused, messages: [{ type: "user" }, idle(refused)], deleted: false },
+  { ending: "ended with an earlier turn's failure, after its background work", printed: refused, messages: [idle(refused), idle()], deleted: false }
+]) {
+  for (const undeletable of deleted ? [false, true] : [false]) {
+    test(`an opencode 2 run that ${ending} ${deleted ? undeletable ? "is disclosed where its session cannot be deleted" : "has its session deleted" : "keeps its session"}`, async () => {
+      const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-failed-run-"));
+      try {
+        const bin = path.join(directory, "opencode");
+        const asked = path.join(directory, "asked");
+        await writeFile(bin, `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "run") {
+  console.log(${JSON.stringify(JSON.stringify({ type: "error", sessionID: SESSION, error: printed }))});
+  process.exit(1);
+}
+appendFileSync(${JSON.stringify(asked)}, args.join(" ") + "\\n");
+if (args.includes("export") && ${messages !== null}) console.log(${JSON.stringify(JSON.stringify({ info: { id: SESSION }, messages }))});
+if (args.includes("export") ? ${messages === null} : ${undeletable}) {
+  console.error("the store is locked");
+  process.exit(1);
+}
+`, { mode: 0o700 });
+        const result = await invocationOf(new OpenCodeCliRunner(bin, { release: OPENCODE_2 }), directory).runAttempt({ attempt: 1 });
+        assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
+          `--standalone session export ${SESSION}`,
+          ...(deleted ? [`--standalone session delete ${SESSION}`] : [])
+        ]);
+        assert.equal(result.attemptFailure?.kind, "opencode-run-error");
+        const stops = unestablishedStopsOf(result.diagnostics);
+        assert.equal(stops.length, undeletable ? 1 : 0);
+        if (undeletable) {
+          assert.equal(stops[0]!.owner, `opencode session ${SESSION}`);
+          assert.match(stops[0]!.reason, /the store is locked.*may resume it.*`opencode --standalone session delete ses_open`/);
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test("a run that failed before it had a session leaves nothing to delete or disclose", async () => {
+  const result = await new OpenCodeEngineInvocation({
+    prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: {},
+    runner: {
+      run: async () => ({
+        exitCode: 1, signal: null, stderr: "", durationMs: 1, turnMayBeOpen: true,
+        stdout: `${JSON.stringify({ type: "error", sessionID: "", error: lostServer })}\n`
+      }),
+      exportSession: async () => assert.fail("there is no session to export"),
+      deleteSession: async () => assert.fail("there is no session to delete")
+    }
+  }).runAttempt({ attempt: 1 });
+  assert.deepEqual(unestablishedStopsOf(result.diagnostics), []);
+});

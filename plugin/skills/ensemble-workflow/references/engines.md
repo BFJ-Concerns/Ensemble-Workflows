@@ -206,7 +206,8 @@ Each attempt is one run of the opencode CLI.
   Every session the runtime made is titled `ensemble-worker`, a finished
   worker's included; delete the ones the killed run left. Keep
   `--standalone`: without it the command starts the background service
-  itself. Where the runtime stopped a worker and could not make its
+  itself. Where the runtime stopped a worker, or something outside
+  killed the worker or its server, and the runtime could not make its
   session safe, stderr names the session and gives the same command.
   opencode 1 has no such service and resumes nothing.
 - **`strip`:** the call is refused before the worker spawns where a

@@ -1963,9 +1963,9 @@ signed in to, and the `agy` binary is found on the worker environment's
     or 422 whose words or name refuse the credential itself.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
-    the runtime knows on every engine, such as a refused sign-in. Under a
-    logged 400, 403, 407 or 422, words that only speak of a credential, such
-    as `Your API key is missing the required permissions for this model`, are
+    the runtime knows on every engine, such as a refused sign-in. Where
+    the log gives a status, words that only speak of a credential, such as
+    `Your API key is missing the required permissions for this model`, are
     not one.
 
   A notice can leave out the provider's status and the name of its error, as

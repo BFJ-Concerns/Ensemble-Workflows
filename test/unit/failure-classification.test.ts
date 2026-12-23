@@ -392,10 +392,9 @@ test("a provider that says the credential itself is refused is believed on 400, 
         assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
         assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
       }
-      // agy's notice is read for a refused credential under those statuses too.
-      if (engine === "agy") continue;
       for (const status of [404, 429, 503]) {
-        assert.notEqual(diagnoseAttemptFailure(refusalOf(engine, status, said)).kind, "authentication-failure", `${engine} ${status} ${said}`);
+        // agy can end a turn for a refused credential under a server error's status.
+        assert.equal(diagnoseAttemptFailure(refusalOf(engine, status, said)).kind === "authentication-failure", engine === "agy" && status === 503, `${engine} ${status} ${said}`);
       }
     }
   }
@@ -424,13 +423,17 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     JSON.stringify({ error: { type: "permission_error", message: "Your API key is missing the required permissions for this model" } })
   ]) {
     for (const engine of ["codex", "claude", "opencode", "agy"] as const) {
-      for (const status of [400, 403, 407, 422]) {
+      for (const status of [400, 402, 403, 404, 407, 408, 409, 413, 422, 451, 500, 503]) {
         const input = refusalOf(engine, status, said);
         assert.deepEqual(diagnoseAttemptFailure(input), input.failure, `${engine} ${status} ${said}`);
       }
     }
   }
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
+  // A provider's 401 that a gateway hands on under a status of its own.
+  for (const [status, kind] of [[500, "authentication-failure"], [404, "agy-turn-error"]] as const) {
+    assert.equal(diagnoseAttemptFailure(refusalOf("agy", status, "upstream answered HTTP 401")).kind, kind);
+  }
 });
 
 test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {

@@ -59,10 +59,11 @@ run's view, and a run that ends removes only its own file. A run's lifetime
 ends at its completion sentinel. When a script returns, the launcher prints
 the result and then stops any workers still running; on every other ending it
 stops the workers first and then prints the partial-result envelope. It then
-publishes the finished snapshot, seals the archive and writes the sentinel,
-and only then removes the status file. The finished snapshot is on disk
-before the sentinel is written, so a supervisor woken by the sentinel never
-reads `running` from a status file whose writes succeed. A supervisor
+seals the archive, writes the sentinel, and only then removes the status
+file. The finished snapshot is on disk before the sentinel is written, so a
+supervisor woken by the sentinel never reads `running` from a status file
+whose writes succeed. It is not ordered against the seal: on a slow status
+directory the file can still read `running` beside a sealed archive. A supervisor
 watching the run therefore finds the status file, the sentinel, or both, and
 never neither. Where the sentinel write fails, or no sentinel is written for
 the run, the file is removed after that attempt. A failed write of either
@@ -137,10 +138,10 @@ Each status file contains one JSON object with these fields:
 - `archiveDir`: string or `null`, the run archive directory when published.
 - `workflow`: string or `null`, from `meta.name` when present, published
   before the script body starts.
-- `state`: `"running"` or `"finished"`. A finished snapshot stays while the
-  launcher seals the archive and writes the completion sentinel, and the file
-  is removed after that. Readers should treat absence as no active run and
-  tolerate `"finished"` in that window.
+- `state`: `"running"` or `"finished"`. A finished snapshot is on
+  disk before the completion sentinel is written, and the file is removed
+  after that. Readers should treat absence as no active run and
+  tolerate `"finished"` until the file goes.
   The launcher marks the run finished after worker teardown and hold
   withdrawal; finished snapshots contain no queued or running workers or open
   decision holds.

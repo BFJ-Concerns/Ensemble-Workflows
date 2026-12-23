@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -36,10 +35,14 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
   test(name, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 120_000
   }, async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-prompt-editor-live-"));
+    // Where tmux keeps its own sockets, not under the suite's temporary root:
+    // that root is deep enough to take the rival's socket path past the length
+    // the system allows, and the editor's path past what a refusal quotes.
+    const dir = await mkdtemp(path.join(process.env.TMUX_TMPDIR || "/tmp", "ensemble-prompt-editor-live-"));
     const configDir = path.join(dir, "config");
     const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
     const rivals = path.join(dir, "rivals.sock");
+    const rivalFailure = path.join(dir, "rival-failure");
     let testFailed = false;
     let plane: ClaudeCliControlPlane | undefined;
     try {
@@ -61,9 +64,10 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
         if (args.at(-1) === "C-g" && (${JSON.stringify(every)} || !existsSync(attached))) {
           writeFileSync(attached, "");
           const id = args[args.indexOf("-t") + 1].replace(/^ensemble-valve-(.*)-\\d+$/, "$1");
-          spawnSync(${JSON.stringify(tmux)}, ["-S", ${JSON.stringify(rivals)}, "-f", "/dev/null", "new-session", "-d", "--", "claude", "attach", id], {
-            stdio: "inherit", env: { ...process.env, VISUAL: ${JSON.stringify(rivalCommand)}, EDITOR: ${JSON.stringify(rivalCommand)} }
+          const started = spawnSync(${JSON.stringify(tmux)}, ["-S", ${JSON.stringify(rivals)}, "-f", "/dev/null", "new-session", "-d", "--", "claude", "attach", id], {
+            encoding: "utf8", env: { ...process.env, VISUAL: ${JSON.stringify(rivalCommand)}, EDITOR: ${JSON.stringify(rivalCommand)} }
           });
+          if (started.status !== 0) writeFileSync(${JSON.stringify(rivalFailure)}, started.stderr || String(started.error));
           await new Promise(resolve => setTimeout(resolve, 4_000));
         }
         const result = spawnSync(${JSON.stringify(tmux)}, args, { stdio: "inherit" });
@@ -81,6 +85,8 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
       const prompt = "é😀\nthe whole opening";
       const started = Date.now();
       const opening = control.dispatch({ name: path.basename(dir), prompt, cwd: dir, model: "claude-haiku-5-5" });
+      await opening.catch(() => undefined);
+      assert.equal(await readFile(rivalFailure, "utf8").catch(() => null), null, "the second terminal never started, so nothing contended for the prompt");
       if (refusal !== undefined) {
         await assert.rejects(opening, (error: unknown) => {
           assert.ok(error instanceof ClaudePromptEditorError, String(error));

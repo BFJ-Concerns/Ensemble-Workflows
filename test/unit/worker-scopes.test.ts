@@ -316,6 +316,55 @@ test("a placement whose every scope the manager fails is refused, never placed, 
   }
 });
 
+test("a placement the manager never answers is refused within a bound, and a scope it made late is still stopped", async () => {
+  // A busctl that delivers the creation and then stalls: the manager acts on
+  // the call, and the launcher never hears that it did.
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-stalled-busctl-"));
+  const stalledBusctl = path.join(dir, "busctl");
+  await writeFile(stalledBusctl, '#!/bin/sh\nbusctl "$@" >/dev/null\ntrap "" TERM\nwhile :; do sleep 0.2; done\n', { mode: 0o755 });
+  const scopes = new SystemdWorkerScopes({ slice: await ownSlice(), label: `stalled-${process.pid}`, busctlBin: stalledBusctl, moveTimeoutMs: 1_000 });
+  const member = sleeper();
+  try {
+    const outcome = await scopes.place("silent", [member.pid!]);
+    assert.ok(outcome.kind === "refused", JSON.stringify(outcome));
+    assert.match(outcome.reason, /did not finish within 1000ms/);
+    assert.equal(await cgroupUnit(member.pid!), scopes.unitFor("silent"));
+
+    // KillUnit goes through the same stalled client, which delivers it.
+    assert.deepEqual(await scopes.stop("silent"), { kind: "stopped" });
+    await waitFor(() => member.signalCode !== null, "the member of the unanswered scope to end");
+  } finally {
+    member.kill("SIGKILL");
+    await scopes.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an unanswered creation whose scope cannot be checked fails close by name", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-silent-manager-"));
+  const silent = path.join(dir, "client");
+  await writeFile(silent, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+  const scopes = new SystemdWorkerScopes({
+    label: `silent-${process.pid}`,
+    busctlBin: silent,
+    systemctlBin: silent,
+    moveTimeoutMs: 100,
+    stopBounds: { stopGraceMs: 100, confirmMs: 100 }
+  });
+  const member = sleeper();
+  try {
+    assert.equal((await scopes.place("worker", [member.pid!])).kind, "refused");
+    await assert.rejects(scopes.close(), (error: unknown) => {
+      assert.ok(error instanceof StopUnconfirmedError);
+      assert.match(error.message, new RegExp(scopes.unitFor("worker").replaceAll(".", "\\.")));
+      return true;
+    });
+  } finally {
+    member.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("unitObjectPath escapes a unit name as the manager's bus labels do", () => {
   assert.equal(unitObjectPath("default.target"), "/org/freedesktop/systemd1/unit/default_2etarget");
   assert.equal(unitObjectPath("ensemble-7-run:1.scope"), "/org/freedesktop/systemd1/unit/ensemble_2d7_2drun_3a1_2escope");

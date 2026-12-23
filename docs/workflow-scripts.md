@@ -848,18 +848,39 @@ lift a run-wide one.
   about a second to a turn. If a skill has been added, Ensemble excludes it
   and agy starts the turn again without it. Where agy does not start it
   again by itself, Ensemble sends a blank message, which the transcript
-  shows; the task is not sent twice. If agy cannot hide the new skill, the
-  worker's turn is stopped there and the call is refused, naming the skill.
-  A strip is also refused where agy does not run the hook or does not heed
-  it. This is tried before the first worker starts. agy lets a turn go ahead
-  when its hook does not run, so Ensemble also checks before it takes an
-  answer: agy's own record of the conversation, and of each subagent, `swarm`
-  worker or workflow agent it started, must show no model call the hook did
-  not ask about. An answer whose record cannot be read is refused, and so is
-  one with an unchecked turn behind it. In a held session every message after
-  an unchecked turn is refused too, because it stays in the conversation. The
-  error for a strip that fails while a worker runs says the worker had
-  started.
+  shows; the task is not sent twice. A strip is refused where agy does not
+  run the hook or does not heed it, which is tried before the first worker
+  starts. agy lets a turn go ahead when its hook does not run, so Ensemble
+  also checks before it takes an answer: agy's own record of the
+  conversation, and of each subagent, `swarm` worker or workflow agent it
+  started, must show no model call the hook did not ask about.
+
+  A strip that cannot be arranged before the worker is sent its prompt
+  throws. One found not to hold after that fails the attempt, which is
+  retried within the attempt bound like any other, and the call resolves
+  `null` when the attempts are spent. The worker's text is kept on the
+  attempt's record and is never the answer:
+
+  - `agy-strip-refused` (`agy.strip-refused`, unclassified): as a turn
+    started, agy still offered what the strip removes, such as a skill added
+    while the worker ran that agy cannot hide. The turn was stopped, and the
+    message names what was offered.
+  - `agy-strip-unread` (`agy.strip-unread`, availability): the check could
+    not be completed as a turn started, because agy's skills could not be
+    read, agy did not load the restrictions or a skill could not be written
+    to `skills.json`. The turn was stopped. The call moves to its next chain
+    entry where one remains.
+  - `agy-strip-unchecked` (`agy.strip-unchecked`, unclassified): the worker
+    answered, but agy's record shows a turn that ran without the check,
+    cannot be read, or does not yet show the answer's model call. Ensemble
+    waits a second for agy to write it.
+
+  A turn that ran without the check stays in the conversation, so a held
+  session cannot be answered after one. Ensemble stops its worker. Where that
+  turn belonged to the session's first message, the next attempt or message
+  opens another worker. Any later one loses the session (see
+  [Multi-turn sessions](#multi-turn-sessions)). A turn that gave no answer,
+  such as one that met a reached quota, fails for its own reason.
 
   The worker sees the private directory as a second workspace, whose top
   level is read-only. Its shell can still run `agy` itself.
@@ -984,8 +1005,10 @@ Changed work is kept and reported, never merged automatically: committed work
 is on the reported branch, while uncommitted changes remain only in the kept
 worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
-since it was not proven unchanged. A linked worktree shares its repository's
-objects and refs, so isolation separates checkouts; it does not contain the
+since it was not proven unchanged. Git has two minutes for each step of
+opening or cleaning up a worktree, and an hour to write out the checkout; a
+step that takes longer is ended and counts as failed. A linked
+worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
 ## Failures
@@ -1012,8 +1035,7 @@ cannot pass silently:
   could not be opened, an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
-  be enforced (on agy, a `skills` strip can be found so while the worker
-  runs, and throws then too), or a budget refusal (`BudgetExceededError`). A budget refusal
+  be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
   sentinel record it as the run's error. Before an engine's first attempt in a
@@ -1424,9 +1446,14 @@ in opencode's own list.
 
 If opencode does not cancel in that time, or its process was killed from
 outside, Ensemble deletes the session from opencode's store, subagents'
-sessions included. The attempt keeps the text, stream and any export it had
-already read. If the deletion fails, `diagnostics.unestablishedStops` and
-stderr name the session and the command that clears it.
+sessions included. It does the same after a run that failed by itself, unless
+the session records the failure the run reported: `opencode run` also exits
+with an error when its private server alone is killed, for want of memory say,
+and that leaves the worker's or a subagent's turn open. A run that ends on a
+provider's error keeps its session. The attempt keeps the text, stream and any
+export it had already read. If the deletion fails,
+`diagnostics.unestablishedStops` and stderr name the session and the command
+that clears it.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its
@@ -1615,12 +1642,13 @@ signed in to, and the `agy` binary is found on the worker environment's
   `unestablishedStops`; a retry opens a fresh worker whose opening prompt
   says what failed. A held session's retry corrects in the same session
   while its process lives. It names only the failure where the session is
-  known to hold the turn's task: agy answered the turn after working on it,
-  or, for a turn stopped before that, agy's own record of the conversation
-  shows that very message. Otherwise it sends the task again with the
-  failure, as when the record cannot be read. A prompt agy refused or
-  answered with an error is always sent again, even where the refusal came
-  after the turn's deadline.
+  known to hold the turn's task and the model was shown it: agy answered the
+  turn after working on it, or, for a turn stopped before that, agy's own
+  record of the conversation shows that very message. Otherwise it sends the
+  task again with the failure, as when the record cannot be read, when agy
+  cut the message, or when a stripped worker's turn ended before its check
+  let the model see it. A prompt agy refused or answered with an error is
+  always sent again, even where the refusal came after the turn's deadline.
 - **The deadline and whitespace bound** apply through the automatic
   follow-up. When either expires, Ensemble cancels the turn. It waits up
   to ten seconds for a prompt reply, or, after the original reply, a failed
@@ -1635,7 +1663,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is
   unclassified. Any other JSON-RPC error on a prompt (`agy-prompt-error`)
   is recorded with `rule: null`. In a held session, a worker that is gone
-  is `session-lost`.
+  is `session-lost`. A strip found not to hold while the worker runs has
+  kinds of its own (see [Permissions](#permissions-and-strip)).
 - **A reached quota, and agy's other notices:** when a model request fails,
   agy ends the turn normally and sends a notice of its own where the answer
   would be: a line opening with `⚠`, such as `⚠ Individual quota reached. …

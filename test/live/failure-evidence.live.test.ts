@@ -11,6 +11,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { findClaudeTranscript } from "./claude-transcript-path.js";
 import { liveOpenCodeModel } from "./live-models.js";
 import { partialOutputProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 // These destructive legs are separate from the ordinary live estate: each
 // observes text from the real worker transport before terminating that worker.
@@ -25,7 +26,7 @@ for (const scenario of [
   { engine: "claude", model: null, error: /claude-worker-lost: worker left the roster/ },
   // An opencode run failure consumes its (single) attempt, so exhaustion
   // surfaces the engine diagnostic on the failure notice.
-  { engine: "opencode", model: liveOpenCodeModel, error: /opencode run failed/ }
+  { engine: "opencode", model: liveOpenCodeModel, error: /opencode run was ended by signal SIGKILL/ }
 ] as const) {
   test(
     `live built CLI archives observed partial ${scenario.engine} text and reports its termination cause`,
@@ -280,6 +281,7 @@ async function runNode(
     observer.abort();
     const observed = await observation;
     signal.throwIfAborted();
+    assertWorkersHadCredentials(stderr);
     if (observerError !== undefined) {
       throw new Error(`Live worker observation failed: ${String(observerError)}\n${stderr}`, { cause: observerError });
     }

@@ -18,7 +18,7 @@ const AGENT_ID = "23161e6e-5e91-4faa-b56e-2f50de887fd6";
 const present = new AbortController().signal;
 
 /** A guard over the given look, and a way to put model calls to it as agy's hook does. */
-async function guarded(confirm: () => Promise<void> = async () => undefined, excluded = new Set<string>()): Promise<{
+async function guarded(confirm: () => Promise<CapabilityStripUnsupportedError | null> = async () => null, excluded = new Set<string>()): Promise<{
   guard: AgyStripGuard; call: (conversation: string, steps: number, invocation?: number, gone?: AbortSignal) => Promise<boolean>;
 }> {
   let judge: AgyTurnJudge | undefined;
@@ -50,10 +50,10 @@ async function records(t: TestContext, contents: Record<string, string>): Promis
 
 test("a check that outlasts its turn tells the next turn nothing", async () => {
   for (const fails of [false, true]) {
-    const look = Promise.withResolvers<void>();
+    const look = Promise.withResolvers<null>();
     const excluded = new Set<string>();
     let looks = 0;
-    const { guard, call } = await guarded(() => (looks += 1) === 1 ? look.promise : Promise.resolve(), excluded);
+    const { guard, call } = await guarded(() => (looks += 1) === 1 ? look.promise : Promise.resolve(null), excluded);
     const [first, second] = [watcher(), watcher()];
     guard.watch(first);
     guard.sending(OWN);
@@ -64,7 +64,7 @@ test("a check that outlasts its turn tells the next turn nothing", async () => {
     guard.watch(second);
     guard.sending(OWN);
     cancelled.abort();
-    if (fails) look.reject(new CapabilityStripUnsupportedError("agy", "skills", "pinned")); else look.resolve();
+    if (fails) look.reject(new CapabilityStripUnsupportedError("agy", "skills", "pinned")); else look.resolve(null);
     assert.equal(await late, false);
     assert.deepEqual([first.news, second.news], [["start"], []]);
     assert.equal(guard.leftStopped, false);
@@ -73,7 +73,7 @@ test("a check that outlasts its turn tells the next turn nothing", async () => {
 });
 
 test("a look that fails after its turn has ended, before the hook is seen to go, tells the next turn nothing", async () => {
-  const look = Promise.withResolvers<void>();
+  const look = Promise.withResolvers<null>();
   const { guard, call } = await guarded(() => look.promise);
   const [first, second] = [watcher(), watcher()];
   guard.watch(first);
@@ -120,7 +120,7 @@ test("a model call agy made without asking, or against the answer, leaves the tu
   let excluded = new Set<string>();
   const unproven = async (contents: Record<string, string>, calls: (put: Awaited<ReturnType<typeof guarded>>["call"]) => Promise<unknown>): Promise<string> => {
     excluded = new Set();
-    const { guard, call } = await guarded(async () => undefined, excluded);
+    const { guard, call } = await guarded(async () => null, excluded);
     guard.sending(OWN);
     await calls(call);
     const error = await guard.unproven(await records(t, contents), ANSWERED);
@@ -278,15 +278,15 @@ test("a checked turn still running as agy replies does not hold the answer back"
 });
 
 test("no call of a turn begun before a message was sent marks where its answer may start", async (t) => {
-  const look = Promise.withResolvers<void>();
+  const look = Promise.withResolvers<null>();
   let looks = 0;
-  const { guard, call } = await guarded(() => (looks += 1) === 2 ? look.promise : Promise.resolve());
+  const { guard, call } = await guarded(() => (looks += 1) === 2 ? look.promise : Promise.resolve(null));
   const recordOf = await records(t, { [OWN]: asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "a swarm worker is done") + said(3) });
   guard.sending(OWN);
   await call(OWN, 1);
   const late = call(OWN, 2);
   guard.sending(OWN);
-  look.resolve();
+  look.resolve(null);
   assert.equal(await late, true);
   await call(OWN, 3, 1);
   await call(OWN, 5);
@@ -316,8 +316,8 @@ test("a record that is there but cannot be read, an agent's or the worker's own,
   await rm(recordOf(OWN));
   await mkdir(recordOf(OWN));
   const error = await guard.unproven(recordOf, ANSWERED);
-  assert.ok(error instanceof CapabilityStripUnsupportedError);
-  assert.match(error.message, /own\) could not be read.*The worker had started/);
+  assert.equal(error?.kind, "agy-strip-unchecked");
+  assert.match(error.message, /own\) could not be read, so nothing shows that the hook ran/);
 });
 
 test("an answer agy's record does not show is unproven, and a turn that gave none needs no record", async (t) => {

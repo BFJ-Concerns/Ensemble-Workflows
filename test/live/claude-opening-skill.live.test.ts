@@ -11,8 +11,9 @@ import { finalAssistantText, parseTranscriptText, turnComplete, type TranscriptE
 import { selectLastValidJsonFromText } from "../../src/schema.js";
 import type { JsonSchema } from "../../src/types.js";
 import { inSessionCorrection, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
-import { findOnlyFile, runNode } from "../integration/estate-process.js";
+import { findOnlyFile } from "../integration/estate-process.js";
 import { suiteClaudeDaemon } from "./suite-claude-daemon.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const skip = process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false;
@@ -78,7 +79,7 @@ async function runWorkflow(dir: string, body: string): Promise<{ output: unknown
   const workflow = path.join(dir, "workflow.mjs");
   await writeFile(workflow, `export const meta = { name: "claude-opening-skill" };\n${body}`);
   const store = path.join(dir, "records");
-  const result = await runNode([bundle, "--timeout", "300000", workflow], {
+  const result = await runNodeWithMachineConfiguration([bundle, "--timeout", "300000", workflow], {
     NODE_TEST_CONTEXT: undefined, ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0"
   }, 330_000);
   assert.equal(result.code, 0, result.stderr);

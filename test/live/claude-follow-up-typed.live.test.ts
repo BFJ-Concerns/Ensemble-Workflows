@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { parseTranscriptText } from "../../src/claude-transcript.js";
-import { findOnlyFile, runNode } from "../integration/estate-process.js";
+import { findOnlyFile } from "../integration/estate-process.js";
 import {
   TYPED_FOLLOW_UP_OPENING_PROMPT,
   TYPED_FOLLOW_UP_SKILL,
@@ -16,6 +16,7 @@ import {
   typedFollowUpArguments,
   typedFollowUpPrompt
 } from "./claude-follow-up-typed-prompts.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
@@ -55,7 +56,7 @@ test("built Claude follow-ups arrive typed, exact and expanded through the promp
       } finally { await held.close(); }
       return "complete";
     `);
-    const result = await runNode([bundle, "--timeout", "800000", workflow], {
+    const result = await runNodeWithMachineConfiguration([bundle, "--timeout", "800000", workflow], {
       NODE_TEST_CONTEXT: undefined,
       ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0"
     }, 850_000);

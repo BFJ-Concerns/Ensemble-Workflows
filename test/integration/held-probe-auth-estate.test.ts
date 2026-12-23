@@ -66,7 +66,7 @@ for (const [file, name] of [
       assert.ok(requests > 0, `the real Codex worker never reached the refusal provider\n${result.stderr}\n${result.stdout}`);
       assert.equal(timedOut, false, `the live test kept waiting after HTTP 401\n${result.stderr}\n${result.stdout}`);
       assert.equal(result.code, 1, `${result.stderr}\n${result.stdout}`);
-      assert.match(result.stdout, /settled (?:before it was released|while its probe was held)/);
+      assert.match(result.stdout, /This live test was stopped for want of a credential/);
       assert.match(result.stdout, /401|fabricated probe key rejected/);
       assert.doesNotMatch(result.stdout + result.stderr, /unhandledRejection|unhandled rejection|did not appear within/);
     } finally {

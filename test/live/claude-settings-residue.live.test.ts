@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { readProcessStartTicks } from "../../src/process-owner-evidence.js";
+import { readWorkerVariables } from "../../src/worker-variables.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 
 const exec = promisify(execFile);
@@ -34,10 +35,12 @@ test("Claude settings sweep preserves live owners and handled dispatch teardown 
   const runs: Run[] = [];
   let daemon: { pid: number; start: string } | undefined;
   const machine = resolveAmbientSettings({ env: process.env, cwd: process.cwd() });
-  const workerEnv = { ...machine.workerEnvironment.claude, CLAUDE_CONFIG_DIR: config,
-    PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` };
+  const privateHome = { CLAUDE_CONFIG_DIR: config, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` };
+  // The launcher's configuration keeps the machine's declarations as written,
+  // a value kept in a file included; a process environment needs the values.
+  const declared = { ...machine.workerEnvironment.claude, ...privateHome };
   const env = hermeticEstateEnvironment({
-    ...workerEnv, XDG_CONFIG_HOME: xdg, TMPDIR: temporary,
+    ...readWorkerVariables("claude", declared), XDG_CONFIG_HOME: xdg, TMPDIR: temporary,
     ENSEMBLE_STATUS: "0", ENSEMBLE_RUN_RECORD: "0"
   });
   const workerProcesses = async (): Promise<Identity[]> => (await processes(work)).filter(row => daemon === undefined || row.pid !== daemon.pid || row.start !== daemon.start);
@@ -47,7 +50,7 @@ test("Claude settings sweep preserves live owners and handled dispatch teardown 
     for (const directory of [work, config, temporary, bin, path.join(xdg, "ensemble")]) await mkdir(directory, { recursive: true });
     await writeFile(path.join(config, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
     await writeFile(path.join(config, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }), { mode: 0o600 });
-    await writeFile(path.join(xdg, "ensemble/config.json"), JSON.stringify({ schema_version: 1, worker_environment: { claude: workerEnv } }), { mode: 0o600 });
+    await writeFile(path.join(xdg, "ensemble/config.json"), JSON.stringify({ schema_version: 1, worker_environment: { claude: declared } }), { mode: 0o600 });
     const realTmux = (await exec("which", ["tmux"])).stdout.trim();
     // Hold one native valve after its server and attach client exist. A signal
     // then lands inside dispatch deterministically, rather than racing a poll.

@@ -6,8 +6,11 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
 
+import { resolveAmbientSettings } from "../../src/ambient-settings.js";
+import { inlineCredentialEntries } from "../../src/worker-variables.js";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { liveCodexModel, liveCodexScriptOptions } from "./live-models.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const archiveReaderPath = path.resolve("test/consumers/read-run-record.mjs");
@@ -19,7 +22,7 @@ const isLive = process.env.ENSEMBLE_LIVE === "1";
 // duplicated — keeps the original assertion's protection over the remaining
 // bytes while additionally pinning the announcement's own shape.
 function withoutSentinelAnnouncement(stderr: string): string {
-  const announcement = /^\[sentinel\] will write \S+\/completion-sentinel\.json when the run ends\n/gm;
+  const announcement = /^\[sentinel\] will write [^\n]+\/completion-sentinel\.json when the run ends\n/gm;
   const matches = stderr.match(announcement) ?? [];
   assert.equal(matches.length, 1, `expected exactly one completion-sentinel announcement, got:\n${stderr}`);
   return stderr.replace(announcement, "");
@@ -51,6 +54,17 @@ function withoutSingleFamilyNotice(stderr: string): string {
   const notice = /^\[single-family\] 1 worker resolved onto one model family: [^\r\n]*\S[^\r\n]*\n/gm;
   const matches = stderr.match(notice) ?? [];
   assert.equal(matches.length, 1, `expected exactly one single-family notice, got:\n${stderr}`);
+  return stderr.replace(notice, "");
+}
+
+// A machine configuration that holds a credential inline is announced before
+// the run's own lines, and one that keeps it in a file is not: the notice is
+// required exactly once on the first machine and absent on the second.
+function withoutInlineCredentialNotice(stderr: string): string {
+  const { workerEnvironment } = resolveAmbientSettings({ env: process.env, cwd: process.cwd() });
+  const notice = /^\[configuration\] [^\n]+ holds what looks like a credential in [^\n]+\n/gm;
+  const matches = stderr.match(notice) ?? [];
+  assert.equal(matches.length, inlineCredentialEntries(workerEnvironment).length > 0 ? 1 : 0, `unexpected inline-credential notices in:\n${stderr}`);
   return stderr.replace(notice, "");
 }
 
@@ -93,10 +107,11 @@ test(
       delete env.ENSEMBLE_RUN_RECORD;
       delete env.ENSEMBLE_RUN_RECORD_DIR;
       const result = await runNode([bundledCliPath, script], env);
+      assertWorkersHadCredentials(result.stderr);
 
       assert.equal(result.code, 1, result.stderr);
       assert.equal(
-        withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr)))),
+        withoutInlineCredentialNotice(withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr))))),
         "WorkflowScriptError: workflow return value must be a JSON value: return value.settlementFailure is a BigInt\n"
       );
       const envelope = JSON.parse(result.stdout) as SalvageEnvelope;

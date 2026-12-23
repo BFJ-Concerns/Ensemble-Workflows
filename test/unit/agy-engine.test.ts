@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -15,6 +15,7 @@ import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
 import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
+import { parallel } from "../../src/hooks.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
 import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE, taskFilePointer } from "../../src/worker-instructions.js";
@@ -44,6 +45,7 @@ interface AgentScript {
   stillOffers?: string[];
   hooks?: "never" | "unheeded" | "signed-out";
   unhooked?: number[];
+  unhookedOnce?: string;
   keepsNoRecord?: true;
   addsFirst?: string;
   afterReply?: Record<string, unknown>[];
@@ -536,10 +538,10 @@ test("a stopped follow-up is taken up while a command agy already replied for st
 });
 
 /** A guard whose checks the test plays, and the prepared strip that carries it. */
-function scriptedGuard(): { guard: { checking: boolean; leftStopped: boolean }; preparedStrip: PreparedStrip; watcher: () => AgyStripWatcher } {
+function scriptedGuard(): { guard: { checking: boolean; leftStopped: boolean; showedMessage: boolean }; preparedStrip: PreparedStrip; watcher: () => AgyStripWatcher } {
   let watching: AgyStripWatcher | null = null;
   const guard = {
-    env: {}, enforcement: {}, checking: false, leftStopped: false, close: () => undefined, unproven: async () => null,
+    env: {}, enforcement: {}, checking: false, leftStopped: false, showedMessage: true, close: () => undefined, unproven: async () => null,
     watch: (given: AgyStripWatcher | null) => { watching = given; },
     sending: () => { guard.leftStopped = false; }
   };
@@ -796,7 +798,7 @@ test("a skill one stripped worker's look excluded is hidden from a turn another 
   assert.deepEqual(answers, [NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED, NOTHING_LISTED]);
 });
 
-test("a skill agy cannot hide, added while a stripped worker runs, ends the turn and refuses the call with what it showed", async (t) => {
+test("a skill agy cannot hide, added while a stripped worker runs, ends the turn and fails the attempt with what it showed", async (t) => {
   const unhideableFrom = await skillsDirectory(t);
   const { adapter, dir } = await scriptedAdapter(t, { unhideableFrom, turns: [
     [say("so far"), { add: path.join(unhideableFrom, "pinned") }, { turn: true }, say("listed it")],
@@ -804,29 +806,132 @@ test("a skill agy cannot hide, added while a stripped worker runs, ends the turn
   ] });
   const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
   const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
-  await assert.rejects(session.beginTurn("first", {}).runAttempt({ attempt: 1 }), (error: unknown) =>
-    error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message)
-    && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message)
-    && failedTurnResultOf(error)?.deltaText === "so far" && failedTurnResultOf(error)?.transcripts?.length === 1);
-  await assert.rejects(session.beginTurn("second", {}).runAttempt({ attempt: 1 }), CapabilityStripUnsupportedError, "while it is there");
+  const first = await session.beginTurn("first", {}).runAttempt({ attempt: 1 });
+  assert.equal(first.attemptFailure?.kind, "agy-strip-refused");
+  assert.match(first.attemptFailure.message, /still lists .*pinned/);
+  assert.doesNotMatch(first.attemptFailure.message, /not dispatched/);
+  assert.equal(first.text, "so far");
+  assert.equal(first.transcripts?.length, 1);
+  assert.deepEqual(first.stripEnforcement, {});
+  assert.equal((await session.beginTurn("second", {}).runAttempt({ attempt: 1 })).attemptFailure?.kind, "agy-strip-refused", "while it is there");
   await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
   assert.equal((await session.beginTurn("third", {}).runAttempt({ attempt: 1 })).attemptFailure, undefined, "the session takes messages once it is gone");
   await session.close();
 });
 
+test("a held agy worker whose message was stopped before its model saw it is sent the task again", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { unhideableFrom, addsFirst: path.join(unhideableFrom, "pinned"), turns: [[ECHO]] });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
+  t.after(() => session.close());
+  const task = "Count the lighthouses in atlas.txt.";
+  const turn = session.beginTurn(task, {});
+  const { attemptFailure } = await turn.runAttempt({ attempt: 1 });
+  assert.equal(attemptFailure?.kind, "agy-strip-refused");
+  await rm(path.join(unhideableFrom, "pinned"), { recursive: true });
+  const { text } = await turn.runAttempt({ attempt: 2, previousFailure: attemptFailure });
+  assert.equal(text, `${previousFailureNotice(attemptFailure)}\n\n${laterTurnPrompt({ task })}`);
+});
+
+for (const [when, shown, resends] of [
+  ["before its model saw the task", [false], true],
+  ["as a blank message took up a follow-up", [true, false], false]
+] as const) {
+  for (const by of ["a refused strip", "the deadline"] as const) {
+    test(`a held agy worker stopped by ${by} ${when} is sent ${resends ? "the task again" : "a correction alone"}`, async (t) => {
+      const agent = inProcessAgent(t);
+      const adapter = new AgyEngineAdapter({ commands: agent.commands });
+      t.after(() => adapter.close());
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const { guard, preparedStrip, watcher } = scriptedGuard();
+      const session = adapter.createSession({ cwd: process.cwd(), strip: ["skills"], preparedStrip, timeoutMs: 60_000 });
+      const task = "Count the lighthouses in atlas.txt.";
+      const turn = session.beginTurn(task, {});
+      const first = turn.runAttempt({ attempt: 1 }).then(({ attemptFailure }) => attemptFailure!, (error: Error) => ({ kind: error.name, message: error.message }));
+      await untilPrompted(agent);
+      guard.showedMessage = shown[0];
+      if (shown.length > 1) {
+        guard.leftStopped = true;
+        agent.prompts[0]!.answer("end_turn");
+        await until(() => agent.prompts.length === 2);
+        guard.showedMessage = false;
+      }
+      if (by === "the deadline") t.mock.timers.tick(60_000);
+      else watcher().onRefused({ kind: "agy-strip-refused", message: "still listed" });
+      const failure = await first;
+      assert.equal(failure.kind, by === "the deadline" ? "TurnTimeoutError" : "agy-strip-refused");
+      const before = agent.prompts.length;
+      const second = turn.runAttempt({ attempt: 2, previousFailure: failure });
+      await until(() => agent.prompts.length === before + 1);
+      const { text } = agent.prompts[before]!;
+      // This agent keeps no record, so nothing shows the session holds the opening.
+      assert.equal(text, resends ? openingPrompt({ task, previousFailure: failure }) : inSessionCorrection(failure));
+      guard.showedMessage = true;
+      agent.update(say("Three.").update);
+      agent.prompts[before]!.answer("end_turn");
+      assert.equal((await second).text, "Three.");
+    });
+  }
+}
+
+test("a held agy worker's correction stopped before its model saw it does not have the task sent twice", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const pinned = path.join(unhideableFrom, "pinned");
+  const { adapter, dir } = await scriptedAdapter(t, { unhideableFrom, turns: [[say("not an answer")], [ECHO]] });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip });
+  t.after(() => session.close());
+  const turn = session.beginTurn("Count the lighthouses in atlas.txt.", {});
+  assert.equal((await turn.runAttempt({ attempt: 1 })).text, "not an answer");
+  await mkdir(pinned);
+  const { attemptFailure } = await turn.runAttempt({ attempt: 2, previousFailure: { kind: "invalid-json", message: "none" } });
+  assert.equal(attemptFailure?.kind, "agy-strip-refused");
+  await rm(pinned, { recursive: true });
+  const { text } = await turn.runAttempt({ attempt: 3, previousFailure: attemptFailure });
+  assert.equal(text, inSessionCorrection(attemptFailure));
+});
+
+test("a skill agy cannot hide, added while a stripped worker runs, is retried on agy and moves no chain on, whatever the skill is called", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, {
+    unhideableFrom, turns: [[say("so far"), tool("t1"), { add: path.join(unhideableFrom, "invalid-api-key") }, { turn: true }, say("listed it")]]
+  });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"], fallback: [{ engine: "codex", model: "m" }] }), null);
+  const { attempts } = runtime.lastAgentRecord()!;
+  assert.deepEqual(attempts.map(({ failure, classification }) => [failure?.kind, classification?.class, classification?.rule]),
+    [1, 2].map(() => ["agy-strip-refused", "unclassified", "agy.strip-refused"]));
+  assert.equal(attempts[0]?.rawOutput, "so far", "what came before a tool call is kept");
+});
+
+test("an unchecked worker's words are all kept where its turn failed for another reason", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { unhooked: [0], turns: [[say("Looking."), tool("t1"), say("Stopped."), { stop: "refusal" }]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), null);
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "agy-stop-reason");
+  assert.equal(attempt.rawOutput, "Looking.Stopped.");
+});
+
 test("an agy that does not stop a turn at the hook a skills strip needs is refused, before a worker starts where it can be seen then", async (t) => {
-  const go = async (script: AgentScript): Promise<{ workers: number; message: string }> => {
-    const { runtime, launches } = await launchedRuntime(t, { turns: [[say("unguarded")]], ...script });
-    const error = await runtime.agent("go", { engine: "agy", strip: ["skills"] }).then(() => assert.fail("it answered"), (error: unknown) => error);
-    assert.ok(error instanceof CapabilityStripUnsupportedError);
-    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, message: error.message };
+  const go = async (hooks: "never" | "unheeded" | "signed-out"): Promise<{ workers: number; settled: unknown; failures: string[] }> => {
+    const { runtime, launches } = await launchedRuntime(t, { turns: [[say("unguarded")]], hooks });
+    const settled = await runtime.agent("go", { engine: "agy", strip: ["skills"] }).catch((error: unknown) => error);
+    const failures = runtime.lastAgentRecord()!.attempts.map(({ failure }) => `${failure?.kind}: ${failure?.message}`);
+    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, settled, failures };
   };
-  const [never, unheeded, signedOut] = await Promise.all([go({ hooks: "never" }), go({ hooks: "unheeded" }), go({ hooks: "signed-out" })]);
-  assert.deepEqual([never.workers, unheeded.workers], [0, 0]);
-  assert.match(never.message, /did not run the hook/);
-  assert.match(unheeded.message, /did not heed the hook/);
-  assert.equal(signedOut.workers, 1);
-  assert.match(signedOut.message, /called its model without running the hook/);
+  const [never, unheeded, signedOut] = await Promise.all([go("never"), go("unheeded"), go("signed-out")]);
+  for (const [{ workers, settled }, reason] of [[never, /did not run the hook/], [unheeded, /did not heed the hook/]] as const) {
+    assert.equal(workers, 0);
+    assert.ok(settled instanceof CapabilityStripUnsupportedError);
+    assert.match(settled.message, reason);
+    assert.match(settled.message, /not dispatched/);
+  }
+  assert.equal(signedOut.settled, null, "a worker that ran is a failed call");
+  assert.equal(signedOut.workers, 2, "each attempt has a worker of its own");
+  assert.equal(signedOut.failures.length, 2);
+  for (const failure of signedOut.failures) assert.match(failure, /^agy-strip-unchecked: .*called its model without running the hook/);
 });
 
 for (const [kind, script, messages] of [
@@ -835,35 +940,126 @@ for (const [kind, script, messages] of [
   ["an automatic follow-up", { unhooked: [1], turns: [[tool("t1"), { turn: true }, say("unguarded")]] }, 1],
   ["a subagent's", { unhooked: [1], turns: [[{ turn: tmpdir() }, say("told by an unguarded subagent")]] }, 1]
 ] as [string, AgentScript, number][]) {
-  test(`a stripped agy worker's answer is refused where the hook did not run for a turn: ${kind}`, async (t) => {
-    const { runtime } = await scriptedRuntime(t, script);
+  test(`a stripped agy worker's answer is dropped where the hook did not run for a turn: ${kind}`, async (t) => {
+    const { runtime } = await scriptedRuntime(t, script, 1);
     const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
     t.after(() => session.close());
     for (let guarded = 1; guarded < messages; guarded += 1) assert.equal(await session.send("go"), "guarded");
-    await assert.rejects(session.send("go"), (error: unknown) => error instanceof CapabilityStripUnsupportedError
-      && /called its model without running the hook/.test(error.message)
-      && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message));
+    assert.equal(await session.send("go"), null);
+    const attempt = runtime.lastAgentRecord()?.attempts.at(-1);
+    assert.equal(attempt?.failure?.kind, "agy-strip-unchecked");
+    assert.match(attempt.failure.message, /called its model without running the hook/);
+    assert.deepEqual(attempt.classification, { class: "unclassified", rule: "agy.strip-unchecked" });
+    assert.match(String(attempt.rawOutput), /unguarded/, "the record keeps what the worker said");
     assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} }, "the record claims no strip");
-    await assert.rejects(session.send("again"), CapabilityStripUnsupportedError, "the unguarded turn is still in the conversation");
-    assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} });
   });
 }
 
-test("a worker lost after its strip was refused is not recorded as stripped", async (t) => {
-  const { runtime, dir } = await scriptedRuntime(t, { unhooked: [1], turns: [[say("guarded")], [say("unguarded")]] });
+test("a held agy worker's later turn that ran unchecked ends the session, which sends its worker nothing more", async (t) => {
+  const { runtime, launches } = await launchedRuntime(t, { unhooked: [1], turns: [[say("guarded")], [say("unguarded")], [say("after")]] });
   const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
   t.after(() => session.close());
   assert.equal(await session.send("one"), "guarded");
-  await assert.rejects(session.send("two"), CapabilityStripUnsupportedError);
-  // The scripted agent names a session after its own process.
-  const [conversation] = await readdir(path.join(dir, ".gemini", "antigravity-cli", "brain"));
-  process.kill(Number(conversation!.split("-")[1]), "SIGKILL");
-  await until(() => session.lost);
+  assert.equal(await session.send("two"), null);
+  assert.deepEqual(runtime.lastAgentRecord()?.attempts.map(({ failure }) => failure?.kind), ["agy-strip-unchecked", "session-lost"]);
+  assert.match(runtime.lastAgentRecord()?.attempts[1]?.failure?.message ?? "", /ran without the check its "skills" strip needs/);
+  assert.ok(session.lost);
   assert.equal(await session.send("three"), null);
-  assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} });
+  const later = runtime.lastAgentRecord();
+  assert.deepEqual(later?.attempts.map(({ failure }) => failure?.kind), ["session-lost"]);
+  assert.deepEqual(later?.strip, { requested: ["skills"], enforcement: {} });
+  assert.equal((await launches()).filter(({ gateway }) => !gateway).length, 1);
 });
 
-test("a strip that cannot be looked at again while a worker runs says the worker had started", async (t) => {
+test("a held agy session is lost to a turn that ran unchecked after one nothing shows it holds", async (t) => {
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const { guard, preparedStrip } = scriptedGuard();
+  const session = adapter.createSession({ cwd: process.cwd(), strip: ["skills"], preparedStrip, timeoutMs: 60_000 });
+  const first = assert.rejects(session.beginTurn("one", {}).runAttempt({ attempt: 1 }), TurnTimeoutError);
+  await untilPrompted(agent);
+  t.mock.timers.tick(60_000);
+  agent.prompts[0]!.answer("cancelled");
+  await first;
+  const second = session.beginTurn("two", {}).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 2);
+  Object.assign(guard, { broken: true, unproven: async () => ({ kind: "agy-strip-unchecked", message: "no check ran" }) });
+  agent.prompts[1]!.answer("end_turn");
+  assert.equal((await second).attemptFailure?.kind, "agy-strip-unchecked");
+  assert.equal((await session.beginTurn("three", {}).runAttempt({ attempt: 1 })).attemptFailure?.kind, "session-lost");
+});
+
+for (const [when, maxAttempts] of [["its retry", 2], ["the next message", 1]] as const) {
+  test(`a held agy session whose first turn ran unchecked opens another worker for ${when}`, async (t) => {
+    const { adapter, dir } = await scriptedAdapter(t, {
+      unhookedOnce: await turnCounter(t), counter: await turnCounter(t), turns: [[say("unguarded")], [ECHO], [say("two")]]
+    });
+    const runtime = new EnsembleRuntime({ defaultMaxAttempts: maxAttempts, cwd: dir, engines: new EngineRegistry([adapter]) });
+    t.after(() => runtime.close());
+    const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
+    t.after(() => session.close());
+    const task = "Count the lighthouses in atlas.txt.";
+    if (maxAttempts === 1) assert.equal(await session.send(task), null);
+    const answer = await session.send(task);
+    const failure = runtime.lastAgentRecord()!.attempts[0]!.failure;
+    assert.equal(answer, openingPrompt({ task, ...(failure !== null ? { previousFailure: failure } : {}) }), "the new worker is given the opening whole");
+    assert.equal(failure?.kind, maxAttempts === 2 ? "agy-strip-unchecked" : undefined, "a retry says what failed");
+    assert.match(runtime.lastAgentRecord()?.strip?.enforcement.skills?.detail ?? "", /checked again as each turn starts/);
+    assert.equal(await session.send("next"), "two");
+    assert.equal(session.lost, false);
+  });
+}
+
+test("a stripped leg whose answer cannot be shown to be checked leaves a fan-out its other answers", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { keepsNoRecord: true, turns: [[say("who knows")]] });
+  const codex = codexAnswering("from codex");
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter, codex]) });
+  t.after(() => runtime.close());
+  const [envelope, other, plain] = await parallel<unknown>([
+    () => runtime.agent("go", { engine: "agy", strip: ["skills"], fallback: [{ engine: "codex", model: "m" }], identity: true }),
+    () => runtime.agent("go", { engine: "codex", model: "m" }),
+    () => runtime.agent("go", { engine: "agy", strip: ["skills"], maxAttempts: 1 })
+  ], () => undefined) as [{ output: unknown; failure: { kind: string; message: string } | null }, unknown, unknown];
+  assert.deepEqual([other, plain], ["from codex", null]);
+  assert.equal(envelope.output, null, "a worker that answered moves no chain on");
+  assert.equal(envelope.failure?.kind, "agy-strip-unchecked");
+  assert.match(envelope.failure.message, /does not show the answer's model call/);
+});
+
+for (const fallback of [true, false]) {
+  test(`a stripped agy worker whose skills cannot be read again ${fallback ? "passes the call to its next fallback entry" : "spends its attempts where no fallback entry is left"}`, async (t) => {
+    const skillsFrom = await skillsDirectory(t);
+    const { adapter, dir } = await scriptedAdapter(t, { skillsFrom, addsFirst: path.join(skillsFrom, "new"), turns: [[say("unseen")]] });
+    const prepare = adapter.prepareStrip.bind(adapter);
+    t.mock.method(adapter, "prepareStrip", async (...given: Parameters<typeof prepare>) => {
+      const prepared = await prepare(...given) as PreparedAgyStrip;
+      // In the way of the exclusion the skill added next needs.
+      await mkdir(path.join(prepared.customisation.directory, ".agents", "skills.json.next"));
+      return prepared;
+    });
+    const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+    t.after(() => runtime.close());
+    const answer = await runtime.agent("go", { engine: "agy", strip: ["skills"], ...(fallback ? { fallback: [{ engine: "codex", model: "m" }] } : {}) });
+    assert.equal(answer, fallback ? "from codex" : null);
+    const unread = runtime.lastAgentRecord()!.attempts.filter(({ failure }) => failure?.kind === "agy-strip-unread");
+    assert.equal(unread.length, fallback ? 1 : 2);
+    assert.deepEqual(unread[0]?.classification, { class: "availability", rule: "agy.strip-unread" });
+    assert.match(unread[0]?.failure?.message ?? "", /could not be checked as a turn of the agy worker started.*skills\.json/);
+    assert.equal(unread[0]?.rawOutput, null, "its model was never called");
+  });
+}
+
+test("a quota agy reports is the failure of a stripped worker's turn, whatever its strip shows", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { unhooked: [0], turns: [[notice(QUOTA_NOTICES[0]!)]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, cwd: dir, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"], fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-quota-reached");
+});
+
+test("a strip that agy does not load again while a worker runs fails the turn being started", async (t) => {
   const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("one")], [say("two")]] });
   const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir }) as PreparedAgyStrip;
   const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip }, { onLost: () => undefined });
@@ -873,13 +1069,15 @@ test("a strip that cannot be looked at again while a worker runs says the worker
   const skills = path.join(directory, ".agents", "skills");
   await Promise.all([skills, path.join(skills, marker)].map((sealed) => chmod(sealed, 0o700)));
   await rm(path.join(skills, marker), { recursive: true });
-  await assert.rejects(session.beginTurn("two", {}).runAttempt({ attempt: 1 }), (error: unknown) => error instanceof CapabilityStripUnsupportedError
-    && /did not show the strip loaded/.test(error.message) && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message));
+  const { attemptFailure } = await session.beginTurn("two", {}).runAttempt({ attempt: 1 });
+  assert.equal(attemptFailure?.kind, "agy-strip-unread");
+  assert.match(attemptFailure.message, /did not show the strip loaded/);
 });
 
-test("a stripped agy worker's answer is refused where agy's record does not show its model call", async (t) => {
-  const { runtime } = await scriptedRuntime(t, { keepsNoRecord: true, turns: [[say("who knows")]] });
-  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["skills"] }), /record of the conversation \(.*transcript_full\.jsonl\) does not show/);
+test("a stripped agy worker's answer is dropped where agy's record does not show its model call", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { keepsNoRecord: true, turns: [[say("who knows")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), null);
+  assert.match(runtime.lastAgentRecord()?.attempts[0]?.failure?.message ?? "", /record of the conversation \(.*transcript_full\.jsonl\) does not show/);
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"] }), "who knows", "an agents strip rests on the agent agy loaded");
 });
 

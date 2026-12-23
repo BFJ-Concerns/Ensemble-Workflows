@@ -16,6 +16,7 @@ import { readProcessStartTicks } from "../../src/process-owner-evidence.js";
 import { SystemdWorkerScopes, containingSlice, processTree } from "../../src/worker-scopes.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 const exec = promisify(execFile);
 const launcher = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
@@ -267,7 +268,11 @@ async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, engi
   await Promise.all(probes.map(async (probe) => {
     const deadline = Date.now() + PROBE_START_MS;
     for (;;) {
-      if (run.settled) throw new Error(`launcher settled before handshake: ${JSON.stringify(await run.result)}`);
+      if (run.settled) {
+        const result = await run.result;
+        assertWorkersHadCredentials(result.stderr);
+        throw new Error(`launcher settled before handshake: ${JSON.stringify(result)}`);
+      }
       try {
         await waitForPath(probe.paths.ready, 250);
         return;

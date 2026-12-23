@@ -129,7 +129,8 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   does not show it loaded is stopped before its first prompt. While it
  *   runs, every turn agy starts in it waits for a check that nothing the
  *   strip removes is back, and no answer is taken while agy's record shows a
- *   turn that ran without one (`AgyStripGuard`).
+ *   turn that ran without one (`AgyStripGuard`). Either is the attempt's
+ *   failure: the worker has its prompt by then.
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -418,7 +419,7 @@ class AgyWorker {
   }
 
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
-  async unprovenStrip(turn: AgyRepliedTurn): Promise<Error | null> {
+  async unprovenStrip(turn: AgyRepliedTurn): Promise<EngineAttemptFailure | null> {
     return await this.guard?.unproven(this.#recordOf, turn) ?? null;
   }
 
@@ -594,7 +595,8 @@ type AgyTurnStop =
   | { kind: "deadline" }
   | { kind: "whitespace" }
   | { kind: "background-silence"; commands: string[] }
-  | { kind: "strip-refused"; error: Error }
+  /** A turn agy was starting could not be let through under the worker's strip. */
+  | { kind: "strip-refused"; failure: EngineAttemptFailure }
   /** agy's own notice ended the turn while its shell commands still ran. */
   | { kind: "notice"; notice: string };
 
@@ -633,6 +635,10 @@ interface AgyTurn {
   reached: boolean;
   /** The cut agy's own record shows in the turn's message, or null where it shows none. */
   promptCut: AgyRecordedCut | null;
+  /** Why the turn's reply cannot be an answer under the worker's strip, or null. */
+  unprovenStrip: EngineAttemptFailure | null;
+  /** Whether the worker's model was let see the turn's message. */
+  shown: boolean;
   /** The file the turn's task went to, where it was too long to send in the message. */
   taskFile: TaskFile | null;
 }
@@ -701,6 +707,8 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     stops: [],
     reached: false,
     promptCut: null,
+    unprovenStrip: null,
+    shown: worker.guard === null,
     taskFile
   };
   let stopping: AgyTurnStop | null = null;
@@ -809,7 +817,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     // A follow-up starting now has nothing to show until it is answered.
     onTurnStart: () => wait?.disarm("restart", "settle"),
     onTurnStopped: () => { if (wait !== null) awaitRestart(wait); },
-    onRefused: (error) => stop({ kind: "strip-refused", error })
+    onRefused: (failure) => stop({ kind: "strip-refused", failure })
   });
   const converse = async (text: string): Promise<AcpPromptResult> => {
     wait = null;
@@ -843,6 +851,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   try {
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
+      turn.shown ||= guard.showedMessage;
       turn.finalText = "";
       // Whitespace the stopped turn showed says nothing of the message that takes it up.
       whitespace.observeActivity();
@@ -870,6 +879,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);
+    turn.shown ||= guard?.showedMessage === true;
     turn.endedAt = Date.now();
   }
   const ending = turn.ending as AgyTurn["ending"];
@@ -882,11 +892,10 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     // A timer or subagent the failed turn left would wake the session during its next message.
     if (turn.notice !== null) worker.session.cancel();
-    const unproven = await worker.unprovenStrip({
+    turn.unprovenStrip = await worker.unprovenStrip({
       answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: turn.replies.some(({ usage }) => usage !== null)
     });
-    if (unproven !== null) turn.ending = { kind: "strip-refused", error: unproven };
   } else {
     turn.reached = holds ?? false;
     worker.leaveUnjudged(holds === null ? message : null);
@@ -982,9 +991,11 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
   };
   const model = worker.model;
   const { guard } = worker;
+  const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
-    text: turn.finalText,
-    ...(guard !== null ? { stripEnforcement: ending.kind === "strip-refused" ? {} : guard.enforcement } : {}),
+    // What an unchecked worker said is no answer, so all of it is kept.
+    text: stripHeld ? turn.finalText : turn.allText,
+    ...(guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {}),
     ...(model !== null ? { resolvedModel: model } : {}),
     ...(worker.effort !== null ? { resolvedEffort: worker.effort } : {}),
     deltaText: turn.allText,
@@ -1011,8 +1022,9 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
 /**
  * Settles a turn's evidence as the attempt's outcome: the answer, or a
  * returned failure the runtime's retry rule governs. A deadline and the
- * whitespace bound throw, carrying the evidence, as they do on every engine,
- * and so does a strip that can no longer be delivered.
+ * whitespace bound throw, carrying the evidence, as they do on every engine.
+ * A turn that gave no answer of its own fails for its own reason, whatever
+ * its strip shows.
  */
 function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: string, timeoutMs: number | undefined): EngineAttemptResult {
   const ending = turn.ending;
@@ -1025,6 +1037,8 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
+      } else if (turn.unprovenStrip !== null) {
+        evidence.attemptFailure = turn.unprovenStrip;
       }
       return evidence;
     case "deadline": {
@@ -1038,7 +1052,8 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
-      throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
+      evidence.attemptFailure = ending.failure;
+      return evidence;
     case "background-silence": {
       const waitingFor = ending.commands.length > 0
         ? `background tool calls ${ending.commands.join(", ")}`
@@ -1226,6 +1241,11 @@ interface AgySessionOptions {
  * prompt cache build up in agy. A retry corrects in the same session. The
  * worker is lost when its process ends while the session is open; from
  * then on every attempt returns `session-lost`.
+ *
+ * A turn that ran without its strip's check stays in the conversation, which
+ * can then give no answer, so its worker is stopped. A session whose first
+ * turn that was has nothing to lose, and opens another worker for what it is
+ * sent next; any other is lost.
  */
 class AgyWorkerSession implements EngineWorkerSession {
   #options: AgySessionOptions;
@@ -1233,6 +1253,8 @@ class AgyWorkerSession implements EngineWorkerSession {
   #opening: Promise<AgyWorker> | null = null;
   /** Whether any turn's message is known to have reached the session, so a later turn is not its first. */
   #opened = false;
+  /** Whether the worker's conversation may hold a turn, `#opened` or not: one was sent that agy did not answer with an error. */
+  #mayHoldTurn = false;
   #lost: EngineSessionLoss | null = null;
   #lostExit: WorkerExitStatus | null = null;
   #closed = false;
@@ -1244,7 +1266,9 @@ class AgyWorkerSession implements EngineWorkerSession {
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation {
     /** Whether the session is known to hold this turn's own message, whole. */
     let turnDelivered = false;
-    /** Whether this turn's last message was left to agy's record to show. */
+    /** Whether the worker's conversation can hold no turn but this one. */
+    const onlyTurn = !this.#mayHoldTurn;
+    /** Whether agy's record is still to show that a message of this turn's, which the model was shown, arrived. */
     let unproven = false;
     return {
       runAttempt: async (context) => {
@@ -1278,21 +1302,34 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
+        // A message whose turn ended before its check let it through was never
+        // shown to the model, though the session holds it: a retry sends it
+        // again. A correction the model was not shown, or that never arrived,
+        // leaves the task it was shown before.
         if (ran.reached) {
-          turnDelivered = true;
+          turnDelivered ||= ran.shown;
           this.#opened = true;
         } else {
-          unproven = ran.notice === null;
+          unproven = ran.shown && ran.notice === null;
         }
+        if (ran.reached || ran.ending.kind !== "rejected") this.#mayHoldTurn = true;
         // A message agy cut did not reach the worker whole, and one that met
         // agy's own notice got no answer: a retry sends either again rather
         // than correcting a reply.
         if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
-        const gone = ran.ending.kind === "lost" || worker.closed;
+        const unusable = worker.guard?.broken === true;
+        const gone = ran.ending.kind === "lost" || worker.closed || unusable;
         if (gone) ran.stops.push(await worker.close());
         const evidence = turnEvidence(worker, ran, context);
         if (this.#closed) throw shutdownWithEvidence(ran, evidence);
-        if (gone) {
+        if (unusable && onlyTurn) {
+          this.#worker = null;
+          this.#opened = false;
+          this.#mayHoldTurn = false;
+          turnDelivered = false;
+        } else if (unusable) {
+          this.#noteLost(worker, "it was stopped, as its conversation holds a turn that ran without the check its \"skills\" strip needs", await worker.client.exited);
+        } else if (gone) {
           // The worker went with the turn, or would not end it and was
           // stopped: the session is gone, and the turn's evidence rides the loss.
           const exit = await worker.client.exited;

@@ -6,6 +6,7 @@ import {
   AppServerExitedError,
   BudgetExceededError,
   CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError,
   EngineShutdownError,
   InvalidAgentSchemaError,
   TurnTimeoutError,
@@ -151,6 +152,18 @@ test("a dead app-server discriminates how it died from the evidence the error ca
 
   const unknown = new AppServerExitedError("codex app-server exited before responding");
   assert.match(presentTerminalError(unknown, noContext) ?? "", /exited unexpectedly/);
+});
+
+test("a refusal by a dead app-server keeps the server's last words, however far in they come", () => {
+  const died = new AppServerExitedError(
+    `codex app-server exited with code 1\nRecent stderr:\n${"throw new Error(message) ".repeat(40)}\nError: \u001B[31mthe cause\u001B[0m`
+  );
+  attachWorkerExitStatus(died, { exitCode: 1, signal: null });
+  const refused = new CodexSubstrateRefusedError("/repo", died, presentOperationalError(died)!);
+
+  const presented = presentOperationalError(refused);
+  assert.match(presented ?? "", /^CodexSubstrateRefusedError: Codex app-server could not serve a thread in \/repo: Codex app-server exited with code 1\n/);
+  assert.match(presented ?? "", /\n {2}Error: the cause$/);
 });
 
 test("an unknown error is not diagnosed: the caller keeps its stack as evidence", () => {

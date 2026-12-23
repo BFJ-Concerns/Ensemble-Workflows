@@ -18537,6 +18537,9 @@ function diagnose(error, context) {
     }
     return lines;
   }
+  if (error instanceof CodexSubstrateRefusedError) {
+    return [`${error.name}: ${stripControl(error.message)}`];
+  }
   if (error instanceof HoldTimeoutError || error instanceof PreSpawnAuthorError) {
     return null;
   }

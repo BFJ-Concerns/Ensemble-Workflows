@@ -91,7 +91,7 @@ const endings: Ending[] = [
     const kind = "opencode-worker-lost" as const;
     const message = what === "its process" ? /ended by signal SIGKILL/ : /private opencode server it ran on died/;
     const looked = assistant("tool-calls", "Checking.");
-    const opened = [event("step_start", { part: { type: "step-start" } }), text(" More text")];
+    const opened = [event("step_start", { part: { type: "step-start" } }), text("More text")];
     const both = { run, kind, message };
     return [
       { ...both, how: `lost ${what} with a call being retried after an answer`, events: [...step("stop", "Done."), overloaded(), ...ending],
@@ -105,25 +105,25 @@ const endings: Ending[] = [
         messages: [user, { id: "msg_1", ...looked }, { id: "msg_2", ...assistant("error", "", { error: { type: "aborted", message: "Step interrupted" } }) }],
         kept: "Checking.", partial: true },
       { ...both, how: `lost ${what} in a step its session had not stored`, events: [...step("tool-calls", "Checking."), ...opened, ...ending],
-        messages: [user, looked], kept: "Checking. More text", partial: true },
+        messages: [user, looked], kept: "Checking.\nMore text", partial: true },
       { ...both, how: `lost ${what} in a later turn its session had not stored`, events: [...step("stop", "Done."), ...opened, ...ending],
-        messages: [user, assistant("stop", "Done."), succeeded], kept: "Done. More text", partial: true },
+        messages: [user, assistant("stop", "Done."), succeeded], kept: "Done.\nMore text", partial: true },
       { ...both, how: `lost ${what} in a step its session had stored in part`,
-        events: [...namedStep("msg_1", "tool-calls", "Checking."), ...namedStep("msg_2", "tool-calls", " More text"), ...ending],
-        messages: [user, { id: "msg_1", ...looked }, { id: "msg_2", ...assistant("error", " More", { error: { type: "aborted", message: "Step interrupted" } }) }],
-        kept: "Checking. More text", partial: true },
+        events: [...namedStep("msg_1", "tool-calls", "Checking."), ...namedStep("msg_2", "tool-calls", "More text"), ...ending],
+        messages: [user, { id: "msg_1", ...looked }, { id: "msg_2", ...assistant("error", "More", { error: { type: "aborted", message: "Step interrupted" } }) }],
+        kept: "Checking.\nMore text", partial: true },
       { ...both, how: `lost ${what} in a step that its session shows more of than its stream`, events: [...step("tool-calls", "Checking."), ...ending],
-        messages: [user, looked, assistant("error", " More text", { error: { type: "aborted", message: "Step interrupted" } })],
-        kept: "Checking. More text", partial: true }
+        messages: [user, looked, assistant("error", "More text", { error: { type: "aborted", message: "Step interrupted" } })],
+        kept: "Checking.\nMore text", partial: true }
     ];
   }),
   { how: "was killed after a retried message was finished in its session", run: killed,
     events: [...namedStep("msg_1", "tool-calls", "Checking."), overloaded("msg_2")],
-    messages: [user, { id: "msg_1", ...assistant("tool-calls", "Checking.") }, { id: "msg_2", ...assistant("stop", " Done.") }, succeeded],
-    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking. Done.", partial: false },
+    messages: [user, { id: "msg_1", ...assistant("tool-calls", "Checking.") }, { id: "msg_2", ...assistant("stop", "Done.") }, succeeded],
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking.\nDone.", partial: false },
   { how: "was killed once an answer its session had not stored was over", run: killed,
-    events: [...step("tool-calls", "Checking."), ...step("stop", " Done.")], messages: [user, assistant("tool-calls", "Checking.")],
-    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking. Done.", partial: false },
+    events: [...step("tool-calls", "Checking."), ...step("stop", "Done.")], messages: [user, assistant("tool-calls", "Checking.")],
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking.\nDone.", partial: false },
   { how: "never had its server ready", run: failed,
     events: [{ type: "error", sessionID: "", error: { type: "unknown", message: "Standalone server exited before reporting readiness" } }],
     kind: "opencode-worker-lost", message: /private opencode server it was to run on ended as it started/, kept: "", partial: true },

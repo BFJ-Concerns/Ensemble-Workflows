@@ -983,7 +983,9 @@ The fields present throughout a record's lifetime are:
 - `decode_failure`: `{ byte_length, line_prefix }` or `null`.
 - `raw_output`: final raw model text, or the latest raw failed output. `null`
   means no output was produced; `""` means the worker answered with empty
-  text. Attempt records use the same convention.
+  text. Attempt records use the same convention. An opencode attempt that
+  failed holds all the text its worker had written, so an `empty-output`
+  there can carry the worker's narration.
 - `validated_output`: the validated object or text, or `null` on failure.
 - `usage`: `{ summary }` holding a usage summary (see below), or
   `{ unavailable }` with a reason: `"record-unsettled"` (the writer never settled the record — it is

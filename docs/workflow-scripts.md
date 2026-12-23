@@ -1245,6 +1245,14 @@ error. If a worker ends empty after a failed tool call, the failure names
 the tool and its diagnostic instead of reporting only `empty-output`.
 A tool error followed by a recovered answer does not fail the attempt.
 
+An opencode worker's answer is the text of the message that ended its turn.
+What it wrote beside its tool calls is narration: a worker whose final
+message has no text gave an empty answer, and the attempt fails as
+`empty-output`. A message with nothing to add after a finished answer
+leaves that answer standing. An attempt that ends without an answer,
+however it ends, keeps in its `raw_output` all the text opencode reported
+the worker had written, narration included.
+
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
 session's transcript shows it received exactly the text sent. Each receipt

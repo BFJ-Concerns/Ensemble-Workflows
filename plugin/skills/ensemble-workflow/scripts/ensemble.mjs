@@ -28746,12 +28746,12 @@ var OpenCodeEngineInvocation = class {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
@@ -28770,28 +28770,28 @@ var OpenCodeEngineInvocation = class {
       );
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
       attachFailedTurnResult(error, {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         workerExit,
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
         ...evidence
       });
-      throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
+      throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
     if (run.brokenRetryPromise !== void 0) {
       const retried = lastRetriedError(parsedRun.events);
       return {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: "opencode-retry-promise-broken",
           message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -28810,7 +28810,7 @@ var OpenCodeEngineInvocation = class {
         exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
       } catch (error) {
         if (error instanceof Error) {
-          attachPartialWorkerText(error, fallback);
+          attachPartialWorkerText(error, streamedText);
         }
         throw error;
       } finally {
@@ -28835,16 +28835,21 @@ var OpenCodeEngineInvocation = class {
     }
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
-    let text = fallback;
-    if (exportData !== null) {
-      const exportedText = finalAssistantText2(exportData);
-      if (exportedText.trim().length > 0) {
-        text = exportedText;
-      } else {
+    const exported = assistantMessages(exportData);
+    const exportedText = exported.map(({ text }) => text).join("");
+    let written;
+    let answer;
+    if (exportedText.trim().length > 0) {
+      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
+      written = exportedText;
+    } else {
+      answer = streamedAnswer(parsedRun.events);
+      written = streamedText || answer;
+      if (exportData !== null) {
         exportDiagnostic = { status: "unusable", error: "export did not contain assistant text" };
       }
     }
@@ -28853,18 +28858,18 @@ var OpenCodeEngineInvocation = class {
     const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
-    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, text);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && text.trim().length === 0;
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
+    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
       return {
-        text,
+        text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
           message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: text,
+        deltaText: written,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -28878,10 +28883,12 @@ var OpenCodeEngineInvocation = class {
         }
       };
     }
+    const onlyNarrated = answer.trim().length === 0 && written.trim().length > 0;
     return {
-      text,
+      text: onlyNarrated ? written : answer,
       resolvedModel: this.#providerModel,
-      deltaText: text,
+      ...onlyNarrated ? { attemptFailure: { kind: "empty-output", message: "opencode's final message had no text, so the worker gave no answer" } } : {},
+      deltaText: written,
       durationMs: run.durationMs,
       firstDeltaMs: null,
       items: {},
@@ -29055,54 +29062,48 @@ function assistantMessages(exportData) {
   return messages.flatMap((message) => {
     const fields = isRecord(message.info) ? message.info : message;
     if ((fields.role ?? fields.type) !== "assistant") return [];
-    const parts = message.parts ?? message.content;
-    return [{ fields, parts: Array.isArray(parts) ? parts.filter(isRecord) : [] }];
+    const content = message.parts ?? message.content;
+    const parts = Array.isArray(content) ? content.filter(isRecord) : [];
+    const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
+    return [{ fields, parts, text, finish: fields.finish }];
   });
 }
-function finalAssistantText2(exportData) {
-  return assistantMessages(exportData).map(({ parts }) => parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("")).findLast((text) => text.trim().length > 0) ?? "";
+function answerText(messages) {
+  const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
+  if (last === void 0 || last.finish === "tool-calls") return "";
+  return last === messages.at(-1) || last.finish === "stop" ? last.text : "";
 }
 function runTextPart(event) {
   if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
 }
-function fallbackText(events) {
-  let currentStepText = null;
-  let finalStoppedStepText = "";
+function streamedMessages(events) {
+  const messages = [];
+  let open2 = null;
+  const begin = () => {
+    const message = { text: "", finish: void 0 };
+    messages.push(message);
+    return message;
+  };
   for (const event of events) {
-    if (!isRecord(event) || !isRecord(event.part)) {
-      continue;
-    }
-    if (event.type === "step_start" && event.part.type === "step-start") {
-      currentStepText = [];
-      continue;
-    }
+    if (!isRecord(event) || !isRecord(event.part)) continue;
     const text = runTextPart(event);
-    if (text !== null) {
-      if (currentStepText === null && finalStoppedStepText.length > 0) {
-        continue;
-      }
-      currentStepText ??= [];
-      currentStepText.push(text);
-      continue;
-    }
-    if (event.type === "step_finish" && event.part.type === "step-finish") {
-      if (event.part.reason === "stop" && currentStepText !== null) {
-        const stoppedStepText = currentStepText.join("");
-        if (stoppedStepText.trim().length > 0) {
-          finalStoppedStepText = stoppedStepText;
-        }
-      }
-      currentStepText = null;
+    if (event.type === "step_start" && event.part.type === "step-start") {
+      open2 = begin();
+    } else if (text !== null) {
+      if (open2 === null && answerText(messages).length > 0) continue;
+      open2 ??= begin();
+      open2.text += text;
+    } else if (event.type === "step_finish" && event.part.type === "step-finish") {
+      if (open2 !== null) open2.finish = event.part.reason;
+      open2 = null;
     }
   }
-  if (finalStoppedStepText.length > 0) {
-    return finalStoppedStepText;
-  }
-  const inProgressText = currentStepText?.join("") ?? "";
-  if (inProgressText.length > 0) {
-    return inProgressText;
-  }
+  return messages;
+}
+function streamedAnswer(events) {
+  const messages = streamedMessages(events);
+  if (messages.length > 0) return answerText(messages);
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!isRecord(event)) {

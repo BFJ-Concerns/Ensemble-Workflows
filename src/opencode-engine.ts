@@ -450,10 +450,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    // A run a bound stopped gave no answer to pick out, so all its text is kept.
-    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== undefined
-      ? parsedRun.events.map(runTextPart).join("")
-      : fallbackText(parsedRun.events);
+    const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
@@ -461,7 +458,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // cancelled invocation must not fork a fresh export subprocess just
       // to learn what its killed run had said.
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
@@ -482,16 +479,16 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         });
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
       attachFailedTurnResult(error, {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         workerExit,
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
         ...evidence
       });
-      throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
+      throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
     if (run.brokenRetryPromise !== undefined) {
       // Stopped like the runs above, but returned: the condition opencode was
@@ -499,14 +496,14 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // the broken one, whatever opencode wrote while it was being stopped.
       const retried = lastRetriedError(parsedRun.events);
       return {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: "opencode-retry-promise-broken",
           message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -525,7 +522,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
       } catch (error) {
         if (error instanceof Error) {
-          attachPartialWorkerText(error, fallback);
+          attachPartialWorkerText(error, streamedText);
         }
         throw error;
       } finally {
@@ -553,18 +550,25 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // Cancellation can also land while the export subprocess runs; a
       // cancelled attempt must terminalise as a shutdown here too, never be
       // classified as a run failure the loop would redispatch or dressed up
-      // as a success from fallback text.
+      // as a success from the text it had streamed.
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
-    let text = fallback;
-    if (exportData !== null) {
-      const exportedText = finalAssistantText(exportData);
-      if (exportedText.trim().length > 0) {
-        text = exportedText;
-      } else {
+    const exported = assistantMessages(exportData);
+    const exportedText = exported.map(({ text }) => text).join("");
+    // All the worker wrote, which the attempt keeps where it ends without an answer.
+    let written: string;
+    let answer: string;
+    if (exportedText.trim().length > 0) {
+      // The summary opencode 1 writes when it compacts a session is its own message.
+      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
+      written = exportedText;
+    } else {
+      answer = streamedAnswer(parsedRun.events);
+      written = streamedText || answer;
+      if (exportData !== null) {
         exportDiagnostic = { status: "unusable", error: "export did not contain assistant text" };
       }
     }
@@ -576,8 +580,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     reportUsage(sessionId, usage);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage);
 
-    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, text);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && text.trim().length === 0;
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
+    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
       // An operational failure consumes a bounded retry attempt, the
       // contract the usage brief documents for every engine — so it returns
@@ -590,7 +594,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // signal — so a killed leg is distinguishable from one that returned
       // nothing.
       return {
-        text,
+        text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
@@ -599,7 +603,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
             : `opencode run failed: ${reportedFailure.message}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: text,
+        deltaText: written,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -614,10 +618,14 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       };
     }
 
+    const onlyNarrated = answer.trim().length === 0 && written.trim().length > 0;
     return {
-      text,
+      text: onlyNarrated ? written : answer,
       resolvedModel: this.#providerModel,
-      deltaText: text,
+      ...(onlyNarrated
+        ? { attemptFailure: { kind: "empty-output" as const, message: "opencode's final message had no text, so the worker gave no answer" } }
+        : {}),
+      deltaText: written,
       durationMs: run.durationMs,
       firstDeltaMs: null,
       items: {},
@@ -819,8 +827,15 @@ function parseExport(output: string): ParsedExport {
   }
 }
 
+/** What decides whether an assistant message is the worker's answer. */
+interface AnswerCandidate {
+  text: string;
+  /** Why the model stopped (`stop`, `tool-calls`, `length`); absent on a message that never finished. */
+  finish: unknown;
+}
+
 /** An assistant message of an exported session. */
-interface ExportedAssistantMessage {
+interface ExportedAssistantMessage extends AnswerCandidate {
   /** The message's own fields: its tokens, and the error that ended it. */
   fields: Record<string, unknown>;
   parts: Record<string, unknown>[];
@@ -835,15 +850,25 @@ function assistantMessages(exportData: OpenCodeExport | null): ExportedAssistant
   return messages.flatMap((message) => {
     const fields = isRecord(message.info) ? message.info : message;
     if ((fields.role ?? fields.type) !== "assistant") return [];
-    const parts = message.parts ?? message.content;
-    return [{ fields, parts: Array.isArray(parts) ? parts.filter(isRecord) : [] }];
+    const content = message.parts ?? message.content;
+    const parts = Array.isArray(content) ? content.filter(isRecord) : [];
+    const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
+    return [{ fields, parts, text, finish: fields.finish }];
   });
 }
 
-function finalAssistantText(exportData: OpenCodeExport): string {
-  return assistantMessages(exportData)
-    .map(({ parts }) => parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join(""))
-    .findLast((text) => text.trim().length > 0) ?? "";
+/**
+ * The answer among a session's assistant messages: the text of the one that
+ * ended the turn. Text beside tool calls is narration, and where the turn
+ * went no further the worker gave no answer. A message that stops without a
+ * word after a finished answer leaves that answer standing: opencode 1 can
+ * compact a session once the worker has answered and ask it whether anything
+ * is left to do.
+ */
+function answerText(messages: AnswerCandidate[]): string {
+  const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
+  if (last === undefined || last.finish === "tool-calls") return "";
+  return last === messages.at(-1) || last.finish === "stop" ? last.text : "";
 }
 
 function runTextPart(event: unknown): string | null {
@@ -851,50 +876,37 @@ function runTextPart(event: unknown): string | null {
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
 }
 
-function fallbackText(events: unknown[]): string {
-  let currentStepText: string[] | null = null;
-  let finalStoppedStepText = "";
+/** The assistant messages a run's stream shows, each from its step's start to its finish. */
+function streamedMessages(events: unknown[]): AnswerCandidate[] {
+  const messages: AnswerCandidate[] = [];
+  let open: AnswerCandidate | null = null;
+  const begin = (): AnswerCandidate => {
+    const message = { text: "", finish: undefined };
+    messages.push(message);
+    return message;
+  };
   for (const event of events) {
-    if (!isRecord(event) || !isRecord(event.part)) {
-      continue;
-    }
-    if (event.type === "step_start" && event.part.type === "step-start") {
-      currentStepText = [];
-      continue;
-    }
+    if (!isRecord(event) || !isRecord(event.part)) continue;
     const text = runTextPart(event);
-    if (text !== null) {
-      // A message may stream in several text parts; retaining the step boundary
-      // prevents earlier tool-progress narration from becoming the answer.
-      if (currentStepText === null && finalStoppedStepText.length > 0) {
-        continue;
-      }
-      currentStepText ??= [];
-      currentStepText.push(text);
-      continue;
-    }
-    if (event.type === "step_finish" && event.part.type === "step-finish") {
-      if (event.part.reason === "stop" && currentStepText !== null) {
-        const stoppedStepText = currentStepText.join("");
-        // A later housekeeping step may stop without emitting an answer. It
-        // must not erase the last completed text-bearing assistant step.
-        if (stoppedStepText.trim().length > 0) {
-          finalStoppedStepText = stoppedStepText;
-        }
-      }
-      currentStepText = null;
+    if (event.type === "step_start" && event.part.type === "step-start") {
+      open = begin();
+    } else if (text !== null) {
+      // Text outside any step is no part of an answer already given.
+      if (open === null && answerText(messages).length > 0) continue;
+      open ??= begin();
+      open.text += text;
+    } else if (event.type === "step_finish" && event.part.type === "step-finish") {
+      if (open !== null) open.finish = event.part.reason;
+      open = null;
     }
   }
-  if (finalStoppedStepText.length > 0) {
-    return finalStoppedStepText;
-  }
-  const inProgressText = currentStepText?.join("") ?? "";
-  if (inProgressText.length > 0) {
-    return inProgressText;
-  }
+  return messages;
+}
 
-  // Retain compatibility with older event shapes after trying the current
-  // opencode JSON stream contract above.
+function streamedAnswer(events: unknown[]): string {
+  const messages = streamedMessages(events);
+  if (messages.length > 0) return answerText(messages);
+  // A stream with no step or text part in it is of an older shape.
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!isRecord(event)) {

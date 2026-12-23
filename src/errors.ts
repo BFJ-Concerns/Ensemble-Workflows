@@ -816,7 +816,11 @@ export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
  * operator-facing line never couples to prose the harness itself wrote.
  */
 export type TurnTimeoutDeadline =
-  | { readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string }
+  | {
+      readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string;
+      /** Another thing to change than the deadline, where the engine knows of one. */
+      readonly advice?: string;
+    }
   | { readonly kind: "request"; readonly timeoutMs: number; readonly method: string };
 
 export class TurnTimeoutError extends EnsembleError {

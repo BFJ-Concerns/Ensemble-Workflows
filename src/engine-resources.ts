@@ -4,10 +4,11 @@ import path from "node:path";
 
 import { launchEnvironment, writtenEnvironment } from "./engine-environment.js";
 import { declaredDirectory, defaultDirectory, fixedDirectory, readSetting } from "./resource-location.js";
+import { readWorkerVariables } from "./worker-variables.js";
 
 import type { LocatedDirectory, SettingReading } from "./resource-location.js";
 import type { ResourceRequirement } from "./resource-preflight.js";
-import type { EngineName } from "./types.js";
+import type { EngineName, WorkerVariable } from "./types.js";
 
 /**
  * What each engine needs from the filesystem, declared as resource
@@ -188,16 +189,21 @@ export const ENGINE_RESOURCE_RESOLVERS: Readonly<Record<EngineName, EngineResour
   zcode: zcodeResources
 };
 
-/** An engine's requirements under the environment its adapter launches it with. */
+/**
+ * An engine's requirements under the environment its adapter launches it
+ * with. Declared values kept in files are read here too, so one that cannot
+ * be read refuses the attempt at the resource gate, before its engine starts.
+ */
 export function engineResourceRequirements(
   engine: EngineName,
-  declared: Readonly<Record<string, string>> | undefined,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined,
   cwd: string,
   launcher: NodeJS.ProcessEnv = process.env
 ): ResourceRequirement[] {
+  const values = readWorkerVariables(engine, declared);
   return ENGINE_RESOURCE_RESOLVERS[engine]({
-    worker: launchEnvironment(engine, declared, launcher),
-    written: writtenEnvironment(engine, declared, launcher),
+    worker: launchEnvironment(engine, values, launcher),
+    written: writtenEnvironment(engine, values, launcher),
     launcher,
     cwd
   });

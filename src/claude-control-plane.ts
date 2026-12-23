@@ -17,8 +17,9 @@ import { boundedEvidence } from "./operator-diagnosis.js";
 import { claudeToolSurfaceProbePrompt, readClaudeToolSurface, type ClaudeToolSurface } from "./claude-tool-surface.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { DEFAULT_COMMAND_BOUNDS, runOwnedCommand, type CommandBounds, type CommandResult } from "./owned-command.js";
-import type { JsonObject, RuntimeEvent } from "./types.js";
+import type { JsonObject, RuntimeEvent, WorkerVariable } from "./types.js";
 import type { EngineSessionLoss } from "./engines.js";
+import { readWorkerVariables } from "./worker-variables.js";
 import { NoWorkerScopes, RUN_SCOPE_GROUP, processTree, type WorkerScopeGrouping, type ScopePlacement, type WorkerScopes } from "./worker-scopes.js";
 
 // One process-wide context; the owner check keeps sibling control planes independent.
@@ -358,7 +359,7 @@ export interface ClaudeCliControlPlaneOptions {
    * launches, never the settings file, whose worker session is already
    * running when it reads it.
    */
-  workerEnv?: Record<string, string>;
+  workerEnv?: Readonly<Record<string, WorkerVariable>>;
   /**
    * The run's hold scope as the runtime resolved it (`resolveHoldScope`:
    * the `--hold-scope` flag or `holdScope` option outranking the inherited
@@ -461,7 +462,7 @@ interface UnclaimedLaunch {
 export class ClaudeCliControlPlane implements ClaudeControlPlane {
   #claudeBin: string;
   #tmuxBin: string;
-  #projectsDir: string;
+  #declaredProjectsDir: string | undefined;
   #dispatchTimeoutMs: number;
   #reapGraceMs: number;
   #procDir: string;
@@ -497,8 +498,10 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
    * `-S` argument.
    */
   #valveSocketRoot: string;
-  #env: NodeJS.ProcessEnv;
-  #workerEnv: Record<string, string>;
+  #declared: Readonly<Record<string, WorkerVariable>>;
+  #inherited: NodeJS.ProcessEnv;
+  /** The launch environment as last read; null until a command needs it (`#readEnvironment`). */
+  #launchValues: { env: NodeJS.ProcessEnv; workerEnv: Record<string, string> } | null = null;
   /** The resolved hold scope every dispatched session inherits by its settings file; null for the shared scope. */
   #holdScope: string | null;
   /** Per-session settings directories, removed when the session stops. */
@@ -520,17 +523,10 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
   constructor(options: ClaudeCliControlPlaneOptions = {}) {
     this.#claudeBin = options.claudeBin ?? "claude";
     this.#tmuxBin = options.tmuxBin ?? "tmux";
-    // The declared map is kept beside the launch environment: the
-    // per-dispatch settings file carries it to the worker session (see
-    // #writeWorkerSettings()).
-    this.#workerEnv = options.workerEnv ?? {};
+    this.#declared = options.workerEnv ?? {};
+    this.#inherited = { ...process.env };
     this.#holdScope = options.holdScope === undefined ? resolveHoldScope(undefined, process.env) : options.holdScope;
-    // The operator's environment minus the run's own settings, the
-    // declared variables above it, the sandboxed-workspace declaration last
-    // (see `launchEnvironment`).
-    this.#env = launchEnvironment("claude", this.#workerEnv);
-    const configDir = claudeConfigDirectory(this.#env, process.cwd());
-    this.#projectsDir = options.projectsDir ?? path.join(configDir, "projects");
+    this.#declaredProjectsDir = options.projectsDir;
     this.#dispatchTimeoutMs = options.dispatchTimeoutMs ?? 30_000;
     this.#commandBounds = options.commandBounds ?? DEFAULT_COMMAND_BOUNDS;
     this.#reclaimTimeoutMs = options.reclaimTimeoutMs ?? 30_000;
@@ -549,6 +545,30 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       throw new RangeError("placementWatchIntervalMs must be an integer from 1 to 2147483647");
     }
     this.#onEvent = options.onEvent;
+  }
+
+  /**
+   * Reads the environment `claude` is launched with, declared values kept in
+   * files included, and keeps it. Each dispatch reads afresh. Every other
+   * command takes the last reading, so a key file that has gone cannot stop
+   * this control plane polling or stopping the sessions it already owns.
+   */
+  #readEnvironment(): { env: NodeJS.ProcessEnv; workerEnv: Record<string, string> } {
+    // The declared values are kept beside the launch environment: the
+    // per-dispatch settings file carries them to the worker session (see
+    // #writeWorkerSettings()). The environment is the operator's minus the
+    // run's own settings, the declared variables above it, the
+    // sandboxed-workspace declaration last (see `launchEnvironment`).
+    const workerEnv = readWorkerVariables("claude", this.#declared);
+    return this.#launchValues = { workerEnv, env: launchEnvironment("claude", workerEnv, this.#inherited) };
+  }
+
+  get #env(): NodeJS.ProcessEnv {
+    return (this.#launchValues ?? this.#readEnvironment()).env;
+  }
+
+  get #projectsDir(): string {
+    return this.#declaredProjectsDir ?? path.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
 
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
@@ -662,6 +682,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
   }
 
   async #dispatch(options: ClaudeDispatchOptions, signal: AbortSignal): Promise<ClaudeSessionHandle> {
+    const { workerEnv } = this.#readEnvironment();
     const args = ["--bg", "--name", options.name, "--dangerously-skip-permissions"];
     if (options.model !== undefined) {
       args.push("--model", options.model);
@@ -689,7 +710,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     // share the first one's sweep.
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
-    const settingsDir = await this.#writeWorkerSettings(options.name, options.permissionDenyRules, options.settingsEnv);
+    const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
     args.push("--settings", path.join(settingsDir, "settings.json"));
     let registered: ClaudeSessionHandle | null = null;
     let candidate: { handle: ClaudeSessionHandle; pid: number | null; row: RosterRow } | null = null;
@@ -896,6 +917,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
    */
   async #writeWorkerSettings(
     dispatchName: string,
+    workerEnv: Readonly<Record<string, string>>,
     permissionDenyRules?: readonly string[],
     stripEnv?: Readonly<Record<string, string>>
   ): Promise<string> {
@@ -910,7 +932,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     // launcher took from `--hold-scope` exists nowhere in the environment.
     const env = {
       ...(this.#holdScope !== null ? { [HOLD_SCOPE_ENV]: this.#holdScope } : {}),
-      ...this.#workerEnv,
+      ...workerEnv,
       ...stripEnv,
       [WORKER_MARKER_VARIABLE]: dispatchName
     };

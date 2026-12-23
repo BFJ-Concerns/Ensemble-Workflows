@@ -10,13 +10,13 @@ import { CommandContainment } from "./contained-command.js";
 import { createWorkerScopes, RUN_SCOPE_GROUP, type WorkerScopeGrouping, type WorkerScopes } from "./worker-scopes.js";
 import { ClaudeEngineInvocation, claudeNativeEffort } from "./claude-engine.js";
 import { ClaudeStripPreparer } from "./claude-strip-preparation.js";
+import { codexStripOverlay, requireAgentToolsWithheld } from "./codex-strip.js";
 import { requireRegisteredOpenCodeModel } from "./engine-option-validation.js";
 import { engineResourceRequirements } from "./engine-resources.js";
 import {
   AppServerExitedError,
   AppServerStartupTimeoutError,
   attachWorkerExitStatus,
-  CapabilityStripUnsupportedError,
   CodexSubstrateRefusedError,
   EngineShutdownError,
   InvalidAgentOptionValueError,
@@ -455,67 +455,6 @@ export interface CodexEngineAdapterOptions {
   concurrency: number;
 }
 
-async function codexThreadConfig(
-  strip: readonly StrippableCapability[] | undefined,
-  transport: RuntimeTransport,
-  cwd: string | undefined
-): Promise<Record<string, unknown> | undefined> {
-  const strippedAgents = strip?.includes("agents") === true;
-  const strippedSkills = strip?.includes("skills") === true;
-  if (!strippedAgents && !strippedSkills) {
-    return undefined;
-  }
-  return {
-    // Codex ignores agents.enabled=false while its multi_agent_v2 feature is
-    // on, so the overlay also turns off a feature the operator may have set.
-    ...(strippedAgents ? { agents: { enabled: false }, features: { multi_agent_v2: false } } : {}),
-    ...(strippedSkills
-      ? {
-          skills: {
-            bundled: { enabled: false },
-            config: (await discoveredCodexSkillNames(transport, cwd)).map((name) => ({ name, enabled: false }))
-          }
-        }
-      : {})
-  };
-}
-
-/**
- * Discovery results cached per (transport, cwd) for the transport's — and
- * so the run's — life: the stabilisation loop is seconds of wall-clock paid
- * inside a held admission slot, and retries, sibling dispatches, and thread
- * re-opens must not re-pay it. A failed discovery clears its entry so the
- * next dispatch retries rather than inheriting the failure for ever; the
- * WeakMap keys on the transport instance, so a fresh run's transport never
- * sees a predecessor's set.
- */
-const codexSkillDiscoveryCache = new WeakMap<RuntimeTransport, Map<string, Promise<readonly string[]>>>();
-
-function discoveredCodexSkillNames(transport: RuntimeTransport, cwd: string | undefined): Promise<readonly string[]> {
-  const listSkills = transport.listSkills;
-  if (listSkills === undefined) {
-    throw new CapabilityStripUnsupportedError(
-      "codex",
-      "skills",
-      "the transport cannot retrieve the app-server's stabilised skill discovery result"
-    );
-  }
-  let byCwd = codexSkillDiscoveryCache.get(transport);
-  if (byCwd === undefined) {
-    byCwd = new Map();
-    codexSkillDiscoveryCache.set(transport, byCwd);
-  }
-  const key = cwd ?? "";
-  const cached = byCwd.get(key);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const discovery = listSkills.call(transport, cwd);
-  byCwd.set(key, discovery);
-  discovery.catch(() => byCwd.delete(key));
-  return discovery;
-}
-
 export class CodexEngineAdapter implements EngineAdapter {
   readonly name = "codex" satisfies EngineName;
   readonly concurrency: number;
@@ -531,28 +470,34 @@ export class CodexEngineAdapter implements EngineAdapter {
    *   Codex then withholds the tool group holding `spawn_agent`
    *   (`multi_agent_v1`, or `collaboration` under the feature) and
    *   `list_agent_models`, which it registers only beside `spawn_agent`.
+   *   Managed configuration can outrank the overlay, so both settings are
+   *   read back from the started thread before it is given a turn.
    * - `skills`: there is no dedicated skill tool on these versions. Skills
    *   appear as an instruction listing; a `$name` mention invokes a skill
    *   by injecting its body. Disabling bundled skills and every discovered
    *   name removes both the listing and the invoked body, including a
    *   seeded body token. Shell reads are outside this capability boundary.
+   *   Codex reports no thread's own skills, so this overlay is set and not
+   *   read back. No configuration layer outranks its deny rules.
    *
    * Discovery still has no protocol-level completion signal. Fresh
    * `skills/list` calls must grow then repeat, or remain unchanged across
    * every sample (up to 10 at 1000 ms spacing). A shrink after growth is
-   * rejected. This timing heuristic can under-strip a future multi-stage
-   * discovery; the boundary test must keep running on Codex upgrades.
+   * rejected. Once a directory's set has settled, each later stripped thread
+   * there lists it again and denies what has been added. This timing
+   * heuristic can under-strip a future multi-stage discovery; the boundary
+   * test must keep running on Codex upgrades.
    */
   readonly capabilities: EngineCapabilityTable = {
     skills: {
       route: "config",
       detail:
-        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade)"
+        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
     },
     agents: {
       route: "config",
       detail:
-        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models"
+        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; both settings are read back from the started thread before its first turn"
     }
   };
 
@@ -1190,8 +1135,9 @@ export async function createDefaultEngineRegistry(
 
 /**
  * Opens the thread a Codex attempt runs on: the strip overlay first, then
- * `thread/start`. The overlay is sent only when this dispatch strips: an
- * unstripped worker's thread/start stays byte-identical, keeping whatever
+ * `thread/start`, then the check that an `agents` strip took effect, which
+ * refuses the thread before any turn. The overlay is sent only when this
+ * dispatch strips: an unstripped worker's thread/start stays byte-identical, keeping whatever
  * default tool surface the machine's own config.toml gives it (stripping is
  * opt-in in both directions — a strip removes nothing unasked, and its
  * absence grants nothing the machine had turned off).
@@ -1214,13 +1160,15 @@ async function openCodexThread(
   cwd: string | undefined
 ): Promise<string> {
   try {
-    const threadConfig = await codexThreadConfig(options.strip, transport, cwd);
-    return await transport.openThread({
+    const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
+    const threadId = await transport.openThread({
       ...(cwd !== undefined ? { cwd } : {}),
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: options.effort } : {}),
       ...(threadConfig !== undefined ? { threadConfig } : {})
     });
+    await requireAgentToolsWithheld(options.strip, transport, threadId, cwd);
+    return threadId;
   } catch (error) {
     if (error instanceof AppServerStartupTimeoutError || error instanceof AppServerExitedError) {
       // The refusal is what the run fails on, so it carries the cause as the

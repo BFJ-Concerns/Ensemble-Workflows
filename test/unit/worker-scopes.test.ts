@@ -385,7 +385,11 @@ test("launch hands back the command's own process, so signalling it reaches the 
   const child = await scopes.launch("cat", ["/proc/self/stat"], { env: process.env, stdio: ["pipe", "pipe", "pipe"] });
   const result = await collect(child, "");
   assert.equal(result.code, 0, result.stderr);
-  assert.equal(Number(result.stdout.split(" ")[0]), child.pid);
+  const [pid, , , , processGroup, session] = result.stdout.split(" ");
+  assert.equal(Number(pid), child.pid);
+  // A terminal's Ctrl-C signals the launcher's process group; the command
+  // that stops a worker must not be in it.
+  assert.deepEqual([Number(processGroup), Number(session)], [child.pid, child.pid]);
   await scopes.close();
 });
 

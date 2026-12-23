@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
+import { EnsembleRuntime } from "../../src/runtime.js";
 import { codexAgentTools, codexModelSurface, SEEDED_CODEX_SKILL, seedCodexHome, type CodexModelSurface } from "../fixtures/codex/provider-wire.js";
 import { startCaptureProvider } from "../fixtures/provider-capture.js";
 import { executablePath, runNode, runProcess } from "./estate-process.js";
@@ -25,6 +26,9 @@ import { executablePath, runNode, runProcess } from "./estate-process.js";
  * `agents.enabled`. Each captured request is attributed to its worker by the
  * thread and turn the run record holds, never by order or by a worker's
  * reply.
+ *
+ * A further run is driven through the library, so the test can act between
+ * two workers: it adds a skill after one stripped worker and before the next.
  *
  * Nothing calls a model and no account is needed: the capture provider
  * stops every turn at its first request. The workers live in a fresh home
@@ -60,12 +64,14 @@ interface ProbeEvidence<Arm extends string> {
 let directory: string;
 let byDefault: ProbeEvidence<keyof typeof DEFAULT_ARMS>;
 let withMultiAgentV2: ProbeEvidence<keyof typeof MULTI_AGENT_V2_ARMS>;
+let withSkillAdded: SkillAddedEvidence;
 
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), "ensemble-codex-strip-boundary-"));
-  [byDefault, withMultiAgentV2] = await Promise.all([
+  [byDefault, withMultiAgentV2, withSkillAdded] = await Promise.all([
     probe(path.join(directory, "default"), DEFAULT_ARMS),
-    probe(path.join(directory, "multi-agent-v2"), MULTI_AGENT_V2_ARMS, ["multi_agent_v2"])
+    probe(path.join(directory, "multi-agent-v2"), MULTI_AGENT_V2_ARMS, ["multi_agent_v2"]),
+    probeSkillAddedDuringRun(path.join(directory, "skill-added"))
   ]);
 });
 
@@ -105,6 +111,15 @@ test("a Codex worker stripped of skills is shown neither the seeded skill's list
     byDefault.arms["control-before"].surface.tools,
     `the skills strip removed or added tools\n${detail}`
   );
+});
+
+test("a Codex worker stripped of skills is shown nothing of a skill added after an earlier stripped worker, while an unstripped sibling is shown it", () => {
+  const { stripped, control } = withSkillAdded;
+  assert.ok(control.listedSkills.includes(ADDED_SKILL.name), "positive control: the added skill was not listed");
+  assert.ok(control.inputText.includes(ADDED_SKILL.bodyToken), "positive control: the added skill's body was not supplied");
+  assert.deepEqual(stripped.listedSkills, []);
+  assert.deepEqual(stripped.injectedSkills, []);
+  assert.ok(!stripped.inputText.includes(ADDED_SKILL.bodyToken), "the worker received the added skill's body token");
 });
 
 /** Asserts that one arm's worker was shown its unstripped siblings' tools less the agent tools, and nothing else changed. */
@@ -185,6 +200,60 @@ async function probe<Arm extends string>(
     }
     assert.equal(surfaces.length, armNames.length, "the provider saw requests no worker accounts for");
     return { codexVersion: version.stdout.trim(), arms };
+  } finally {
+    await provider.close();
+  }
+}
+
+const ADDED_SKILL = { name: "added-during-run", bodyToken: "added-during-run-body-token" };
+
+/** What two workers were shown after a skill was added to a run that had already stripped one. */
+interface SkillAddedEvidence {
+  stripped: CodexModelSurface;
+  control: CodexModelSurface;
+}
+
+async function probeSkillAddedDuringRun(root: string): Promise<SkillAddedEvidence> {
+  const provider = await startCaptureProvider();
+  try {
+    const seeded = await seedCodexHome(root, provider.baseUrl);
+    const workDirectory = path.join(root, "work");
+    await mkdir(workDirectory);
+    const runtime = await EnsembleRuntime.create({
+      cwd: workDirectory,
+      defaultMaxAttempts: 1,
+      workerEnvironment: { codex: { HOME: seeded.home, CODEX_HOME: seeded.codexHome } }
+    });
+    const surfaceOf = async (strip: "skills"[]): Promise<CodexModelSurface> => {
+      const before = provider.requests().length;
+      await runtime.agent(`Provider-wire probe: use $${ADDED_SKILL.name} now.`, {
+        engine: "codex",
+        ...(strip.length > 0 ? { strip } : {})
+      });
+      const requests = provider.requests().slice(before);
+      assert.equal(requests.length, 1, `expected one provider request from the worker, captured ${requests.length}`);
+      return codexModelSurface(requests[0]!);
+    };
+    try {
+      await surfaceOf(["skills"]);
+      const added = path.join(workDirectory, ".agents", "skills", ADDED_SKILL.name);
+      await mkdir(added, { recursive: true });
+      await writeFile(
+        path.join(added, "SKILL.md"),
+        [
+          "---",
+          `name: ${ADDED_SKILL.name}`,
+          "description: Added while the run was under way.",
+          "---",
+          "",
+          `Reply with ${ADDED_SKILL.bodyToken}.`,
+          ""
+        ].join("\n")
+      );
+      return { stripped: await surfaceOf(["skills"]), control: await surfaceOf([]) };
+    } finally {
+      await runtime.close();
+    }
   } finally {
     await provider.close();
   }

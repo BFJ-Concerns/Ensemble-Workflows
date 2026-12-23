@@ -278,6 +278,62 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
   assert.equal(diagnoseAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-worker-diagnostic", message: "denied" }, diagnostics: { apiError: { status: 401, code: "authentication_error" } } })).kind, "authentication-failure");
 });
 
+test("a lean opencode worker's credential failure names lean, and not a sign-in, as the thing to change", () => {
+  const lean = (message: string, opencode: JsonObject | undefined, kind = "opencode-run-error") => evidence({
+    engine: "opencode", failure: { kind, message }, diagnostics: opencode === undefined ? undefined : { opencode }, lean: true
+  });
+  for (const [said, opencode] of [
+    ["refused", { http_status: 401 }],
+    ["Missing API key", { error_type: "provider.auth" }],
+    ["Missing API key", { http_status: 403 }],
+    ["API key is missing", { http_status: 403 }],
+    ["Forbidden", { error_type: "provider.auth", http_status: 403 }],
+    ["blocked", { http_status: 403 }],
+    ["Proxy Authentication Required", { http_status: 407 }],
+    ["API key not valid. Please pass a valid API key.", { http_status: 400 }],
+    ["No api_key passed in", { http_status: 500 }],
+    ["Missing auth header", { http_status: 400 }],
+    ["Could not load the default credentials.", undefined],
+    ["The security token included in the request is invalid.", undefined]
+  ] as Array<[string, JsonObject | undefined]>) {
+    for (const kind of ["opencode-run-error", "opencode-retry-promise-broken"]) {
+      const input = lean(`opencode run failed: ${said}`, opencode, kind);
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(failure.kind, "authentication-failure", said);
+      assert.match(failure.message, /lean worker.*Drop `lean` from the call/);
+      assert.ok(failure.message.endsWith(said));
+      assert.doesNotMatch(failure.message, /auth login/);
+      assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: "opencode.authentication-failure" });
+      assert.doesNotMatch(diagnoseAttemptFailure({ ...input, lean: false }).message, /lean/);
+    }
+  }
+  // Read as a credential failure on any worker, whatever ended the attempt.
+  assert.match(diagnoseAttemptFailure(lean("API key is missing", undefined, "TurnTimeoutError")).message, /Drop `lean` from the call/);
+  const tool = lean("opencode run failed: tool bash failed: 403 Forbidden, API key is missing", undefined);
+  assert.deepEqual(diagnoseAttemptFailure(tool), tool.failure, "a tool's failure is not the provider's");
+  // Nothing here reads as a credential, but a provider can say anything to a request without one.
+  for (const input of [
+    lean("opencode run failed: Missing header", { http_status: 400 }),
+    lean("opencode run failed: Not Found", { http_status: 404 }),
+    lean("opencode run failed: exit code 1", undefined),
+    lean("opencode run was ended by signal SIGKILL", undefined, "opencode-worker-lost"),
+    lean("opencode run failed: this API key has used its allowance", { http_status: 429 }),
+    lean("silent after a promised retry: this API key is over its rate", { http_status: 429 }, "opencode-retry-promise-broken"),
+    lean("opencode run failed: add credit to this API key", { http_status: 402 }),
+    lean("opencode run failed: maximum context length is 8192 tokens", { http_status: 400 }),
+    lean("opencode run failed: overloaded", { http_status: 503 })
+  ]) {
+    const failure = diagnoseAttemptFailure(input);
+    assert.equal(failure.kind, input.failure.kind);
+    assert.ok(failure.message.startsWith(`${input.failure.message} (The worker was lean.`), "the provider's own words come first");
+    assert.match(failure.message, /drop `lean` from the call/);
+    assert.deepEqual(classifyAttemptFailure({ ...input, failure }), classifyAttemptFailure(input));
+    assert.deepEqual(diagnoseAttemptFailure({ ...input, lean: false }), input.failure);
+  }
+  const claude = evidence({ engine: "claude", failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" }, lean: true });
+  assert.match(diagnoseAttemptFailure(claude).message, /claude auth login/, "a lean Claude worker keeps the operator's sign-in");
+});
+
 test("an opencode provider's missing API key advances the chain, while a tool's does not", () => {
   for (const [diagnostic, expected] of [
     ["API key is missing. Pass it using the 'apiKey' parameter.", { class: "availability", rule: "opencode.authentication-failure" }],
@@ -477,4 +533,7 @@ test("a variant opencode 2 does not offer settles as an effort rejection", () =>
   const diagnosed = diagnoseAttemptFailure(evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.no-route" } } }));
   assert.deepEqual(diagnosed, { kind: "effort-rejected", message: failure.message });
   assert.equal(settlesWithoutRetry(diagnosed), true);
+  const named = { ...failure, message: "opencode run failed: Variant unavailable for auth-gateway/api-key-model: bogus" };
+  assert.deepEqual(diagnoseAttemptFailure(evidence({ engine: "opencode", failure: named, diagnostics: { opencode: { error_type: "provider.no-route" } }, lean: true })),
+    { kind: "effort-rejected", message: named.message }, "a name is not the provider speaking of a credential");
 });

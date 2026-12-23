@@ -35,6 +35,11 @@ neither can pass unnoticed:
 
 - an unrecognised option, an invalid option value, or an option the named
   engine cannot honour (`lean` on `codex`, `session()` on `opencode`);
+- a `strip` or `lean` the engine could not arrange on this machine
+  (`CapabilityStripUnsupportedError`, `LeanStartUnsupportedError`). The
+  refusal says what stood in the way. For `opencode`, where the cause can
+  be opencode's own commands failing, read its `strip` and `lean` entries
+  in [engines.md](engines.md) before acting on the refusal's advice;
 - no `engine` and no `target`, an unknown engine, a `target` the machine
   does not bind, or a `target` beside an `engine` or `model`;
 - an `opencode` or `zcode` call with no model, or an `opencode` model the
@@ -176,7 +181,11 @@ engine, held sessions included, so a stopped run stops spending.
 
 - **Stopping a run:** send the launcher SIGINT. It ends the run once, fully
   recorded, and prints what finished. SIGKILL ends it sooner and leaves no
-  completion sentinel.
+  completion sentinel. It also leaves the runtime no chance to stop its
+  workers, and an opencode 2 worker cut off that way can be resumed later
+  by opencode itself, outside any run: read *A stopped worker* under
+  `opencode` in [engines.md](engines.md) before killing a run that has
+  opencode workers, and after one was killed.
 - **`process.exit` in a script** is intercepted: the run ends `failed` with
   `WorkflowProcessExitError`.
 - **Returning with a worker still running** ends the run. The worker is

@@ -1,8 +1,9 @@
-import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { StopUnconfirmedError } from "./errors.js";
+import { LauncherCommandError, runLauncherCommand } from "./launcher-command.js";
 import { boundedEvidence } from "./operator-diagnosis.js";
 
 /**
@@ -84,7 +85,10 @@ export const DEFAULT_STOP_BOUNDS: StopBounds = { stopGraceMs: 2_000, confirmMs: 
  *   inside the box would die with it, taking every Claude session on the
  *   machine; one started here outlives the command in a scope of its own.
  *   The command's streams, environment, working directory and exit status
- *   pass through unchanged.
+ *   pass through unchanged. It leads a session of its own, with or without
+ *   a manager, so a Ctrl-C at the launcher's terminal does not reach it:
+ *   the command that stops a worker survives one pressed during shutdown,
+ *   and only its caller cancels it.
  *
  * The manager owns every scope it created and nothing else: `stop()` ends
  * one of them and `close()` ends them all, and a scope `launch()` ran a
@@ -276,22 +280,20 @@ export class SystemdWorkerScopes implements WorkerScopes {
   }
 
   /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
-  #activeState(unit: string): Promise<{ kind: "read"; state: string } | { kind: "unreadable"; reason: string }> {
-    return new Promise((resolve) => {
-      execFile(
+  async #activeState(unit: string): Promise<{ kind: "read"; state: string } | { kind: "unreadable"; reason: string }> {
+    try {
+      const { stdout, stderr } = await runLauncherCommand(
         this.#busctlBin,
         ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
-        { env: this.#env, timeout: this.#moveTimeoutMs },
-        (error, stdout, stderr) => {
-          const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
-          if (error === null && state !== undefined) {
-            resolve({ kind: "read", state });
-          } else {
-            resolve({ kind: "unreadable", reason: boundedEvidence(stderr.trim() || error?.message || `unexpected answer: ${stdout.trim()}`) });
-          }
-        }
+        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
       );
-    });
+      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
+      return state !== undefined
+        ? { kind: "read", state }
+        : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
   }
 
   /**
@@ -391,7 +393,7 @@ export class SystemdWorkerScopes implements WorkerScopes {
         file,
         ...args
       ],
-      options
+      { ...options, detached: true }
     );
   }
 
@@ -482,27 +484,23 @@ export class SystemdWorkerScopes implements WorkerScopes {
   }
 
   /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
-  #controlGroup(
+  async #controlGroup(
     unit: string,
     timeoutMs: number
   ): Promise<{ kind: "loaded"; path: string } | { kind: "unloaded" } | { kind: "unreadable"; reason: string }> {
-    return new Promise((resolve) => {
-      execFile(
+    try {
+      const { stdout } = await runLauncherCommand(
         this.#systemctlBin,
         ["--user", "show", "--property=ControlGroup", "--value", unit],
-        { env: this.#env, timeout: timeoutMs },
-        (error, stdout, stderr) => {
-          if (error !== null) {
-            resolve({ kind: "unreadable", reason: boundedEvidence(stderr.trim() || error.message) });
-            return;
-          }
-          // A unit the manager does not have loaded answers with an empty
-          // control group, as does one whose scope already ended.
-          const reported = stdout.trim();
-          resolve(reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" });
-        }
+        { env: this.#env, timeoutMs }
       );
-    });
+      // A unit the manager does not have loaded answers with an empty
+      // control group, as does one whose scope already ended.
+      const reported = stdout.trim();
+      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
   }
 
   close(): Promise<void> {
@@ -541,9 +539,9 @@ export class SystemdWorkerScopes implements WorkerScopes {
    * (0, the default, leaves it unbounded); a call that outlives it is
    * reported as refused.
    */
-  #manager(method: string, signature: string, args: readonly string[], timeoutMs = 0): Promise<string | null> {
-    return new Promise((resolve) => {
-      execFile(
+  async #manager(method: string, signature: string, args: readonly string[], timeoutMs = 0): Promise<string | null> {
+    try {
+      await runLauncherCommand(
         this.#busctlBin,
         [
           "--user",
@@ -556,12 +554,12 @@ export class SystemdWorkerScopes implements WorkerScopes {
           signature,
           ...args
         ],
-        { env: this.#env, timeout: timeoutMs },
-        (error, _stdout, stderr) => {
-          resolve(error === null ? null : boundedEvidence(stderr.trim() || error.message));
-        }
+        { env: this.#env, timeoutMs }
       );
-    });
+      return null;
+    } catch (error) {
+      return commandRefusal(error);
+    }
   }
 }
 
@@ -574,7 +572,7 @@ export class NoWorkerScopes implements WorkerScopes {
   }
 
   async launch(file: string, args: readonly string[], options: LaunchOptions): Promise<ChildProcess> {
-    return spawn(file, [...args], options);
+    return spawn(file, [...args], { ...options, detached: true });
   }
 
   async stop(): Promise<StopOutcome> {
@@ -675,14 +673,17 @@ export async function processTree(pid: number, procDir = "/proc"): Promise<numbe
 
 /** Whether the user manager answers on the bus: the one probe that decides between the systemd manager and the fallback. */
 function userManagerAnswers(busctlBin: string, env: NodeJS.ProcessEnv): Promise<boolean> {
-  return new Promise((resolve) => {
-    execFile(
-      busctlBin,
-      ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
-      { env, timeout: 5_000 },
-      (error) => resolve(error === null)
-    );
-  });
+  return runLauncherCommand(
+    busctlBin,
+    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
+    { env, timeoutMs: 5_000 }
+  ).then(() => true, () => false);
+}
+
+/** Why a systemd client gave no answer: what it said on stderr, or how it ended. */
+function commandRefusal(error: unknown): string {
+  const said = error instanceof LauncherCommandError ? error.stderr.trim() : "";
+  return boundedEvidence(said || (error instanceof Error ? error.message : String(error)));
 }
 
 /**

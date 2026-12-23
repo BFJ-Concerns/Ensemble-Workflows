@@ -39,6 +39,7 @@ import {
   AppServerExitedError,
   attachAgentIdentity,
   BudgetExceededError,
+  CapabilityStripUnsupportedError,
   describeError,
   EngineShutdownError,
   failedTurnResultOf,
@@ -3114,7 +3115,8 @@ export class EnsembleRuntime {
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
-      diagnostics: result.diagnostics
+      diagnostics: result.diagnostics,
+      lean: record.lean !== null
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -3166,9 +3168,14 @@ export class EnsembleRuntime {
       engine: attempts.target.engine,
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
-      diagnostics: failedTurnResultOf(error)?.diagnostics
+      diagnostics: failedTurnResultOf(error)?.diagnostics,
+      lean: record.lean !== null
     });
     const failedResult = failedTurnResultOf(error);
+    if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
+      // The route was recorded before the engine found it did not hold.
+      record.strip = { ...record.strip, enforcement: {} };
+    }
     if (observed.kind === "effort-rejected") {
       if (failedResult !== null) delete failedResult.resolvedEffort;
       record.resolvedEffort = null;

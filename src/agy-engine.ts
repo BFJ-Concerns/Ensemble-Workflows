@@ -297,8 +297,14 @@ class AgyWorker {
   #recordOf: (conversation: string) => string;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
-  /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
-  #unjudged = false;
+  /**
+   * A turn that ended unjudged, so the record may hold steps past
+   * `#judgedSteps` that are not the next turn's. It names the turn's
+   * message where only the record can show whether the session holds it.
+   */
+  #unjudged: { message: string | null } | null = null;
+  /** How many times each text has been sent into the session. */
+  #sends = new Map<string, number>();
 
   private constructor(
     client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
@@ -384,20 +390,24 @@ class AgyWorker {
 
   /**
    * Judges the steps an earlier turn that ended without a reply left in
-   * agy's record, and returns the cut they show, or null. Called before a
-   * held session's next message, so that message is judged on its own, and
-   * a retry knows whether the message it would correct reached the worker
+   * agy's record: any cut they show, and whether the session is shown to hold
+   * the turn's message whole. Null where no turn was left. Called before a
+   * held session's next message, so that message is judged on its own, and a
+   * retry knows whether the message it would correct reached the worker
    * whole.
    */
-  async judgeUnjudged(): Promise<AgyRecordedCut | null> {
-    if (!this.#unjudged) return null;
-    this.#unjudged = false;
-    return (await this.judgeTurn()).cut;
+  async judgeUnjudged(): Promise<{ reached: boolean; cut: AgyRecordedCut | null } | null> {
+    if (this.#unjudged === null) return null;
+    const { message } = this.#unjudged;
+    this.#unjudged = null;
+    const { cut, received } = await this.judgeTurn(message);
+    return { cut, reached: received };
   }
 
-  /** What agy's record shows of the turn that just replied. */
-  async judgeTurn(): Promise<AgyRecordReading> {
-    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
+  /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
+  async judgeTurn(sent: string | null): Promise<AgyRecordReading> {
+    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps,
+      sent === null ? null : { text: sent, sends: this.#sends.get(sent) ?? 0 });
     this.#judgedSteps = reading.steps;
     return reading;
   }
@@ -417,9 +427,15 @@ class AgyWorker {
     return this.#recordOf(this.session.id);
   }
 
-  /** Notes a turn that ended without a reply to judge. */
-  leaveUnjudged(): void {
-    this.#unjudged = true;
+  /** Notes that this text is about to be sent into the session. */
+  sending(text: string): void {
+    this.guard?.sending(this.session.id);
+    this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
+  }
+
+  /** Notes a turn that ended without a reply to judge, and its message where the record is to show whether it arrived. */
+  leaveUnjudged(message: string | null): void {
+    this.#unjudged = { message };
   }
 
   /** Stops the process; every call shares the one stop. */
@@ -612,6 +628,11 @@ interface AgyTurn {
   transcript: string[];
   /** Stops of the turn's worker, for the attempt's account: the caller adds the stop of a worker that is gone or was stopped. */
   stops: CommandStop[];
+  /**
+   * Whether the session is known to hold the turn's message. A turn stopped
+   * before agy answered it leaves that to its record (`judgeUnjudged`).
+   */
+  reached: boolean;
   /** The cut agy's own record shows in the turn's message, or null where it shows none. */
   promptCut: AgyRecordedCut | null;
   /** Why the turn's reply cannot be an answer under the worker's strip, or null. */
@@ -684,6 +705,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     replies: [], finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
+    reached: false,
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
@@ -800,7 +822,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const converse = async (text: string): Promise<AcpPromptResult> => {
     wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: new Date().toISOString(), text }));
-    guard?.sending(worker.session.id);
+    worker.sending(text);
     let left: string | null = null;
     const reply = await worker.session.prompt(text, (reply) => {
       turn.replies.push(reply);
@@ -861,10 +883,12 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     turn.endedAt = Date.now();
   }
   const ending = turn.ending as AgyTurn["ending"];
+  const holds = repliesShowMessageHeld(turn);
   // Only a reply can pass for an answer, so only a replied turn is judged.
   if (ending.kind === "replied") {
-    const { cut, modelMessage } = await worker.judgeTurn();
+    const { cut, received, modelMessage } = await worker.judgeTurn(message);
     turn.promptCut = cut;
+    turn.reached = holds ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     // A timer or subagent the failed turn left would wake the session during its next message.
     if (turn.notice !== null) worker.session.cancel();
@@ -873,7 +897,8 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       metered: turn.replies.some(({ usage }) => usage !== null)
     });
   } else {
-    worker.leaveUnjudged();
+    turn.reached = holds ?? false;
+    worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   return turn;
@@ -1085,10 +1110,21 @@ function shutdownWithEvidence(turn: AgyTurn, evidence: EngineAttemptResult): Eng
   return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
 }
 
-/** Whether the turn received a result or the harness stopped it. */
-function delivered(turn: AgyTurn): boolean {
-  return turn.ending.kind === "replied" || turn.ending.kind === "invalid-reply"
-    || harnessStopped(turn.ending);
+/** The stop reasons agy gives a turn that had begun. `cancelled` can precede that. */
+const WORKED_STOP_REASONS: ReadonlySet<string> = new Set(["end_turn", "max_tokens", "max_turn_requests"]);
+
+/**
+ * Whether what agy answered shows the session holding the turn's message, or
+ * null where it settles nothing and agy's record is to say. Read from the
+ * answers and not from how the turn ended, since a stop of the harness's
+ * hides an answer that came after it. ACP drops a `refusal`'s message from
+ * the session, and agy may have written a message to its record before it
+ * refused it, so neither a refusal nor an error is left to the record.
+ */
+function repliesShowMessageHeld(turn: AgyTurn): boolean | null {
+  if (turn.replies.some((reply) => reply.stopReason === "refusal")) return false;
+  if (turn.replies.some((reply) => WORKED_STOP_REASONS.has(reply.stopReason))) return true;
+  return turn.ending.kind === "rejected" || turn.cancellationError !== undefined ? false : null;
 }
 
 function harnessStopped(ending: AgyTurn["ending"]): ending is AgyTurnStop {
@@ -1215,8 +1251,10 @@ class AgyWorkerSession implements EngineWorkerSession {
   #options: AgySessionOptions;
   #worker: AgyWorker | null = null;
   #opening: Promise<AgyWorker> | null = null;
-  /** Whether any turn's message has reached the session, so a later turn is not its first. */
+  /** Whether any turn's message is known to have reached the session, so a later turn is not its first. */
   #opened = false;
+  /** Whether the worker's conversation may hold a turn, `#opened` or not: one was sent that agy did not answer with an error. */
+  #mayHoldTurn = false;
   #lost: EngineSessionLoss | null = null;
   #lostExit: WorkerExitStatus | null = null;
   #closed = false;
@@ -1226,17 +1264,19 @@ class AgyWorkerSession implements EngineWorkerSession {
   }
 
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation {
-    /** Whether this turn's own message has reached the session. */
+    /** Whether the session is known to hold this turn's own message, whole. */
     let turnDelivered = false;
-    /** Whether the worker's conversation holds no turn but this one. */
-    const onlyTurn = !this.#opened;
+    /** Whether the worker's conversation can hold no turn but this one. */
+    const onlyTurn = !this.#mayHoldTurn;
+    /** Whether agy's record is still to show that a message of this turn's, which the model was shown, arrived. */
+    let unproven = false;
     return {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
-        // A turn that would be sent whole is checked before any worker opens for it.
-        if (!turnDelivered || failure === undefined) {
+        // Before a worker opens the turn can only be sent whole, so it is checked first.
+        if (this.#worker === null) {
           const unsent = unsentOversizedMessage((await this.#turnMessage(prompt, turn.schema, failure)).message);
           if (unsent !== null) return unsent;
           if (this.#closed) throw new EngineShutdownError("agy");
@@ -1246,8 +1286,15 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (this.#closed) throw new EngineShutdownError("agy");
         // An earlier attempt that ended without a reply is judged now. A
         // correction builds on the message the session holds, so where agy
-        // cut that message the turn is sent again whole instead.
-        if (await worker.judgeUnjudged() !== null) turnDelivered = false;
+        // cut that message, or nothing shows it arrived, the turn is sent
+        // again whole instead.
+        const left = await worker.judgeUnjudged();
+        if (left?.reached === true) {
+          this.#opened = true;
+          if (unproven) turnDelivered = true;
+        }
+        if (left !== null && left.cut !== null) turnDelivered = false;
+        unproven = false;
         const sent = turnDelivered && failure !== undefined
           ? { message: inSessionCorrection(failure), taskFile: null }
           : await this.#turnMessage(prompt, turn.schema, failure);
@@ -1255,15 +1302,21 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
-        if (delivered(ran)) {
-          // A message agy cut did not reach the worker whole, one that met
-          // agy's own notice got no answer, and one whose turn ended before
-          // its check let it through was never shown to the model: a retry
-          // sends each again rather than correcting a reply. A correction the
-          // model was not shown leaves the task it was shown before.
-          turnDelivered = ran.promptCut === null && ran.notice === null && (ran.shown || turnDelivered);
+        // A message whose turn ended before its check let it through was never
+        // shown to the model, though the session holds it: a retry sends it
+        // again. A correction the model was not shown, or that never arrived,
+        // leaves the task it was shown before.
+        if (ran.reached) {
+          turnDelivered ||= ran.shown;
           this.#opened = true;
+        } else {
+          unproven = ran.shown && ran.notice === null;
         }
+        if (ran.reached || ran.ending.kind !== "rejected") this.#mayHoldTurn = true;
+        // A message agy cut did not reach the worker whole, and one that met
+        // agy's own notice got no answer: a retry sends either again rather
+        // than correcting a reply.
+        if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
         const unusable = worker.guard?.broken === true;
         const gone = ran.ending.kind === "lost" || worker.closed || unusable;
         if (gone) ran.stops.push(await worker.close());
@@ -1272,6 +1325,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (unusable && onlyTurn) {
           this.#worker = null;
           this.#opened = false;
+          this.#mayHoldTurn = false;
           turnDelivered = false;
         } else if (unusable) {
           this.#noteLost(worker, "it was stopped, as its conversation holds a turn that ran without the check its \"skills\" strip needs", await worker.client.exited);

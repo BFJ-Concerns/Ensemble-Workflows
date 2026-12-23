@@ -300,7 +300,7 @@ test("a malformed prompt reply fails as output without advancing the fallback ch
 });
 
 test("a held agy session retries a malformed reply in the same worker", async (t) => {
-  const { adapter, dir } = await scriptedAdapter(t, { turns: [[{ result: {} }], [ECHO]] });
+  const { adapter, dir } = await scriptedAdapter(t, { record: { bound: 192_000 }, turns: [[{ result: {} }], [ECHO]] });
   const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter]) });
   t.after(() => runtime.close());
   const session = runtime.createWorkerSession({ engine: "agy" });
@@ -630,11 +630,11 @@ test("a restarted turn still being checked when agy replies is waited for, and i
 });
 
 /** An in-process agent whose worker keeps agy's record of its conversation in a directory of the test's. */
-async function recordedAgent(t: TestContext): Promise<{ agent: ReturnType<typeof inProcessAgent>; adapter: AgyEngineAdapter; record: string }> {
+async function recordedAgent(t: TestContext, options: Parameters<typeof inProcessAgent>[1] = {}): Promise<{ agent: ReturnType<typeof inProcessAgent>; adapter: AgyEngineAdapter; record: string }> {
   const home = await skillsDirectory(t);
   const record = agyConversationRecordPath({ HOME: home }, home, "held");
   await mkdir(path.dirname(record), { recursive: true });
-  const agent = inProcessAgent(t);
+  const agent = inProcessAgent(t, options);
   const adapter = new AgyEngineAdapter({ commands: agent.commands, workerEnv: { HOME: home } });
   t.after(() => adapter.close());
   return { agent, adapter, record };
@@ -865,7 +865,8 @@ for (const [when, shown, resends] of [
       const second = turn.runAttempt({ attempt: 2, previousFailure: failure });
       await until(() => agent.prompts.length === before + 1);
       const { text } = agent.prompts[before]!;
-      assert.equal(text, resends ? `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}` : inSessionCorrection(failure));
+      // This agent keeps no record, so nothing shows the session holds the opening.
+      assert.equal(text, resends ? openingPrompt({ task, previousFailure: failure }) : inSessionCorrection(failure));
       guard.showedMessage = true;
       agent.update(say("Three.").update);
       agent.prompts[before]!.answer("end_turn");
@@ -968,6 +969,26 @@ test("a held agy worker's later turn that ran unchecked ends the session, which 
   assert.deepEqual(later?.attempts.map(({ failure }) => failure?.kind), ["session-lost"]);
   assert.deepEqual(later?.strip, { requested: ["skills"], enforcement: {} });
   assert.equal((await launches()).filter(({ gateway }) => !gateway).length, 1);
+});
+
+test("a held agy session is lost to a turn that ran unchecked after one nothing shows it holds", async (t) => {
+  const agent = inProcessAgent(t);
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const { guard, preparedStrip } = scriptedGuard();
+  const session = adapter.createSession({ cwd: process.cwd(), strip: ["skills"], preparedStrip, timeoutMs: 60_000 });
+  const first = assert.rejects(session.beginTurn("one", {}).runAttempt({ attempt: 1 }), TurnTimeoutError);
+  await untilPrompted(agent);
+  t.mock.timers.tick(60_000);
+  agent.prompts[0]!.answer("cancelled");
+  await first;
+  const second = session.beginTurn("two", {}).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 2);
+  Object.assign(guard, { broken: true, unproven: async () => ({ kind: "agy-strip-unchecked", message: "no check ran" }) });
+  agent.prompts[1]!.answer("end_turn");
+  assert.equal((await second).attemptFailure?.kind, "agy-strip-unchecked");
+  assert.equal((await session.beginTurn("three", {}).runAttempt({ attempt: 1 })).attemptFailure?.kind, "session-lost");
 });
 
 for (const [when, maxAttempts] of [["its retry", 2], ["the next message", 1]] as const) {
@@ -2027,6 +2048,144 @@ test("a schema agy cannot be given is refused before the primary opens when agy 
   assert.equal(opened, 0);
 });
 
+for (const position of ["opening", "follow-up"] as const) {
+  const whole = (task: string, failure: { kind: string; message: string }): string => position === "opening"
+    ? openingPrompt({ task, previousFailure: failure }) : `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}`;
+
+  test(`a held agy ${position} refused as its deadline cancels it is sent again whole`, async (t) => {
+    const agent = inProcessAgent(t, { cancelError: { code: -32602, message: "prompt refused before submission" } });
+    const adapter = new AgyEngineAdapter({ commands: agent.commands });
+    t.after(() => adapter.close());
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const session = adapter.createSession({ cwd: process.cwd(), timeoutMs: 500 }, { onLost: () => assert.fail("the held session was lost") });
+    if (position === "follow-up") {
+      const first = session.beginTurn("first", {}).runAttempt({ attempt: 1 });
+      await until(() => agent.prompts.length === 1);
+      agent.prompts[0]!.answer("end_turn");
+      await first;
+    }
+    const sent = agent.prompts.length;
+    const turn = session.beginTurn("TASKMARK", {});
+    const refused = turn.runAttempt({ attempt: 1 }).catch((error: unknown) => error);
+    await until(() => agent.prompts.length === sent + 1);
+    t.mock.timers.tick(500);
+    assert.ok(await refused instanceof TurnTimeoutError);
+    const previousFailure = { kind: "TurnTimeoutError", message: "agy turn timed out after 500ms" };
+    const retry = turn.runAttempt({ attempt: 2, previousFailure });
+    await until(() => agent.prompts.length === sent + 2);
+    assert.equal(agent.prompts.at(-1)!.text, whole("TASKMARK", previousFailure));
+    agent.prompts.at(-1)!.answer("end_turn");
+    await retry;
+  });
+
+  for (const { ending, step, timeoutMs, recorded, resent } of [
+    { ending: "stopped at its deadline and absent from agy's record", step: { untilCancelled: true }, timeoutMs: 300, recorded: false, resent: true },
+    { ending: "stopped at its deadline and shown by agy's record", step: { untilCancelled: true }, timeoutMs: 300, recorded: true, resent: false },
+    { ending: "answered malformed and absent from agy's record", step: { result: {} }, timeoutMs: undefined, recorded: false, resent: true },
+    { ending: "agy itself cancelled, absent from its record", step: { result: { stopReason: "cancelled" } }, timeoutMs: undefined, recorded: false, resent: true },
+    // agy stops at a limit only once it has worked on the message, so no record is needed.
+    { ending: "ended at its token limit", step: { result: { stopReason: "max_tokens" } }, timeoutMs: undefined, recorded: false, resent: false },
+    { ending: "ended at its request limit", step: { result: { stopReason: "max_turn_requests" } }, timeoutMs: undefined, recorded: false, resent: false },
+    // ACP leaves a refused message out of the conversation, whatever the record shows.
+    { ending: "answered with a refusal", step: { result: { stopReason: "refusal" } }, timeoutMs: undefined, recorded: true, resent: true }
+  ]) {
+    test(`a held agy ${position} ${ending} is retried with ${resent ? "its task" : "a correction alone"}`, async (t) => {
+      const { runtime } = await scriptedRuntime(t, {
+        ...(recorded ? { record: { bound: 192_000 } } : {}),
+        turns: [...(position === "opening" ? [] : [[say("first")]]), [step], [ECHO]]
+      }, 2);
+      const session = runtime.createWorkerSession({ engine: "agy", ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
+      t.after(() => session.close());
+      if (position === "follow-up") assert.equal(await session.send("go"), "first");
+      const answer = await session.send("TASKMARK");
+      const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
+      assert.equal(answer, resent ? whole("TASKMARK", { kind, message }) : inSessionCorrection({ kind, message }));
+    });
+  }
+}
+
+/** A `USER_INPUT` step of agy's record holding this message. */
+const inputStep = (text: string): string => `${JSON.stringify({
+  step_index: 0, type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-23T11:50:50Z.\n</ADDITIONAL_METADATA>`
+})}\n`;
+
+type LastWord = { stopReason: string } | { code: number; message: string };
+
+/**
+ * Plays held turns that agy answers, then one it ends with `lastWord`, before
+ * or after the turn's deadline, and gives what the retry of that turn sends.
+ * `recorded` picks which of the messages sent are in agy's record by then.
+ */
+async function heldRetry(t: TestContext, options: {
+  answered: string[]; task: string; lastWord: LastWord; afterDeadline: boolean; recorded: (sent: string[]) => string[];
+}): Promise<string> {
+  const { agent, adapter, record } = await recordedAgent(t, { ignoreCancel: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const session = adapter.createSession({ cwd: process.cwd(), timeoutMs: 500 }, { onLost: () => assert.fail("the held session was lost") });
+  for (const task of options.answered) {
+    const answered = session.beginTurn(task, {}).runAttempt({ attempt: 1 });
+    const count = agent.prompts.length;
+    await until(() => agent.prompts.length === count + 1);
+    agent.prompts.at(-1)!.answer("end_turn");
+    await answered;
+  }
+  const count = agent.prompts.length;
+  const turn = session.beginTurn(options.task, {});
+  const ended = turn.runAttempt({ attempt: 1 }).catch((error: unknown) => error);
+  await until(() => agent.prompts.length === count + 1);
+  await writeFile(record, options.recorded(agent.prompts.map(({ text }) => text)).map(inputStep).join(""));
+  if (options.afterDeadline) t.mock.timers.tick(500);
+  if ("stopReason" in options.lastWord) agent.prompts.at(-1)!.answer(options.lastWord.stopReason);
+  else agent.prompts.at(-1)!.reject(options.lastWord);
+  assert.equal(await ended instanceof TurnTimeoutError, options.afterDeadline);
+  const retry = turn.runAttempt({ attempt: 2, previousFailure: PREVIOUS });
+  await until(() => agent.prompts.length === count + 2);
+  agent.prompts.at(-1)!.answer("end_turn");
+  await retry;
+  return agent.prompts.at(-1)!.text;
+}
+
+const PREVIOUS = { kind: "Failed", message: "the attempt failed" };
+const REFUSAL: LastWord = { stopReason: "refusal" };
+const REJECTED: LastWord = { code: -32602, message: "prompt refused" };
+const CANCELLED: LastWord = { stopReason: "cancelled" };
+
+for (const afterDeadline of [false, true]) {
+  const when = afterDeadline ? "after its deadline" : "before its deadline";
+  for (const [name, lastWord] of [["refuses", REFUSAL], ["rejects", REJECTED]] as const) {
+    test(`a held agy turn agy ${name} ${when} is sent again whole though its record holds it`, async (t) => {
+      const opening = await heldRetry(t, { answered: [], task: "TASKMARK", lastWord, afterDeadline, recorded: (sent) => sent });
+      assert.equal(opening, openingPrompt({ task: "TASKMARK", previousFailure: PREVIOUS }));
+      t.mock.timers.reset();
+      const later = await heldRetry(t, { answered: ["first"], task: "TASKMARK", lastWord, afterDeadline, recorded: (sent) => sent });
+      assert.equal(later, `${previousFailureNotice(PREVIOUS)}\n\nTASKMARK`);
+    });
+  }
+
+  test(`a held agy turn ended ${when} is not credited with an earlier turn's step that agy recorded late`, async (t) => {
+    // The earlier turn's text holds this one's, or is the very same.
+    for (const answered of [["Do not deploy"], ["first", "deploy"]]) {
+      const endings: LastWord[] = [CANCELLED, REJECTED];
+      for (const ending of endings) {
+        const sent = await heldRetry(t, { answered, task: "deploy", lastWord: ending, afterDeadline, recorded: (all) => all.slice(0, -1) });
+        assert.equal(sent, `${previousFailureNotice(PREVIOUS)}\n\ndeploy`, JSON.stringify({ answered, ending }));
+        t.mock.timers.reset();
+      }
+      const held = await heldRetry(t, { answered, task: "deploy", lastWord: CANCELLED, afterDeadline, recorded: (all) => all });
+      assert.equal(held, inSessionCorrection(PREVIOUS), "its own step is proof");
+      t.mock.timers.reset();
+    }
+  });
+}
+
+test("a held agy turn after one that never arrived still opens the session, and is not credited with the earlier turn", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[{ untilCancelled: true }], [ECHO]] }, 1);
+  const session = runtime.createWorkerSession({ engine: "agy", timeoutMs: 300 });
+  t.after(() => session.close());
+  assert.equal(await session.send("lost"), null);
+  assert.equal(await session.send("next"), openingPrompt({ task: "next" }));
+});
+
 test("a held agy turn whose message agy cut is retried by sending it again whole, never by a correction", async (t) => {
   const task = "x".repeat(2_000);
   const resent = (failure: { kind: string; message: string }): string => `${previousFailureNotice(failure)}\n\n${laterTurnPrompt({ task })}`;
@@ -2046,8 +2205,7 @@ test("a held agy turn whose message agy cut is retried by sending it again whole
     const echoed = await held.send(task);
     const first = runtime.lastAgentRecord()!.attempts[0]!.failure!;
     assert.equal(first.kind, kind);
-    assert.ok(String(echoed).endsWith(`\n\n${task}`), `${kind}: the retry sent the task again`);
-    assert.ok(!String(echoed).startsWith("Your last turn"), `${kind}: the retry was not a correction`);
+    assert.equal(echoed, openingPrompt({ task, previousFailure: { kind: first.kind, message: first.message } }), `${kind}: the retry sent the task again`);
   }
 });
 

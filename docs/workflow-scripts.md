@@ -661,8 +661,10 @@ is an availability failure, so a remaining fallback entry runs instead.
   and the schema's size. A held worker's later turns resume
   the ZCode session its first run created (`--resume`); if zcode no longer
   finds that session, the session is lost. A retry sends only the correction
-  if the session it resumes already accepted that turn. If a retry opens a
-  fresh session, it sends the opening instructions and task again.
+  if an earlier attempt at that turn made a model request in the session it
+  resumes, which zcode does only once it has stored the task. Otherwise it
+  sends the task again, with the opening instructions where the session has
+  none.
 - zcode closes every run it handles with a `result` line, so a run whose
   process ends without one — killed, or crashed — is a dead worker: an
   availability failure that advances a remaining fallback entry.
@@ -1256,11 +1258,15 @@ a fresh session if the worker has stopped or tmux is unavailable for the
 correction. A held worker's turn fails with `ClaudeValveError` if tmux is
 unavailable for the correction. Opening delivery also requires tmux.
 
-Codex, opencode and one-shot agy and zcode calls retry with the failure
-appended to the prompt. A held agy session corrects in place while its worker
-lives (see [agy workers](#agy-workers)). A held zcode worker retries in its
-resumed session. The retry includes the task and its schema, if any, when
-ZCode has yet to confirm the turn started.
+opencode and one-shot Codex, agy and zcode calls retry with the task and the
+failure together: the failure follows the task on Codex and comes before it on
+the others. A held Codex session retries on its own thread. It is
+sent the failure alone once Codex has recorded the turn's prompt there, and
+the prompt with the failure appended until then, as when the thread failed to
+open or Codex refused the turn. A held agy session corrects in place while
+its worker lives (see [agy workers](#agy-workers)). A held zcode worker
+retries in its resumed session. On both, the retry includes the task and its
+schema, if any, unless the session is known to hold them.
 
 An opencode model absent from the machine registry, a missing model, or an
 unsupported registry variant is refused before worker admission: the call
@@ -1351,10 +1357,13 @@ are told apart:
 
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
-  refused message again, unchanged, in the same session, within the call's
+  refused message again in the same session, within the call's
   `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. A
-  correction still describes the failure it was written for, not the valve
-  error. A one-shot call redispatches
+  follow-up turn is followed by a note naming the failed attempt's kind and
+  message; where the follow-up opens with a skill's command, that note reaches
+  the skill at the end of its arguments. A correction or a nudge goes
+  unchanged, so a correction still describes the failure it was written for,
+  not the valve error. A one-shot call redispatches
   its task if the old session is gone or the valve is unavailable; a held
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript
@@ -1367,7 +1376,7 @@ are told apart:
   size and digest of both. In a session, once a turn's text has been
   submitted without a verified receipt, the retry sends it again behind a
   preface telling the worker that an earlier copy did not arrive as sent
-  and is void. A one-shot call's retry dispatches its task afresh in a new
+  and is void, with the same note of the failed attempt after it. A one-shot call's retry dispatches its task afresh in a new
   session, with a note naming the failed attempt's kind and message. A
   reply to altered text is never returned as the turn's value.
 
@@ -1632,8 +1641,14 @@ signed in to, and the `agy` binary is found on the worker environment's
   ends, so what that stop could not establish rides the attempt's
   `unestablishedStops`; a retry opens a fresh worker whose opening prompt
   says what failed. A held session's retry corrects in the same session
-  while its process lives, naming only the failure. Where the model never saw
-  the turn's message, or saw it cut, the retry sends the turn again.
+  while its process lives. It names only the failure where the session is
+  known to hold the turn's task and the model was shown it: agy answered the
+  turn after working on it, or, for a turn stopped before that, agy's own
+  record of the conversation shows that very message. Otherwise it sends the
+  task again with the failure, as when the record cannot be read, when agy
+  cut the message, or when a stripped worker's turn ended before its check
+  let the model see it. A prompt agy refused or answered with an error is
+  always sent again, even where the refusal came after the turn's deadline.
 - **The deadline and whitespace bound** apply through the automatic
   follow-up. When either expires, Ensemble cancels the turn. It waits up
   to ten seconds for a prompt reply, or, after the original reply, a failed

@@ -3520,7 +3520,7 @@ for (const [altered, lateOpening] of [[true, false], [false, false], [false, tru
       if (altered) {
         assert.match(attempts[1]?.failure?.message ?? "", /^the opening prompt was submitted, but the session received different text:/);
         assert.equal(attempts[1]?.rawOutput, nudgeAnswer);
-        assert.ok(plane.messages[1]?.endsWith(plane.dispatched[0]!.prompt), "the full opening was not redelivered");
+        assert.ok(plane.messages[1]?.includes(`\n\n${plane.dispatched[0]!.prompt}\n\nA previous attempt failed (claude-delivery-error): `), "the full opening was not redelivered");
       } else assert.equal(plane.messages.length, 1, "a verified task was redelivered after its nudge's receipt arrived");
     } finally { await runtime.close(); await rm(dir, { recursive: true, force: true }); }
   });

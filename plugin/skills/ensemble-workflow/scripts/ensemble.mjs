@@ -18569,7 +18569,7 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
@@ -23419,13 +23419,13 @@ var ClaudeEngineInvocation = class {
   /**
    * The turn's prompt as the session first accepted it: the opening prompt
    * its launch carried, preamble included, or the turn message the valve
-   * carried. A redelivery repeats this copy. Read only while `#turn` is
-   * `accepted`.
+   * carried, without any note of an earlier failure. A redelivery repeats
+   * this copy. Read only while `#turn` is `accepted`.
    */
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
-  /** A message the valve refused before submission; the next attempt sends this exact copy. */
+  /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
   #deliveryFailure = null;
@@ -23536,7 +23536,8 @@ var ClaudeEngineInvocation = class {
         const handle = this.#handle;
         const pending = this.#pending;
         const latest = await this.#readTranscript(handle, context);
-        const submission = { ...this.#refused, mark: latest.entries.length };
+        const mark = latest.entries.length;
+        const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         const settled = !submission.carriesTurn && (endsInSyntheticReply(latest.entries, fromIndex) || turnComplete(latest.entries, fromIndex) && outstandingBackgroundTasks(latest.entries, fromIndex).length === 0);
         if (settled) this.#refused = null;
@@ -23565,7 +23566,7 @@ var ClaudeEngineInvocation = class {
           const before = this.#nativeLifeObserved ? await this.#readTranscript(held, context) : await this.#tryReadTranscript(held, context);
           fromIndex = before?.entries.length ?? 0;
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
-          return await this.#sendTurnInSession(held, fromIndex, context);
+          return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
       }
       const correcting = previousFailure !== void 0 && this.#handle !== null;
@@ -23693,7 +23694,13 @@ var ClaudeEngineInvocation = class {
       ...this.#options.lean === true ? { lean: true } : {}
     });
     this.#handle = handle;
-    const opening = { message: prompt, mark: 0, what: "the opening prompt", carriesTurn: true };
+    const opening = {
+      message: prompt,
+      turnMessage: this.#buildDispatchPrompt(void 0),
+      mark: 0,
+      what: "the opening prompt",
+      carriesTurn: true
+    };
     this.#accept(opening);
     this.#assertOpen();
     const transcript = await this.#runToCompletion(handle, 0, observers, opening);
@@ -23702,11 +23709,17 @@ var ClaudeEngineInvocation = class {
   /**
    * Put the turn's prompt into the held session and collect its reply. The
    * first submission is the prompt itself; once a submission of it has been
-   * accepted without a verified receipt, what goes is the redelivery.
+   * accepted without a verified receipt, what goes is the redelivery. A
+   * retry names the failure it follows after either.
    */
-  async #sendTurnInSession(handle, fromIndex, observers) {
-    const message = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
-    await this.#deliver(handle, { message, mark: fromIndex, what: "the follow-up turn", carriesTurn: true }, observers);
+  async #sendTurnInSession(handle, previousFailure, fromIndex, observers) {
+    const turnMessage = this.#turn === "accepted" ? this.#redeliveryMessage() : this.#buildTurnMessage();
+    await this.#deliver(handle, {
+      ...turnMessageAfter(turnMessage, previousFailure),
+      mark: fromIndex,
+      what: "the follow-up turn",
+      carriesTurn: true
+    }, observers);
     const transcript = await this.#runToCompletion(handle, fromIndex, observers);
     return this.#buildResult(handle, transcript, fromIndex);
   }
@@ -23750,7 +23763,7 @@ var ClaudeEngineInvocation = class {
     }
     this.#refused = null;
     const sent = { ...submission, message: textFor(closedInput) };
-    this.#accept(sent, submission.message);
+    this.#accept(sent);
     await this.#requireReceipt(handle, sent, observers);
   }
   /**
@@ -23759,11 +23772,11 @@ var ClaudeEngineInvocation = class {
    * may be running a turn on it, and nothing else is sent until its receipt
    * has been judged.
    */
-  #accept(submission, turnCopy = submission.message) {
+  #accept(submission) {
     this.#pending = { ...submission, answersTurn: true };
     if (submission.carriesTurn) {
       if (this.#turn === "unsent") {
-        this.#acceptedTurnCopy = turnCopy;
+        this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
       }
       this.#turn = "accepted";
       this.#deliveryFailure = null;
@@ -24420,6 +24433,11 @@ var ClaudeEngineInvocation = class {
     return `${this.#namePrefix}-${dispatchCounter}-${randomUUID5().slice(0, 8)}`;
   }
 };
+function turnMessageAfter(turnMessage, failure) {
+  return { message: failure === void 0 ? turnMessage : `${turnMessage}
+
+${previousFailureNotice(failure)}`, turnMessage };
+}
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
   return `Ensemble closed a prompt you were waiting on (Claude Code reported it as waiting for: ${closedInput}), because nobody is present to answer prompts in this session. Nobody refused the action: a tool result saying the user doesn't want to proceed came from that close, not from a person.`;
@@ -24552,9 +24570,10 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // src/app-server.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
 import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -25115,6 +25134,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       });
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
+    state.onPromptRecorded = options.onPromptRecorded;
+    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID6();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -25135,6 +25156,9 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }
       if (options.model !== void 0) {
         params.model = options.model;
+      }
+      if (state.promptId !== void 0) {
+        params.clientUserMessageId = state.promptId;
       }
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -25428,6 +25452,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
+      }
+      if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
+        try {
+          turn.onPromptRecorded?.();
+        } catch {
+        }
       }
       return;
     }
@@ -25751,6 +25781,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       firstOutputSeen: false,
       progress: {},
       onFirstOutput,
+      onPromptRecorded: void 0,
+      promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
       deltaText: "",
@@ -26593,7 +26625,7 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26618,18 +26650,27 @@ function cutOfUserInput(content) {
   if (mark === void 0 || content.lastIndexOf("</") > mark.index) return null;
   return { keptBytes: Buffer.byteLength(content.slice(0, mark.index), "utf8"), cutBytes: Number(mark[1]) };
 }
-async function readAgyConversationRecord(record, judged) {
+var REQUEST_OPENS = "<USER_REQUEST>\n";
+var REQUEST_CLOSES = "\n</USER_REQUEST>";
+function wholeUserInput(content) {
+  const end = content.lastIndexOf(REQUEST_CLOSES);
+  if (!content.startsWith(REQUEST_OPENS) || end < REQUEST_OPENS.length || cutOfUserInput(content) !== null) return null;
+  return content.slice(REQUEST_OPENS.length, end);
+}
+async function readAgyConversationRecord(record, judged, sent = null) {
   let text;
   try {
     text = await readFile10(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, modelMessage: null };
+    return { steps: judged, cut: null, received: false, modelMessage: null };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
+  let copies = 0;
   let modelMessage = null;
-  for (const line of lines.slice(judged)) {
+  for (const [index, line] of lines.entries()) {
+    if (index < judged && sent === null) continue;
     let step;
     try {
       step = JSON.parse(line);
@@ -26639,12 +26680,14 @@ async function readAgyConversationRecord(record, judged) {
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
     if (typeof content !== "string") continue;
+    if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
+    if (index < judged) continue;
     if (type === "PLANNER_RESPONSE") modelMessage = content;
     if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -26695,7 +26738,7 @@ async function readAgyModelCalls(record) {
 }
 
 // src/agy-turn-gate.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import net from "node:net";
 var PASS_VARIABLE = "AGY_TURN_GATE";
 var ANSWER_MS = 9e4;
@@ -26735,7 +26778,7 @@ var AgyTurnGate = class {
   #listening = null;
   async admit(judge) {
     const { port } = (await (this.#listening ??= this.#listen())).address();
-    const pass = randomUUID6();
+    const pass = randomUUID7();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
       this.#judges.delete(pass);
@@ -27148,7 +27191,7 @@ var AgyStripPreparer = class {
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path21.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID7().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID8().slice(0, 8)}`;
     const marker = `${name}-loaded`;
     const root = path21.join(directory, ".agents");
     const markerDirectory = withoutAgents ? path21.join(directory, marker) : path21.join(root, "skills", marker);
@@ -27456,8 +27499,14 @@ var AgyWorker = class _AgyWorker {
   #recordOf;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
-  /** Whether a turn ended unjudged, so the record may hold steps past `#judgedSteps` that are not the next turn's. */
-  #unjudged = false;
+  /**
+   * A turn that ended unjudged, so the record may hold steps past
+   * `#judgedSteps` that are not the next turn's. It names the turn's
+   * message where only the record can show whether the session holds it.
+   */
+  #unjudged = null;
+  /** How many times each text has been sent into the session. */
+  #sends = /* @__PURE__ */ new Map();
   constructor(client, session, effort, account, recordOf, guard, route) {
     this.client = client;
     this.session = session;
@@ -27535,19 +27584,26 @@ var AgyWorker = class _AgyWorker {
   }
   /**
    * Judges the steps an earlier turn that ended without a reply left in
-   * agy's record, and returns the cut they show, or null. Called before a
-   * held session's next message, so that message is judged on its own, and
-   * a retry knows whether the message it would correct reached the worker
+   * agy's record: any cut they show, and whether the session is shown to hold
+   * the turn's message whole. Null where no turn was left. Called before a
+   * held session's next message, so that message is judged on its own, and a
+   * retry knows whether the message it would correct reached the worker
    * whole.
    */
   async judgeUnjudged() {
-    if (!this.#unjudged) return null;
-    this.#unjudged = false;
-    return (await this.judgeTurn()).cut;
+    if (this.#unjudged === null) return null;
+    const { message } = this.#unjudged;
+    this.#unjudged = null;
+    const { cut, received } = await this.judgeTurn(message);
+    return { cut, reached: received };
   }
-  /** What agy's record shows of the turn that just replied. */
-  async judgeTurn() {
-    const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
+  /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
+  async judgeTurn(sent) {
+    const reading = await readAgyConversationRecord(
+      this.#record,
+      this.#judgedSteps,
+      sent === null ? null : { text: sent, sends: this.#sends.get(sent) ?? 0 }
+    );
     this.#judgedSteps = reading.steps;
     return reading;
   }
@@ -27563,9 +27619,14 @@ var AgyWorker = class _AgyWorker {
   get #record() {
     return this.#recordOf(this.session.id);
   }
-  /** Notes a turn that ended without a reply to judge. */
-  leaveUnjudged() {
-    this.#unjudged = true;
+  /** Notes that this text is about to be sent into the session. */
+  sending(text) {
+    this.guard?.sending(this.session.id);
+    this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
+  }
+  /** Notes a turn that ended without a reply to judge, and its message where the record is to show whether it arrived. */
+  leaveUnjudged(message) {
+    this.#unjudged = { message };
   }
   /** Stops the process; every call shares the one stop. */
   close() {
@@ -27747,6 +27808,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     endedAt: startedAt,
     transcript: [],
     stops: [],
+    reached: false,
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
@@ -27845,7 +27907,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const converse = async (text) => {
     wait = null;
     turn.transcript.push(JSON.stringify({ type: "prompt", at: (/* @__PURE__ */ new Date()).toISOString(), text }));
-    guard?.sending(worker.session.id);
+    worker.sending(text);
     let left = null;
     const reply = await worker.session.prompt(text, (reply2) => {
       turn.replies.push(reply2);
@@ -27904,9 +27966,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
     turn.endedAt = Date.now();
   }
   const ending = turn.ending;
+  const holds = repliesShowMessageHeld(turn);
   if (ending.kind === "replied") {
-    const { cut, modelMessage } = await worker.judgeTurn();
+    const { cut, received, modelMessage } = await worker.judgeTurn(message);
     turn.promptCut = cut;
+    turn.reached = holds ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
     turn.unprovenStrip = await worker.unprovenStrip({
@@ -27914,7 +27978,8 @@ async function runTurn(worker, sent, timeoutMs, context) {
       metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
   } else {
-    worker.leaveUnjudged();
+    turn.reached = holds ?? false;
+    worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   return turn;
@@ -28085,8 +28150,11 @@ function promptCutMessage(cut) {
 function shutdownWithEvidence(turn, evidence) {
   return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
 }
-function delivered(turn) {
-  return turn.ending.kind === "replied" || turn.ending.kind === "invalid-reply" || harnessStopped(turn.ending);
+var WORKED_STOP_REASONS = /* @__PURE__ */ new Set(["end_turn", "max_tokens", "max_turn_requests"]);
+function repliesShowMessageHeld(turn) {
+  if (turn.replies.some((reply) => reply.stopReason === "refusal")) return false;
+  if (turn.replies.some((reply) => WORKED_STOP_REASONS.has(reply.stopReason))) return true;
+  return turn.ending.kind === "rejected" || turn.cancellationError !== void 0 ? false : null;
 }
 function harnessStopped(ending) {
   return ["deadline", "whitespace", "background-silence", "strip-refused", "notice"].includes(ending.kind);
@@ -28163,8 +28231,10 @@ var AgyWorkerSession = class {
   #options;
   #worker = null;
   #opening = null;
-  /** Whether any turn's message has reached the session, so a later turn is not its first. */
+  /** Whether any turn's message is known to have reached the session, so a later turn is not its first. */
   #opened = false;
+  /** Whether the worker's conversation may hold a turn, `#opened` or not: one was sent that agy did not answer with an error. */
+  #mayHoldTurn = false;
   #lost = null;
   #lostExit = null;
   #closed = false;
@@ -28173,13 +28243,14 @@ var AgyWorkerSession = class {
   }
   beginTurn(prompt, turn) {
     let turnDelivered = false;
-    const onlyTurn = !this.#opened;
+    const onlyTurn = !this.#mayHoldTurn;
+    let unproven = false;
     return {
       runAttempt: async (context) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
-        if (!turnDelivered || failure === void 0) {
+        if (this.#worker === null) {
           const unsent2 = unsentOversizedMessage((await this.#turnMessage(prompt, turn.schema, failure)).message);
           if (unsent2 !== null) return unsent2;
           if (this.#closed) throw new EngineShutdownError("agy");
@@ -28187,16 +28258,26 @@ var AgyWorkerSession = class {
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        if (await worker.judgeUnjudged() !== null) turnDelivered = false;
+        const left = await worker.judgeUnjudged();
+        if (left?.reached === true) {
+          this.#opened = true;
+          if (unproven) turnDelivered = true;
+        }
+        if (left !== null && left.cut !== null) turnDelivered = false;
+        unproven = false;
         const sent = turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await this.#turnMessage(prompt, turn.schema, failure);
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
-        if (delivered(ran)) {
-          turnDelivered = ran.promptCut === null && ran.notice === null && (ran.shown || turnDelivered);
+        if (ran.reached) {
+          turnDelivered ||= ran.shown;
           this.#opened = true;
+        } else {
+          unproven = ran.shown && ran.notice === null;
         }
+        if (ran.reached || ran.ending.kind !== "rejected") this.#mayHoldTurn = true;
+        if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
         const unusable = worker.guard?.broken === true;
         const gone = ran.ending.kind === "lost" || worker.closed || unusable;
         if (gone) ran.stops.push(await worker.close());
@@ -28205,6 +28286,7 @@ var AgyWorkerSession = class {
         if (unusable && onlyTurn) {
           this.#worker = null;
           this.#opened = false;
+          this.#mayHoldTurn = false;
           turnDelivered = false;
         } else if (unusable) {
           this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
@@ -28418,7 +28500,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -29650,7 +29732,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID8()}`;
+    return `opencode-no-session-${randomUUID9()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -30019,7 +30101,7 @@ function openCodeRetrySign(line) {
 }
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -30556,7 +30638,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID9()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID10()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -30638,9 +30720,6 @@ var ZCodeStream = class {
     observe(() => this.#context.onOutput?.());
     if (!isRecord2(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
-    if (event.type === "turn.started" || event.type === "result" && event.outcome === "finished") {
-      this.#onPromptDelivered?.();
-    }
     if (event.type === "result") {
       this.#result = event;
       const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
@@ -30660,8 +30739,15 @@ var ZCodeStream = class {
       this.#request(payload);
     }
   }
-  /** A model request's start names the served model; its completion carries its usage. */
+  /**
+   * A model request's start names the served model; its completion carries its
+   * usage. A request is also the first sign that the session holds the run's
+   * prompt. `turn.started` comes before zcode runs its prompt hooks and stores
+   * the prompt: a run killed there leaves a session that never saw it, and one
+   * a hook blocks still ends `finished` (zcode 0.17.1).
+   */
   #request(payload) {
+    this.#onPromptDelivered?.();
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
     const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;
@@ -31417,19 +31503,23 @@ var CodexWorkerSession = class {
     });
   }
   beginTurn(prompt, turn) {
+    let promptRecorded = false;
     return {
-      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context)
+      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context, promptRecorded, () => {
+        promptRecorded = true;
+      })
     };
   }
-  async #runTurnAttempt(prompt, schema, context) {
+  async #runTurnAttempt(prompt, schema, context, promptRecorded, onPromptRecorded) {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    const message = context.previousFailure === void 0 ? prompt : previousFailureNotice(context.previousFailure);
+    const message = promptRecorded && context.previousFailure !== void 0 ? previousFailureNotice(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
+        onPromptRecorded,
         ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
         ...schema !== void 0 ? { schema: normaliseForCodexOutputSchema(schema) } : {},
         ...this.#options.model !== void 0 ? { model: this.#options.model } : {},
@@ -31714,7 +31804,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID10()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID11()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -32112,7 +32202,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID11(),
+      runId: options.runId ?? randomUUID12(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}

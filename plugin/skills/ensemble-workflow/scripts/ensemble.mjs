@@ -20835,7 +20835,21 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
 function isServerErrorStatus(status) {
   return typeof status === "number" && status >= 500 && status <= 599;
 }
-var REQUEST_AT_FAULT = /\b(?:invalid_request(?:_error)?|not_found_error|request_too_large|INVALID_ARGUMENT|unknown provider for model)\b/i;
+var REQUEST_AT_FAULT = new RegExp(`\\b(?:${[
+  "(?:invalid|bad|malformed)[ _]request(?:_error)?(?! id\\b)",
+  "request (?:is |was )?(?:invalid|malformed)",
+  "INVALID_ARGUMENT|not_found_error|model_not_found",
+  "(?:invalid|unknown|unsupported|unrecognized|missing(?: required)?) (?:parameter|argument|field|model)",
+  "unknown provider for model",
+  "model:? (?:\\S+ )?(?:does not exist|(?:is |was )?not (?:found|supported))",
+  "(?:prompt|input|request|request body|payload|request entity|messages?)(?: (?:is|are|was))? too (?:long|large)",
+  "(?:request|string)_too_(?:large|long)|context_length_exceeded",
+  "(?:maximum|max) context (?:length|window|size)",
+  "exceeds?(?: \\S+){0,3} context (?:length|limit|window|size)",
+  "(?:image|document|file) exceeds",
+  "tool_(?:use|result)\\W+(?:ids?|blocks?)",
+  "must (?:not be empty|be non-empty)"
+].join("|")})\\b`, "i");
 function blamesRequest(...said) {
   return said.some((words) => words !== null && REQUEST_AT_FAULT.test(words));
 }
@@ -21114,7 +21128,7 @@ function classifyClaudeFailure({ kind, message }, diagnostics) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
-      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.type, message) ? "claude.provider-internal-error" : void 0;
+      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.code, apiError.type, message) ? "claude.provider-internal-error" : void 0;
       const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== void 0) {
         return { class: "availability", rule };

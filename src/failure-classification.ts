@@ -331,12 +331,28 @@ export function isServerErrorStatus(status: number | null | undefined): boolean 
 
 /**
  * How a provider or a gateway says, under a 5xx, that the request itself is
- * at fault. The same request would meet it again, so it is no outage.
+ * at fault: by a name for the error, or in a sentence. The same request
+ * would meet it again, so it is no outage. The words are ones an outage does
+ * not use of itself: a gateway's timeout is a "context deadline exceeded",
+ * and an "invalid response" is the upstream's.
  */
-const REQUEST_AT_FAULT =
-  /\b(?:invalid_request(?:_error)?|not_found_error|request_too_large|INVALID_ARGUMENT|unknown provider for model)\b/i;
+const REQUEST_AT_FAULT = new RegExp(`\\b(?:${[
+  "(?:invalid|bad|malformed)[ _]request(?:_error)?(?! id\\b)",
+  "request (?:is |was )?(?:invalid|malformed)",
+  "INVALID_ARGUMENT|not_found_error|model_not_found",
+  "(?:invalid|unknown|unsupported|unrecognized|missing(?: required)?) (?:parameter|argument|field|model)",
+  "unknown provider for model",
+  "model:? (?:\\S+ )?(?:does not exist|(?:is |was )?not (?:found|supported))",
+  "(?:prompt|input|request|request body|payload|request entity|messages?)(?: (?:is|are|was))? too (?:long|large)",
+  "(?:request|string)_too_(?:large|long)|context_length_exceeded",
+  "(?:maximum|max) context (?:length|window|size)",
+  "exceeds?(?: \\S+){0,3} context (?:length|limit|window|size)",
+  "(?:image|document|file) exceeds",
+  "tool_(?:use|result)\\W+(?:ids?|blocks?)",
+  "must (?:not be empty|be non-empty)"
+].join("|")})\\b`, "i");
 
-/** Whether what a server error says, or any name the provider gives it, puts the fault on the request. */
+/** Whether what a server error says, or any name given to it, puts the fault on the request. */
 export function blamesRequest(...said: (string | null)[]): boolean {
   return said.some((words) => words !== null && REQUEST_AT_FAULT.test(words));
 }
@@ -344,12 +360,14 @@ export function blamesRequest(...said: (string | null)[]): boolean {
 /**
  * Claude Code writes a synthetic assistant entry when the API refused the
  * request, carrying the HTTP status, a code of Claude Code's own and, where
- * the response named one, the API's error type. A 5xx gets the code
+ * the response named one, the API's error type. A 5xx has the code
  * `server_error` whatever the type (2.1.357: `apiErrorStatus: 500`,
- * `error: "server_error"`, `apiErrorType: "api_error"`), written once Claude
- * Code's own retries are spent. The engine surfaces all three as attempt
- * diagnostics; `classifyClaudeFailure` reads them. A 5xx with no row here is
- * `claude.provider-internal-error`, unless it blames the request.
+ * `error: "server_error"`, `apiErrorType: "api_error"`), unless Claude Code
+ * recognises its words: a prompt too long is `invalid_request`. The entry is
+ * written once Claude Code's own retries are spent. The engine surfaces all
+ * three as attempt diagnostics; `classifyClaudeFailure` reads them. A 5xx
+ * with no row here is `claude.provider-internal-error`, unless it blames the
+ * request.
  */
 const CLAUDE_AVAILABILITY_STATUSES = new Map<number, string>([
   [429, "claude.rate-limit"],
@@ -760,7 +778,7 @@ function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failur
       const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
         ? "claude.provider-unreachable" : undefined;
-      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.type, message)
+      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.code, apiError.type, message)
         ? "claude.provider-internal-error" : undefined;
       const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== undefined) {

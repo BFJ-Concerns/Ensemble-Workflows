@@ -287,14 +287,40 @@ test("a connection lost past the engine's own retries is an unreachable provider
   assert.equal(claude("API Error: the reply could not be read", unanswered).rule, "claude.api-refusal");
 });
 
+/** What a 5xx says where the request is at fault, and where it is not. */
+const REQUEST_BLAMED = [
+  "Invalid request: messages must be non-empty",
+  "Bad request: temperature must be <= 1",
+  "The request was malformed",
+  "Missing required parameter: messages",
+  "prompt is too long: 210000 tokens > 200000 maximum",
+  "Request too large",
+  "input length and max_tokens exceed context limit: 190000 + 32000 > 200000",
+  "This model's maximum context length is 128000 tokens",
+  "The model `x` does not exist",
+  "model x not found",
+  "model not found: x",
+  "image exceeds 5 MB maximum",
+  "`tool_use` ids were found without `tool_result` blocks immediately after"
+];
+const OUTAGES = [
+  "context deadline exceeded",
+  "upstream request failed",
+  "invalid response from the upstream",
+  "Internal error for invalid request id 7",
+  "the model is overloaded, too many requests",
+  "no available channel for model x",
+  "connect: connection refused"
+];
+
 test("a server error past Claude Code's own retries is availability, unless it says the request is at fault", () => {
-  const claude = (status: number, words: string, type?: string) => classifyAttemptFailure(evidence({
+  const claude = (status: number, words: string, type?: string, code = "server_error") => classifyAttemptFailure(evidence({
     engine: "claude",
     failure: {
       kind: "claude-worker-diagnostic",
       message: `API Error: ${status} ${words}. This is a server-side issue, usually temporary — try again in a moment.`
     },
-    diagnostics: { apiError: { status, code: "server_error", ...(type === undefined ? {} : { type }) } }
+    diagnostics: { apiError: { status, code, ...(type === undefined ? {} : { type }) } }
   }));
   // As Claude Code 2.1.357 records an API error, a proxy's page and a bare status.
   const outage = { class: "availability", rule: "claude.provider-internal-error" };
@@ -310,6 +336,10 @@ test("a server error past Claude Code's own retries is availability, unless it s
   assert.deepEqual(claude(500, "messages: text content blocks must be non-empty", "invalid_request_error"), refusal);
   assert.deepEqual(claude(501, "model: x", "not_found_error"), refusal);
   assert.deepEqual(claude(502, "unknown provider for model claude-x", "api_error"), refusal);
+  assert.deepEqual(claude(500, "no words for it", "api_error", "invalid_request"), refusal, "Claude Code's own code says so");
+  // Claude Code gives all of these the code server_error, and the type says no more.
+  for (const words of REQUEST_BLAMED) assert.deepEqual(claude(500, words, "api_error"), refusal, words);
+  for (const words of OUTAGES) assert.deepEqual(claude(500, words, "api_error"), outage, words);
 });
 
 test("an opencode configuration error is availability whatever its file is called, and is not put down to a lean start", () => {

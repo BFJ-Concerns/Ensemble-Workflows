@@ -543,6 +543,9 @@ test("agy's notice of a provider's server error, or of one out of reach, is avai
     ["The request timed out waiting for a response from the server. Please try again.", outage],
     ["There was a network issue connecting to the server, please try again.", unreachable],
     ["INTERNAL (code 500): {\"type\":\"invalid_request_error\"}", other],
+    ["INTERNAL (code 500): Invalid request: prompt is too long", other],
+    ["request failed (code 502): model not found: x", other],
+    ["UNKNOWN (code 502): context deadline exceeded", outage],
     ["INVALID_ARGUMENT (code 400): the tool answered INTERNAL (code 500)", other],
     // The session has a model here, so the words are not a missing list's.
     [NO_MODEL_NOTICE, other]

@@ -504,8 +504,9 @@ ceiling, counts every token class an engine reports, cached input included:
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
   input, plus output, which includes reasoning. Each model request's usage
-  is counted as the request completes, and the run's closing result settles
-  the attempt's total.
+  is counted as the request completes. Where the run's closing result reports
+  more than those requests sum to, the attempt's total is the closing result's;
+  otherwise the sum stands.
 
 Set a Claude ceiling with that in mind. The run record's
 [token usage](run-records.md#token-usage-and-cost) shows each class
@@ -525,7 +526,7 @@ and a `state` saying where its work is:
 | `"uncommitted"` | The work is only in the worktree's files (staged, unstaged, or untracked); the branch still points at `baseCommit` |
 | `"committed"` | `tipCommit` holds all of the work |
 | `"committed-and-uncommitted"` | `tipCommit` holds commits, and the worktree also has uncommitted files |
-| `"unknown"` | Clean-up failed, after the worker or after the worktree's making did, so nothing is claimed about the worktree's contents; what is there is kept |
+| `"unknown"` | Nothing is claimed about the worktree's contents. Either clean-up failed after the worker, and the worktree is kept; or the worktree could not be made, and part of it is left or a process a hook started may still write it back |
 
 `tipCommit` is the commit the worktree ended on, or `null` when the state is
 `"unknown"`. `branch` names the branch checked out at finalisation, or is
@@ -956,7 +957,9 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   on without it, and without any provider in it, and says so only in its log.
   Ensemble reads that log where opencode 2 lacks a worker's model, so on both
   releases the refusal of a lean start, or the failed attempt of any other
-  worker, names the file. Correct the file: a change to the call does not help.
+  worker, names the file. Correct the file. It is named whether or not it is the
+  one that defines the model, so where only the project's configuration supplies
+  the model, a lean start is still refused once the file is mended.
   Where the command that shows opencode 2's log fails, the refusal or failed
   attempt instead says that whether opencode passed over a file is not known,
   and names the command and how it ended.
@@ -1739,8 +1742,11 @@ on the session before the first prompt. agy runs on the account it is
 signed in to, and the `agy` binary is found on the worker environment's
 `PATH`.
 
-- **Before any prompt:** a model agy does not list throws
-  `InvalidAgentOptionValueError` naming what agy offers. A server that
+- **Before any prompt:** a model agy does not list is an
+  `InvalidAgentOptionValueError` naming what agy offers. agy is asked only as
+  the worker opens, so it throws where the call has had no worker; on a
+  fallback entry reached after an earlier entry had one, it is a failed attempt
+  and the call resolves `null`. A server that
   will not start or initialise, a missing sign-in, or a session agy will
   not open is an `AgySubstrateRefusedError`, a substrate refusal recorded
   as `agy.substrate-refused` (availability), which advances a remaining
@@ -1751,8 +1757,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   request to the nearest listed level within the machine bounds. It
   reads the listing from an agy session it never prompts. Before sending
   the prompt, Ensemble validates the resolved level against the worker's
-  session. It throws `InvalidAgentOptionValueError` if the model offers
-  no level or the session cannot use the resolved level. A model with
+  session. If the model offers no level, or the session cannot use the resolved
+  level, that is an `InvalidAgentOptionValueError` too, met as an unlisted
+  model is. A model with
   one level encoded in its name can clamp to that level.
 - **The answer** is the last message with any text in it that the worker
   writes after the turn's last tool call. A line it wrote before that message,

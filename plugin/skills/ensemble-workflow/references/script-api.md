@@ -310,7 +310,7 @@ Each entry has `path`, `branch`, `baseCommit`, `tipCommit`, and a `state`:
 | `"uncommitted"` | Only in the worktree's files; the branch still points at `baseCommit` |
 | `"committed"` | In `tipCommit`, on `branch` |
 | `"committed-and-uncommitted"` | Partly in `tipCommit`, partly in the worktree's files |
-| `"unknown"` | Unestablished: clean-up failed, and the worktree was kept |
+| `"unknown"` | Unestablished. Either clean-up failed after the worker, and the worktree was kept; or the worktree could not be made, and no worker ran in it: stderr says what is left of it, or that nothing is but a process may write it back |
 
 `branch` is `null` when the worktree ended on a detached `HEAD`; use
 `tipCommit` then. A script that fans out isolated workers returns this list,

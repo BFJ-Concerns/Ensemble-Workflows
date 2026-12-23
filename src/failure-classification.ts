@@ -1,5 +1,6 @@
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
+import { refusesCredential } from "./credential-refusal.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -127,7 +128,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
-      CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload, ...openCodeProviderCodes(evidence)].join("\n"))) {
+      refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
     return authenticationFailure(evidence);
   }
   // Substrate failures may quote credential errors from recent stderr.
@@ -167,22 +168,16 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
  */
 const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 422]);
 
-/**
- * A provider's words, or its error's type, for a credential that is itself
- * refused. That a good one lacks a permission is a different refusal.
- */
-const CREDENTIAL_REFUSAL = (() => {
-  const credential = "(?:api[ _-]?key|(?:access|auth|oauth|bearer|security)[ _-]?token|credentials?)";
-  const refused = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
-  return new RegExp([
-    `\\b(?:invalid|incorrect|expired|revoked|missing|malformed|wrong)[ _-](?:\\S+ )?${credential}`,
-    `\\b${credential}(?: provided)?[ _-](?:(?:is|are|was|were|has|have)(?: been)? )?${refused}\\b`,
-    // The error code a refused bearer token has in RFC 6750, and its words.
-    "\\binvalid[ _]token\\b",
-    "\\bauthentication[ _-](?:error|failed|required)\\b",
-    "\\bunauthenticated\\b"
-  ].join("|"), "i");
-})();
+/** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
+function codexTurnErrorOf({ appServerDiagnostic }: AttemptFailureEvidence): string[] {
+  if (appServerDiagnostic?.payload == null) return [];
+  try {
+    const error = objectField(JSON.parse(appServerDiagnostic.payload), "error");
+    return [objectField(error, "message"), objectField(error, "additionalDetails")].filter((said) => typeof said === "string");
+  } catch {
+    return [];
+  }
+}
 
 /**
  * An authentication failure with the step that mends it. A credential the

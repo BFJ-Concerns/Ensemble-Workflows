@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
+import { providerErrorCodes } from "./credential-refusal.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
@@ -1166,7 +1167,7 @@ function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
   if (isRecord(error)) {
     const data = error.data;
     if (isRecord(data) && typeof data.message === "string") {
-      const providerCodes = error.name === "APIError" ? providerCodesIn(data.responseBody) : [];
+      const providerCodes = error.name === "APIError" ? providerErrorCodes(data.responseBody) : [];
       return {
         message: data.message,
         ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {}),
@@ -1185,28 +1186,6 @@ function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
     }
   }
   return null;
-}
-
-/**
- * The codes in a provider's error response: `error.code`, `error.type` and
- * `error.status` as OpenAI, Anthropic and Google write them, the same fields
- * where a gateway gives them unwrapped, or OAuth's bare `error`.
- */
-function providerCodesIn(responseBody: unknown): string[] {
-  if (typeof responseBody !== "string") return [];
-  let body: unknown;
-  try {
-    body = JSON.parse(responseBody);
-  } catch {
-    return [];
-  }
-  // Google's endpoints can answer with a list of one.
-  const response = Array.isArray(body) ? body[0] as unknown : body;
-  if (!isRecord(response)) return [];
-  const error = isRecord(response.error) ? response.error : response;
-  const codes = [error.code, error.type, error.status, response.error]
-    .filter((code): code is string => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
-  return [...new Set(codes)];
 }
 
 function numberField(record: Record<string, unknown>, key: string): number | null {

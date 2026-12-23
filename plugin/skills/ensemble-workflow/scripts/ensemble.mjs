@@ -4055,11 +4055,11 @@ var require_fast_uri = __commonJS({
     var URI_PARSE = /^(?:([^#/:?]+):)?(?:\/\/((?:([^#/?@]*)@)?(\[[^#/?\]]+\]|[^#/:?]*)(?::(\d*))?))?([^#?]*)(?:\?([^#]*))?(?:#((?:.|[\n\r])*))?/u;
     var AUTHORITY_PREFIX = /^(?:[^#/:?]+:)?\/\/([^/?#]*)/;
     var AUTHORITY_INTRODUCER_REGION = /^(?:[^#/:?]+:)?([/\\\t\n\r]*)/;
-    function getParseError(parsed, matches) {
-      if (matches[2] !== void 0 && parsed.path && parsed.path[0] !== "/") {
+    function getParseError(parsed2, matches) {
+      if (matches[2] !== void 0 && parsed2.path && parsed2.path[0] !== "/") {
         return 'URI path must start with "/" when authority is present.';
       }
-      if (typeof parsed.port === "number" && (parsed.port < 0 || parsed.port > 65535)) {
+      if (typeof parsed2.port === "number" && (parsed2.port < 0 || parsed2.port > 65535)) {
         return "URI port is malformed.";
       }
       return void 0;
@@ -4082,30 +4082,30 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
-        parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+    function canonicalizeHost(parsed2, options, schemeHandler, isIP) {
+      if (hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP)) {
+        parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
         return true;
       }
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed2.host && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed2.host)) {
         let url;
         try {
-          url = new URL("http://" + parsed.host);
+          url = new URL("http://" + parsed2.host);
         } catch (e) {
-          parsed.error = parsed.error || "Host's domain name can not be converted to ASCII: " + e;
+          parsed2.error = parsed2.error || "Host's domain name can not be converted to ASCII: " + e;
           return true;
         }
         if (!isHostOnlyURL(url)) {
-          parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+          parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
           return true;
         }
-        parsed.host = url.hostname;
+        parsed2.host = url.hostname;
       }
       return false;
     }
-    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+    function hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP) {
       return Boolean(
-        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+        parsed2.host && isIP === false && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed2.host)
       );
     }
     function isHostOnlyURL(url) {
@@ -4113,7 +4113,7 @@ var require_fast_uri = __commonJS({
     }
     function parseWithStatus(uri, opts) {
       const options = Object.assign({}, opts);
-      const parsed = {
+      const parsed2 = {
         scheme: void 0,
         userinfo: void 0,
         host: "",
@@ -4138,7 +4138,7 @@ var require_fast_uri = __commonJS({
       }
       const authorityMatch = uri.match(AUTHORITY_PREFIX);
       if (authorityMatch !== null && authorityMatch[1].indexOf("\\") !== -1) {
-        parsed.error = "URI authority must not contain a literal backslash.";
+        parsed2.error = "URI authority must not contain a literal backslash.";
         malformedAuthorityOrPort = true;
       }
       const introducerMatch = uri.match(AUTHORITY_INTRODUCER_REGION);
@@ -4147,104 +4147,104 @@ var require_fast_uri = __commonJS({
         const normalizedRegion = region.replace(/[\t\n\r]/g, "");
         if (normalizedRegion.length >= 2) {
           if (normalizedRegion.slice(0, 2) !== "//") {
-            parsed.error = parsed.error || "URI authority must not contain a literal backslash.";
+            parsed2.error = parsed2.error || "URI authority must not contain a literal backslash.";
             malformedAuthorityOrPort = true;
           } else if (region.length !== normalizedRegion.length) {
-            parsed.error = parsed.error || "URI authority introducer must not contain whitespace.";
+            parsed2.error = parsed2.error || "URI authority introducer must not contain whitespace.";
             malformedAuthorityOrPort = true;
           }
         }
       }
       const matches = uri.match(URI_PARSE);
       if (matches) {
-        parsed.scheme = matches[1];
-        parsed.userinfo = matches[3];
-        parsed.host = matches[4];
-        parsed.port = parseInt(matches[5], 10);
-        parsed.path = matches[6] || "";
-        parsed.query = matches[7];
-        parsed.fragment = matches[8];
-        if (parsed.scheme !== void 0) {
-          if (VALID_SCHEME.test(parsed.scheme)) {
-            parsed.scheme = parsed.scheme.toLowerCase();
+        parsed2.scheme = matches[1];
+        parsed2.userinfo = matches[3];
+        parsed2.host = matches[4];
+        parsed2.port = parseInt(matches[5], 10);
+        parsed2.path = matches[6] || "";
+        parsed2.query = matches[7];
+        parsed2.fragment = matches[8];
+        if (parsed2.scheme !== void 0) {
+          if (VALID_SCHEME.test(parsed2.scheme)) {
+            parsed2.scheme = parsed2.scheme.toLowerCase();
           } else {
-            parsed.error = parsed.error || MALFORMED_SCHEME_ERROR;
+            parsed2.error = parsed2.error || MALFORMED_SCHEME_ERROR;
             malformedScheme = true;
           }
         }
         malformedPercentEncoding = hasMalformedComponentPercentEncoding(matches);
         if (malformedPercentEncoding) {
-          parsed.error = parsed.error || "URI contains malformed percent-encoding.";
+          parsed2.error = parsed2.error || "URI contains malformed percent-encoding.";
         }
-        if (isNaN(parsed.port)) {
-          parsed.port = matches[5];
+        if (isNaN(parsed2.port)) {
+          parsed2.port = matches[5];
         }
-        const parseError = getParseError(parsed, matches);
+        const parseError = getParseError(parsed2, matches);
         if (parseError !== void 0) {
-          parsed.error = parsed.error || parseError;
+          parsed2.error = parsed2.error || parseError;
           malformedAuthorityOrPort = true;
         }
-        if (parsed.host) {
-          const ipv4result = isIPv4(parsed.host);
+        if (parsed2.host) {
+          const ipv4result = isIPv4(parsed2.host);
           if (ipv4result === false) {
-            const bracketedIPLiteral = isIPLiteral(parsed.host);
-            const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
-            const ipv6result = normalizeIPv6(parsed.host);
+            const bracketedIPLiteral = isIPLiteral(parsed2.host);
+            const hasIPLiteralBracket = parsed2.host.indexOf("[") !== -1 || parsed2.host.indexOf("]") !== -1;
+            const ipv6result = normalizeIPv6(parsed2.host);
             isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed2.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
-              parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+              parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
             isIP = true;
           }
         }
-        if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
-          parsed.reference = "same-document";
-        } else if (parsed.scheme === void 0) {
-          parsed.reference = "relative";
-        } else if (parsed.fragment === void 0) {
-          parsed.reference = "absolute";
+        if (parsed2.scheme === void 0 && parsed2.userinfo === void 0 && parsed2.host === void 0 && parsed2.port === void 0 && parsed2.query === void 0 && !parsed2.path) {
+          parsed2.reference = "same-document";
+        } else if (parsed2.scheme === void 0) {
+          parsed2.reference = "relative";
+        } else if (parsed2.fragment === void 0) {
+          parsed2.reference = "absolute";
         } else {
-          parsed.reference = "uri";
+          parsed2.reference = "uri";
         }
-        if (options.reference && options.reference !== "suffix" && options.reference !== parsed.reference) {
-          parsed.error = parsed.error || "URI is not a " + options.reference + " reference.";
+        if (options.reference && options.reference !== "suffix" && options.reference !== parsed2.reference) {
+          parsed2.error = parsed2.error || "URI is not a " + options.reference + " reference.";
         }
-        const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
+        const schemeHandler = getSchemeHandler(options.scheme || parsed2.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed2, options, schemeHandler, isIP);
         }
-        if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
+        if (uri.indexOf("%") !== -1 && parsed2.host !== void 0 && !malformedIPLiteral) {
+          let host = isIP ? parsed2.host : normalizePercentEncoding(parsed2.host, true);
           if (!isIP) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed2.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
-          if (parsed.path) {
-            parsed.path = normalizePathEncoding(parsed.path);
+          if (parsed2.path) {
+            parsed2.path = normalizePathEncoding(parsed2.path);
           }
-          if (parsed.query) {
-            parsed.query = normalizeQueryFragmentEncoding(parsed.query);
+          if (parsed2.query) {
+            parsed2.query = normalizeQueryFragmentEncoding(parsed2.query);
           }
-          if (parsed.fragment) {
-            parsed.fragment = normalizeQueryFragmentEncoding(parsed.fragment);
+          if (parsed2.fragment) {
+            parsed2.fragment = normalizeQueryFragmentEncoding(parsed2.fragment);
           }
         }
         if (schemeHandler && schemeHandler.parse) {
-          schemeHandler.parse(parsed, options);
-          if (schemeHandler === SCHEMES.urn && parsed.nid === void 0) {
+          schemeHandler.parse(parsed2, options);
+          if (schemeHandler === SCHEMES.urn && parsed2.nid === void 0) {
             malformedSchemeSpecific = true;
           }
         }
       } else {
-        parsed.error = parsed.error || "URI can not be parsed.";
+        parsed2.error = parsed2.error || "URI can not be parsed.";
       }
-      return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
+      return { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
     function parse4(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
@@ -4253,9 +4253,9 @@ var require_fast_uri = __commonJS({
       return normalizeStringWithStatus(uri, opts).normalized;
     }
     function normalizeStringWithStatus(uri, opts) {
-      const { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
+      const { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
       return {
-        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed, opts),
+        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed2, opts),
         malformedAuthorityOrPort,
         malformedPercentEncoding,
         malformedSchemeSpecific,
@@ -14313,9 +14313,9 @@ function appServerDiagnosticOf(error) {
 }
 var CODEX_SCHEMA_REJECTION_REMEDY = "Use a schema within Codex's outputSchema subset, or run this agent on engine 'claude', 'opencode', 'agy' or 'zcode', which validate the full JSON Schema client-side.";
 function payloadBesideMessage(diagnostic) {
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(diagnostic.payload);
+    parsed2 = JSON.parse(diagnostic.payload);
   } catch {
     return diagnostic.payload;
   }
@@ -14338,7 +14338,7 @@ function payloadBesideMessage(diagnostic) {
     }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, depth + 1)]));
   };
-  const rendered = walk(parsed, 0);
+  const rendered = walk(parsed2, 0);
   if (!replaced) {
     return diagnostic.payload;
   }
@@ -15670,23 +15670,23 @@ var HoldManager = class {
     let rejection = null;
     let decision = null;
     try {
-      const parsed = JSON.parse(raw);
+      const parsed2 = JSON.parse(raw);
       grace.lastUnparseable = null;
-      if (parsed.nonce !== record.nonce) {
-        rejection = rejectedAnswer("stale-nonce", parsed.verdict, this.#now());
-      } else if (typeof parsed.verdict !== "string" || !record.verdicts.includes(parsed.verdict)) {
-        rejection = rejectedAnswer("invalid-verdict", parsed.verdict, this.#now());
+      if (parsed2.nonce !== record.nonce) {
+        rejection = rejectedAnswer("stale-nonce", parsed2.verdict, this.#now());
+      } else if (typeof parsed2.verdict !== "string" || !record.verdicts.includes(parsed2.verdict)) {
+        rejection = rejectedAnswer("invalid-verdict", parsed2.verdict, this.#now());
       } else {
         decision = {
-          verdict: parsed.verdict,
-          note: typeof parsed.note === "string" ? parsed.note : null,
+          verdict: parsed2.verdict,
+          note: typeof parsed2.note === "string" ? parsed2.note : null,
           // Read from the decision file as written: a hand-authored answer
           // that names no answerer records none — never a guess.
-          answeredBy: typeof parsed.answered_by === "string" ? parsed.answered_by : null
+          answeredBy: typeof parsed2.answered_by === "string" ? parsed2.answered_by : null
         };
       }
       if (rejection !== null) {
-        rejection.answered_by = typeof parsed.answered_by === "string" ? parsed.answered_by : null;
+        rejection.answered_by = typeof parsed2.answered_by === "string" ? parsed2.answered_by : null;
       }
     } catch {
       if (grace.lastUnparseable !== raw) {
@@ -16072,50 +16072,50 @@ function readMachineConfig(configFile) {
     }
     throw new AmbientConfigError(`Cannot read machine configuration ${configFile}: ${errorMessage(error)}`);
   }
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(source);
+    parsed2 = JSON.parse(source);
   } catch (error) {
     throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
-  if (!isObject(parsed) || Array.isArray(parsed)) {
+  if (!isObject(parsed2) || Array.isArray(parsed2)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
   }
-  const newer = typeof parsed.schema_version === "number" && parsed.schema_version > CONFIG_SCHEMA_VERSION;
+  const newer = typeof parsed2.schema_version === "number" && parsed2.schema_version > CONFIG_SCHEMA_VERSION;
   if (!newer) {
     assertKnownKeys(
-      parsed,
+      parsed2,
       ["schema_version", "worker_scope", "agent_ceiling", "concurrency", "run_record", "status", "worker_environment", "opencode_models", "targets", "fallback", "effort", "model_families", "zcode_providers", "single_family_notice"],
       configFile
     );
   }
-  if (parsed.schema_version !== CONFIG_SCHEMA_VERSION) {
+  if (parsed2.schema_version !== CONFIG_SCHEMA_VERSION) {
     throw new AmbientConfigError(
-      `Unsupported schema_version ${JSON.stringify(parsed.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
+      `Unsupported schema_version ${JSON.stringify(parsed2.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
     );
   }
-  if (parsed.worker_scope !== void 0) {
-    parseWorkerScopeGrouping(parsed.worker_scope, `worker_scope in ${configFile}`);
+  if (parsed2.worker_scope !== void 0) {
+    parseWorkerScopeGrouping(parsed2.worker_scope, `worker_scope in ${configFile}`);
   }
-  validateOptionalPositiveInteger(parsed, "agent_ceiling", configFile);
-  validateSection(parsed, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
-  validateSection(parsed, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
-  validateSection(parsed, "status", ["enabled", "dir"], configFile, validateRunSetting);
-  validateWorkerEnvironment(parsed, configFile);
-  validateOpenCodeModels(parsed, configFile);
-  validateModelFamilies(parsed, configFile);
-  validateZCodeProviders(parsed, configFile);
-  if (parsed.single_family_notice !== void 0 && typeof parsed.single_family_notice !== "boolean") {
+  validateOptionalPositiveInteger(parsed2, "agent_ceiling", configFile);
+  validateSection(parsed2, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
+  validateSection(parsed2, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
+  validateSection(parsed2, "status", ["enabled", "dir"], configFile, validateRunSetting);
+  validateWorkerEnvironment(parsed2, configFile);
+  validateOpenCodeModels(parsed2, configFile);
+  validateModelFamilies(parsed2, configFile);
+  validateZCodeProviders(parsed2, configFile);
+  if (parsed2.single_family_notice !== void 0 && typeof parsed2.single_family_notice !== "boolean") {
     throw fileValueError(configFile, "single_family_notice", "must be a boolean");
   }
-  validateNamedTargetBindings(parsed.targets, configFile);
-  validateMachineFallback(parsed.fallback, parsed.targets, configFile);
-  if (parsed.effort !== void 0) {
-    assertEffortSection(parsed.effort, (key, detail) => {
+  validateNamedTargetBindings(parsed2.targets, configFile);
+  validateMachineFallback(parsed2.fallback, parsed2.targets, configFile);
+  if (parsed2.effort !== void 0) {
+    assertEffortSection(parsed2.effort, (key, detail) => {
       throw fileValueError(configFile, `effort${key ? `.${key}` : ""}`, detail);
     });
   }
-  return parsed;
+  return parsed2;
 }
 function validateSection(root, key, knownKeys, configFile, validate) {
   const value = root[key];
@@ -16380,8 +16380,8 @@ function resolveNumber(input) {
     return { value: input.flag, layer: "flag" };
   }
   if (input.env !== void 0) {
-    const parsed = parseEnvironmentInteger(input.env, input.envKey);
-    return { value: parsed, layer: "env" };
+    const parsed2 = parseEnvironmentInteger(input.env, input.envKey);
+    return { value: parsed2, layer: "env" };
   }
   if (input.file !== void 0) {
     return { value: input.file, layer: "config-file" };
@@ -16495,11 +16495,11 @@ function resolveDirectory(envValue, envKey, fileValue, fallback) {
   return { value: fallback, layer: "default" };
 }
 function parseEnvironmentInteger(value, key) {
-  const parsed = Number(value.trim());
-  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed) || parsed < 1) {
+  const parsed2 = Number(value.trim());
+  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed2) || parsed2 < 1) {
     throw new AmbientConfigError(`Invalid value for ${key}: expected an integer of at least 1; got ${JSON.stringify(value)}`);
   }
-  return parsed;
+  return parsed2;
 }
 function assertPositiveInteger(value, key, source) {
   if (!Number.isInteger(value) || value < 1) {
@@ -18075,10 +18075,10 @@ async function readGitState(cwd, diffPath, archiveDir) {
 async function readPackageInfo(cwd) {
   try {
     const text = await readFile4(path7.join(cwd, "package.json"), "utf8");
-    const parsed = JSON.parse(text);
+    const parsed2 = JSON.parse(text);
     return {
-      name: typeof parsed.name === "string" ? parsed.name : "ensemble-workflows",
-      version: typeof parsed.version === "string" ? parsed.version : harnessVersion()
+      name: typeof parsed2.name === "string" ? parsed2.name : "ensemble-workflows",
+      version: typeof parsed2.version === "string" ? parsed2.version : harnessVersion()
     };
   } catch {
     return { name: "ensemble-workflows", version: harnessVersion() };
@@ -18089,8 +18089,8 @@ async function findHarnessRoot() {
   for (; ; ) {
     try {
       const text = await readFile4(path7.join(current2, "package.json"), "utf8");
-      const parsed = JSON.parse(text);
-      if (parsed.name === "ensemble-workflows") {
+      const parsed2 = JSON.parse(text);
+      if (parsed2.name === "ensemble-workflows") {
         return current2;
       }
     } catch {
@@ -19967,6 +19967,88 @@ function worstOf(outcomes) {
   return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
 }
 
+// src/credential-refusal.ts
+function refusesCredential(messages, codes = []) {
+  return codes.some(isRefusalCode) || messages.some((message) => {
+    const body = jsonIn(message);
+    if (body === null) return saysRefused(message);
+    return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
+  });
+}
+function isRefusalCode(code) {
+  return typeof code === "string" && REFUSAL_CODE.test(code);
+}
+function saysRefused(text) {
+  return sentencesOf(text).some((sentence) => REFUSAL.test(sentence));
+}
+function providerErrorCodes(responseBody) {
+  const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
+  if (response === null) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
+  return [...new Set(codes)];
+}
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
+var REFUSAL = (() => {
+  const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
+  const end = "(?=$|[.,:!(]|,? or )";
+  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
+  const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
+  const determiner = "(?:(?:the|your|this|an?|provided|supplied|given|specified) )*";
+  return new RegExp(`^(?:${[
+    `(?:no|${determiner}(?:invalid|incorrect|expired|revoked|missing|malformed|wrong))(?: or (?:invalid|incorrect|expired|revoked|missing|malformed))? (?:(?!parameter|param|field|argument|property|prompt)[\\w-]+ )?${credential}${sent}${end}`,
+    `${determiner}${credential}(?: (?:you )?(?:provided|supplied))?(?: (?:is|are|was|were|has|have)(?: been)?)? ${refused2}${sent}(?: (?:on|at|since) .*)?${end}`,
+    `${determiner}token (?:is |was |has |has been )?(?:expired|revoked)${end}`,
+    // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
+    `${determiner}invalid token(?: provided| supplied)?\\.?$`,
+    `authentication (?:error|failed|required)${end}`,
+    `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
+  ].join("|")})`, "i");
+})();
+var LABEL = new RegExp("^(?:" + [
+  "opencode was silent for \\d+ms after a promised retry: ",
+  String.raw`\d+/\d+: `,
+  String.raw`unexpected status \d{3}[^:]*: `,
+  String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
+  String.raw`\d{3}:? `,
+  String.raw`(?:opencode run|request|[\w.]+) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
+].join("|") + ")", "i");
+function sentencesOf(text) {
+  return text.replace(/, url: \S+.*$/s, "").replace(/"[^"]*"|`[^`]*`|“[^”]*”|(?<![\w])'[^']*'(?!\w)/g, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => {
+    const readings = [sentence.trim().replace(/;$/, "")];
+    for (let rest = readings[0]; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
+    return readings;
+  });
+}
+function jsonIn(message) {
+  const start = message.search(/[{[]/);
+  if (start === -1) return null;
+  const text = message.slice(start, Math.max(message.lastIndexOf("}"), message.lastIndexOf("]")) + 1);
+  const value = parsed(text);
+  return value === void 0 ? null : { text, value, before: message.slice(0, start) };
+}
+function providerMessages(value) {
+  const response = errorResponse(value);
+  if (response === null) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  return [error.message, response.error_description, response.error, response.detail].filter((text) => typeof text === "string");
+}
+function errorResponse(body) {
+  const response = Array.isArray(body) ? body[0] : body;
+  return isRecord(response) ? response : null;
+}
+function parsed(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
 var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
@@ -20009,7 +20091,7 @@ function diagnosedCause(evidence) {
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
-  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload, ...openCodeProviderCodes(evidence)].join("\n"))) {
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
     return authenticationFailure(evidence);
   }
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
@@ -20034,18 +20116,15 @@ function diagnosedCause(evidence) {
   return failure;
 }
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
-var CREDENTIAL_REFUSAL = (() => {
-  const credential = "(?:api[ _-]?key|(?:access|auth|oauth|bearer|security)[ _-]?token|credentials?)";
-  const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
-  return new RegExp([
-    `\\b(?:invalid|incorrect|expired|revoked|missing|malformed|wrong)[ _-](?:\\S+ )?${credential}`,
-    `\\b${credential}(?: provided)?[ _-](?:(?:is|are|was|were|has|have)(?: been)? )?${refused2}\\b`,
-    // The error code a refused bearer token has in RFC 6750, and its words.
-    "\\binvalid[ _]token\\b",
-    "\\bauthentication[ _-](?:error|failed|required)\\b",
-    "\\bunauthenticated\\b"
-  ].join("|"), "i");
-})();
+function codexTurnErrorOf({ appServerDiagnostic }) {
+  if (appServerDiagnostic?.payload == null) return [];
+  try {
+    const error = objectField(JSON.parse(appServerDiagnostic.payload), "error");
+    return [objectField(error, "message"), objectField(error, "additionalDetails")].filter((said) => typeof said === "string");
+  } catch {
+    return [];
+  }
+}
 function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
   if (credentials.length > 0) {
     const named = (certain) => credentials.filter((credential) => credential.certain === certain).map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
@@ -21574,8 +21653,8 @@ function blockText(content) {
 }
 function parseLine(line) {
   try {
-    const parsed = JSON.parse(line);
-    return asRecord(parsed) === null ? null : parsed;
+    const parsed2 = JSON.parse(line);
+    return asRecord(parsed2) === null ? null : parsed2;
   } catch {
     return null;
   }
@@ -23221,16 +23300,16 @@ var ClaudeCliControlPlane = class {
     if (!result.ok || result.stdout.trim().length === 0) {
       return { ok: false, rows: [] };
     }
-    let parsed;
+    let parsed2;
     try {
-      parsed = JSON.parse(result.stdout);
+      parsed2 = JSON.parse(result.stdout);
     } catch {
       return { ok: false, rows: [] };
     }
-    if (!Array.isArray(parsed)) {
+    if (!Array.isArray(parsed2)) {
       return { ok: false, rows: [] };
     }
-    return { ok: true, rows: parsed.filter((row) => typeof row === "object" && row !== null) };
+    return { ok: true, rows: parsed2.filter((row) => typeof row === "object" && row !== null) };
   }
   #run(file, args, signal) {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
@@ -25286,20 +25365,20 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     if (line.trim().length === 0) {
       return;
     }
-    const parsed = parseRpcMessage(line);
-    if (parsed === null) {
+    const parsed2 = parseRpcMessage(line);
+    if (parsed2 === null) {
       this.#reportDecodeFailure(Buffer.byteLength(line, "utf8"), line.slice(0, DECODE_FAILURE_LINE_PREFIX_CHARACTERS));
       return;
     }
-    const id = typeof parsed.id === "number" ? parsed.id : null;
-    const method = typeof parsed.method === "string" ? parsed.method : null;
+    const id = typeof parsed2.id === "number" ? parsed2.id : null;
+    const method = typeof parsed2.method === "string" ? parsed2.method : null;
     if (id !== null && method !== null) {
       this.#onEvent?.({
         method: "server/request/denied",
         params: { requestId: id, requestMethod: method },
         receivedAt: Date.now()
       });
-      const requestParams = asJsonObject(parsed.params);
+      const requestParams = asJsonObject(parsed2.params);
       if (requestParams !== null) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== void 0) {
@@ -25316,12 +25395,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       this.#sendApprovalDenial(id);
       return;
     }
-    if (id !== null && ("result" in parsed || "error" in parsed)) {
-      this.#handleResponse(id, parsed);
+    if (id !== null && ("result" in parsed2 || "error" in parsed2)) {
+      this.#handleResponse(id, parsed2);
       return;
     }
     if (method !== null) {
-      this.#handleNotification(method, asJsonObject(parsed.params) ?? {});
+      this.#handleNotification(method, asJsonObject(parsed2.params) ?? {});
     }
   }
   #reportDecodeFailure(byteLength, linePrefix) {
@@ -25950,8 +26029,8 @@ function payloadContainsInvalidJsonSchema(value, depth = 0) {
 }
 function parseRpcMessage(line) {
   try {
-    const parsed = JSON.parse(line);
-    return asJsonObject(parsed);
+    const parsed2 = JSON.parse(line);
+    return asJsonObject(parsed2);
   } catch {
     return null;
   }
@@ -26506,9 +26585,9 @@ var AcpSession = class {
       if (reply === null || typeof reply.stopReason !== "string") {
         throw new AcpProtocolError(`${this.#channel.name}: session/prompt answered without a stop reason`);
       }
-      const parsed = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
-      onReply?.(parsed);
-      return parsed;
+      const parsed2 = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
+      onReply?.(parsed2);
+      return parsed2;
     }, false);
   }
   /**
@@ -28594,12 +28673,12 @@ import path22 from "node:path";
 
 // src/opencode-json.ts
 function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
+  const parsed2 = parseJson(text);
+  return isObject3(parsed2) ? parsed2 : null;
 }
 function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
+  const parsed2 = parseJson(text);
+  return Array.isArray(parsed2) ? parsed2 : null;
 }
 function parseJson(text) {
   try {
@@ -29669,7 +29748,7 @@ function parseRunEvent(line) {
   }
 }
 function sessionIdFromEvent(event) {
-  if (!isRecord(event)) {
+  if (!isRecord2(event)) {
     return null;
   }
   const direct = event.sessionID ?? event.sessionId;
@@ -29677,7 +29756,7 @@ function sessionIdFromEvent(event) {
     return direct;
   }
   const nested = event.session;
-  if (isRecord(nested) && typeof nested.id === "string") {
+  if (isRecord2(nested) && typeof nested.id === "string") {
     return nested.id;
   }
   return null;
@@ -29689,18 +29768,18 @@ function parseExport(output) {
   }
   try {
     const value = JSON.parse(output.slice(start));
-    return isRecord(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
+    return isRecord2(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 function assistantMessages(exportData) {
-  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord) : [];
+  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2) : [];
   return messages.flatMap((message) => {
-    const fields = isRecord(message.info) ? message.info : message;
+    const fields = isRecord2(message.info) ? message.info : message;
     if ((fields.role ?? fields.type) !== "assistant") return [];
     const content = message.parts ?? message.content;
-    const parts = Array.isArray(content) ? content.filter(isRecord) : [];
+    const parts = Array.isArray(content) ? content.filter(isRecord2) : [];
     const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
     return [{ fields, parts, text, finish: fields.finish }];
   });
@@ -29711,7 +29790,7 @@ function answerText(messages) {
   return last === messages.at(-1) || last.finish === "stop" ? last.text : "";
 }
 function runTextPart(event) {
-  if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
+  if (!isRecord2(event) || event.type !== "text" || !isRecord2(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
 }
 function streamedMessages(events) {
@@ -29723,7 +29802,7 @@ function streamedMessages(events) {
     return message;
   };
   for (const event of events) {
-    if (!isRecord(event) || !isRecord(event.part)) continue;
+    if (!isRecord2(event) || !isRecord2(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
       open2 = begin();
@@ -29743,7 +29822,7 @@ function streamedAnswer(events) {
   if (messages.length > 0) return answerText(messages);
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
-    if (!isRecord(event)) {
+    if (!isRecord2(event)) {
       continue;
     }
     if (typeof event.text === "string") {
@@ -29764,7 +29843,7 @@ function usageFromStream(events) {
   const stepTokens = [];
   let cost = null;
   for (const event of events) {
-    if (!isRecord(event) || event.type !== "step_finish" || !isRecord(event.part) || event.part.type !== "step-finish") {
+    if (!isRecord2(event) || event.type !== "step_finish" || !isRecord2(event.part) || event.part.type !== "step-finish") {
       continue;
     }
     stepTokens.push(event.part.tokens);
@@ -29776,15 +29855,15 @@ function usageFromStream(events) {
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
 function openCodeTokenSnapshot(tokens) {
-  if (!isRecord(tokens)) {
+  if (!isRecord2(tokens)) {
     return null;
   }
   const inputTokens = numberField(tokens, "input");
   const outputTokens = numberField(tokens, "output");
   const reasoningOutputTokens = numberField(tokens, "reasoning");
   const cache = tokens.cache;
-  const cacheReadTokens = isRecord(cache) ? numberField(cache, "read") : null;
-  const cacheCreationInputTokens = isRecord(cache) ? numberField(cache, "write") : null;
+  const cacheReadTokens = isRecord2(cache) ? numberField(cache, "read") : null;
+  const cacheCreationInputTokens = isRecord2(cache) ? numberField(cache, "write") : null;
   const cachedInputTokens = cacheReadTokens === null && cacheCreationInputTokens === null ? null : (cacheReadTokens ?? 0) + (cacheCreationInputTokens ?? 0);
   const reportedTotal = numberField(tokens, "total");
   if (inputTokens === null && outputTokens === null && reasoningOutputTokens === null && cachedInputTokens === null && reportedTotal === null) {
@@ -29857,7 +29936,7 @@ function conditionDiagnostics({ status, type, providerCodes }) {
   };
 }
 function isRetryEvent(event) {
-  return isRecord(event) && event.type === "retry";
+  return isRecord2(event) && event.type === "retry";
 }
 function streamedFailure(events) {
   return events.filter((event) => !isRetryEvent(event)).map(errorFromEvent).find((failure) => failure !== null) ?? null;
@@ -29883,9 +29962,9 @@ function reportedRunFailure(run, events, exportData, text) {
     return null;
   }
   const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");
-  const streamedTools = events.flatMap((event) => isRecord(event) && isRecord(event.part) && event.part.type === "tool" ? [event.part] : []);
+  const streamedTools = events.flatMap((event) => isRecord2(event) && isRecord2(event.part) && event.part.type === "tool" ? [event.part] : []);
   const lastTool = exportedTools.at(-1) ?? streamedTools.at(-1);
-  if (lastTool === void 0 || !isRecord(lastTool.state) || lastTool.state.status !== "error") {
+  if (lastTool === void 0 || !isRecord2(lastTool.state) || lastTool.state.status !== "error") {
     return null;
   }
   const error = errorFromEvent(lastTool.state);
@@ -29896,17 +29975,17 @@ function reportedRunFailure(run, events, exportData, text) {
   return { message: `tool ${typeof tool === "string" ? tool : "unknown"} failed: ${error?.message ?? "no diagnostic reported"}` };
 }
 function errorFromEvent(event) {
-  if (!isRecord(event)) {
+  if (!isRecord2(event)) {
     return null;
   }
   const error = event.error;
   if (typeof error === "string") {
     return { message: error };
   }
-  if (isRecord(error)) {
+  if (isRecord2(error)) {
     const data2 = error.data;
-    if (isRecord(data2) && typeof data2.message === "string") {
-      const providerCodes = error.name === "APIError" ? providerCodesIn(data2.responseBody) : [];
+    if (isRecord2(data2) && typeof data2.message === "string") {
+      const providerCodes = error.name === "APIError" ? providerErrorCodes(data2.responseBody) : [];
       return {
         message: data2.message,
         ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {},
@@ -29926,27 +30005,13 @@ function errorFromEvent(event) {
   }
   return null;
 }
-function providerCodesIn(responseBody) {
-  if (typeof responseBody !== "string") return [];
-  let body;
-  try {
-    body = JSON.parse(responseBody);
-  } catch {
-    return [];
-  }
-  const response = Array.isArray(body) ? body[0] : body;
-  if (!isRecord(response)) return [];
-  const error = isRecord(response.error) ? response.error : response;
-  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
-  return [...new Set(codes)];
-}
 function numberField(record, key) {
   return numberValue(record[key]);
 }
 function numberValue(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
-function isRecord(value) {
+function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function watchOpenCodeLine(line, whitespace) {
@@ -29954,13 +30019,13 @@ function watchOpenCodeLine(line, whitespace) {
   const text = runTextPart(event);
   if (text !== null) {
     whitespace.observeText(text);
-  } else if (isRecord(event) && (event.type === "tool_use" || event.type === "reasoning")) {
+  } else if (isRecord2(event) && (event.type === "tool_use" || event.type === "reasoning")) {
     whitespace.observeActivity();
   }
 }
 var OPENCODE_PROGRESS_EVENTS = /* @__PURE__ */ new Set(["text", "reasoning", "tool_use", "step_finish"]);
 function isProgressEvent(event) {
-  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
+  return isRecord2(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
 }
 function openCodeRetrySign(line) {
   const event = parseRunEvent(line);
@@ -30062,21 +30127,21 @@ var ZCodeListing = class {
   }
 };
 function parseZCodeListing(stdout) {
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(stdout);
+    parsed2 = JSON.parse(stdout);
   } catch {
     return null;
   }
-  if (!isRecord2(parsed) || !Array.isArray(parsed.models)) return null;
-  const models = parsed.models.flatMap(
-    (entry) => isRecord2(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
+  if (!isRecord3(parsed2) || !Array.isArray(parsed2.models)) return null;
+  const models = parsed2.models.flatMap(
+    (entry) => isRecord3(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
       provider: entry.provider,
       model: entry.model,
       reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : []
     }] : []
   );
-  const complete = !Array.isArray(parsed.listings) || parsed.listings.every((listing) => !isRecord2(listing) || listing.status === void 0 || listing.status === "read");
+  const complete = !Array.isArray(parsed2.listings) || parsed2.listings.every((listing) => !isRecord3(listing) || listing.status === void 0 || listing.status === "read");
   return new ZCodeListing(models, complete);
 }
 function defaultZCodeReasoningLevel(levels2) {
@@ -30521,8 +30586,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
 }
 function watchZCodeLine(line, whitespace) {
   const event = parseLine2(line);
-  if (!isRecord2(event)) return;
-  const payload = isRecord2(event.payload) ? event.payload : {};
+  if (!isRecord3(event)) return;
+  const payload = isRecord3(event.payload) ? event.payload : {};
   if (event.type === "model.streaming") {
     if (payload.kind === "text_delta" && typeof payload.delta === "string") {
       whitespace.observeText(payload.delta);
@@ -30586,25 +30651,25 @@ var ZCodeStream = class {
     this.#events.push(event);
     observe(() => this.#context.onTranscriptEvent?.(event));
     observe(() => this.#context.onOutput?.());
-    if (!isRecord2(event)) return;
+    if (!isRecord3(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "turn.started" || event.type === "result" && event.outcome === "finished") {
       this.#onPromptDelivered?.();
     }
     if (event.type === "result") {
       this.#result = event;
-      const usage2 = isRecord2(event.usage) ? usageBreakdown(event.usage) : null;
+      const usage2 = isRecord3(event.usage) ? usageBreakdown(event.usage) : null;
       if (usage2 !== null) this.#report(usage2);
       return;
     }
-    const payload = isRecord2(event.payload) ? event.payload : null;
+    const payload = isRecord3(event.payload) ? event.payload : null;
     if (payload === null) return;
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
       const message = typeof payload.assistantMessageId === "string" ? payload.assistantMessageId : "";
       this.#messageText.set(message, (this.#messageText.get(message) ?? "") + payload.delta);
       this.#lastTextMessage = message;
       this.#firstTextAt ??= Date.now();
-    } else if (event.type === "turn.failed" && isRecord2(payload.error)) {
+    } else if (event.type === "turn.failed" && isRecord3(payload.error)) {
       this.#turnError = payload.error;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
@@ -30613,7 +30678,7 @@ var ZCodeStream = class {
   /** A model request's start names the served model; its completion carries its usage. */
   #request(payload) {
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
-    const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
+    const reasoning = isRecord3(payload.modelCall) && isRecord3(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;
     const effective = reported ?? (model === this.#resolvedModel ? this.#resolvedEffort : null);
     if (model !== null && (model !== this.#resolvedModel || effective !== this.#resolvedEffort)) {
@@ -30621,7 +30686,7 @@ var ZCodeStream = class {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage2 = isRecord2(payload.usage) && payload.durationMs !== void 0 ? usageBreakdown(payload.usage) : null;
+    const usage2 = isRecord3(payload.usage) && payload.durationMs !== void 0 ? usageBreakdown(payload.usage) : null;
     if (usage2 === null || this.#requests.has(payload.requestId)) return;
     this.#requests.add(payload.requestId);
     this.#requestTotal = this.#requestTotal === null ? usage2 : addUsage2(this.#requestTotal, usage2);
@@ -30676,8 +30741,8 @@ var ZCodeStream = class {
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),
-          reason: isRecord2(turnError.attribution) ? stringOrNull(turnError.attribution.reason) : null,
-          source: isRecord2(turnError.attribution) ? stringOrNull(turnError.attribution.source) : null
+          reason: isRecord3(turnError.attribution) ? stringOrNull(turnError.attribution.reason) : null,
+          source: isRecord3(turnError.attribution) ? stringOrNull(turnError.attribution.source) : null
         },
         session_id: this.#sessionId,
         exit_code: run.exitCode,
@@ -30759,7 +30824,7 @@ function numberOr0(value) {
 function stringOrNull(value) {
   return typeof value === "string" ? value : null;
 }
-function isRecord2(value) {
+function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -31051,10 +31116,10 @@ function parseJsonCandidates(source) {
       continue;
     }
     const alreadyClassified = region.parsed !== void 0;
-    const parsed = parseRegion(trimmed, region);
-    if (parsed.ok) {
+    const parsed2 = parseRegion(trimmed, region);
+    if (parsed2.ok) {
       structures.push({
-        value: parsed.value,
+        value: parsed2.value,
         source: open2 === "{" ? "object-fallback" : "array-fallback",
         start: region.start,
         end: region.end
@@ -31092,9 +31157,9 @@ function scalarLineCandidates(trimmed, structures) {
       while (contentEnd > contentStart && isJsonWhitespace(trimmed[contentEnd - 1])) {
         contentEnd -= 1;
       }
-      const parsed = tryParse(trimmed.slice(contentStart, contentEnd));
-      if (parsed.ok && (parsed.value === null || typeof parsed.value !== "object")) {
-        candidates.push({ value: parsed.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
+      const parsed2 = tryParse(trimmed.slice(contentStart, contentEnd));
+      if (parsed2.ok && (parsed2.value === null || typeof parsed2.value !== "object")) {
+        candidates.push({ value: parsed2.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
       }
     }
     lineStart = lineEnd + 1;
@@ -42706,9 +42771,9 @@ async function parseWorkflowInvocation(argv, cwd, program) {
   }
   const split = splitTuningFlags(argv, program);
   rejectDuplicateScalarFlags(split.tuningArgs);
-  let parsed;
+  let parsed2;
   try {
-    parsed = parseArgs({
+    parsed2 = parseArgs({
       args: split.tuningArgs,
       options: WORKFLOW_TUNING_OPTIONS,
       strict: true,
@@ -42718,17 +42783,17 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     const message = error instanceof Error ? error.message : String(error);
     throw new CliUsageError(message);
   }
-  const jsonArgs = parsed.values["json-args"];
+  const jsonArgs = parsed2.values["json-args"];
   const positionalArgs = split.scriptArg === void 0 ? [] : split.scriptArgs;
   const args = jsonArgs === void 0 ? positionalArgs : await parseJsonArgs(jsonArgs, cwd);
-  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
-  const strip = parseStripList(parsed.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
-  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
+  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
+  const strip = parseStripList(parsed2.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
+  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
   return {
     kind: "workflow",
     scriptArg: split.scriptArg,
@@ -42742,8 +42807,8 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
-    ...parsed.values.lean === true ? { lean: true } : {}
+    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
+    ...parsed2.values.lean === true ? { lean: true } : {}
   };
 }
 async function parseAgentInvocation(argv, cwd, stdin, program) {
@@ -42759,9 +42824,9 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
   }
   rejectMisplacedAgentTuningFlags(argv, program);
   rejectDuplicateScalarFlags(argv);
-  let parsed;
+  let parsed2;
   try {
-    parsed = parseArgs({
+    parsed2 = parseArgs({
       args: argv,
       options: AGENT_INVOCATION_OPTIONS,
       strict: true,
@@ -42773,56 +42838,56 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     const missing = error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" ? missingAgentOptionValue(argv) : void 0;
     throw new CliUsageError(unknown !== void 0 ? `${program} agent: ${unknownAgentOptionMessage(unknown)}` : missing !== void 0 ? `${program} agent: ${missing} requires a value; put a value immediately after ${missing}, or omit the option` : message);
   }
-  if (parsed.positionals.length > 1) {
+  if (parsed2.positionals.length > 1) {
     throw new CliUsageError(`${program} agent accepts exactly one prompt argument, or reads the prompt from stdin`);
   }
-  const prompt = parsed.positionals[0] ?? await readPrompt(stdin);
+  const prompt = parsed2.positionals[0] ?? await readPrompt(stdin);
   if (prompt.trim().length === 0) {
     throw new CliUsageError(`${program} agent requires a prompt argument or a non-empty prompt on stdin`);
   }
-  const rawEngine = parsed.values.engine;
-  const target = parsed.values.target;
+  const rawEngine = parsed2.values.engine;
+  const target = parsed2.values.target;
   if (rawEngine === void 0 && target === void 0) {
     throw new CliUsageError(`${program} agent requires --engine or --target`);
   }
   const engine = rawEngine === void 0 ? void 0 : parseEngineName(rawEngine, "--engine");
-  const isolation = parseIsolation(parsed.values.isolation);
-  const schema = parsed.values.schema === void 0 ? void 0 : await parseJsonValue(parsed.values.schema, cwd, "--schema");
+  const isolation = parseIsolation(parsed2.values.isolation);
+  const schema = parsed2.values.schema === void 0 ? void 0 : await parseJsonValue(parsed2.values.schema, cwd, "--schema");
   if (schema !== void 0) {
     try {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path25.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path25.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
-  const fallback = parsed.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed.values.fallback, cwd, "--fallback");
+  const fallback = parsed2.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed2.values.fallback, cwd, "--fallback");
   try {
     assertValidFallbackOption(fallback);
   } catch (error) {
     throw new CliUsageError(`--fallback: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const agentTimeoutMs = parseTimeoutMs(parsed.values["timeout-ms"], "--timeout-ms");
-  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
-  const maxAttempts = parseMaxAttempts(parsed.values["max-attempts"]);
-  const strip = parseStripList(parsed.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
-  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
+  const agentTimeoutMs = parseTimeoutMs(parsed2.values["timeout-ms"], "--timeout-ms");
+  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
+  const maxAttempts = parseMaxAttempts(parsed2.values["max-attempts"]);
+  const strip = parseStripList(parsed2.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
+  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
   const agentOptions = {
     ...engine !== void 0 ? { engine } : {},
     ...target !== void 0 ? { target } : {},
-    ...parsed.values.model !== void 0 ? { model: parsed.values.model } : {},
-    ...parsed.values.effort !== void 0 ? { effort: parsed.values.effort } : {},
-    ...parsed.values.label !== void 0 ? { label: parsed.values.label } : {},
-    ...parsed.values.phase !== void 0 ? { phase: parsed.values.phase } : {},
-    ...parsed.values.cwd !== void 0 ? { cwd: parsed.values.cwd } : {},
+    ...parsed2.values.model !== void 0 ? { model: parsed2.values.model } : {},
+    ...parsed2.values.effort !== void 0 ? { effort: parsed2.values.effort } : {},
+    ...parsed2.values.label !== void 0 ? { label: parsed2.values.label } : {},
+    ...parsed2.values.phase !== void 0 ? { phase: parsed2.values.phase } : {},
+    ...parsed2.values.cwd !== void 0 ? { cwd: parsed2.values.cwd } : {},
     ...isolation !== void 0 ? { isolation } : {},
-    ...parsed.values.identity === true ? { identity: true } : {},
+    ...parsed2.values.identity === true ? { identity: true } : {},
     ...schema !== void 0 ? { schema } : {},
     ...fallback !== void 0 ? { fallback } : {},
     ...agentTimeoutMs !== void 0 ? { timeoutMs: agentTimeoutMs } : {},
@@ -42833,7 +42898,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     kind: "agent",
     prompt,
     agentOptions,
-    ...parsed.values.task !== void 0 ? { task: parsed.values.task } : {},
+    ...parsed2.values.task !== void 0 ? { task: parsed2.values.task } : {},
     ...budgetCeilings !== void 0 ? { budgetCeilings } : {},
     ...agentCeiling !== void 0 ? { agentCeiling } : {},
     ...concurrencyCaps !== void 0 ? { concurrencyCaps } : {},
@@ -42841,8 +42906,8 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
-    ...parsed.values.lean === true ? { lean: true } : {}
+    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
+    ...parsed2.values.lean === true ? { lean: true } : {}
   };
 }
 function missingAgentOptionValue(argv) {
@@ -43091,18 +43156,18 @@ async function parseJsonValue(value, cwd, flagName) {
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
     }
   }
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(source);
+    parsed2 = JSON.parse(source);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const diagnosticPrefix = flagName === "--json-args" ? `${flagName}: ` : `${flagName} `;
     throw new CliUsageError(`${diagnosticPrefix}${sourceDescription} must contain valid JSON: ${message}`);
   }
   if (flagName === "--json-args") {
-    assertJsonArgsDepth(parsed);
+    assertJsonArgsDepth(parsed2);
   }
-  return parsed;
+  return parsed2;
 }
 function assertJsonArgsDepth(value) {
   const pending = [{ value, depth: 0 }];

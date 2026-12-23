@@ -24,6 +24,7 @@ import {
   firstDeltaMsOf,
   partialTranscriptOf,
   partialWorkerTextOf,
+  untilDispatched,
   workerExitStatusOf
 } from "./errors.js";
 import { AgyEngineAdapter } from "./agy-engine.js";
@@ -1170,7 +1171,16 @@ export async function createDefaultEngineRegistry(
  * that answer is what the record's `resolved_model` / `resolved_effort`
  * carry (`ThreadStartOptions.effort`). Neither is re-sent on the turn.
  */
-async function openCodexThread(
+function openCodexThread(
+  transport: RuntimeTransport,
+  options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
+  cwd: string | undefined
+): Promise<string> {
+  // No turn is sent here, so whatever fails, nothing was spent.
+  return untilDispatched(() => startCodexThread(transport, options, cwd));
+}
+
+async function startCodexThread(
   transport: RuntimeTransport,
   options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
   cwd: string | undefined

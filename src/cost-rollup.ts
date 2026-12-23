@@ -161,8 +161,8 @@ export function leafTokenAbsence(unobserved: readonly UnobservedSpend[]): TokenA
  * How one attempt ended, as far as its spend is concerned:
  *
  * - `settled`: the engine's own account settled it, complete or failed.
- * - `refused`: refused before any worker existed — nothing ran, so there
- *   is no spend to observe.
+ * - `refused`: refused before any worker existed, or before a held one was
+ *   sent the turn — nothing ran, so there is no spend to observe.
  * - `interrupted`: the run's ending cut it short.
  * - `timed-out`: a run or worker deadline cut it short.
  * - `lost`: the worker disappeared before answering.
@@ -181,14 +181,21 @@ const PRE_WORKER_ERROR_NAMES: ReadonlySet<string> = new Set(Object.values(errors
   typeof value === "function" && (value === errors.PreSpawnAuthorError || value.prototype instanceof errors.PreSpawnAuthorError)
     ? [value.name] : []));
 
+/** The failure an engine returns, rather than throws, for a message it would not send. */
+const UNSENT_MESSAGE_KIND = "agy-message-too-long";
+
 /**
- * Whether a recorded failure kind means the attempt was refused before any
- * worker existed, so it spent nothing. A thrown refusal is recorded under
- * the name of its error class. A refusal class declared outside `errors.ts`
- * is known by its name's ending, as `ResourcePreflightRefusedError` is.
+ * Whether an attempt with this failure ended before anything was sent to a
+ * model, so it spent nothing. Its engine's word that it did (`dispatched`
+ * false) covers a failure of any kind, such as a full disk while the worker
+ * was prepared. A refusal is otherwise known by the name of its error class;
+ * a class declared outside `errors.ts` by that name's ending, as
+ * `ResourcePreflightRefusedError` is. An attempt the run's ending cut short
+ * is that, and no refusal, however early it came.
  */
-export function isRefusedBeforeWorkerKind(kind: string | undefined): boolean {
-  return kind !== undefined && (PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError"));
+export function isRefusedBeforeDispatch(kind: string | undefined, dispatched: boolean): boolean {
+  if (kind === undefined || isRunEndingFailureKind(kind)) return false;
+  return !dispatched || PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError") || kind === UNSENT_MESSAGE_KIND;
 }
 
 /**
@@ -298,6 +305,8 @@ export interface RollupAttemptView {
   settled: boolean;
   /** The settled attempt's `failure.kind`, or null. */
   failureKind: string | null;
+  /** False where the attempt is recorded as having sent nothing to a model. */
+  dispatched: boolean;
   tokenUsageEvents: readonly TokenUsageEvent[];
   /**
    * The served model of each subagent whose spend was not read, null where
@@ -324,7 +333,7 @@ export function attemptEnding(attempt: RollupAttemptView): AttemptEnding {
   if (kind === null) {
     return "settled";
   }
-  if (isRefusedBeforeWorkerKind(kind)) {
+  if (isRefusedBeforeDispatch(kind, attempt.dispatched)) {
     return "refused";
   }
   if (isRunEndingFailureKind(kind)) {

@@ -45,6 +45,7 @@ import {
   attachFailedTurnResult,
   attachPartialWorkerText,
   attachWorkerExitStatus,
+  untilDispatched,
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
@@ -1146,12 +1147,12 @@ export class AgyEngineInvocation implements EngineInvocation {
   }
 
   runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = this.#runAttempt(context);
+    const settlement = untilDispatched((dispatched) => this.#runAttempt(context, dispatched));
     this.#settlement = settlement;
     return settlement;
   }
 
-  async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+  async #runAttempt(context: EngineAttemptContext, dispatched: () => void): Promise<EngineAttemptResult> {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
     const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
@@ -1168,6 +1169,7 @@ export class AgyEngineInvocation implements EngineInvocation {
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+      dispatched();
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
       // The containment says whose stop this is: one the run's ending
       // made carries no account for the attempt.
@@ -1258,7 +1260,7 @@ class AgyWorkerSession implements EngineWorkerSession {
     /** Whether agy's record is still to show that a message of this turn's, which the model was shown, arrived. */
     let unproven = false;
     return {
-      runAttempt: async (context) => {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
@@ -1288,6 +1290,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         // A message whose turn ended before its check let it through was never
         // shown to the model, though the session holds it: a retry sends it
@@ -1328,7 +1331,7 @@ class AgyWorkerSession implements EngineWorkerSession {
           }
         }
         return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
-      }
+      })
     };
   }
 

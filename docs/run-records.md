@@ -997,8 +997,10 @@ The fields present throughout a record's lifetime are:
   `in-progress`, or was abandoned after its run was killed — so the attempt
   in flight and its spend are unobserved), `"no-attempt-ran"`,
   `"substrate-never-started"` (every attempt was refused before a worker
-  existed, whatever refused it: a resource preflight, an engine that would
-  not start, a lean start or a strip that could not be arranged), `"worker-interrupted"` or
+  existed, or before a held one was sent the turn, whatever stopped it: a
+  resource preflight, an engine that would not start, a lean start or a strip
+  that could not be arranged, a file the worker needed that could not be
+  written), `"worker-interrupted"` or
   `"worker-timed-out"` (the run cut the
   worker short before usage was reported), `"worker-lost"` (the worker was
   gone before final usage), `"whitespace-stream-stopped"` (the whitespace
@@ -1055,6 +1057,8 @@ The fields present throughout a record's lifetime are:
     names that ending (`run-interrupted`, `run-timed-out`) and
     `observed_failure` keeps the symptom the turn saw (a closed app-server, an
     aborted poll); `null` when the engine's own failure is the cause.
+  - `dispatched`: `false` on an attempt that failed before anything was sent
+    to a model, and absent on every other.
   - `diagnostics` and `token_usage_events` (the engine-native usage events).
     Claude's `diagnostics.worktrees` lists `{ path, branch }` for each native
     worktree its transcript proves the session entered, including trees it
@@ -1459,7 +1463,8 @@ worker loss or a whitespace stop. An agent that reads
 for its next fallback target, say — has no attempt cut short, and the spend of
 the attempts it settled is booked as complete.
 
-An attempt refused before any worker existed spent nothing. It books its leaf
+An attempt refused before any worker existed, or before a held worker was sent
+the turn, spent nothing; its entry in `attempts` has `dispatched: false`. It books its leaf
 without an `unobserved` entry, so a leaf holding only such attempts reads
 `{ "unavailable": "substrate-never-started" }` with `complete: true`: the
 engine was tried and spent nothing. Several workers on one served model

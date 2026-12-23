@@ -14296,9 +14296,12 @@ __export(errors_exports, {
   firstDeltaMsOf: () => firstDeltaMsOf,
   isRunEnding: () => isRunEnding,
   markRunEnding: () => markRunEnding,
+  markUndispatched: () => markUndispatched,
   partialTranscriptOf: () => partialTranscriptOf,
   partialWorkerTextOf: () => partialWorkerTextOf,
   payloadBesideMessage: () => payloadBesideMessage,
+  untilDispatched: () => untilDispatched,
+  wasUndispatched: () => wasUndispatched,
   workerExitStatusOf: () => workerExitStatusOf
 });
 var EnsembleError = class extends Error {
@@ -14439,6 +14442,24 @@ function payloadBesideMessage(diagnostic) {
     return diagnostic.payload;
   }
   return rendered === "(the diagnostic above)" ? "" : JSON.stringify(rendered);
+}
+var undispatched = /* @__PURE__ */ new WeakSet();
+async function untilDispatched(run) {
+  let reached = false;
+  try {
+    return await run(() => {
+      reached = true;
+    });
+  } catch (error) {
+    if (!reached) markUndispatched(error);
+    throw error;
+  }
+}
+function markUndispatched(error) {
+  if (error instanceof Error) undispatched.add(error);
+}
+function wasUndispatched(error) {
+  return error instanceof Error && undispatched.has(error);
 }
 function attachWorkerExitStatus(error, exit) {
   const carrier = error;
@@ -17094,8 +17115,10 @@ function leafTokenAbsence(unobserved) {
   return TOKEN_ABSENCE_PRECEDENCE.find((reason) => unobserved.some((entry) => entry.reason === reason)) ?? "substrate-never-started";
 }
 var PRE_WORKER_ERROR_NAMES = new Set(Object.values(errors_exports).flatMap((value) => typeof value === "function" && (value === PreSpawnAuthorError || value.prototype instanceof PreSpawnAuthorError) ? [value.name] : []));
-function isRefusedBeforeWorkerKind(kind) {
-  return kind !== void 0 && (PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError"));
+var UNSENT_MESSAGE_KIND = "agy-message-too-long";
+function isRefusedBeforeDispatch(kind, dispatched) {
+  if (kind === void 0 || isRunEndingFailureKind(kind)) return false;
+  return !dispatched || PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError") || kind === UNSENT_MESSAGE_KIND;
 }
 var DEADLINE_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "TurnTimeoutError",
@@ -17125,7 +17148,7 @@ function attemptEnding(attempt) {
   if (kind === null) {
     return "settled";
   }
-  if (isRefusedBeforeWorkerKind(kind)) {
+  if (isRefusedBeforeDispatch(kind, attempt.dispatched)) {
     return "refused";
   }
   if (isRunEndingFailureKind(kind)) {
@@ -17743,6 +17766,7 @@ var RunRecordWriter = class _RunRecordWriter {
         resolvedModel: attempt.resolvedModel,
         settled: true,
         failureKind: attempt.failure?.kind ?? null,
+        dispatched: attempt.dispatched !== false,
         tokenUsageEvents: attempt.tokenUsageEvents,
         unreadSubagents: unreadSubagentModels(attempt.diagnostics)
       }));
@@ -17754,6 +17778,7 @@ var RunRecordWriter = class _RunRecordWriter {
           resolvedModel: live.resolved_model,
           settled: false,
           failureKind: null,
+          dispatched: true,
           tokenUsageEvents: [],
           unreadSubagents: []
         });
@@ -17901,6 +17926,7 @@ var RunRecordWriter = class _RunRecordWriter {
         classification: attempt.classification,
         chain_decision: attempt.chainDecision,
         observed_failure: attempt.observedFailure,
+        ...wasRefused(attempt) ? { dispatched: false } : {},
         worker_exit: attempt.workerExit === null ? null : { exit_code: attempt.workerExit.exitCode, signal: attempt.workerExit.signal },
         app_server_diagnostic: attempt.appServerDiagnostic === null ? null : {
           code: attempt.appServerDiagnostic.code,
@@ -18093,8 +18119,11 @@ function agentUsage(record) {
 }
 function substratesNeverStarted(record) {
   return record.attempts.length > 0 && record.attempts.every(
-    (attempt) => isRefusedBeforeWorkerKind(attempt.failure?.kind)
+    (attempt) => wasRefused(attempt)
   );
+}
+function wasRefused({ failure, dispatched }) {
+  return isRefusedBeforeDispatch(failure?.kind, dispatched !== false);
 }
 async function resolveRunDirectory(storeDir, cwd, runUuid) {
   return runDirectoryFor(storeDir, await deriveNamespace(cwd), runUuid);
@@ -18279,6 +18308,7 @@ function rollupViewOfArchivedRecord(value) {
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
       failureKind: isObject3(failure) && typeof failure.kind === "string" ? failure.kind : null,
+      dispatched: attempt.dispatched !== false,
       tokenUsageEvents: attempt.token_usage_events,
       unreadSubagents: unreadSubagentModels(attempt.diagnostics)
     });
@@ -22620,13 +22650,13 @@ var ClaudeCliControlPlane = class {
     const settled = Promise.withResolvers();
     this.#inFlight.add(settled.promise);
     try {
-      return await this.#dispatch(options, signal);
+      return await untilDispatched((dispatched) => this.#dispatch(options, signal, dispatched));
     } finally {
       this.#inFlight.delete(settled.promise);
       settled.resolve();
     }
   }
-  async #dispatch(options, signal) {
+  async #dispatch(options, signal, dispatched) {
     const { workerEnv } = this.#readEnvironment();
     const args = ["--bg", "--name", options.name, "--dangerously-skip-permissions"];
     if (options.model !== void 0) {
@@ -22671,6 +22701,7 @@ var ClaudeCliControlPlane = class {
     };
     try {
       signal?.throwIfAborted();
+      dispatched();
       const launched = this.#launch(this.#claudeBin, args, { input: "", cwd: options.cwd, signal });
       launch = launched;
       void launched.then((result) => dispatch.result = result);
@@ -22778,6 +22809,7 @@ var ClaudeCliControlPlane = class {
             registered.launchFailure = { message: error.message, diagnostics };
             return acceptHandle(registered);
           }
+          if (!openingStarted && !(error instanceof ClaudeRegistrationTimeoutError)) markUndispatched(error);
         }
         attachFailedTurnResult(error, {
           text: "",
@@ -28403,11 +28435,11 @@ var AgyEngineInvocation = class {
     this.#options = options;
   }
   runAttempt(context) {
-    const settlement = this.#runAttempt(context);
+    const settlement = untilDispatched((dispatched) => this.#runAttempt(context, dispatched));
     this.#settlement = settlement;
     return settlement;
   }
-  async #runAttempt(context) {
+  async #runAttempt(context, dispatched) {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
     const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
@@ -28423,6 +28455,7 @@ var AgyEngineInvocation = class {
     try {
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+      dispatched();
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
       turn.stops.push(await worker.close());
       const evidence = turnEvidence(worker, turn, context);
@@ -28480,7 +28513,7 @@ var AgyWorkerSession = class {
     const onlyTurn = !this.#mayHoldTurn;
     let unproven = false;
     return {
-      runAttempt: async (context) => {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
@@ -28503,6 +28536,7 @@ var AgyWorkerSession = class {
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (ran.reached) {
           turnDelivered ||= ran.shown;
@@ -28534,7 +28568,7 @@ var AgyWorkerSession = class {
           }
         }
         return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
-      }
+      })
     };
   }
   /**
@@ -28774,6 +28808,7 @@ async function runStreamedCommand(options) {
     } catch (error) {
       throw unstartable(options.label, error);
     }
+    options.onStarted?.();
     if (options.stdin !== void 0) {
       command.child.stdin?.on("error", () => void 0);
       command.child.stdin?.end(options.stdin);
@@ -29452,7 +29487,10 @@ var OpenCodeCliRunner = class {
   get #env() {
     return this.#readEnvironment();
   }
-  async run(options) {
+  run(options) {
+    return untilDispatched((dispatched) => this.#run(options, dispatched));
+  }
+  async #run(options, onStarted) {
     const { cwd, providerModel, variant, signal } = options;
     if (signal?.aborted) return stoppedBeforeLaunch();
     try {
@@ -29485,6 +29523,7 @@ var OpenCodeCliRunner = class {
           killGraceMs: this.#killGraceMs,
           windUpMs: release.openTurns?.cancelMs,
           signal,
+          onStarted,
           onFirstData: options.onFirstData,
           onData: options.onData,
           onCommandStop: options.onCommandStop,
@@ -30449,6 +30488,7 @@ var ZCodeCliRunner = class {
       timeoutMs: options.timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: options.signal,
+      onStarted: options.onStarted,
       onFirstData: options.onFirstData,
       onData: options.onData,
       onCommandStop: options.onCommandStop,
@@ -30716,16 +30756,17 @@ var ZCodeEngineInvocation = class {
     this.#onClose = onClose;
   }
   async runAttempt(context) {
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume: void 0,
         signal: this.#abort.signal,
-        context
+        context,
+        dispatched
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -30781,7 +30822,7 @@ var ZCodeWorkerSession = class {
     const resume = this.#sessionId ?? void 0;
     const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === void 0;
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
         if (opening) return openingRunPrompt(task, schema, context.previousFailure);
         const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
@@ -30795,9 +30836,10 @@ ${later}`;
         resume,
         signal: this.#abort.signal,
         context,
+        dispatched,
         onPromptDelivered
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -30920,6 +30962,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
       disallowedTools: disallowedToolsFor(options.strip),
       ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
       signal: request.signal,
+      onStarted: request.dispatched,
       ...context.onLiveEvidence !== void 0 ? { onFirstData: context.onLiveEvidence } : {},
       onData: (chunk) => stream2.push(chunk),
       onCommandStop
@@ -32204,7 +32247,10 @@ async function createDefaultEngineRegistry(options) {
     (engine, cwd) => engineResourceRequirements(engine, options.workerEnvironment?.[engine], engine === "codex" ? options.cwd : cwd)
   );
 }
-async function openCodexThread(transport, options, cwd) {
+function openCodexThread(transport, options, cwd) {
+  return untilDispatched(() => startCodexThread(transport, options, cwd));
+}
+async function startCodexThread(transport, options, cwd) {
   try {
     const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
     const threadId = await transport.openThread({
@@ -34505,7 +34551,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const retries = !refused2 && !this.#crossesSpawnBoundary(error) && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
-      attemptRecord(
+      { ...attemptRecord(
         attempt,
         attempts.target,
         "failed",
@@ -34519,7 +34565,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         settlement === null ? null : observed2,
         classification,
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
-      )
+      ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
     return { refused: refused2, failure: observed2, settles };
   }

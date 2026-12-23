@@ -16,7 +16,8 @@ import {
   attachPartialWorkerText,
   attachWorkerExitStatus,
   failedTurnResultOf,
-  partialWorkerTextOf
+  partialWorkerTextOf,
+  untilDispatched
 } from "./errors.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
@@ -84,6 +85,8 @@ export interface ZCodeRunOptions {
   disallowedTools?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Called once zcode has started; whatever is thrown before it, no worker ran. */
+  onStarted?: () => void;
   onFirstData?: () => void;
   onData?: (chunk: string) => void;
   onCommandStop?: (stop: CommandStop) => void;
@@ -126,6 +129,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
       timeoutMs: options.timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: options.signal,
+      onStarted: options.onStarted,
       onFirstData: options.onFirstData,
       onData: options.onData,
       onCommandStop: options.onCommandStop,
@@ -481,16 +485,17 @@ class ZCodeEngineInvocation implements EngineInvocation {
   }
 
   async runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume: undefined,
         signal: this.#abort.signal,
-        context
+        context,
+        dispatched
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -561,7 +566,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     const resume = this.#sessionId ?? undefined;
     const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === undefined;
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent: DeliverableMessage = !opening && turnDelivered && failure !== undefined
         ? { message: inSessionCorrection(failure), taskFile: null }
         : await zcodeMessage(prompt, (task) => {
@@ -575,9 +580,10 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         resume,
         signal: this.#abort.signal,
         context,
+        dispatched,
         onPromptDelivered
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -682,6 +688,8 @@ interface ZCodeAttemptRequest {
   resume: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
+  /** Told as the attempt's first run starts. */
+  dispatched: () => void;
   onPromptDelivered?: () => void;
 }
 
@@ -757,6 +765,7 @@ async function runZCodeTurn(
       disallowedTools: disallowedToolsFor(options.strip),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       signal: request.signal,
+      onStarted: request.dispatched,
       ...(context.onLiveEvidence !== undefined ? { onFirstData: context.onLiveEvidence } : {}),
       onData: (chunk) => stream.push(chunk),
       onCommandStop

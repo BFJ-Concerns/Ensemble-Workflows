@@ -30,6 +30,7 @@ function attempt(number: number, overrides: Partial<RollupAttemptView> = {}): Ro
     settled: true,
     failureKind: null,
     tokenUsageEvents: [usage],
+    dispatched: true,
     unreadSubagents: [],
     ...overrides
   };
@@ -502,4 +503,17 @@ test("an archived attempt's subagents are read from its usage events and diagnos
   })?.unreadSubagents, ["gateway/a", null]);
   assert.deepEqual(read({ status: "incomplete", sessions: 1, unread: [], error: "no answer" })?.unreadSubagents, [null]);
   assert.deepEqual(read(undefined)?.tokenUsageEvents[1]?.subagent, { model: "claude-haiku-5-5" });
+});
+
+test("an attempt recorded as sending nothing spent nothing, whatever its failure, unless the run's ending cut it short", () => {
+  const ending = (failureKind: string) => attemptEnding(attempt(1, { failureKind, dispatched: false }));
+  assert.equal(ending("Error"), "refused");
+  assert.equal(ending("TurnTimeoutError"), "refused");
+  assert.equal(ending("run-interrupted"), "interrupted");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "Error" })), "settled");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "agy-message-too-long" })), "refused");
+  const archived = rollupViewOfArchivedRecord(archivedRecord("failed", [
+    { ...archivedAttempt("failed"), failure: { kind: "Error" }, dispatched: false }
+  ]));
+  assert.equal(buildCostRollup([archived!]).codex?.unresolved?.complete, true);
 });

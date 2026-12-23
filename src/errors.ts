@@ -295,6 +295,34 @@ export function payloadBesideMessage(diagnostic: AppServerDiagnostic): string {
   return rendered === "(the diagnostic above)" ? "" : JSON.stringify(rendered);
 }
 
+/** Errors thrown by an attempt that had sent nothing to a model (`untilDispatched`). */
+const undispatched = new WeakSet<Error>();
+
+/**
+ * Runs an attempt, or the part of one that prepares and starts its worker,
+ * and marks whatever it throws before it calls `dispatched` as a failure that
+ * can have spent nothing: no worker existed yet, or a held one was not sent
+ * the turn. The mark says nothing of how the call goes on; a failure to
+ * prepare a worker is retried like any other.
+ */
+export async function untilDispatched<T>(run: (dispatched: () => void) => Promise<T>): Promise<T> {
+  let reached = false;
+  try {
+    return await run(() => { reached = true; });
+  } catch (error) {
+    if (!reached) markUndispatched(error);
+    throw error;
+  }
+}
+
+export function markUndispatched(error: unknown): void {
+  if (error instanceof Error) undispatched.add(error);
+}
+
+export function wasUndispatched(error: unknown): boolean {
+  return error instanceof Error && undispatched.has(error);
+}
+
 /**
  * How a worker process actually died, when the engine observed it. A sibling
  * carrier to the partial-text one above, and deliberately not a generalised

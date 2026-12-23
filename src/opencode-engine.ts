@@ -13,6 +13,7 @@ import {
   attachWorkerExitStatus,
   failedTurnResultOf,
   partialWorkerTextOf,
+  untilDispatched,
   workerExitStatusOf
 } from "./errors.js";
 import { openCodeCommandFailure } from "./opencode-command-failure.js";
@@ -195,7 +196,11 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     return this.#readEnvironment();
   }
 
-  async run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult> {
+  run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult> {
+    return untilDispatched((dispatched) => this.#run(options, dispatched));
+  }
+
+  async #run(options: OpenCodeRunOptions, onStarted: () => void): Promise<OpenCodeRunResult> {
     const { cwd, providerModel, variant, signal } = options;
     if (signal?.aborted) return stoppedBeforeLaunch();
     try {
@@ -222,7 +227,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
           cwd, env: launch.env,
           commands: this.#commands, timeoutMs: options.timeoutMs, killGraceMs: this.#killGraceMs,
           windUpMs: release.openTurns?.cancelMs,
-          signal, onFirstData: options.onFirstData, onData: options.onData,
+          signal, onStarted, onFirstData: options.onFirstData, onData: options.onData,
           onCommandStop: options.onCommandStop, watchLine: watchOpenCodeLine,
           retryPromises: {
             silenceTimeoutMs: this.#retryPromiseSilenceTimeoutMs,

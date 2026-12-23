@@ -111,7 +111,7 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   runtime's own check judges the answer.
  * - **A one-shot worker lives for one attempt**: it is stopped when its
  *   turn ends, so the stop is that attempt's to account, and a retry opens a
- *   fresh worker told of the failure it never saw.
+ *   fresh worker, told of a failure it can mend.
  * - **A held session corrects in place** while its worker lives: the
  *   session holds the task and the failed reply, so the correction names
  *   only the failure.
@@ -1247,7 +1247,7 @@ interface AgyInvocationOptions {
  * One one-shot worker: each attempt opens its own `agy acp` worker and
  * stops it when the turn ends, so the stop — and anything it could not
  * establish within its reach — is that attempt's to disclose. A retry's
- * fresh session is told of the failure it never saw, as a one-shot Codex or
+ * fresh session is told of a failure it can mend, as a one-shot Codex or
  * opencode retry is.
  */
 export class AgyEngineInvocation implements EngineInvocation {

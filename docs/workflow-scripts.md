@@ -1355,8 +1355,10 @@ After any other failure, such as a refused credential, a spent allowance, a
 provider out of reach or a worker that was lost, the retry is not told what
 went wrong. A fresh worker gets its task as a first attempt does, and one asked
 again in its own session is told only that its last turn did not complete. The
-error on stderr and the [run record](run-records.md) keep the whole account,
-with the step that mends it.
+[run record](run-records.md) keeps the whole account, with the step that mends
+it. The error on stderr gives the same account, a long one cut in the middle
+and ending with the path of the record that holds it
+(see [What a call returns](#what-a-call-returns)).
 
 These failures settle the call immediately:
 
@@ -1890,10 +1892,12 @@ signed in to, and the `agy` binary is found on the worker environment's
   known to hold the turn's task and the model was shown it: agy answered the
   turn after working on it, or, for a turn stopped before that, agy's own
   record of the conversation shows that very message. Otherwise it sends the
-  task again with the failure, as when the record cannot be read, when agy
-  cut the message, or when a stripped worker's turn ended before its check
-  let the model see it. A prompt agy refused or answered with an error is
-  always sent again, even where the refusal came after the turn's deadline.
+  task again, as when the record cannot be read, when agy cut the message, or
+  when a stripped worker's turn ended before its check let the model see it.
+  Either way the worker is told what failed only where it can mend it, which
+  it cannot for a cut message or a strip that did not hold. A prompt agy
+  refused or answered with an error is always sent again, even where the
+  refusal came after the turn's deadline.
 - **The deadline and whitespace bound** apply through the automatic
   follow-up. When either expires, Ensemble cancels the turn. It waits up
   to ten seconds for a prompt reply, or, after the original reply, a failed

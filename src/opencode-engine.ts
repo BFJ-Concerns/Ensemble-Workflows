@@ -731,7 +731,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // as a failed result the shared loop governs (imitating the Claude
       // engine's failedTurnResult), not a thrown error that would propagate
       // on the attempt it occurs. For a subprocess engine a retry means a
-      // fresh dispatch with the failure folded into the next prompt.
+      // fresh dispatch, its prompt telling of the failure only where the
+      // worker can mend it.
       // Evidence rides the result: the worker's partial text, its usage and
       // transcript, and *how* the process died — exit status or terminating
       // signal — so a killed leg is distinguishable from one that returned

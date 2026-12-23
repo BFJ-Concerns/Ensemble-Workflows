@@ -26251,6 +26251,7 @@ var AgyStripGuard = class {
     const clean = (this.#gatheredUnder.get(conversation) ?? this.#excludedAtStart) === excluded;
     this.#gatheredUnder.set(conversation, excluded);
     if (own !== null) own.lastTurn = clean ? "ran" : "stopped";
+    if (own !== null && !clean) this.#watcher?.onTurnStopped();
     return clean;
   }
 };
@@ -26612,6 +26613,7 @@ function taskFileDiagnostics(taskFile) {
 var AGY_ACP = "agy acp";
 var CANCEL_GRACE_MS = 1e4;
 var FOLLOW_UP_SETTLE_MS = 250;
+var STOPPED_TURN_RESTART_MS = 2e3;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
@@ -26935,11 +26937,13 @@ async function runTurn(worker, sent, timeoutMs, context) {
   let grace;
   let settleFollowUp;
   let silence;
+  let restart;
   const stop = (reason) => {
     if (stopping !== null) return;
     stopping = reason;
     clearTimeout(settleFollowUp);
     clearTimeout(silence);
+    clearTimeout(restart);
     worker.session.cancel();
     grace = setTimeout(() => {
       void worker.close();
@@ -27008,9 +27012,16 @@ async function runTurn(worker, sent, timeoutMs, context) {
     safely(() => context.onOutput?.());
   }, (exit) => followUp.resolve(exit));
   const { guard } = worker;
+  const awaitRestart = () => {
+    clearTimeout(restart);
+    if (waiting && stopping === null) restart = setTimeout(() => followUp.resolve(null), STOPPED_TURN_RESTART_MS);
+  };
   guard?.watch({
-    // A follow-up starting now has nothing to show until it is answered.
-    onTurnStart: () => clearTimeout(settleFollowUp),
+    onTurnStart: () => {
+      clearTimeout(restart);
+      clearTimeout(settleFollowUp);
+    },
+    onTurnStopped: awaitRestart,
     onRefused: (error) => stop({ kind: "strip-refused", error })
   });
   const converse = async (text) => {
@@ -27026,6 +27037,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
         turn.notice = null;
         waiting = true;
         resetSilence();
+        if (guard?.leftStopped === true) awaitRestart();
       }
     });
     if (left !== null) await failOn(left);
@@ -27073,6 +27085,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     clearTimeout(grace);
     clearTimeout(settleFollowUp);
     clearTimeout(silence);
+    clearTimeout(restart);
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);

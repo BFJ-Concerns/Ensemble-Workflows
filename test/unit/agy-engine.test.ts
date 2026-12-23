@@ -21,6 +21,8 @@ import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
+import type { AgyStripWatcher } from "../../src/agy-strip-preparation.js";
+import type { PreparedStrip } from "../../src/capability-stripping.js";
 import type { TokenUsageEvent } from "../../src/types.js";
 
 const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
@@ -514,6 +516,54 @@ test("a turn agy leaves stopped is taken up by a blank message, and the attempt 
   const prompts = result.transcripts![0]!.content!.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
   assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
 });
+
+test("a stopped follow-up is taken up while a command agy already replied for still runs", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const command = { update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" } };
+  const finished = { update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed" } };
+  const { runtime } = await launchedRuntime(t, { skillsFrom, turns: [[command, { add: path.join(skillsFrom, "new") }, { turn: true }, finished, LIST]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"], timeoutMs: 20_000 }), NOTHING_LISTED);
+});
+
+for (const restarts of [false, true]) {
+  test(`a follow-up stopped after agy's reply ${restarts ? "is agy's to start again" : "is taken up by a blank message where agy leaves it"}`, async (t) => {
+    const agent = inProcessAgent(t);
+    const adapter = new AgyEngineAdapter({ commands: agent.commands });
+    t.after(() => adapter.close());
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    let watcher: AgyStripWatcher | null = null;
+    const guard = { env: {}, unasked: false, leftStopped: false, close: () => undefined, watch: (given: AgyStripWatcher | null) => { watcher = given; }, sending: () => { guard.leftStopped = false; } };
+    const preparedStrip = { engine: "agy", requested: ["skills"], enforcement: {}, customisation: { directory: "/strip", agent: null, marker: "loaded" }, guard: async () => guard } as unknown as PreparedStrip;
+    const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+    await until(() => {
+      agent.update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "loaded" }] });
+      return agent.prompts.length === 1;
+    });
+    agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId: "short", status: "in_progress" });
+    agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+    await flush();
+    agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+    await flush();
+    watcher!.onTurnStart();
+    guard.leftStopped = true;
+    watcher!.onTurnStopped();
+    t.mock.timers.tick(1_000);
+    if (restarts) {
+      watcher!.onTurnStart();
+      guard.leftStopped = false;
+    }
+    t.mock.timers.tick(5_000);
+    if (!restarts) await until(() => agent.prompts.length === 2);
+    await flush();
+    agent.update(say("Done.").update);
+    agent.update({ sessionUpdate: "usage_update", used: 500, size: 1000 });
+    if (!restarts) agent.prompts[1]?.answer("end_turn", { totalTokens: 7 });
+    await flush();
+    t.mock.timers.tick(1_000);
+    assert.equal((await pending).text, "Done.");
+    assert.equal(agent.prompts.length, restarts ? 1 : 2);
+  });
+}
 
 test("a skill in a subagent's own workspace is hidden from its turn", async (t) => {
   const workspace = await skillsDirectory(t);

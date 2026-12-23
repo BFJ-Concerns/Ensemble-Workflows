@@ -122,6 +122,8 @@ interface AgyStrip {
 export interface AgyStripWatcher {
   /** agy is about to start a turn in the worker's own conversation, and waits for the guard's answer. */
   onTurnStart(): void;
+  /** The guard stopped that turn, for agy to start again or the next message to take up. */
+  onTurnStopped(): void;
   /** The strip can no longer be delivered: agy lists a skill it cannot hide, or could not be read. */
   onRefused(error: Error): void;
 }
@@ -205,6 +207,7 @@ export class AgyStripGuard {
     const clean = (this.#gatheredUnder.get(conversation) ?? this.#excludedAtStart) === excluded;
     this.#gatheredUnder.set(conversation, excluded);
     if (own !== null) own.lastTurn = clean ? "ran" : "stopped";
+    if (own !== null && !clean) this.#watcher?.onTurnStopped();
     return clean;
   }
 }

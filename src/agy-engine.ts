@@ -139,6 +139,13 @@ const CANCEL_GRACE_MS = 10_000;
 /** agy can send a usage update immediately before announcing another tool call. */
 const FOLLOW_UP_SETTLE_MS = 250;
 
+/**
+ * How long agy has to start a stopped automatic turn again after its prompt
+ * replied, before a blank message takes the turn up; agy 1.6.2 took 0.2
+ * seconds where it started one at all.
+ */
+const STOPPED_TURN_RESTART_MS = 2_000;
+
 /** Bound on silence after the prompt replies with outstanding shell commands. */
 const FOLLOW_UP_SILENCE_MS = 15 * 60_000;
 
@@ -627,11 +634,13 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   let grace: NodeJS.Timeout | undefined;
   let settleFollowUp: NodeJS.Timeout | undefined;
   let silence: NodeJS.Timeout | undefined;
+  let restart: NodeJS.Timeout | undefined;
   const stop = (reason: AgyTurnStop): void => {
     if (stopping !== null) return;
     stopping = reason;
     clearTimeout(settleFollowUp);
     clearTimeout(silence);
+    clearTimeout(restart);
     worker.session.cancel();
     // The stop is the caller's to account: it finds the worker closed.
     grace = setTimeout(() => { void worker.close(); }, CANCEL_GRACE_MS);
@@ -714,9 +723,18 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     safely(() => context.onOutput?.());
   }, (exit) => followUp.resolve(exit));
   const { guard } = worker;
+  /** Ends the wait for a follow-up the guard stopped, unless agy starts it again by itself. */
+  const awaitRestart = (): void => {
+    clearTimeout(restart);
+    if (waiting && stopping === null) restart = setTimeout(() => followUp.resolve(null), STOPPED_TURN_RESTART_MS);
+  };
   guard?.watch({
-    // A follow-up starting now has nothing to show until it is answered.
-    onTurnStart: () => clearTimeout(settleFollowUp),
+    onTurnStart: () => {
+      clearTimeout(restart);
+      // A follow-up starting now has nothing to show until it is answered.
+      clearTimeout(settleFollowUp);
+    },
+    onTurnStopped: awaitRestart,
     onRefused: (error) => stop({ kind: "strip-refused", error })
   });
   const converse = async (text: string): Promise<AcpPromptResult> => {
@@ -732,6 +750,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
         turn.notice = null;
         waiting = true;
         resetSilence();
+        if (guard?.leftStopped === true) awaitRestart();
       }
     });
     if (left !== null) await failOn(left);
@@ -776,6 +795,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     clearTimeout(grace);
     clearTimeout(settleFollowUp);
     clearTimeout(silence);
+    clearTimeout(restart);
     whitespace.clear();
     worker.listen(null);
     guard?.watch(null);

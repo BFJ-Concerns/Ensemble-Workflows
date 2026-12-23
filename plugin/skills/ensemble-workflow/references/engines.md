@@ -433,8 +433,9 @@ Each worker is one session of Google's Antigravity CLI.
   its next fallback entry. The notice is never returned as the answer. A
   rate limit that outlasted `agy`'s own retries does the same as
   `agy-rate-limited`, a credential the provider refuses as
-  `authentication-failure`, an overloaded provider as `agy-overloaded`, one that answers
-  with a server error as `agy-provider-error`, and one `agy` cannot reach as
+  `authentication-failure`, an overloaded provider (a 503 named
+  `UNAVAILABLE`, or `agy`'s own words for high traffic) as `agy-overloaded`, one that answers
+  with any other server error as `agy-provider-error`, and one `agy` cannot reach as
   `agy-provider-unreachable`. Any other such
   notice fails as `agy-turn-error` and is retried on `agy`, unless its words
   show a failure known on every engine, such as a refused sign-in. Where
@@ -613,7 +614,10 @@ temporary branch, so several workers can edit one repository at once.
   holds all of it.
 - The script reads the outcome from `worktrees`
   ([script-api.md](script-api.md)), and stderr reports each kept worktree
-  in a `[worktree]` line with its path and branch.
+  in a `[worktree]` line with its path and branch, the engine, model and
+  attempt that made it, and whether it holds the call's answer.
+- A call that moves to a fallback works in a new worktree there. The refused
+  worker's worktree is kept too where it changed anything.
 - A session placed in a worktree works in that one worktree for its whole
   life.
 - Isolation separates checkouts. It does not contain the worker, which can

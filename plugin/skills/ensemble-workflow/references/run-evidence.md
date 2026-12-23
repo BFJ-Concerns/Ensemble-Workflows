@@ -113,7 +113,8 @@ written.
   array carries the output of each worker that finished, with its `label`
   and `phase`. The script's own result was never produced.
 - **Kept worktrees** survive the run. Each is reported on stderr in a
-  `[worktree]` line with its path and branch, and sits in the
+  `[worktree]` line with its path and branch, the attempt that made it and
+  whether it holds the call's answer, and sits in the
   `<repo>.ensemble-workflows-worktrees/` directory beside the repository;
   see *Placement* in [engines.md](engines.md).
 - **The archive** has every dispatched worker's prompt, attempts and
@@ -165,7 +166,7 @@ In an agent record, to explain one worker:
 | Why did the fallback chain move, or not? | `fallback`, `fallback_source`, and each attempt's `chain_decision`: `advanced`, `retried-in-place`, `exhausted` or `chain-not-consulted` |
 | What did it say? | `raw_output`, `validated_output`, `transcripts` |
 | What did it use? | `usage` |
-| Where is its work? | `worktree` |
+| Where is its work? | `worktrees[]`: every worktree the call kept, each with its `path`, `branch`, `tip_commit`, `made_by`, and `answered_by`, which is `null` where it does not hold the answer. `worktree` is the last alone |
 | Which turn of which session? | `session` |
 
 A `classification` whose `rule` is `null` is a diagnostic that the runtime

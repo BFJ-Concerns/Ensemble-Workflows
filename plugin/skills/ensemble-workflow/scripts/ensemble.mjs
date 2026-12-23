@@ -17412,6 +17412,9 @@ function namedTargetsRecord(targets) {
     )
   };
 }
+function worktreeAttemptEntry(by) {
+  return { agent_id: by.agentId, label: by.label, engine: by.engine, model: by.model, attempt: by.attempt };
+}
 function abandonedAttemptEntry(live) {
   return {
     attempt: live.attempt,
@@ -17999,6 +18002,15 @@ var RunRecordWriter = class _RunRecordWriter {
         changed: record.worktree.changed,
         removed: record.worktree.removed
       },
+      worktrees: record.worktrees.map((worktree) => ({
+        path: worktree.path,
+        branch: worktree.branch,
+        base_commit: worktree.baseCommit,
+        state: worktree.state,
+        tip_commit: worktree.tipCommit,
+        made_by: worktreeAttemptEntry(worktree.madeBy),
+        answered_by: worktree.answeredBy === null ? null : worktreeAttemptEntry(worktree.answeredBy)
+      })),
       label: record.label,
       phase: record.phase,
       status: record.status,
@@ -20768,7 +20780,7 @@ function diagnosedCause(evidence) {
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
@@ -29844,12 +29856,15 @@ function isProviderOutage(error, words) {
 }
 function noticeMessage(notice, logged) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
-  return logged === null || notice.includes(`${logged.name} (code ${logged.status})`) ? message : `${message} (in agy's log: ${logged.name} (code ${logged.status}))`;
+  return logged === null || notice.includes(reportedStatus(logged)) ? message : `${message} (in agy's log: ${reportedStatus(logged)})`;
+}
+function reportedStatus({ name, status }) {
+  return `${name} (code ${status})`;
 }
 function noticeFailure(notice, logged, modelless) {
   const message = noticeMessage(notice, logged);
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
-  if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (PROVIDER_OVERLOADED.test(notice) || logged !== null && PROVIDER_OVERLOADED.test(reportedStatus(logged))) return { kind: "agy-overloaded", message };
   if (logged?.status === 429) return { kind: "agy-rate-limited", message };
   const words = noticeWords(notice);
   const error = logged ?? agyReportedError(words);
@@ -34075,6 +34090,17 @@ function optionsForTarget(options, target) {
     }
   });
 }
+function worktreeMaker({ record, target, attemptsBefore }) {
+  const first = record.attempts[attemptsBefore];
+  return first === void 0 ? { agentId: record.id, label: record.label, engine: target.engine, model: target.model ?? null, attempt: null } : worktreeAttempt(record, first);
+}
+function worktreeAttempt(record, { target, resolvedModel, attempt }) {
+  return { agentId: record.id, label: record.label, engine: target.engine, model: target.model ?? resolvedModel, attempt };
+}
+function lastWorktreeAttempt(record) {
+  const last = record.attempts.at(-1);
+  return last === void 0 ? null : worktreeAttempt(record, last);
+}
 var RUN_ENDED_LEG = {
   "in-flight": "while this worker's turn was in flight",
   placing: "while this worker's worktree was being made, so its turn never started",
@@ -34986,7 +35012,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       state.stripRoutes = this.#recordStripRoutesFor(agentRecord, targetEngine, options.strip);
       state.leanRoute = this.#recordLeanRouteFor(agentRecord, targetEngine, options.lean);
     }
-    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
+    state.placement ??= await this.#openPlacement(options, agentRecord, target);
     if (state.closed || this.#closed) {
       await this.#closeSessionPlacement(state);
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -35140,22 +35166,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
       try {
         const worktree = await this.#placement.close(placement);
         if (worktree !== null) {
-          await this.#publishSessionWorktree(state, worktree);
-          this.#emitWorktreeFinished(worktree);
+          this.#emitWorktreeFinished(await this.#publishSessionWorktree(state, placement, worktree));
         }
       } catch (error) {
         if (placement.worktree !== void 0) {
-          await this.#publishSessionWorktree(state, unknownWorktreeRecord(placement.worktree));
-          this.#emitEvent({
-            method: "worktree/finalisationFailed",
-            params: {
-              sessionId: state.id,
-              path: placement.worktree.path,
-              branch: placement.worktree.branch,
-              message: failureFromError(error).message
-            },
-            receivedAt: Date.now()
-          });
+          const worktree = await this.#publishSessionWorktree(state, placement, unknownWorktreeRecord(placement.worktree));
+          this.#emitFinalisationFailed({ sessionId: state.id }, worktree, error);
         }
       }
     }
@@ -35921,7 +35937,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
     const attempts = { target, ledger, chainRemains };
-    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentId, agentRecord));
+    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentRecord, target));
     if ("outcome" in placed) return placed.outcome;
     const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
@@ -35978,23 +35994,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         try {
           const worktree = await this.#placement.close(placement);
           if (worktree !== null) {
-            this.#publishWorktree(agentRecord, worktree);
-            this.#emitWorktreeFinished(worktree);
+            const answered = completion?.ok === true && completion.execution.status === "complete";
+            this.#emitWorktreeFinished(this.#publishWorktree(agentRecord, {
+              ...worktree,
+              madeBy: worktreeMaker(placement.openedFor),
+              answeredBy: answered ? lastWorktreeAttempt(agentRecord) : null
+            }));
           }
         } catch (error) {
           if (placement.worktree !== void 0) {
-            const worktree = unknownWorktreeRecord(placement.worktree);
-            this.#publishWorktree(agentRecord, worktree);
-            this.#emitEvent({
-              method: "worktree/finalisationFailed",
-              params: {
-                agentId,
-                path: worktree.path,
-                branch: worktree.branch,
-                message: failureFromError(error).message
-              },
-              receivedAt: Date.now()
+            const worktree = this.#publishWorktree(agentRecord, {
+              ...unknownWorktreeRecord(placement.worktree),
+              madeBy: worktreeMaker(placement.openedFor),
+              answeredBy: null
             });
+            this.#emitFinalisationFailed({ agentId }, worktree, error);
           }
           if (completion?.ok !== false) {
             completion = { ok: false, error };
@@ -36022,38 +36036,51 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * and could not all be taken away again, or may be written back, is
    * published as one left behind.
    */
-  async #openPlacement(options, agentId, agentRecord) {
+  async #openPlacement(options, agentRecord, target) {
+    const openedFor = { record: agentRecord, target, attemptsBefore: agentRecord.attempts.length };
     try {
-      return await this.#placement.open({
+      const placement = await this.#placement.open({
         ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
         ...options.isolation !== void 0 ? { isolation: options.isolation } : {}
       }, this.#runEnded.signal);
+      return { ...placement, openedFor };
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const worktree = unknownWorktreeRecord(error.left);
-        this.#publishWorktree(agentRecord, worktree);
+        const { path: path31, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+          ...unknownWorktreeRecord(error.left),
+          madeBy: worktreeMaker(openedFor),
+          answeredBy: null
+        });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
+          params: { agentId: agentRecord.id, path: path31, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
       throw error;
     }
   }
-  async #publishSessionWorktree(state, worktree) {
+  /** Each turn's record says whether the worktree holds that turn's answer, and the run's list names the latest turn that answered. */
+  async #publishSessionWorktree(state, { openedFor }, finished) {
+    const madeBy = worktreeMaker(openedFor);
+    const answerOf = (record) => record.answeredBy === null ? null : lastWorktreeAttempt(record);
+    const latest = state.records.findLast((record) => record.answeredBy !== null);
+    const worktree = { ...finished, madeBy, answeredBy: latest === void 0 ? null : answerOf(latest) };
     this.worktrees.push(worktree);
     for (const record of state.records) {
-      this.#setWorktreeRecord(record, worktree);
+      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answerOf(record) });
       await this.#recordAgentSafely(record);
     }
+    return worktree;
   }
   #publishWorktree(agentRecord, worktree) {
     this.worktrees.push(worktree);
     this.#setWorktreeRecord(agentRecord, worktree);
+    return worktree;
   }
   #setWorktreeRecord(agentRecord, worktree) {
+    if (worktree.changed) agentRecord.worktrees.push(worktree);
     agentRecord.worktree = {
       branch: worktree.branch,
       baseCommit: worktree.baseCommit,
@@ -36078,7 +36105,23 @@ var EnsembleRuntime = class _EnsembleRuntime {
         tipCommit: worktree.tipCommit,
         state: worktree.state,
         changed: worktree.changed,
-        removed: worktree.removed
+        removed: worktree.removed,
+        madeBy: worktree.madeBy,
+        answeredBy: worktree.answeredBy
+      },
+      receivedAt: Date.now()
+    });
+  }
+  #emitFinalisationFailed(owner, worktree, error) {
+    this.#emitEvent({
+      method: "worktree/finalisationFailed",
+      params: {
+        ...owner,
+        path: worktree.path,
+        branch: worktree.branch,
+        message: failureFromError(error).message,
+        madeBy: worktree.madeBy,
+        answeredBy: worktree.answeredBy
       },
       receivedAt: Date.now()
     });
@@ -36685,6 +36728,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       resolvedCwd: resolveAgentCwd(this.#placement.baseCwd, options.cwd),
       isolation: options.isolation ?? null,
       worktree: null,
+      worktrees: [],
       effortResolution: null,
       label: options.label ?? null,
       phase: options.phase ?? null,
@@ -44572,7 +44616,7 @@ async function runEnsembleCli(argv, options = {}) {
           ...typeof unseen === "string" ? [unseen] : []
         ];
         stderr.write(
-          `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and ${accounts.join("; ")}
+          `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and ${accounts.join("; ")}${worktreeAttribution(event.params, "; ")}
 `
         );
         return;
@@ -44581,7 +44625,7 @@ async function runEnsembleCli(argv, options = {}) {
         const worktreePath2 = typeof event.params.path === "string" ? event.params.path : "<unknown>";
         const branch2 = typeof event.params.branch === "string" ? event.params.branch : "<unknown>";
         const message = typeof event.params.message === "string" ? event.params.message : "unknown error";
-        stderr.write(`[worktree] finalisation failed for ${worktreePath2} (${branch2}): ${message}
+        stderr.write(`[worktree] finalisation failed for ${worktreePath2} (${branch2}): ${message}${worktreeAttribution(event.params, "; ")}
 `);
         return;
       }
@@ -44595,7 +44639,7 @@ async function runEnsembleCli(argv, options = {}) {
         return;
       }
       const location = event.params.branch === null && typeof event.params.tipCommit === "string" ? `detached at ${event.params.tipCommit}` : branch;
-      stderr.write(`[worktree] ${worktreeStatePhrase(event.params.state)} ${worktreePath} (${location})
+      stderr.write(`[worktree] ${worktreeStatePhrase(event.params.state)} ${worktreePath} (${location})${worktreeAttribution(event.params, ": ")}
 `);
     });
     const runnerOptions = {
@@ -45835,6 +45879,20 @@ function wrapTokens(lead, tokens, indent, separator) {
   });
   lines.push(line);
   return lines;
+}
+function worktreeAttribution(params, lead) {
+  const { madeBy, answeredBy, state } = params;
+  if (madeBy === void 0) return "";
+  const agent = `agent ${madeBy.agentId}${madeBy.label === null ? "" : ` (${madeBy.label})`}`;
+  if (madeBy.attempt === null) {
+    return `${lead}made for ${agent} on ${targetName(madeBy)}, which recorded no attempt in it`;
+  }
+  const maker = `${lead}made by ${agent} attempt ${madeBy.attempt} on ${targetName(madeBy)}`;
+  if (state === "unchanged") return maker;
+  if (answeredBy == null) return `${maker}; does not hold the answer`;
+  if (answeredBy.agentId === madeBy.agentId && answeredBy.attempt === madeBy.attempt) return `${maker}; holds the answer`;
+  const turn = answeredBy.agentId === madeBy.agentId ? "" : `agent ${answeredBy.agentId} `;
+  return `${maker}; holds the answer, from ${turn}attempt ${answeredBy.attempt} on ${targetName(answeredBy)}`;
 }
 function worktreeStatePhrase(state) {
   switch (state) {

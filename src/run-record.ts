@@ -44,7 +44,7 @@ import type { FallbackSource, MachineFallback } from "./fallback-source.js";
 import type { SingleFamilyJudgement } from "./model-family.js";
 import type { NamedTargetResolution, NamedTargets } from "./named-targets.js";
 import type { UsageSummary } from "./usage-summary.js";
-import type { WorktreeState } from "./worktree-isolation.js";
+import type { RunWorktree, WorktreeAttempt, WorktreeState } from "./worktree-isolation.js";
 
 /**
  * Run-record documents share a versioned vocabulary. An agent record's
@@ -343,6 +343,10 @@ export interface AbandonedAttemptEntry {
   diagnostics: Record<string, never>;
 }
 
+function worktreeAttemptEntry(by: Omit<WorktreeAttempt, "attempt"> & { attempt: number | null }): Record<string, unknown> {
+  return { agent_id: by.agentId, label: by.label, engine: by.engine, model: by.model, attempt: by.attempt };
+}
+
 export function abandonedAttemptEntry(live: LiveAttemptRecord): AbandonedAttemptEntry {
   return {
     attempt: live.attempt,
@@ -429,6 +433,12 @@ export interface RuntimeAgentRecord {
     changed: boolean;
     removed: boolean;
   } | null;
+  /**
+   * Every worktree this call kept, in the order they finished: a fallback
+   * step opens one of its own, and `worktree` is the last alone. In each,
+   * `answeredBy` is about this record's own answer.
+   */
+  worktrees: RunWorktree[];
   label: string | null;
   phase: string | null;
   status: AgentStatus;
@@ -1468,6 +1478,15 @@ export class RunRecordWriter {
               changed: record.worktree.changed,
               removed: record.worktree.removed
             },
+      worktrees: record.worktrees.map((worktree) => ({
+        path: worktree.path,
+        branch: worktree.branch,
+        base_commit: worktree.baseCommit,
+        state: worktree.state,
+        tip_commit: worktree.tipCommit,
+        made_by: worktreeAttemptEntry(worktree.madeBy),
+        answered_by: worktree.answeredBy === null ? null : worktreeAttemptEntry(worktree.answeredBy)
+      })),
       label: record.label,
       phase: record.phase,
       status: record.status,

@@ -302,7 +302,8 @@ spend has reached it throws `BudgetExceededError`. See
 ## `worktrees`
 
 `worktrees` lists the finished worktrees of `isolation: "worktree"` calls.
-Each entry has `path`, `branch`, `baseCommit`, `tipCommit`, and a `state`:
+Each entry has `path`, `branch`, `baseCommit`, `tipCommit`, `madeBy`,
+`answeredBy`, and a `state`:
 
 | `state` | Where the work is |
 |---|---|
@@ -313,7 +314,15 @@ Each entry has `path`, `branch`, `baseCommit`, `tipCommit`, and a `state`:
 | `"unknown"` | Unestablished. Either clean-up failed after the worker, and the worktree was kept; or the worktree could not be made, and no worker ran in it: stderr says what is left of it, or that nothing is but a process may write it back |
 
 `branch` is `null` when the worktree ended on a detached `HEAD`; use
-`tipCommit` then. A script that fans out isolated workers returns this list,
+`tipCommit` then.
+
+`madeBy` is the first attempt placed in the worktree, as
+`{ agentId, label, engine, model, attempt }`. `answeredBy` is the attempt there
+that gave the call's answer, in the same form, or `null` where the worktree
+does not hold the answer. A call that fell back can leave one worktree for each
+target it tried, and at most one of them has an `answeredBy`.
+
+A script that fans out isolated workers returns this list,
 or what it did with each entry, so the caller can collect the work.
 
 ## `args`

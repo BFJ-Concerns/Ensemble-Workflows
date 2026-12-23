@@ -28,6 +28,7 @@ import { harnessVersion } from "./harness-version.js";
 
 import { inlineCredentialEntries } from "./worker-variables.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
+import type { WorktreeAttribution } from "./worktree-isolation.js";
 import type { AmbientSettings } from "./ambient-settings.js";
 import type { ResourceRequirement } from "./resource-preflight.js";
 import type { RunProgress } from "./progress.js";
@@ -742,7 +743,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         ];
         stderr.write(
           `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath)} (${String(branch)}): ` +
-            `its making did not finish, and ${accounts.join("; ")}\n`
+            `its making did not finish, and ${accounts.join("; ")}${worktreeAttribution(event.params, "; ")}\n`
         );
         return;
       }
@@ -750,7 +751,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const worktreePath = typeof event.params.path === "string" ? event.params.path : "<unknown>";
         const branch = typeof event.params.branch === "string" ? event.params.branch : "<unknown>";
         const message = typeof event.params.message === "string" ? event.params.message : "unknown error";
-        stderr.write(`[worktree] finalisation failed for ${worktreePath} (${branch}): ${message}\n`);
+        stderr.write(`[worktree] finalisation failed for ${worktreePath} (${branch}): ${message}${worktreeAttribution(event.params, "; ")}\n`);
         return;
       }
       if (event.method !== "worktree/finished") {
@@ -764,7 +765,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       }
       const location = event.params.branch === null && typeof event.params.tipCommit === "string"
         ? `detached at ${event.params.tipCommit}` : branch;
-      stderr.write(`[worktree] ${worktreeStatePhrase(event.params.state)} ${worktreePath} (${location})\n`);
+      stderr.write(`[worktree] ${worktreeStatePhrase(event.params.state)} ${worktreePath} (${location})${worktreeAttribution(event.params, ": ")}\n`);
     });
     const runnerOptions = {
       source,
@@ -2544,6 +2545,26 @@ function wrapTokens(lead: string, tokens: readonly string[], indent: string, sep
   });
   lines.push(line);
   return lines;
+}
+
+/**
+ * Whose work a `[worktree]` line's worktree holds, after `lead`: the attempt
+ * that made it, and, where the worktree is kept, whether it holds the call's
+ * answer. Empty for an event that names no maker.
+ */
+function worktreeAttribution(params: Record<string, unknown>, lead: string): string {
+  const { madeBy, answeredBy, state } = params as Partial<WorktreeAttribution> & { state?: unknown };
+  if (madeBy === undefined) return "";
+  const agent = `agent ${madeBy.agentId}${madeBy.label === null ? "" : ` (${madeBy.label})`}`;
+  if (madeBy.attempt === null) {
+    return `${lead}made for ${agent} on ${targetName(madeBy)}, which recorded no attempt in it`;
+  }
+  const maker = `${lead}made by ${agent} attempt ${madeBy.attempt} on ${targetName(madeBy)}`;
+  if (state === "unchanged") return maker;
+  if (answeredBy == null) return `${maker}; does not hold the answer`;
+  if (answeredBy.agentId === madeBy.agentId && answeredBy.attempt === madeBy.attempt) return `${maker}; holds the answer`;
+  const turn = answeredBy.agentId === madeBy.agentId ? "" : `agent ${answeredBy.agentId} `;
+  return `${maker}; holds the answer, from ${turn}attempt ${answeredBy.attempt} on ${targetName(answeredBy)}`;
 }
 
 function worktreeStatePhrase(state: unknown): string {

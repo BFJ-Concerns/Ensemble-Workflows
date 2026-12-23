@@ -29086,7 +29086,7 @@ var OpenCodeCliRunner = class {
         if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
         return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
       } finally {
-        await launch.close?.();
+        await launch.close?.().catch(() => void 0);
       }
     } catch (error) {
       if (signal?.aborted) return stoppedBeforeLaunch();
@@ -29334,7 +29334,7 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    if (stopped && run.turnLeftOpen === true) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
+    if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
         attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
@@ -29389,7 +29389,7 @@ var OpenCodeEngineInvocation = class {
     let exportDiagnostic;
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
-      if (!stopped && run.turnLeftOpen === true) await this.#deleteOpenTurn(run, null, onCommandStop);
+      if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
         const exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
@@ -29415,7 +29415,7 @@ var OpenCodeEngineInvocation = class {
         }
         throw error;
       } finally {
-        if (!stopped && (run.turnLeftOpen === true || run.turnMayBeOpen === true && !turnFailureRecorded(parsedRun.events, exportData))) {
+        if (!stopped && (run.turnLeftOpen === true || !turnFailureRecorded(parsedRun.events, exportData))) {
           await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
         }
       }
@@ -29496,6 +29496,7 @@ var OpenCodeEngineInvocation = class {
    * signal from before it opens a session.
    */
   async #deleteOpenTurn(run, sessionId, onCommandStop) {
+    if (run.turnLeftOpen !== true && (run.turnMayBeOpen !== true || sessionId === null)) return;
     let owner;
     let reason;
     if (sessionId === null) {

@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { unestablishedStopsOf } from "../../src/contained-command.js";
-import { failedTurnResultOf } from "../../src/errors.js";
+import type { EngineAttemptResult } from "../../src/engines.js";
+import { EngineShutdownError, failedTurnResultOf } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { presentOperationalError } from "../../src/operator-diagnosis.js";
 import { OPENCODE_1, OPENCODE_2, type OpenCodeRelease } from "../../src/opencode-release.js";
@@ -256,3 +257,54 @@ test("a run that failed before it had a session leaves nothing to delete or disc
   }).runAttempt({ attempt: 1 });
   assert.deepEqual(unestablishedStopsOf(result.diagnostics), []);
 });
+
+for (const cancelled of [true, false]) for (const profileStays of cancelled ? [false, true] : [true]) {
+  const when = [
+    ...(cancelled ? ["the worker is cancelled just after"] : []),
+    ...(profileStays ? ["its private profile cannot be removed"] : [])
+  ].join(" and ");
+  for (const undeletable of [false, true]) {
+    test(`a run that lost its server has its session ${undeletable ? "disclosed where it cannot be deleted" : "deleted"} when ${when}`, async () => {
+      const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-late-cancel-"));
+      try {
+        const bin = path.join(directory, "opencode");
+        const asked = path.join(directory, "asked");
+        await writeFile(bin, `#!/bin/sh
+if [ "$1" = run ]; then
+  echo '${JSON.stringify({ type: "error", sessionID: SESSION, error: lostServer })}'
+  exit 1
+fi
+echo "$*" >> '${asked}'
+case "$*" in *delete*) ;; *) exit 1 ;; esac
+${undeletable ? "echo 'the store is locked' >&2; exit 1" : "exit 0"}
+`, { mode: 0o700 });
+        let closing: Promise<void> | undefined;
+        const release: OpenCodeRelease = {
+          ...OPENCODE_2,
+          prepareLaunch: async ({ env }) => ({
+            env,
+            close: async () => {
+              // The run is over and its result not yet read.
+              if (cancelled) closing = invocation.close();
+              if (profileStays) throw new Error("the profile is busy");
+            }
+          })
+        };
+        const invocation = invocationOf(new OpenCodeCliRunner(bin, { release }), directory);
+        const settled = await invocation.runAttempt({ attempt: 1 }).catch((error: unknown) => error);
+        await closing;
+        assert.equal(settled instanceof EngineShutdownError, cancelled);
+        assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
+          ...(cancelled ? [] : [`--standalone session export ${SESSION}`]),
+          `--standalone session delete ${SESSION}`
+        ]);
+        const { diagnostics } = settled instanceof Error ? failedTurnResultOf(settled) ?? {} : settled as EngineAttemptResult;
+        const stops = unestablishedStopsOf(diagnostics);
+        assert.equal(stops.length, undeletable ? 1 : 0);
+        if (undeletable) assert.match(stops[0]!.reason, /the store is locked.*may resume it.*`opencode --standalone session delete ses_open`/);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+}

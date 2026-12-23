@@ -77,24 +77,28 @@ export class EndedWhileHeld extends Error {}
 const SETTLEMENT_MS = 10_000;
 
 /**
- * Assert `condition`, a thing that a worker of `probes` makes false by
- * departing from its procedure, such as that it is still alive. Where it is
- * false and one of them departed, the failure is {@link ProcedureNotFollowed}.
+ * Assert `condition`, a thing the workers of `probes` make false by departing
+ * from their procedure, such as that one is still alive. Where it is false
+ * and enough of them departed to make it so, the failure is
+ * {@link ProcedureNotFollowed}. That is all of them, unless `needed` says how
+ * many: one departed worker does not account for two that are missing.
  *
- * Give it only such a condition, and only the probes whose departure would
+ * Give it only such a condition, and only the probes whose departures would
  * make it false. What Ensemble did with a worker (its scope, its record, its
  * teardown) is for a plain assertion, which no departure excuses.
  */
 export async function assertUnlessDeparted(
-  condition: boolean, message: string, probes: readonly HeldProbe[], departures: DepartureSource, settlementMs = SETTLEMENT_MS
+  condition: boolean, message: string, probes: readonly HeldProbe[], departures: DepartureSource,
+  { needed = probes.length, settlementMs = SETTLEMENT_MS }: { needed?: number; settlementMs?: number } = {}
 ): Promise<void> {
   if (condition) return;
-  const failure = new Error(message);
   const deadline = Date.now() + settlementMs;
   for (;;) {
     const found = await departures(probes);
-    if (found.length > 0) throw new ProcedureNotFollowed(found.map(({ account }) => account).join(" "), { cause: failure });
-    if (Date.now() >= deadline) throw failure;
+    if (found.length >= needed) throw new ProcedureNotFollowed(accounts(found), { cause: new Error(message) });
+    if (Date.now() >= deadline) {
+      throw new Error(`${message} (within a further ${settlementMs}ms, ${found.length} of the ${needed} departures from the probe procedure that would explain this were on record)`);
+    }
     await delay(250);
   }
 }
@@ -106,12 +110,29 @@ export async function assertUnlessDeparted(
  */
 export async function assertReplied(output: string, probe: HeldProbe, departures: DepartureSource, message: string, settlementMs = SETTLEMENT_MS): Promise<void> {
   const withoutToken: DepartureSource = async (probes) => (await departures(probes)).filter(({ reply }) => !reply.includes(probe.token));
-  await assertUnlessDeparted(output.includes(probe.token), message, [probe], withoutToken, settlementMs);
+  await assertUnlessDeparted(output.includes(probe.token), message, [probe], withoutToken, { settlementMs });
+}
+
+/**
+ * Run checks that concern different workers side by side, each to its end,
+ * and return what they gave. A failure that no departure explains is thrown
+ * ahead of any departure, so one worker's leaving its procedure hides nothing
+ * that went wrong with another.
+ */
+export async function everyCheck<T>(checks: ReadonlyArray<() => Promise<T>>): Promise<T[]> {
+  const results = await Promise.allSettled(checks.map(async (check) => check()));
+  const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+  const fault = errors.find((error) => !(error instanceof ProcedureNotFollowed));
+  if (fault !== undefined) throw fault;
+  const departed = errors as ProcedureNotFollowed[];
+  if (departed.length > 0) throw new ProcedureNotFollowed(departed.map(({ message }) => message).join(" "), { cause: departed[0]!.cause });
+  return results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
 }
 
 /**
  * Assert that the run whose end aborts `ended` is still going, as it is while
- * the workers of `probes` hold it open. A run that failed throws its own failure.
+ * any worker of `probes` holds it open, so only the departure of them all
+ * explains its end. A run that failed throws its own failure.
  */
 export async function assertStillHeld(ended: AbortSignal, probes: readonly HeldProbe[], departures: DepartureSource): Promise<void> {
   if (!ended.aborted) return;
@@ -123,9 +144,12 @@ export async function assertStillHeld(ended: AbortSignal, probes: readonly HeldP
  * Wait for a probe's ready file as {@link waitForPath} does, and no longer
  * than its worker's turn or the run whose end aborts `ended`: a worker that
  * has ended its turn without making the file never will, though the rest of
- * its run goes on.
+ * its run goes on. `holding` is every probe that should be keeping the run
+ * open meanwhile.
  */
-export async function waitUntilHeld(probe: HeldProbe, departures: DepartureSource, timeoutMs: number, ended = new AbortController().signal): Promise<void> {
+export async function waitUntilHeld(
+  probe: HeldProbe, departures: DepartureSource, timeoutMs: number, ended = new AbortController().signal, holding: readonly HeldProbe[] = [probe]
+): Promise<void> {
   const departed = new AbortController();
   const finished = new AbortController();
   const watching = (async () => {
@@ -140,7 +164,7 @@ export async function waitUntilHeld(probe: HeldProbe, departures: DepartureSourc
   try {
     await waitForPath(probe.paths.ready, timeoutMs, AbortSignal.any([ended, departed.signal]));
   } catch (error) {
-    await assertStillHeld(ended, [probe], departures);
+    await assertStillHeld(ended, holding, departures);
     throw error;
   } finally {
     finished.abort();
@@ -220,6 +244,10 @@ async function describeDeparture(
     `it ended its own turn after ${Math.round((endedAt - startedAt) / 1000)}s ${did}, ` +
     `having run ${commands === 0 ? "no command" : `${commands} command${commands === 1 ? "" : "s"}`}, and replied ${JSON.stringify(reply)}.`;
   return { account, reply };
+}
+
+function accounts(departures: readonly Departure[]): string {
+  return departures.map(({ account }) => account).join(" ");
 }
 
 /** What an engine's transcript says of the last turn in it. */

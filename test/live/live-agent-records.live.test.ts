@@ -66,10 +66,12 @@ for (const engine of ["claude", "codex"] as const) {
       const readProcess = runNode([consumer, store, "4", "1100000", acknowledgements], {}, 1_110_000);
       processes.push(runProcess, readProcess);
       for (const [index, probe] of probes.entries()) {
+        // Until this probe is released, it and every later one keep the run open.
+        const holding = probes.slice(index);
         // The reader sees these only while this probe's worker is in its turn.
         const acknowledged = (marker: string): Promise<void> =>
-          waitForAcknowledgement(acknowledgements, marker, readProcess, observation.signal, probe, departures);
-        await waitUntilHeld(probe, departures, 210_000, observation.signal);
+          waitForAcknowledgement(acknowledgements, marker, readProcess, observation.signal, holding, departures);
+        await waitUntilHeld(probe, departures, 210_000, observation.signal, holding);
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(),
           probe.evidence.kind === "marker" ? probe.evidence.content : "");
         await acknowledged(`observed:${index + 1}:1:started`);
@@ -80,7 +82,7 @@ for (const engine of ["claude", "codex"] as const) {
         // Retain every byte observed while the probe is held, then release it.
         await appendFile(acknowledgements, `seal:${index + 1}:1\n`);
         await acknowledged(`sealed:${index + 1}:1`);
-        await assertStillHeld(observation.signal, [probe], departures);
+        await assertStillHeld(observation.signal, holding, departures);
         await writeFile(probe.paths.release, "");
       }
       const [run, read] = await Promise.all([runProcess, readProcess]);
@@ -132,13 +134,13 @@ for (const engine of ["claude", "codex"] as const) {
 }
 
 async function waitForAcknowledgement(
-  file: string, marker: string, reader: Promise<ProcessResult>, ended: AbortSignal, probe: HeldProbe, departures: DepartureSource
+  file: string, marker: string, reader: Promise<ProcessResult>, ended: AbortSignal, holding: readonly HeldProbe[], departures: DepartureSource
 ): Promise<void> {
   const limitMs = 120_000;
   const deadline = Date.now() + limitMs;
   while (!(await readFile(file, "utf8")).split("\n").includes(marker)) {
-    await assertStillHeld(ended, [probe], departures);
-    await assertUnlessDeparted(Date.now() < deadline, `independent reader never acknowledged ${marker} within ${limitMs}ms`, [probe], departures);
+    await assertStillHeld(ended, holding, departures);
+    await assertUnlessDeparted(Date.now() < deadline, `independent reader never acknowledged ${marker} within ${limitMs}ms`, holding.slice(0, 1), departures);
     await Promise.race([
       delay(100),
       reader.then((result) => {

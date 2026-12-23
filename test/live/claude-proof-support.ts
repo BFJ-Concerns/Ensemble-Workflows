@@ -144,7 +144,8 @@ export async function daemonPid(executable: string, env: NodeJS.ProcessEnv): Pro
 /** Bracket the log and process reads with status so startup cannot split an observation. */
 export async function supervisorSnapshot(executable: string, env: NodeJS.ProcessEnv, startAt: number | "current" = 0): Promise<{ selectedVersion: string | null; versionEvidence: ClaudeVersionEvidence; identity: SupervisorIdentity; lifecycle: Record<string, string>[]; offset: number }> {
   const config = claudeConfigDirectory(env, process.cwd());
-  const deadline = Date.now() + 20_000;
+  const limitMs = 20_000;
+  const deadline = Date.now() + limitMs;
   let status = await daemonStatus(executable, env);
   let all: Record<string, string>[];
   let pid: number | null;
@@ -160,7 +161,7 @@ export async function supervisorSnapshot(executable: string, env: NodeJS.Process
     startTicks = pid === null ? null : await readProcessStartTicks("/proc", pid);
     if (pid === nextPid && firstTicks === startTicks) break;
     if (Date.now() >= deadline) {
-      throw new Error(`Claude supervisor changed throughout observation: ${JSON.stringify({ config, status, next, lifecycle: all })}`);
+      throw new Error(`Claude supervisor changed throughout ${limitMs}ms of observation: ${JSON.stringify({ config, status, next, lifecycle: all })}`);
     }
     status = next;
   }

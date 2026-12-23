@@ -34,7 +34,8 @@ const workers = new Map();
 let announcement;
 let snapshot;
 let released = false;
-const deadline = Date.now() + (spec.timeoutMs ?? 45_000);
+const limitMs = spec.timeoutMs ?? 45_000;
+const deadline = Date.now() + limitMs;
 async function exists(file) {
   try { await access(file); return true; } catch (error) {
     if (error.code === "ENOENT") return false;
@@ -43,7 +44,7 @@ async function exists(file) {
 }
 try {
   while (!ended) {
-    assert.ok(Date.now() < deadline, `status journey exceeded its deadline\n${stderr}`);
+    assert.ok(Date.now() < deadline, `status journey did not finish within ${limitMs}ms\n${stderr}`);
     const line = stderr.split("\n").find((entry) => entry.startsWith("[status-file] "));
     if (line && !announcement) announcement = JSON.parse(line.slice("[status-file] ".length));
     if (!announcement) { await delay(10); continue; }

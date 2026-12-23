@@ -7,7 +7,7 @@ import test from "node:test";
 import { heldProbePrompt, probePaths, type HeldProbe } from "../live/held-worker-probes.js";
 import {
   EndedWhileHeld, ProcedureNotFollowed, archivedDepartures, assertReplied, assertStillHeld, assertUnlessDeparted, claudeSessionDepartures,
-  untilProcedureFollowed, waitUntilHeld, type DepartureSource
+  everyCheck, untilProcedureFollowed, waitUntilHeld, type DepartureSource
 } from "../live/probe-departures.js";
 
 const START = Date.parse("2026-12-23T12:00:00Z");
@@ -98,7 +98,7 @@ const notDeparted: Array<[string, Turn]> = [
 for (const [name, turn] of notDeparted) {
   test(`${name} stays the test's own failure`, () => withTurn(turn, async (departures, probe) => {
     assert.deepEqual(await departures([probe]), []);
-    await assert.rejects(assertUnlessDeparted(false, "the worker is gone", [probe], departures, 0), { constructor: Error, message: "the worker is gone" });
+    await assert.rejects(assertUnlessDeparted(false, "the worker is gone", [probe], departures, { settlementMs: 0 }), { constructor: Error, message: /^the worker is gone \(within a further 0ms, 0 of the 1 / });
   }));
 }
 
@@ -157,7 +157,7 @@ test("a departure excuses the check it made false and no other failure of the te
     await assert.rejects(assertStillHeld(AbortSignal.abort(new EndedWhileHeld("the launcher ended")), [probe], departures), ProcedureNotFollowed);
     await assertStillHeld(new AbortController().signal, [probe], departures);
     // Another worker's departure explains nothing about this one.
-    await assert.rejects(assertUnlessDeparted(false, "gone", [{ ...probe, token: "ANOTHER" }], departures, 0), { constructor: Error, message: "gone" });
+    await assert.rejects(assertUnlessDeparted(false, "gone", [{ ...probe, token: "ANOTHER" }], departures, { settlementMs: 0 }), { constructor: Error, message: /^gone / });
   }));
 
 test("a missing token is excused only where the worker never wrote it", async () => {
@@ -166,7 +166,7 @@ test("a missing token is excused only where the worker never wrote it", async ()
     await assert.rejects(assertReplied("UNRELEASED", probe, departures, "lost", 0), ProcedureNotFollowed);
   });
   await withTurn({ reply: "RELEASED_TOKEN", commands: 2, seconds: 9, ready: 5, release: 40 }, async (departures, probe) => {
-    await assert.rejects(assertReplied("", probe, departures, "lost", 0), { constructor: Error, message: "lost" });
+    await assert.rejects(assertReplied("", probe, departures, "lost", 0), { constructor: Error, message: /^lost / });
   });
 });
 
@@ -189,3 +189,27 @@ test("a Claude session the test dispatched itself is judged by Claude's transcri
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("one worker's departure hides nothing that went wrong with another", () =>
+  withTurn({ reply: "UNRELEASED", seconds: 3 }, async (departures, declined) => {
+    const lost: HeldProbe = { ...declined, token: "LOST_TOKEN" };
+    const output = JSON.stringify(["UNRELEASED", null]);
+    let runs = 0;
+    for (const order of [[declined, lost], [lost, declined]]) {
+      runs = 0;
+      await assert.rejects(untilProcedureFollowed({ diagnostic: () => undefined }, async () => {
+        runs += 1;
+        if (runs > 1) return;
+        await everyCheck(order.map((probe) => () => assertReplied(output, probe, departures, `lost ${probe.token}`, 0)));
+      }), { constructor: Error, message: /^lost LOST_TOKEN / });
+      assert.equal(runs, 1);
+    }
+    await assert.rejects(everyCheck([() => assertReplied(output, declined, departures, "lost", 0), async () => undefined]), ProcedureNotFollowed);
+    assert.deepEqual(await everyCheck([async () => 1, async () => 2]), [1, 2]);
+
+    // One departure accounts for one missing worker, not for two, nor for the end of a run another should hold.
+    const both = [declined, lost];
+    await assert.rejects(assertUnlessDeparted(false, "one of two is gone", both, departures, { needed: 1 }), ProcedureNotFollowed);
+    await assert.rejects(assertUnlessDeparted(false, "both are gone", both, departures, { settlementMs: 25 }),
+      { constructor: Error, message: /^both are gone \(within a further 25ms, 1 of the 2 departures/ });
+  }));

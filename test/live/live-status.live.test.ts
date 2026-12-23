@@ -91,10 +91,12 @@ for (const engine of ["claude", "codex"] as const) {
         (error: unknown) => exited.abort(error)
       );
       for (const [index, probe] of probes.entries()) {
+        // Until this probe is released, it and every later one keep the run open.
+        const holding = probes.slice(index);
         // The reader sees these only while this probe's worker is in its turn.
         const acknowledged = (marker: string): Promise<void> =>
-          waitForAcknowledgement(acknowledgements, marker, exited.signal, probe, departures);
-        await waitUntilHeld(probe, departures, 210_000, exited.signal);
+          waitForAcknowledgement(acknowledgements, marker, exited.signal, holding, departures);
+        await waitUntilHeld(probe, departures, 210_000, exited.signal, holding);
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(), probe.evidence.kind === "marker" ? probe.evidence.content : "");
         await acknowledged(`${index + 1}:growth`);
         await acknowledged(`${index + 1}:usage`);
@@ -188,12 +190,12 @@ function placementFailureStep(options: object, prompt: string, cwd: string): str
   }`;
 }
 
-async function waitForAcknowledgement(file: string, marker: string, exited: AbortSignal, probe: HeldProbe, departures: DepartureSource): Promise<void> {
+async function waitForAcknowledgement(file: string, marker: string, exited: AbortSignal, holding: readonly HeldProbe[], departures: DepartureSource): Promise<void> {
   const limitMs = 120_000;
   const deadline = Date.now() + limitMs;
   while (!(await readFile(file, "utf8")).split("\n").includes(marker)) {
-    await assertStillHeld(exited, [probe], departures);
-    await assertUnlessDeparted(Date.now() < deadline, `status reader never acknowledged ${marker} within ${limitMs}ms`, [probe], departures);
+    await assertStillHeld(exited, holding, departures);
+    await assertUnlessDeparted(Date.now() < deadline, `status reader never acknowledged ${marker} within ${limitMs}ms`, holding.slice(0, 1), departures);
     await delay(100);
   }
 }

@@ -14,7 +14,12 @@ const REQUEST_FAULTS: ReadonlySet<string> = new Set([
   "unknown_parameter", "unsupported_parameter", "unsupported_value", "missing_required_parameter", "bad_request", "bad_request_error",
   // Google's status names, as agy gives them too.
   "invalid_argument", "out_of_range", "not_found"
-]);
+].map(letters));
+
+/** A name by its letters alone, since gateways write one name as `BAD_REQUEST`, `Bad Request` or `BadRequest`. */
+function letters(name: string): string {
+  return name.toLowerCase().replace(/[^a-z]/g, "");
+}
 
 /**
  * Whether a server error is named as the request's own fault: by a name the
@@ -25,5 +30,5 @@ const REQUEST_FAULTS: ReadonlySet<string> = new Set([
  * and opencode's are by their status alone.
  */
 export function namesRequestFault(names: readonly (string | null)[], message: string): boolean {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(name.toLowerCase()));
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(letters(name)));
 }

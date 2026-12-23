@@ -14182,7 +14182,7 @@ import path30 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile16, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
 import path29 from "node:path";
 import { parseArgs } from "node:util";
@@ -20031,9 +20031,9 @@ var CheckoutProcesses = class {
   }
   async #read(name) {
     const pid = Number(name);
-    const stat10 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
-    if (pid === process.pid || stat10 === null) return null;
-    const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
+    const stat11 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
+    if (pid === process.pid || stat11 === null) return null;
+    const fields = stat11.slice(stat11.lastIndexOf(")") + 2).split(" ");
     if (fields[0] === "Z" || fields[0] === "X") return null;
     const [environment, cwd, holdsSocket] = await Promise.all([
       readFile8(`/proc/${name}/environ`, "utf8").catch(() => ""),
@@ -20671,7 +20671,7 @@ function isRecord(value) {
 }
 
 // src/request-fault.ts
-var REQUEST_FAULTS = /* @__PURE__ */ new Set([
+var REQUEST_FAULTS = new Set([
   // Anthropic's error types, and Claude Code's own code.
   "invalid_request_error",
   "not_found_error",
@@ -20693,9 +20693,12 @@ var REQUEST_FAULTS = /* @__PURE__ */ new Set([
   "invalid_argument",
   "out_of_range",
   "not_found"
-]);
+].map(letters));
+function letters(name) {
+  return name.toLowerCase().replace(/[^a-z]/g, "");
+}
 function namesRequestFault(names, message) {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(name.toLowerCase()));
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(letters(name)));
 }
 
 // src/failure-classification.ts
@@ -28515,36 +28518,56 @@ async function removeSealed(directory) {
 }
 
 // src/agy-server-log.ts
-import { readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
+import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
 import path23 from "node:path";
-var REPORTED_ERROR = /^(?:([A-Z_]+)|request failed(?: with empty body)?) \(code (\d{3})\)(?:: |$)/;
-var FAILED_TURN = "generating and executing: ";
+var REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
 function agyReportedError(words) {
   const reported = REPORTED_ERROR.exec(words);
-  return reported === null ? null : { status: Number(reported[2]), name: reported[1] ?? null };
+  if (reported === null) return null;
+  const [head, name = "", status] = reported;
+  return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
 }
-function agyReportedMessage(words) {
-  return words.replace(REPORTED_ERROR, "");
-}
-async function agyLoggedError(home, pid, notice) {
-  const directory = path23.join(home, "log");
-  let log;
-  try {
-    const name = (await readdir10(directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${pid}.log`)).sort().at(-1);
-    if (name === void 0) return null;
-    log = await readFile12(path23.join(directory, name), "utf8");
-  } catch {
-    return null;
+var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
+var AgyServerLog = class {
+  #directory;
+  #pid;
+  /** Where the turn's part of the log begins, in bytes. */
+  #turnStart = 0;
+  /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
+  constructor(home, pid) {
+    this.#directory = path23.join(home, "log");
+    this.#pid = pid;
   }
-  const [message = ""] = notice.split("\n", 1);
-  for (const line of log.split("\n").reverse()) {
-    const at2 = line.indexOf(FAILED_TURN);
-    if (at2 === -1) continue;
-    const said = line.slice(at2 + FAILED_TURN.length).trimEnd();
-    if (said.endsWith(`: ${message}`)) return agyReportedError(said);
+  /** Leaves what the log holds so far to the turns before this one. */
+  async startTurn() {
+    try {
+      const file = await this.#file();
+      this.#turnStart = file === null ? 0 : (await stat7(file)).size;
+    } catch {
+      this.#turnStart = 0;
+    }
   }
-  return null;
-}
+  /** The provider's error that last failed the turn, or null where the log shows none. */
+  async turnError() {
+    let log;
+    try {
+      const file = await this.#file();
+      if (file === null) return null;
+      log = (await readFile12(file)).subarray(this.#turnStart).toString("utf8");
+    } catch {
+      return null;
+    }
+    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === void 0 ? null : agyReportedError(words.replace(TRANSPORT_ERROR, "").trimStart());
+  }
+  /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
+  async #file() {
+    if (this.#pid === null) return null;
+    const name = (await readdir10(this.#directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
+    return name === void 0 ? null : path23.join(this.#directory, name);
+  }
+};
 
 // src/scheduler.ts
 var Scheduler = class {
@@ -28743,13 +28766,13 @@ var AgyWorker = class _AgyWorker {
   account;
   /** What keeps the worker's strip true while it runs, where that takes any keeping. */
   guard;
+  /** What agy's server logs of the turns that fail. */
+  log;
   #listener = null;
   #exitListener;
   #stop = null;
   /** Where agy keeps its own record of a conversation. */
   #recordOf;
-  /** agy's own directory, where its server keeps a log. */
-  #home;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
   /**
@@ -28766,7 +28789,7 @@ var AgyWorker = class _AgyWorker {
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
-    this.#home = home;
+    this.log = new AgyServerLog(home, client.pid);
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -28867,11 +28890,9 @@ var AgyWorker = class _AgyWorker {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
   }
-  /** The provider's error behind agy's notice, from its words or else agy's log; null where neither gives it. */
+  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
   async errorBehind(notice) {
-    const words = noticeWords(notice);
-    const { pid } = this.client;
-    return agyReportedError(words) ?? (pid === null ? null : await agyLoggedError(this.#home, pid, words));
+    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
   }
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
   async unprovenStrip(turn) {
@@ -29061,6 +29082,7 @@ var FollowUpWait = class {
 };
 async function runTurn(worker, sent, timeoutMs, context) {
   const { message, taskFile } = sent;
+  await worker.log.startTurn();
   const startedAt = Date.now();
   const turn = {
     ending: { kind: "lost", error: new Error("unsettled") },
@@ -29427,15 +29449,18 @@ var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i
 var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
 var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+function isProviderOutage(error, words) {
+  return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
+}
 function noticeFailure(notice, error, modelless) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  const words = noticeWords(notice);
+  if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
-  const words = noticeWords(notice);
-  const serverError = error === null ? SERVER_ERROR_WORDS.test(words) : isServerErrorStatus(error.status) && !namesRequestFault([error.name], agyReportedMessage(words));
-  if (PROVIDER_TIMED_OUT.test(notice) || serverError) return { kind: "agy-provider-error", message };
+  if (PROVIDER_TIMED_OUT.test(notice) || SERVER_ERROR_WORDS.test(words)) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {
@@ -30035,7 +30060,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path25 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
@@ -30044,7 +30069,7 @@ async function sweepAbandonedOpenCodeProfiles() {
   const uid = process.geteuid?.();
   if (uid === void 0) return;
   const root = tmpdir2();
-  const parent = await stat7(root).catch(() => null);
+  const parent = await stat8(root).catch(() => null);
   if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
   const host = hostname4();
   const entries = await readdir11(root, { withFileTypes: true }).catch(() => []);
@@ -36605,7 +36630,7 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
-import { access as access4, readFile as readFile15, stat as stat8 } from "node:fs/promises";
+import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import path28 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
@@ -43021,7 +43046,7 @@ async function readWorkflowScript(scriptPath) {
 async function checkWorkflowScriptPath(scriptPath) {
   try {
     await access4(scriptPath, constants6.R_OK);
-    if ((await stat8(scriptPath)).isDirectory()) {
+    if ((await stat9(scriptPath)).isDirectory()) {
       throw Object.assign(new Error("script path is a directory"), { code: "EISDIR" });
     }
   } catch (error) {
@@ -44339,7 +44364,7 @@ async function prepareRun(invocation, cwd, program) {
       const requestedCwd = path29.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
-        isDirectory2 = (await stat9(requestedCwd)).isDirectory();
+        isDirectory2 = (await stat10(requestedCwd)).isDirectory();
       } catch {
         isDirectory2 = false;
       }
@@ -44650,7 +44675,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path29.resolve(cwd, "run"));
+      await stat10(path29.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);

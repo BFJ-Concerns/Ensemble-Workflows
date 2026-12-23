@@ -28,7 +28,7 @@ import {
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
-import { agyLoggedError, agyReportedError, agyReportedMessage, type AgyReportedError } from "./agy-server-log.js";
+import { AgyServerLog, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
@@ -303,13 +303,13 @@ class AgyWorker {
   readonly account: AgyAccount;
   /** What keeps the worker's strip true while it runs, where that takes any keeping. */
   readonly guard: AgyStripGuard | null;
+  /** What agy's server logs of the turns that fail. */
+  readonly log: AgyServerLog;
   #listener: ((update: AcpSessionUpdate) => void) | null = null;
   #exitListener: ((exit: AcpExit) => void) | undefined;
   #stop: Promise<CommandStop> | null = null;
   /** Where agy keeps its own record of a conversation. */
   #recordOf: (conversation: string) => string;
-  /** agy's own directory, where its server keeps a log. */
-  #home: string;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
   /**
@@ -330,7 +330,7 @@ class AgyWorker {
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
-    this.#home = home;
+    this.log = new AgyServerLog(home, client.pid);
     this.guard = guard;
     route(this);
     void client.exited.then((exit) => this.#exitListener?.(exit));
@@ -436,11 +436,9 @@ class AgyWorker {
     return modelMessage?.trim() === message;
   }
 
-  /** The provider's error behind agy's notice, from its words or else agy's log; null where neither gives it. */
+  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
   async errorBehind(notice: string): Promise<AgyReportedError | null> {
-    const words = noticeWords(notice);
-    const { pid } = this.client;
-    return agyReportedError(words) ?? (pid === null ? null : await agyLoggedError(this.#home, pid, words));
+    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
   }
 
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
@@ -735,6 +733,7 @@ class FollowUpWait {
  */
 async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
   const { message, taskFile } = sent;
+  await worker.log.startTurn();
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
@@ -1150,7 +1149,7 @@ const PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 
 
 /** What it says, on 1.6.3, once its retries on a connection that breaks are spent. */
 const PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
-/** Its wording for a provider's 504. */
+/** Its wording for a provider's 504 or 408. */
 const PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
 /** The whole of a server error's standard wording, which stands for its status where agy shows none. */
 const SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
@@ -1161,21 +1160,32 @@ const NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 const NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
 
 /**
+ * Whether the provider's error is an outage: a 5xx, or the 408 agy words as
+ * it words a 504, that no name puts on the request. A name in the response
+ * counts too, read from the notice as well since agy's log cuts a long one.
+ */
+function isProviderOutage(error: AgyReportedError, words: string): boolean {
+  return (isServerErrorStatus(error.status) || error.status === 408) &&
+    ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
+}
+
+/**
  * What a turn that ended in agy's own notice failed with. `error` is the
- * provider's, or null where agy shows none. `modelless` is a
- * turn whose session has no model to run on, which agy opens where it could
- * not fetch its model list.
+ * provider's, or null where agy shows none; the notice's words stand for a
+ * server error or a lost connection only then, since a provider can write
+ * the same of a request it refuses. `modelless` is a turn whose session has
+ * no model to run on, which agy opens where it could not fetch its model
+ * list.
  */
 function noticeFailure(notice: string, error: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  const words = noticeWords(notice);
+  if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
-  const words = noticeWords(notice);
-  const serverError = error === null ? SERVER_ERROR_WORDS.test(words)
-    : isServerErrorStatus(error.status) && !namesRequestFault([error.name], agyReportedMessage(words));
-  if (PROVIDER_TIMED_OUT.test(notice) || serverError) return { kind: "agy-provider-error", message };
+  if (PROVIDER_TIMED_OUT.test(notice) || SERVER_ERROR_WORDS.test(words)) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 

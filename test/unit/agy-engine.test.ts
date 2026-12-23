@@ -561,32 +561,70 @@ test("agy's notice of a provider's server error, or of one out of reach, is avai
   }
 });
 
-test("agy's notice that leaves out the provider's status is judged by the one in agy's log", async (t) => {
+test("the provider's error in agy's log decides what a notice stands for, whatever either's words", async (t) => {
   const outage = { class: "availability", rule: "agy.provider-internal-error" };
+  const unreachable = { class: "availability", rule: "agy.provider-unreachable" };
   const other = { class: "unclassified", rule: "agy.turn-error" };
-  // As agy 1.6.3 does with a model gateway's JSON error: the notice has the message alone, and the log its status.
+  const timedOut = "The request timed out waiting for a response from the server. Please try again.";
+  const disconnected = "There was a network issue connecting to the server, please try again.";
+  const long = "word ".repeat(4_000);
+  // The notice's words, and the failure agy 1.6.3 logs beside them: a model gateway's JSON error gives the notice its message alone.
   const cases = [
-    ["Something odd happened", "UNIMPLEMENTED (code 501)", outage],
-    ["Something odd happened", "INVALID_ARGUMENT (code 400)", other],
-    ["Internal server error", "INVALID_ARGUMENT (code 400)", other],
-    ["The supplied data is incorrect.", "INVALID_ARGUMENT (code 501)", other],
-    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500)", outage],
-    ["{\"type\":\"invalid_request_error\"}", "request failed (code 501)", other],
+    ["Something odd happened", "UNIMPLEMENTED (code 501): Something odd happened", outage],
+    ["Something odd happened", "INVALID_ARGUMENT (code 400): Something odd happened", other],
+    ["Internal server error", "INVALID_ARGUMENT (code 400): Internal server error", other],
+    ["The supplied data is incorrect.", "INVALID_ARGUMENT (code 501): The supplied data is incorrect.", other],
+    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500): max_tokens: 0 is less than the minimum of 1", outage],
+    ["{\"type\":\"invalid_request_error\"}", "request failed (code 501): {\"type\":\"invalid_request_error\"}", other],
+    // Whitespace the notice drops, a line agy's log cuts, and a response the notice gives only the message of.
+    ["Gateway failure\r\nDetails here", "INTERNAL (code 501): Gateway failure\r\nDetails here", outage],
+    ["Gateway failure", "INTERNAL (code 501): \n\u00a0Gateway failure \n", outage],
+    ["Internal server error", "INVALID_ARGUMENT (code 501):  Internal server error", other],
+    ["INTERNAL (code 501):", "INTERNAL (code 501):   ", outage],
+    [long.trim(), `INTERNAL (code 501): ${long}`.slice(0, 14_900), outage],
+    ["Gateway failure", "request failed (code 501): {\"error\":{\"code\":501,\"status\":501,\"message\":\"Gateway failure\"}}", outage],
+    // A name is the provider's own text.
+    ["Gateway failure", "error (code 501): Gateway failure", outage],
+    ["Internal server error", "invalid_argument (code 501): Internal server error", other],
+    ["Internal server error", "Bad Request (code 501): Internal server error", other],
+    // A provider can write what agy does of a lost connection or a timeout.
+    [timedOut, `INVALID_ARGUMENT (code 501): ${timedOut}`, other],
+    [disconnected, `INVALID_ARGUMENT (code 501): ${disconnected}`, other],
+    [disconnected, `request failed (code 400): ${disconnected}`, other],
+    [disconnected, `INTERNAL (code 501): ${disconnected}`, outage],
+    [disconnected, "request failed: Post \"http://127.0.0.1:9/v1beta/models/x\": EOF", unreachable],
+    // On its own connection to Google agy logs the message twice, and words the notice of a 504 or 408 itself.
+    [timedOut, "transport error (DeadlineExceeded, HTTP 504): Deadline expired: DEADLINE_EXCEEDED (code 504): Deadline expired", outage],
+    [timedOut, "transport error (DeadlineExceeded, HTTP 408): too slow: ABORTED (code 408): too slow", outage],
+    [timedOut, "transport error (DeadlineExceeded, HTTP 504): Bad data: INVALID_ARGUMENT (code 504): Bad data", other],
     // With no log to read, only the standard wording of a server error stands for its status.
     ["Internal server error", null, outage],
     ["Bad Gateway", null, outage],
     ["Something odd happened", null, other],
+    ["invalid_argument (code 501): Internal server error", null, other],
     ["request failed with empty body (code 500)", null, outage]
   ] as const;
   const { runtime } = await scriptedRuntime(t, {
     counter: await turnCounter(t),
-    turns: cases.map(([text, status]) => [
-      ...(status === null ? [] : [{ log: `agent executor error: generating and executing: ${status}: ${text}` }]), notice(text), UNMETERED
+    turns: cases.map(([text, logged]) => [
+      ...(logged === null ? [] : [{ log: `generating and executing: ${logged}` }, { log: "conversation title generation failed" }]), notice(text), UNMETERED
     ])
   }, 1);
-  for (const [text, status, expected] of cases) {
+  for (const [text, logged, expected] of cases) {
     assert.equal(await runtime.agent("go", { engine: "agy" }), null);
-    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected, `${text} (${status})`);
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected, `${text.slice(0, 80)} (${logged?.slice(0, 80)})`);
+  }
+});
+
+test("a held agy session's failed turn is not judged by an earlier turn's error", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [
+    [{ log: "generating and executing: INVALID_ARGUMENT (code 501): Bad data" }, notice("Bad data"), UNMETERED],
+    [notice("There was a network issue connecting to the server, please try again."), UNMETERED]
+  ] }, 1);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  for (const rule of ["agy.turn-error", "agy.provider-unreachable"]) {
+    assert.equal(await session.send("go"), null);
+    assert.equal(runtime.lastAgentRecord()?.attempts[0]?.classification?.rule, rule);
   }
 });
 

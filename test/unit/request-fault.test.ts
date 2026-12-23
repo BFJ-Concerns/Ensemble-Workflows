@@ -4,7 +4,7 @@ import test from "node:test";
 import { namesRequestFault } from "../../src/request-fault.js";
 
 test("a name that puts the fault on the request decides, and a name for anything else does not", () => {
-  for (const name of ["invalid_request", "invalid_request_error", "not_found_error", "context_length_exceeded", "INVALID_ARGUMENT", "OUT_OF_RANGE", "NOT_FOUND"]) {
+  for (const name of ["invalid_request", "invalid_request_error", "not_found_error", "context_length_exceeded", "INVALID_ARGUMENT", "OUT_OF_RANGE", "NOT_FOUND", "invalid-argument", "Bad Request", "BadRequest"]) {
     assert.equal(namesRequestFault([null, name], "upstream unavailable"), true, name);
   }
   for (const name of ["server_error", "api_error", "INTERNAL", "UNKNOWN", "UNIMPLEMENTED", "FAILED_PRECONDITION", "permission_error", "billing_error", null]) {

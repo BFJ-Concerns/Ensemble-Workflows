@@ -1,62 +1,91 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 /** The provider's error behind a failed model request, as agy reports it. */
 export interface AgyReportedError {
   status: number;
-  /** The name the provider's status gives it, such as `INVALID_ARGUMENT`, or null where agy has none. */
-  name: string | null;
+  /** The name the provider gives it, such as `INVALID_ARGUMENT`, or agy's own `request failed` where the provider gives none. */
+  name: string;
+  /** What agy gives of the provider's response: its message, or the whole of one agy found no message in. */
+  message: string;
 }
 
 /**
- * How agy writes the provider's error before its message:
- * `INTERNAL (code 500): …`, `request failed (code 502): …` or
- * `request failed with empty body (code 500)`.
+ * How agy writes a provider's error: `INTERNAL (code 500): …`,
+ * `request failed (code 502): …` or `request failed with empty body (code 500)`.
+ * The name is the provider's own text, in any case and with any spacing.
  */
-const REPORTED_ERROR = /^(?:([A-Z_]+)|request failed(?: with empty body)?) \(code (\d{3})\)(?:: |$)/;
+const REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 
-/** What agy's log says of a turn whose model request failed. */
-const FAILED_TURN = "generating and executing: ";
+/**
+ * What agy's log puts before that on its own connection to Google, the
+ * message and all: `transport error (DeadlineExceeded, HTTP 504): <message>: `.
+ */
+const TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
 
-/** The error at the head of agy's words, or null where they give none. */
+/** The error agy's words open with, or null where they open with none. */
 export function agyReportedError(words: string): AgyReportedError | null {
   const reported = REPORTED_ERROR.exec(words);
-  return reported === null ? null : { status: Number(reported[2]), name: reported[1] ?? null };
+  if (reported === null) return null;
+  const [head, name = "", status] = reported;
+  return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
 }
 
-/** The provider's message, without what agy writes before it. */
-export function agyReportedMessage(words: string): string {
-  return words.replace(REPORTED_ERROR, "");
-}
+/** An entry for a turn whose model request failed, up to the next entry; agy cuts a line at 15,000 characters. */
+const FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
 
 /**
- * The error behind a notice whose words leave it out, from the log agy's
- * server keeps, or null where the log does not show it. agy 1.6.3 gives the
- * bare message of a JSON error that reaches it through a model gateway
- * (`AGY_LLM_GATEWAY_URL`), so its notice of a 500 and of a 400 can be the
- * same, and logs the status and its name beside the message:
- * `generating and executing: UNIMPLEMENTED (code 501): Internal server error`.
- * `home` is agy's own directory (`agyHome`) and `pid` the server's, whose
- * log is named `acp-server-<date>_<time>-<pid>.log`. The log is agy's own
- * and undocumented, so one that is absent or unreadable shows nothing.
+ * The log agy's server keeps, read for the error behind a notice. The notice
+ * can leave out the provider's status and name: agy 1.6.3 gives only the
+ * message of a JSON error that reaches it through a model gateway
+ * (`AGY_LLM_GATEWAY_URL`), so a 500 and a 400 can read the same, and puts
+ * words of its own in place of any 504. It logs both for every failed turn.
+ * The entry is known by its place, as the turn's last, since its words can
+ * differ from the notice's. The log is agy's own and undocumented, so one
+ * that is absent or unreadable shows nothing.
  */
-export async function agyLoggedError(home: string, pid: number, notice: string): Promise<AgyReportedError | null> {
-  const directory = path.join(home, "log");
-  let log: string;
-  try {
+export class AgyServerLog {
+  #directory: string;
+  #pid: number | null;
+  /** Where the turn's part of the log begins, in bytes. */
+  #turnStart = 0;
+
+  /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
+  constructor(home: string, pid: number | null) {
+    this.#directory = path.join(home, "log");
+    this.#pid = pid;
+  }
+
+  /** Leaves what the log holds so far to the turns before this one. */
+  async startTurn(): Promise<void> {
+    try {
+      const file = await this.#file();
+      this.#turnStart = file === null ? 0 : (await stat(file)).size;
+    } catch {
+      this.#turnStart = 0;
+    }
+  }
+
+  /** The provider's error that last failed the turn, or null where the log shows none. */
+  async turnError(): Promise<AgyReportedError | null> {
+    let log: string;
+    try {
+      const file = await this.#file();
+      if (file === null) return null;
+      log = (await readFile(file)).subarray(this.#turnStart).toString("utf8");
+    } catch {
+      return null;
+    }
+    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === undefined ? null : agyReportedError(words.replace(TRANSPORT_ERROR, "").trimStart());
+  }
+
+  /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
+  async #file(): Promise<string | null> {
+    if (this.#pid === null) return null;
     // A pid comes round again: the names sort by their time, and the last is this server's.
-    const name = (await readdir(directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${pid}.log`)).sort().at(-1);
-    if (name === undefined) return null;
-    log = await readFile(path.join(directory, name), "utf8");
-  } catch {
-    return null;
+    const name = (await readdir(this.#directory))
+      .filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
+    return name === undefined ? null : path.join(this.#directory, name);
   }
-  const [message = ""] = notice.split("\n", 1);
-  for (const line of log.split("\n").reverse()) {
-    const at = line.indexOf(FAILED_TURN);
-    if (at === -1) continue;
-    const said = line.slice(at + FAILED_TURN.length).trimEnd();
-    if (said.endsWith(`: ${message}`)) return agyReportedError(said);
-  }
-  return null;
 }

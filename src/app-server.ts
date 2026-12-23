@@ -123,6 +123,8 @@ interface TurnState {
 }
 
 const MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
+/** What is said of a thread's `systemError` status, which has no field for its cause. */
+const SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal systemError without a diagnostic";
 /**
  * A started turn that remains completely silent costs a worker slot without
  * producing evidence. Healthy long turns disarm this on their first output-bearing frame.
@@ -1382,7 +1384,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     // completion notification during the grace.
     const diagnostic = {
       code: undefined,
-      message: "Codex app-server reported terminal systemError without a diagnostic",
+      message: SYSTEM_ERROR_WITHOUT_DIAGNOSTIC,
       data: statusParams
     };
     turn.systemErrorDiagnosticFallback = attachAppServerDiagnostic(
@@ -1762,25 +1764,27 @@ function appServerTurnError(method: string, errorPayload: RpcErrorPayload): Erro
  * and no notification, so the notice is all that tells it from an answer.
  *
  * `systemError` is the failure of a turn whose thread has already reported
- * that status, which stands unless the notice says more.
+ * that status. It stands where the notice adds neither an ending short of
+ * `completed` nor an error.
  */
 function failureFromCompletion(params: JsonObject, systemError: Error | undefined): Error | null {
   const turn = asJsonObject(params.turn);
   const error = asJsonObject(turn?.error);
   const status = turn?.status;
   const endedShort = status !== undefined && status !== "completed";
-  if (error === null && systemError !== undefined) return systemError;
-  if (!endedShort && systemError === undefined) return null;
+  if (!endedShort && (error === null || systemError === undefined)) return systemError ?? null;
   const ending = `Codex ended the turn as ${typeof status === "string" ? status : renderPayloadSafely(status)}`;
   // The shape of an `error` notification, so that both are read alike. The
   // turn's items are left out: they can hold everything the worker wrote.
   const notice = { threadId: params.threadId, turnId: turn?.id, status, error: turn?.error ?? null };
   if (error === null) {
-    const payload = { code: undefined, message: `${ending} and gave no error`, data: notice };
-    return attachAppServerDiagnostic(new AppServerTurnEndedError("turn/completed", payload), appServerDiagnosticFromPayload(payload));
+    const reported = systemError === undefined ? "" : `${SYSTEM_ERROR_WITHOUT_DIAGNOSTIC}. `;
+    const payload = { code: undefined, message: `${reported}${ending} and gave no error`, data: notice };
+    const TurnError = systemError === undefined ? AppServerTurnEndedError : AppServerSystemError;
+    return attachAppServerDiagnostic(new TurnError("turn/completed", payload), appServerDiagnosticFromPayload(payload));
   }
   const payload = errorPayloadFromNotification(notice);
-  return appServerTurnError("turn/completed", { ...payload, message: `${ending}: ${payload.message}` });
+  return appServerTurnError("turn/completed", endedShort ? { ...payload, message: `${ending}: ${payload.message}` } : payload);
 }
 
 function appServerDiagnosticFromPayload(payload: RpcErrorPayload): AppServerDiagnostic {

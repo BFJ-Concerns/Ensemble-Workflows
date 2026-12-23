@@ -18,6 +18,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import {
   AppServerBackpressureError,
+  AppServerOverloadedError,
   AppServerExitedError,
   CodexSubstrateRefusedError,
   AppServerRequestError,
@@ -376,6 +377,12 @@ for (const [mode, kind, message, code] of [
   ["ended-failed", AppServerTurnEndedError, /Codex ended the turn as failed and gave no error/, null],
   ["ended-failed-with-error", AppServerRequestError, /Codex ended the turn as failed: usageLimitExceeded: out of allowance/, "usageLimitExceeded"],
   ["system-error-then-ended-failed-with-error", AppServerRequestError, /Codex ended the turn as failed: usageLimitExceeded: out of allowance/, "usageLimitExceeded"],
+  ["system-error-then-ended-failed", AppServerSystemError, /terminal systemError without a diagnostic\. Codex ended the turn as failed and gave no error/, null],
+  ["system-error-then-ended-interrupted", AppServerSystemError, /terminal systemError without a diagnostic\. Codex ended the turn as interrupted and gave no error/, null],
+  ["promise-then-ended-failed", AppServerTurnEndedError, /Codex ended the turn as failed and gave no error/, null],
+  ["promise-then-ended-interrupted", AppServerTurnEndedError, /Codex ended the turn as interrupted and gave no error/, null],
+  ["ended-interrupted-with-error", AppServerRequestError, /Codex ended the turn as interrupted: usageLimitExceeded: out of allowance/, "usageLimitExceeded"],
+  ["ended-failed-with-overload", AppServerOverloadedError, /Codex ended the turn as failed: serverOverloaded: too busy/, "serverOverloaded"],
   ["ended-failed-with-schema-error", CodexSchemaSubsetUnsupportedError, /Codex ended the turn as failed: invalid_json_schema: /, "invalid_json_schema"]
 ] as const) {
   test(`a Codex turn that is ${mode} is a failure that names the ending and keeps the text written`, async () => {
@@ -395,6 +402,38 @@ for (const [mode, kind, message, code] of [
     }
   });
 }
+
+for (const [mode, kind, ending] of [
+  ["system-error-then-ended-interrupted", "AppServerSystemError", /Codex ended the turn as interrupted/],
+  ["ended-failed-with-unknown-model", "model-not-found", /Codex ended the turn as failed/]
+] as const) {
+  test(`the attempt record of a turn that is ${mode} names the ending`, async () => {
+    const runtime = await createRuntime({ codexBin: await fakeCodexFailingTurnServer(mode) });
+    try {
+      assert.equal(await runtime.agent("report", { engine: "codex", maxAttempts: 1 }), null);
+      const attempt = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(attempt?.failure?.kind, kind);
+      assert.match(attempt?.failure?.message ?? "", ending);
+      assert.equal(attempt?.rawOutput, "nine tenths of an answer");
+    } finally {
+      await runtime.close();
+    }
+  });
+}
+
+test("a systemError turn whose completion notice holds an error but names no ending is told by that error alone", async () => {
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer("system-error-then-completed-with-error")));
+  try {
+    const threadId = await transport.openThread({});
+    await assert.rejects(() => transport.runTurn(threadId, "report the ending", {}), (error: unknown) => {
+      assert.ok(error instanceof AppServerRequestError);
+      assert.match(error.message, /^turn\/completed failed \(usageLimitExceeded\): usageLimitExceeded: out of allowance/);
+      return true;
+    });
+  } finally {
+    await transport.close();
+  }
+});
 
 test("a schema call does not accept valid JSON from a Codex turn that was interrupted, and its retry answers", async () => {
   const runtime = await createRuntime({ codexBin: await fakeCodexFailingTurnServer("json-interrupted-then-answered") });
@@ -2337,13 +2376,16 @@ reader.on("line", (line) => {
 async function fakeCodexFailingTurnServer(
   mode:
     | "error-notification"
-    | `ended-${"completed" | "interrupted" | "failed" | "failed-with-error" | "failed-with-schema-error"}`
-    | "system-error-then-ended-failed-with-error"
+    | `ended-${"completed" | "interrupted" | "interrupted-with-error" | "failed"}`
+    | `ended-failed-with-${"error" | "schema-error" | "overload" | "unknown-model"}`
+    | `system-error-then-ended-${"failed" | "interrupted" | "failed-with-error"}`
+    | `promise-then-ended-${"failed" | "interrupted"}`
     | "json-interrupted-then-answered"
     | "limit-notice-then-answered"
     | "system-error"
     | "system-error-then-boundary-error"
     | "system-error-then-completed"
+    | "system-error-then-completed-with-error"
     | "system-error-then-schema-error"
     | "system-error-then-schema-error-follow-up"
     | "system-error-then-retrying-schema-error"
@@ -2640,8 +2682,13 @@ reader.on("line", (line) => {
       if (mode.startsWith("system-error-then-")) {
         send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });
       }
+      if (mode.startsWith("promise-then-")) {
+        send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: true, error: { message: "stream disconnected before completion" } } });
+      }
       const status = /ended-([a-z]+)/.exec(mode)[1];
       const error = mode.endsWith("-with-error") ? { message: "out of allowance", codexErrorInfo: "usageLimitExceeded" }
+        : mode.endsWith("-with-overload") ? { message: "too busy", codexErrorInfo: "serverOverloaded" }
+        : mode.endsWith("-with-unknown-model") ? { message: "no such model", codexErrorInfo: "modelNotFound" }
         : mode.endsWith("-with-schema-error") ? { message: "Invalid schema for response_format", codexErrorInfo: "invalid_json_schema" } : null;
       send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", items: [], status, error } } });
     } else if (mode === "error-notification") {
@@ -2655,9 +2702,10 @@ reader.on("line", (line) => {
       setTimeout(() => {
         send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: false, error: { message: "boundary diagnostic", codexErrorInfo: "invalid_json_schema" } } });
       }, 75);
-    } else if (mode === "system-error-then-completed") {
+    } else if (mode === "system-error-then-completed" || mode === "system-error-then-completed-with-error") {
+      const error = mode.endsWith("-with-error") ? { message: "out of allowance", codexErrorInfo: "usageLimitExceeded" } : null;
       send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });
-      send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1" } } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", error } } });
     } else if (mode === "system-error-then-schema-error") {
       send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });
       send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: false, error: { message: "Invalid schema for response_format", codexErrorInfo: "invalid_json_schema" } } });

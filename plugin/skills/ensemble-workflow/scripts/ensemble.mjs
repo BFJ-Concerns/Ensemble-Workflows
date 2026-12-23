@@ -25500,6 +25500,7 @@ function readBoundedLines(stream, options) {
 
 // src/app-server.ts
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
+var SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal systemError without a diagnostic";
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
 var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
 var STDIN_CLOSE_EXIT_GRACE_MS = 500;
@@ -26500,7 +26501,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     const diagnostic = {
       code: void 0,
-      message: "Codex app-server reported terminal systemError without a diagnostic",
+      message: SYSTEM_ERROR_WITHOUT_DIAGNOSTIC,
       data: statusParams
     };
     turn.systemErrorDiagnosticFallback = attachAppServerDiagnostic(
@@ -26820,16 +26821,17 @@ function failureFromCompletion(params, systemError) {
   const error = asJsonObject(turn?.error);
   const status = turn?.status;
   const endedShort = status !== void 0 && status !== "completed";
-  if (error === null && systemError !== void 0) return systemError;
-  if (!endedShort && systemError === void 0) return null;
+  if (!endedShort && (error === null || systemError === void 0)) return systemError ?? null;
   const ending = `Codex ended the turn as ${typeof status === "string" ? status : renderPayloadSafely(status)}`;
   const notice = { threadId: params.threadId, turnId: turn?.id, status, error: turn?.error ?? null };
   if (error === null) {
-    const payload2 = { code: void 0, message: `${ending} and gave no error`, data: notice };
-    return attachAppServerDiagnostic(new AppServerTurnEndedError("turn/completed", payload2), appServerDiagnosticFromPayload(payload2));
+    const reported = systemError === void 0 ? "" : `${SYSTEM_ERROR_WITHOUT_DIAGNOSTIC}. `;
+    const payload2 = { code: void 0, message: `${reported}${ending} and gave no error`, data: notice };
+    const TurnError = systemError === void 0 ? AppServerTurnEndedError : AppServerSystemError;
+    return attachAppServerDiagnostic(new TurnError("turn/completed", payload2), appServerDiagnosticFromPayload(payload2));
   }
   const payload = errorPayloadFromNotification(notice);
-  return appServerTurnError("turn/completed", { ...payload, message: `${ending}: ${payload.message}` });
+  return appServerTurnError("turn/completed", endedShort ? { ...payload, message: `${ending}: ${payload.message}` } : payload);
 }
 function appServerDiagnosticFromPayload(payload) {
   return {

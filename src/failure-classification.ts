@@ -80,6 +80,21 @@ export function settlesWithoutRetry(failure: { kind: string }): boolean {
 
 /** Preserve the provider's cause and add the engine's recovery step. */
 export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+  const { failure } = evidence;
+  const diagnosed = diagnosedCause(evidence);
+  // A provider can answer a request that carries no credential with any
+  // status and any words, so a lean opencode worker's failure with no other
+  // diagnosis says what the lean start may have withheld.
+  if (diagnosed !== failure || !isLeanOpenCodeCondition(evidence) || isOpenCodeToolFailure(evidence)) return diagnosed;
+  return {
+    kind: failure.kind,
+    message: `${failure.message} (The worker was lean. If its provider needs a credential that only the project's opencode configuration ` +
+      "or an external plugin supplies, drop `lean` from the call.)"
+  };
+}
+
+/** The failure under the cause its evidence establishes, or the failure itself where it establishes none. */
+function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
   // The engine's own observation of its held worker, with no provider
   // diagnostic behind it to re-read: it keeps its kind whatever its message
@@ -89,8 +104,7 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   }
   // An opencode tool can report its own missing credentials after dispatch.
   // That diagnostic does not describe the provider's admission of the turn.
-  if (engine === "opencode" && failure.kind === "opencode-run-error" &&
-      /^opencode run failed: tool \S+ failed:/.test(failure.message)) {
+  if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
   // ZCode names a credential failure by its own reason or code, which
@@ -471,20 +485,27 @@ function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefi
 const OPENCODE_CONDITION_KINDS = new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
 
 /** How providers and their client libraries speak of a credential that is missing or refused. */
-const CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\baccess denied\b|\bforbidden\b/i;
+const CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\bauth\b|\baccess denied\b|\bforbidden\b/i;
+
+function isLeanOpenCodeCondition({ engine, lean, failure }: AttemptFailureEvidence): boolean {
+  return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
+}
+
+function isOpenCodeToolFailure({ engine, failure }: AttemptFailureEvidence): boolean {
+  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+}
 
 /**
- * Whether a lean opencode worker's failure can come from a credential its
- * lean start withheld. Providers answer a request that carries none in many
- * ways: a 401, a 403 or 407, a 400 or a gateway's 500 that says so in words,
- * or no answer where the client library finds nothing to send. For an
+ * Whether a lean opencode worker's failure reads as a missing or refused
+ * credential: a 401, a 403 or 407, a 400 or a gateway's 500 that says so in
+ * words, or no answer where the client library finds nothing to send. For an
  * ordinary worker those are weaker evidence, since its credential was sent.
  */
 function isLeanCredentialRefusal(evidence: AttemptFailureEvidence): boolean {
-  if (evidence.lean !== true || evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return false;
+  if (!isLeanOpenCodeCondition(evidence)) return false;
   const status = openCodeHttpStatus(evidence);
   if (status === 401 || status === 403 || status === 407) return true;
-  // A provider that refuses an account for its allowance has accepted the credential.
+  // An account refused for its allowance or its rate is not refused for its credential.
   const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });
   if (condition === "opencode.usage-limit" || condition === "opencode.rate-limit") return false;
   return objectField(evidence.diagnostics?.opencode, "error_type") === "provider.auth" || CREDENTIAL_WORDS.test(evidence.failure.message);

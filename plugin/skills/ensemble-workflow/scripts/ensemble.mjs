@@ -19857,11 +19857,20 @@ function settlesWithoutRetry(failure) {
   return SETTLING_FAILURE_KINDS.has(failure.kind);
 }
 function diagnoseAttemptFailure(evidence) {
+  const { failure } = evidence;
+  const diagnosed = diagnosedCause(evidence);
+  if (diagnosed !== failure || !isLeanOpenCodeCondition(evidence) || isOpenCodeToolFailure(evidence)) return diagnosed;
+  return {
+    kind: failure.kind,
+    message: `${failure.message} (The worker was lean. If its provider needs a credential that only the project's opencode configuration or an external plugin supplies, drop \`lean\` from the call.)`
+  };
+}
+function diagnosedCause(evidence) {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
   if (failure.kind === SESSION_LOST_KIND) {
     return failure;
   }
-  if (engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message)) {
+  if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
@@ -20123,9 +20132,15 @@ function openCodeProviderRule(evidence) {
   return void 0;
 }
 var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
-var CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\baccess denied\b|\bforbidden\b/i;
+var CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\bauth\b|\baccess denied\b|\bforbidden\b/i;
+function isLeanOpenCodeCondition({ engine, lean, failure }) {
+  return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
+}
+function isOpenCodeToolFailure({ engine, failure }) {
+  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+}
 function isLeanCredentialRefusal(evidence) {
-  if (evidence.lean !== true || evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return false;
+  if (!isLeanOpenCodeCondition(evidence)) return false;
   const status = openCodeHttpStatus(evidence);
   if (status === 401 || status === 403 || status === 407) return true;
   const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });

@@ -288,6 +288,7 @@ test("a lean opencode worker's credential failure names lean, and not a sign-in,
     ["Proxy Authentication Required", { http_status: 407 }],
     ["API key not valid. Please pass a valid API key.", { http_status: 400 }],
     ["No api_key passed in", { http_status: 500 }],
+    ["Missing auth header", { http_status: 400 }],
     ["Could not load the default credentials.", undefined],
     ["The security token included in the request is invalid.", undefined]
   ] as Array<[string, JsonObject | undefined]>) {
@@ -304,15 +305,25 @@ test("a lean opencode worker's credential failure names lean, and not a sign-in,
   }
   // Read as a credential failure on any worker, whatever ended the attempt.
   assert.match(diagnoseAttemptFailure(lean("API key is missing", undefined, "TurnTimeoutError")).message, /Drop `lean` from the call/);
+  const tool = lean("opencode run failed: tool bash failed: 403 Forbidden, API key is missing", undefined);
+  assert.deepEqual(diagnoseAttemptFailure(tool), tool.failure, "a tool's failure is not the provider's");
+  // Nothing here reads as a credential, but a provider can say anything to a request without one.
   for (const input of [
-    lean("opencode run failed: tool bash failed: 403 Forbidden, API key is missing", undefined),
+    lean("opencode run failed: Missing header", { http_status: 400 }),
+    lean("opencode run failed: Not Found", { http_status: 404 }),
+    lean("opencode run failed: exit code 1", undefined),
     lean("opencode run failed: this API key has used its allowance", { http_status: 429 }),
     lean("silent after a promised retry: this API key is over its rate", { http_status: 429 }, "opencode-retry-promise-broken"),
     lean("opencode run failed: add credit to this API key", { http_status: 402 }),
     lean("opencode run failed: maximum context length is 8192 tokens", { http_status: 400 }),
     lean("opencode run failed: overloaded", { http_status: 503 })
   ]) {
-    assert.deepEqual(diagnoseAttemptFailure(input), input.failure, "nothing here points at a withheld credential");
+    const failure = diagnoseAttemptFailure(input);
+    assert.equal(failure.kind, input.failure.kind);
+    assert.ok(failure.message.startsWith(`${input.failure.message} (The worker was lean.`), "the provider's own words come first");
+    assert.match(failure.message, /drop `lean` from the call/);
+    assert.deepEqual(classifyAttemptFailure({ ...input, failure }), classifyAttemptFailure(input));
+    assert.deepEqual(diagnoseAttemptFailure({ ...input, lean: false }), input.failure);
   }
   const claude = evidence({ engine: "claude", failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" }, lean: true });
   assert.match(diagnoseAttemptFailure(claude).message, /claude auth login/, "a lean Claude worker keeps the operator's sign-in");

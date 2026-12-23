@@ -1869,9 +1869,10 @@ Feedback appears only once the raiser has polled and judged the answer. Until
 then the listing is as it was before the answer: `open` with no rejection
 fields for a first answer, and still `bounced` with the earlier rejection for
 one that corrects a rejected answer. Neither says that the new answer was
-accepted or rejected. In `ensemble holds --json`, a rejection belongs to the
-new answer only if its `answer_rejection.rejected_at` is later than the moment
-that answer was put in place. An accepted answer removes the hold. A hold can
+accepted or rejected. A rejection belongs to the new answer only if its time —
+on the listing's `rejected:` line, and `answer_rejection.rejected_at` in
+`ensemble holds --json` — is later than the moment that answer was put in
+place. An accepted answer removes the hold. A hold can
 also go because its `timeoutMs` ran out, because the run ended, or because its
 raiser was found dead and the hold retired. Where the difference matters, read
 `hold_events` in the run's archive: an accepted answer has an `answered` entry
@@ -1884,9 +1885,11 @@ what became of the answer.
 
 `ensemble holds` lists the holds in the inherited scope (or every scope when
 none is set), `--scope <scope>` names a scope, and `--all` lists every scope.
-Each entry shows the hold's id, state, scope, verdicts, decision path, content,
-any rejection feedback, and the raising run's workflow name, phase, archive
-path, and agent counts as of the raise. A listed hold is `open` or `bounced`
+Each entry shows the hold's id, state, scope, verdicts, a ready
+`holds answer` command for each verdict, the JSON and decision path for
+answering by hand, content, the latest rejection's reason and time, and the
+raising run's workflow name, phase, archive path, and agent counts as of the
+raise. A listed hold is `open` or `bounced`
 (a rejected answer is waiting to be corrected). A hold whose raiser is
 provably dead is retired by whichever listing or run observes it and reported
 as `retired`, so the listing only shows holds that can still be answered.

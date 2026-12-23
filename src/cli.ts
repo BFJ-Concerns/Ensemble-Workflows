@@ -270,12 +270,16 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       }
       stdout.write(`  verdicts: ${record.verdicts.join(" | ")}\n`);
       // A listed hold is answerable by construction: the enumeration retires
-      // any whose raiser it can prove dead. The template spells a real
-      // verdict so the decider copies a valid answer rather than the
-      // placeholder.
+      // any whose raiser it can prove dead. The commands come first: they
+      // copy the nonce, place the file and report what became of the answer.
+      // The by-hand template spells a real verdict so the decider copies a
+      // valid answer rather than a placeholder.
+      for (const [index, command] of holdAnswerCommands(program, record.hold_id, record.verdicts).entries()) {
+        stdout.write(`${index === 0 ? "  answer:   " : "            "}${command}\n`);
+      }
       const [firstVerdict, ...otherVerdicts] = record.verdicts;
       stdout.write(
-        `  answer:   write {"nonce":"${record.nonce}","verdict":${JSON.stringify(firstVerdict)}} to ${record.decision_path}` +
+        `  by hand:  write {"nonce":"${record.nonce}","verdict":${JSON.stringify(firstVerdict)}} to ${record.decision_path}` +
           `${otherVerdicts.length > 0 ? ` (or use ${otherVerdicts.map((verdict) => JSON.stringify(verdict)).join(" or ")})` : ""}\n`
       );
       if (record.answer_rejection !== undefined) {
@@ -283,7 +287,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           record.answer_rejection.attempted_verdict === null
             ? record.answer_rejection.attempted_verdict_state
             : JSON.stringify(record.answer_rejection.attempted_verdict);
-        stdout.write(`  rejected: ${record.answer_rejection.reason} (${attempted})\n`);
+        stdout.write(`  rejected: ${record.answer_rejection.reason} (${attempted}) at ${record.answer_rejection.rejected_at}\n`);
       }
       for (const line of record.content.split("\n")) {
         stdout.write(`  | ${line}\n`);

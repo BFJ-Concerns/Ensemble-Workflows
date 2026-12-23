@@ -3060,15 +3060,25 @@ test("CLI holds renders real verdict choices and a bounced answer's rejection fe
   await writeFile(path.join(sharedDir, "open-hold.json"), JSON.stringify(record("open-hold", {})));
   const stdout = new CaptureStream();
 
-  assert.equal(await runEnsembleCli(["holds"], { cwd: directory, stdout, stderr: new CaptureStream(), env: { XDG_DATA_HOME: dataHome } }), 0);
+  assert.equal(await runEnsembleCli(["holds"], { cwd: directory, stdout, stderr: new CaptureStream(), programName: "node /opt/ensemble.mjs", env: { XDG_DATA_HOME: dataHome } }), 0);
   assert.match(stdout.text(), /verdicts: approve \| reject/);
+  // Each verdict's ready command comes first, then the form for a decider
+  // writing the file by hand.
+  assert.ok(
+    stdout.text().includes(
+      "  answer:   node /opt/ensemble.mjs holds answer 'open-hold' --verdict='approve'\n" +
+        "            node /opt/ensemble.mjs holds answer 'open-hold' --verdict='reject'\n" +
+        '  by hand:  write {"nonce":"open-hold-nonce"'
+    ),
+    stdout.text()
+  );
   // The template spells an accepted verdict and names the alternatives, so a
   // decider copying it writes an answer the runtime accepts.
   assert.match(stdout.text(), /"verdict":"approve".*\(or use "reject"\)/);
   assert.match(stdout.text(), /"nonce":"open-hold-nonce","verdict":"approve"/);
   assert.doesNotMatch(stdout.text(), /"verdict":"…"/);
   // The bounced answer's feedback rides the listing; the untouched hold has none.
-  assert.match(stdout.text(), /rejected: invalid-verdict \("later"\)/);
+  assert.match(stdout.text(), /rejected: invalid-verdict \("later"\) at 1970-01-01T00:00:00\.001Z$/m);
   assert.equal(stdout.text().match(/rejected: /g)?.length, 1);
 });
 

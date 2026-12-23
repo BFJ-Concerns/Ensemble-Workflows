@@ -58,25 +58,22 @@ const PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
  * What Claude Code draws when it hands its terminal to a prompt editor, and
  * draws once more as it takes the terminal back (measured on 2.1.357, for
  * editors that stay open, that exit at once and that cannot be started).
- * Spacing is left out: on a cleared screen without colour, Claude Code steps
- * the cursor over a blank instead of writing it.
  */
-const PROMPT_EDITOR_OPEN = /Saveandclosetheeditortocontinue/g;
+const PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
 /** What Claude Code says, on a line of its own, about an editor that would not start or that failed. */
-const PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
+const PROMPT_EDITOR_NOTICE = /^ *((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?) *\n/gm;
 /**
- * How long to look for that notice before giving its absence as the answer.
- * Claude Code shows one notice at a time, so this one can wait some seconds
- * behind another; an editor that exits cleanly leaves none. The notice of
- * the first attachment's editor is as good an account as the second's.
+ * How long to look for that notice before giving its absence as the answer:
+ * an editor that exits cleanly leaves none. Claude Code shows one notice at
+ * a time, each for about eight seconds, so this one can wait behind another.
  */
-const PROMPT_EDITOR_NOTICE_WAIT_MS = 4_000;
+const PROMPT_EDITOR_NOTICE_WAIT_MS = 9_000;
 /** What Claude Code shows, on a line of its own, when nothing names an editor and it finds none installed. */
-const NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL\.\s*$/m;
+const NO_PROMPT_EDITOR = /^ *No editor is configured\. Set \$EDITOR or \$VISUAL\. *\n/m;
 /**
- * How long the copy helper has to run before that notice is believed. It
- * stays on the pane for some seconds, so the one an earlier attachment's
- * Ctrl+G drew can still be showing while the helper starts.
+ * How long Claude Code has to open an editor before that notice is believed.
+ * It shows no second copy while one is still up, so the notice an earlier
+ * attachment's Ctrl+G drew has to count for the next one's as well.
  */
 const NO_PROMPT_EDITOR_GRACE_MS = 2_000;
 /** What a delivery that waited out its bound says of the case it cannot tell apart. */
@@ -1114,6 +1111,14 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       const payload = path.join(socketDir, "prompt.txt");
       const editor = path.join(socketDir, "editor.cjs");
       const copied = path.join(socketDir, "copied");
+      // What Claude Code draws from the first Ctrl+G to the end of the
+      // delivery, whichever attachment it is drawn on. It outlasts an editor
+      // too brief to be seen running and a notice that has left the screen.
+      // Without it those go unseen, and the delivery is otherwise unaffected.
+      const screen = path.join(socketDir, "screen");
+      const record = (): Promise<CommandResult> => this.#run(this.#tmuxBin, [
+        ...server, "pipe-pane", "-t", valve, tmuxShellCommand(`exec cat >> ${shellQuote(screen)}`)
+      ]);
       // The helper takes only Claude's editor filename on argv. All payload
       // bytes remain in private files, independent of argv and tmux caps.
       await writeFile(editor, `#!${process.execPath}
@@ -1129,6 +1134,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
           "--", tmuxCommandArgument(this.#claudeBin), "attach", tmuxCommandArgument(handle.id)
         ], { input: null, env: { ...this.#env, VISUAL: editor, EDITOR: editor } });
         if (!created.ok) return refused("tmux new-session", created);
+        if (attachment > 1) await record();
 
         await delay(this.#valveAttachSettleMs, signal);
         const copyDeadline = Date.now() + this.#valveDeliveryTimeoutMs;
@@ -1166,14 +1172,12 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         // An editor already open on the prompt is somebody's draft: it is
         // neither evidence about this Ctrl+G nor the valve's to close.
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
-        // Everything Claude Code draws from here on, which outlasts an
-        // editor too brief to be seen running. Without the recording such an
-        // editor goes unseen, and the delivery is otherwise unaffected.
-        const screen = path.join(socketDir, `screen-${attachment}`);
-        await this.#run(this.#tmuxBin, [...server, "pipe-pane", "-t", valve, tmuxShellCommand(`exec cat > ${shellQuote(screen)}`)]);
+        // A notice drawn before the first Ctrl+G is not about this delivery.
+        if (attachment === 1) await record();
+        const drawnBefore = (await readFile(screen).catch(() => Buffer.alloc(0))).length;
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
-        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, screen, drafts, deadline: copyDeadline }, signal);
+        const found = await this.#awaitPromptCopy({ handle, editor, copied, screen, drawnBefore, drafts, deadline: copyDeadline }, signal);
         if (found === "copied") break;
         if (found === "timeout") {
           const timedOut = await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
@@ -1183,7 +1187,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         // new attachment makes the valve the last client to have attached.
         const closed = await this.#closePromptEditors(handle, editor, drafts, signal);
         if (!closed || attachment === VALVE_ATTACHMENTS) {
-          const notice = found.kind === "ended" ? await this.#promptEditorNotice(server, valve, signal) : null;
+          const notice = found.kind === "ended" ? await promptEditorNotice(screen, signal) : null;
           return { submitted: false, otherEditor: true, reason: otherEditorAccount(found, notice, closed) };
         }
         await this.#run(this.#tmuxBin, [...server, "kill-server"]);
@@ -1214,7 +1218,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
    * its deadline.
    */
   async #awaitPromptCopy(
-    delivery: { handle: ClaudeSessionHandle; server: string[]; valve: string; editor: string; copied: string; screen: string; drafts: ReadonlySet<number>; deadline: number },
+    delivery: { handle: ClaudeSessionHandle; editor: string; copied: string; screen: string; drawnBefore: number; drafts: ReadonlySet<number>; deadline: number },
     signal?: AbortSignal
   ): Promise<"copied" | "timeout" | PromptEditorMiss> {
     let editorEnded = false;
@@ -1235,14 +1239,11 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== undefined) return { kind: "open", command: other.command };
-        if (now >= believeNotice) {
-          const pane = await this.#run(this.#tmuxBin, [...delivery.server, "capture-pane", "-p", "-t", delivery.valve], signal);
-          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { kind: "none" };
-        }
+        const drawn = await readFile(delivery.screen).catch(() => Buffer.alloc(0));
+        const handovers = drawnText(drawn.subarray(delivery.drawnBefore)).match(PROMPT_EDITOR_OPEN)?.length ?? 0;
+        if (handovers === 0 && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
-        const drawn = await readFile(delivery.screen, "utf8").catch(() => "");
-        const letters = stripVTControlCharacters(drawn).replace(/\s+/g, "");
-        editorEnded = (letters.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        editorEnded = handovers > 1;
         if (editorEnded) continue;
       }
       await delay(50, signal);
@@ -1283,19 +1284,6 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
   async #terminalOf(pid: number): Promise<string | null> {
     const input = await readlink(path.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
-  }
-
-  /** Claude Code's own account of an editor that would not start or that failed, or null where it gives none. */
-  async #promptEditorNotice(server: string[], valve: string, signal?: AbortSignal): Promise<string | null> {
-    const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
-    for (;;) {
-      const pane = await this.#run(this.#tmuxBin, [...server, "capture-pane", "-p", "-t", valve], signal);
-      const notice = pane.ok ? PROMPT_EDITOR_NOTICE.exec(pane.stdout)?.[1] : undefined;
-      if (notice !== undefined) return notice;
-      if (!pane.ok || Date.now() >= deadline) return null;
-      await delay(PROMPT_EDITOR_CHECK_MS, signal);
-      signal?.throwIfAborted();
-    }
   }
 
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -1805,6 +1793,35 @@ function normaliseState(state: unknown): ClaudeSessionState {
 function refused(step: string, result: CommandResult): ValveSubmission {
   const said = result.stderr.trim() || result.stdout.trim() || "exited without a message";
   return { submitted: false, reason: `${step} failed: ${boundedEvidence(said)}` };
+}
+
+// eslint-disable-next-line no-control-regex -- terminal control sequences are what these match
+const [MOVE_ALONG_LINE, MOVE_OFF_LINE] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g];
+
+/**
+ * The text in a recording of a terminal, one line for each line drawn. A
+ * move along a line stands for the blanks it passes over, which is how
+ * Claude Code draws them on a cleared screen without colour; any other move
+ * ends the line.
+ */
+function drawnText(recording: Buffer): string {
+  const moved = recording.toString("utf8")
+    .replace(MOVE_ALONG_LINE, " ")
+    .replace(MOVE_OFF_LINE, "\n");
+  return stripVTControlCharacters(moved).replace(/ +/g, " ");
+}
+
+/** Claude Code's latest account of an editor that would not start or that failed, or null where it gives none. */
+async function promptEditorNotice(screen: string, signal?: AbortSignal): Promise<string | null> {
+  const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
+  for (;;) {
+    const drawn = await readFile(screen).catch(() => Buffer.alloc(0));
+    const notice = [...drawnText(drawn).matchAll(PROMPT_EDITOR_NOTICE)].at(-1)?.[1];
+    if (notice !== undefined) return notice;
+    if (Date.now() >= deadline) return null;
+    await delay(PROMPT_EDITOR_CHECK_MS, signal);
+    signal?.throwIfAborted();
+  }
 }
 
 /** Why a prompt never reached the copy helper; `notice` is what Claude Code said of an editor that ended, if anything. */

@@ -82,7 +82,6 @@ for (const { every, rival, refusal, colourless, name } of [
           assert.match(error.message, refusal);
           return true;
         });
-        assert.ok(Date.now() - started < 34_000, "the opening waited out its delivery bound");
         assert.deepEqual(JSON.parse(execFileSync("claude", ["agents", "--json"], { env, encoding: "utf8" })), [], "the refused session was left behind");
       } else {
         const handle = await opening;

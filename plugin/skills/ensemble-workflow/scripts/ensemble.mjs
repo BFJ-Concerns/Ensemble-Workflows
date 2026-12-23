@@ -21949,10 +21949,10 @@ var VALVE_PANE_CAPTURE_TIMEOUT_MS = 2e3;
 var VALVE_ATTACHMENTS = 2;
 var PROMPT_EDITOR_CHECK_MS = 500;
 var PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
-var PROMPT_EDITOR_OPEN = /Saveandclosetheeditortocontinue/g;
-var PROMPT_EDITOR_NOTICE = /^\s*((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?)\s*$/m;
-var PROMPT_EDITOR_NOTICE_WAIT_MS = 4e3;
-var NO_PROMPT_EDITOR = /^\s*No editor is configured\. Set \$EDITOR or \$VISUAL\.\s*$/m;
+var PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+var PROMPT_EDITOR_NOTICE = /^ *((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?) *\n/gm;
+var PROMPT_EDITOR_NOTICE_WAIT_MS = 9e3;
+var NO_PROMPT_EDITOR = /^ *No editor is configured\. Set \$EDITOR or \$VISUAL\. *\n/m;
 var NO_PROMPT_EDITOR_GRACE_MS = 2e3;
 var UNSEEN_EDITOR_ACCOUNT = "an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: another terminal attaching to the session can cause that";
 var OWNER_FILENAME = "owner.json";
@@ -22478,6 +22478,14 @@ var ClaudeCliControlPlane = class {
       const payload = path17.join(socketDir, "prompt.txt");
       const editor = path17.join(socketDir, "editor.cjs");
       const copied = path17.join(socketDir, "copied");
+      const screen = path17.join(socketDir, "screen");
+      const record = () => this.#run(this.#tmuxBin, [
+        ...server,
+        "pipe-pane",
+        "-t",
+        valve,
+        tmuxShellCommand(`exec cat >> ${shellQuote(screen)}`)
+      ]);
       await writeFile6(editor, `#!${process.execPath}
         const fs = require("node:fs");
         fs.copyFileSync(${JSON.stringify(payload)}, process.argv.at(-1));
@@ -22498,6 +22506,7 @@ var ClaudeCliControlPlane = class {
           tmuxCommandArgument(handle.id)
         ], { input: null, env: { ...this.#env, VISUAL: editor, EDITOR: editor } });
         if (!created.ok) return refused("tmux new-session", created);
+        if (attachment > 1) await record();
         await delay(this.#valveAttachSettleMs, signal);
         const copyDeadline = Date.now() + this.#valveDeliveryTimeoutMs;
         if (attachment === 1) {
@@ -22520,11 +22529,11 @@ var ClaudeCliControlPlane = class {
           await writeFile6(payload, sent, { mode: 384 });
         }
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
-        const screen = path17.join(socketDir, `screen-${attachment}`);
-        await this.#run(this.#tmuxBin, [...server, "pipe-pane", "-t", valve, tmuxShellCommand(`exec cat > ${shellQuote(screen)}`)]);
+        if (attachment === 1) await record();
+        const drawnBefore = (await readFile9(screen).catch(() => Buffer.alloc(0))).length;
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
-        const found = await this.#awaitPromptCopy({ handle, server, valve, editor, copied, screen, drafts, deadline: copyDeadline }, signal);
+        const found = await this.#awaitPromptCopy({ handle, editor, copied, screen, drawnBefore, drafts, deadline: copyDeadline }, signal);
         if (found === "copied") break;
         if (found === "timeout") {
           const timedOut = await this.#valveTimeout(server, valve, "prompt editor did not finish copying", signal);
@@ -22532,7 +22541,7 @@ var ClaudeCliControlPlane = class {
         }
         const closed = await this.#closePromptEditors(handle, editor, drafts, signal);
         if (!closed || attachment === VALVE_ATTACHMENTS) {
-          const notice = found.kind === "ended" ? await this.#promptEditorNotice(server, valve, signal) : null;
+          const notice = found.kind === "ended" ? await promptEditorNotice(screen, signal) : null;
           return { submitted: false, otherEditor: true, reason: otherEditorAccount(found, notice, closed) };
         }
         await this.#run(this.#tmuxBin, [...server, "kill-server"]);
@@ -22577,14 +22586,11 @@ var ClaudeCliControlPlane = class {
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== void 0) return { kind: "open", command: other.command };
-        if (now >= believeNotice) {
-          const pane = await this.#run(this.#tmuxBin, [...delivery.server, "capture-pane", "-p", "-t", delivery.valve], signal);
-          if (pane.ok && NO_PROMPT_EDITOR.test(pane.stdout)) return { kind: "none" };
-        }
+        const drawn = await readFile9(delivery.screen).catch(() => Buffer.alloc(0));
+        const handovers = drawnText(drawn.subarray(delivery.drawnBefore)).match(PROMPT_EDITOR_OPEN)?.length ?? 0;
+        if (handovers === 0 && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
-        const drawn = await readFile9(delivery.screen, "utf8").catch(() => "");
-        const letters = stripVTControlCharacters(drawn).replace(/\s+/g, "");
-        editorEnded = (letters.match(PROMPT_EDITOR_OPEN)?.length ?? 0) > 1;
+        editorEnded = handovers > 1;
         if (editorEnded) continue;
       }
       await delay(50, signal);
@@ -22620,18 +22626,6 @@ var ClaudeCliControlPlane = class {
   async #terminalOf(pid) {
     const input = await readlink(path17.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
-  }
-  /** Claude Code's own account of an editor that would not start or that failed, or null where it gives none. */
-  async #promptEditorNotice(server, valve, signal) {
-    const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
-    for (; ; ) {
-      const pane = await this.#run(this.#tmuxBin, [...server, "capture-pane", "-p", "-t", valve], signal);
-      const notice = pane.ok ? PROMPT_EDITOR_NOTICE.exec(pane.stdout)?.[1] : void 0;
-      if (notice !== void 0) return notice;
-      if (!pane.ok || Date.now() >= deadline) return null;
-      await delay(PROMPT_EDITOR_CHECK_MS, signal);
-      signal?.throwIfAborted();
-    }
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
   async #closePromptEditors(handle, helper, drafts, signal) {
@@ -23080,6 +23074,22 @@ function normaliseState(state) {
 function refused(step, result) {
   const said = result.stderr.trim() || result.stdout.trim() || "exited without a message";
   return { submitted: false, reason: `${step} failed: ${boundedEvidence(said)}` };
+}
+var [MOVE_ALONG_LINE, MOVE_OFF_LINE] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g];
+function drawnText(recording) {
+  const moved = recording.toString("utf8").replace(MOVE_ALONG_LINE, " ").replace(MOVE_OFF_LINE, "\n");
+  return stripVTControlCharacters(moved).replace(/ +/g, " ");
+}
+async function promptEditorNotice(screen, signal) {
+  const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
+  for (; ; ) {
+    const drawn = await readFile9(screen).catch(() => Buffer.alloc(0));
+    const notice = [...drawnText(drawn).matchAll(PROMPT_EDITOR_NOTICE)].at(-1)?.[1];
+    if (notice !== void 0) return notice;
+    if (Date.now() >= deadline) return null;
+    await delay(PROMPT_EDITOR_CHECK_MS, signal);
+    signal?.throwIfAborted();
+  }
 }
 function otherEditorAccount(miss, notice, closed) {
   const opened = miss.kind === "none" ? "Claude Code found no prompt editor to open, although Ensemble had set one" : miss.kind === "open" ? `Claude Code opened an editor other than the one Ensemble set for the prompt (${boundedEvidence(miss.command, 200)})` : "Claude Code came back from its prompt editor without the one Ensemble set having run " + (notice === null ? "(it gave no reason)" : `(it said: ${boundedEvidence(notice, 200)})`);

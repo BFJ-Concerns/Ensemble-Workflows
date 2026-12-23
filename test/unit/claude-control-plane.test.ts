@@ -899,9 +899,19 @@ async function installValveStubs(dir: string, mode = "exact") {
     const recorder = path.join(root, "test-recorder.sh");
     if (command[0] === "pipe-pane") {
       writeFileSync(recorder, command.at(-1).replaceAll("##", "#").replaceAll("%%", "%"));
-      process.exit(0);
     }
     const draw = text => execFileSync("sh", ["-c", readFileSync(recorder, "utf8")], { input: text });
+    const attached = existsSync(state) ? JSON.parse(readFileSync(state, "utf8")).attachments : 0;
+    // A notice as Claude Code 2.1.357 draws it without colour. It shows no
+    // second copy while one is up, so a new attachment's first drawing can be
+    // the only one that carries it.
+    const unstartable = "\\x1b[H\\r\\x1b[2C\\x1b[19BCouldn't\\x1b[12Gopen\\x1b[17GDangling:\\x1b[27GENOENT: no such file or directory, posix_spawn '/bin\u2026\\x1b[24;1H";
+    const unconfigured = "\\x1b[H\\r\\x1b[30C\\x1b[19BNo\\x1b[34Geditor\\x1b[41Gis\\x1b[44Gconfigured.\\x1b[56GSet\\x1b[60G$EDITOR or $VISUAL.\\x1b[1B\u2500\u2500";
+    if (command[0] === "pipe-pane") {
+      if (attached === 2 && mode === "editor-unstartable") draw(unstartable);
+      if (attached === 2 && mode.startsWith("no-editor")) draw(unconfigured);
+      process.exit(0);
+    }
     // The line as Claude Code 2.1.357 draws it on lending the terminal, and
     // as it draws it on taking the terminal back with colour and without.
     const lent = "                     Save and close the editor to continue\u2026\\x1b[K";
@@ -925,12 +935,19 @@ async function installValveStubs(dir: string, mode = "exact") {
         console.error("no server running");
         process.exit(1);
       }
-      console.log(mode === "no-editor" ? "                 No editor is configured. Set $EDITOR or $VISUAL.\\n> " :
-        mode === "editor-unstartable" ? "  Couldn't open Dangling: ENOENT: no such file or directory, posix_spawn '/bin\u2026  \\n> " : "Input needed");
+      console.log("Input needed");
     }
     // Claude Code taking its prompt somewhere other than the valve's helper.
     if (step === "C-g" && (mode === "editor-unstartable" || (mode === "brief-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
       draw(lent + (mode === "brief-editor-once" ? colourlessBack : back));
+      process.exit(0);
+    }
+    if (step === "C-g" && mode.startsWith("no-editor") && attached === 1) draw(unconfigured);
+    if (step === "C-g" && mode === "no-editor-once" && attached === 2) {
+      // The helper is slow to start while the first attachment's notice shows.
+      draw(lent);
+      const { editor } = JSON.parse(readFileSync(state, "utf8"));
+      spawn("sh", ["-c", 'sleep 3; exec "$0" "$1"', editor, target], { detached: true, stdio: "ignore" }).unref();
       process.exit(0);
     }
     if (step === "C-g" && mode === "wrapped-editor") {
@@ -940,9 +957,9 @@ async function installValveStubs(dir: string, mode = "exact") {
     }
     const launch = ${JSON.stringify(path.join(dir, "launch.json"))};
     const launched = existsSync(launch) ? JSON.parse(readFileSync(launch, "utf8")) : null;
-    if (step === "C-g" && launched?.model !== "fallback" && (mode === "no-editor" || mode === "other-editor" ||
+    if (step === "C-g" && launched?.model !== "fallback" && (mode.startsWith("no-editor") || mode === "other-editor" ||
       (mode === "other-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
-      if (mode !== "no-editor") spawn(${JSON.stringify(path.join(dir, "vi"))}, ["+1", ${JSON.stringify(path.join(dir, "claude-prompt-0b1c-2d.md"))}], {
+      if (!mode.startsWith("no-editor")) spawn(${JSON.stringify(path.join(dir, "vi"))}, ["+1", ${JSON.stringify(path.join(dir, "claude-prompt-0b1c-2d.md"))}], {
         detached: true, stdio: "ignore", env: { ...process.env, [${JSON.stringify(WORKER_MARKER_VARIABLE)}]: launched?.name ?? ${JSON.stringify(handleName)} }
       }).unref();
       process.exit(0);
@@ -1106,6 +1123,17 @@ test("a prompt whose editor came and went is taken back by attaching again", asy
     restoreEnv("TMUX_TMPDIR", saved);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a notice left from the first attachment does not condemn a copy helper that is slow to start", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-slow-helper-"));
+  try {
+    const stub = await installValveStubs(dir, "no-editor-once");
+    const control = new ClaudeCliControlPlane({ claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0 });
+    assert.deepEqual(await control.steer(stub.handle, "whole turn"), { submitted: true });
+    const rows = (await readFile(stub.transcript, "utf8")).trim().split("\n");
+    assert.equal(JSON.parse(rows.at(-1)!).message.content, "whole turn");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("an editor that hides the prompt file is known by the session's terminal, and nothing else on the session is closed", async () => {

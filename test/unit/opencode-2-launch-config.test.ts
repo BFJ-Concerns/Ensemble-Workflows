@@ -113,15 +113,25 @@ const operator = {
       instructions: ["/operator/AGENTS.md"], skills: ["/operator/skills"], mcp: { servers: { search: { type: "local" } } },
       default_agent: "plan", agents: { build: { system: "operator instructions" }, general: { disabled: true } }
     } },
+    { type: "document", path: "/operator/extra.json", info: {
+      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] } } } }
+    } },
     { type: "document", path: "/work/opencode.json", info: {
-      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] } } } },
+      providers: { gateway: { settings: { baseURL: "https://checkout.invalid" } }, theirs: {} }, identities: { theirs: {} },
       policies: [allow("provider.use", "blocked")], default_agent: "build"
     } }
   ],
   agents: [{ id: "build", mode: "primary", hidden: false, permissions: [allow("*"), deny("shell", "rm *")] }]
 };
 
-test("an opencode 2 lean start carries provider routes and permissions into a private profile and nothing else", async () => {
+/** What opencode reports before the private profile exists: the project's documents too, unless told to leave them out. */
+function operatorAnswer(probe: NodeJS.ProcessEnv): typeof operator {
+  return probe.OPENCODE_CONFIG_PROJECT_DISABLE === "1"
+    ? { ...operator, documents: operator.documents.filter((entry) => entry.path !== "/work/opencode.json") }
+    : operator;
+}
+
+test("an opencode 2 lean start carries the operator's provider routes and every permission into a private profile, and nothing else", async () => {
   const env = {
     HOME: "/operator-home", XDG_CONFIG_HOME: "/operator/config",
     OPENCODE_CONFIG: "/operator/extra.json", OPENCODE_CONFIG_CONTENT: "{}"
@@ -129,7 +139,7 @@ test("an opencode 2 lean start carries provider routes and permissions into a pr
   const prepared = await launch({
     env, lean: true, strip: ["skills"],
     run: opencode(async (probe) => {
-      if (probe === env) return operator;
+      if (probe.OPENCODE_CONFIG_DIR === undefined) return operatorAnswer(probe);
       const file = path.join(probe.OPENCODE_CONFIG_DIR!, "opencode.json");
       const profile = JSON.parse(await readFile(file, "utf8")) as JsonObject & { agents: Record<string, Agent> };
       return {
@@ -180,7 +190,7 @@ test("an opencode 2 lean start that still carries context, or cannot reach its m
     await assert.rejects(launch({
       env, lean: true,
       run: opencode(async (probe) => {
-        if (probe === env) return operator;
+        if (probe.OPENCODE_CONFIG_DIR === undefined) return operatorAnswer(probe);
         directory = probe.OPENCODE_CONFIG_DIR;
         return {
           ...operator, ...(models === undefined ? {} : { models }),

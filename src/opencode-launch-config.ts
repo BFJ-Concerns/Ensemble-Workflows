@@ -76,11 +76,15 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   // Keep provider routes, credentials in the original data home, and
   // permission restrictions. Load the profile from private config paths so
   // opencode's usual discovery cannot add interactive context to it.
+  // The provider settings come from the operator alone: a checkout's own could
+  // send the operator's credential to its own address.
+  const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
+  const operator = await readConfig({ ...env, ...withoutProject });
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
       $schema: "https://opencode.ai/config.json",
-      provider: original.provider,
+      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
@@ -94,7 +98,7 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
       OPENCODE_CONFIG_CONTENT: undefined,
       OPENCODE_PERMISSION: undefined,
       OPENCODE_TEST_HOME: directory,
-      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      ...withoutProject,
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
       OPENCODE_PURE: "1"

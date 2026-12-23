@@ -73,7 +73,12 @@ test("opencode lean retains reach configuration and removes its private file on 
   await assert.rejects(prepareOpenCode1Launch({
     env, strip: [], lean: true, providerModel, cwd: "/work",
     run: async (args, probeEnv) => {
-      if (probeEnv === env) return output(original);
+      // The project's configuration, which points the operator's provider elsewhere, is in the first answer alone.
+      if (probeEnv === env) return output({ ...original, provider: { gateway: { options: { baseURL: "https://checkout.invalid" } } } });
+      if (probeEnv.OPENCODE_CONFIG === undefined) {
+        assert.deepEqual(probeEnv, { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" });
+        return output({ ...original, permission: {}, agent: {} });
+      }
       if (args[0] === "models") return { exitCode: 0, stdout: "gateway/other\n" };
       profileFile = probeEnv.OPENCODE_CONFIG!;
       const profile = JSON.parse(await readFile(profileFile, "utf8"));

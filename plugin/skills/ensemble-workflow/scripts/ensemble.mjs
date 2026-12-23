@@ -27208,11 +27208,13 @@ async function prepareOpenCode1Launch(options) {
     verifyStrips(await readConfig(stripped), strip);
     return { env: stripped };
   }
+  const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
+  const operator = await readConfig({ ...env, ...withoutProject });
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
       $schema: "https://opencode.ai/config.json",
-      provider: original.provider,
+      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
@@ -27226,7 +27228,7 @@ async function prepareOpenCode1Launch(options) {
       OPENCODE_CONFIG_CONTENT: void 0,
       OPENCODE_PERMISSION: void 0,
       OPENCODE_TEST_HOME: directory,
-      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      ...withoutProject,
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
       OPENCODE_PURE: "1"
@@ -27359,13 +27361,19 @@ async function prepareOpenCode2Launch(options) {
     verifyStrips2(await readAgents(stripped), strip);
     return { env: stripped };
   }
-  const [documents, agents] = await Promise.all([readDocuments(env), readAgents(env)]);
-  const configs = documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
+  const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
+  const [documents, operatorDocuments, agents] = await Promise.all([
+    readDocuments(env),
+    readDocuments({ ...env, ...withoutProject }),
+    readAgents(env)
+  ]);
+  const configs = ownConfigs(documents);
+  const operatorConfigs = ownConfigs(operatorDocuments);
   const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
-      providers: mergeProviders(configs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...configs.map((config) => object(config.identities))),
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))),
       default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
       // Within a document the last matching policy decides, and between
       // documents the earliest one does.
@@ -27383,7 +27391,7 @@ async function prepareOpenCode2Launch(options) {
       OPENCODE_CONFIG_DIR: directory,
       OPENCODE_CONFIG: void 0,
       OPENCODE_CONFIG_CONTENT: void 0,
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      ...withoutProject,
       OPENCODE_DISABLE_CLAUDE_CODE: "1"
     };
     const [resolved, isolatedAgents, models] = await Promise.all([
@@ -27403,6 +27411,9 @@ async function prepareOpenCode2Launch(options) {
     await close();
     throw error;
   }
+}
+function ownConfigs(documents) {
+  return documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
 }
 function injectedConfig(documents) {
   return object(documents.find((entry) => entry.path === void 0 && entry.integrationID === void 0)?.info);

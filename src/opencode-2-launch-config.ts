@@ -81,15 +81,19 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
     return { env: stripped };
   }
 
-  const [documents, agents] = await Promise.all([readDocuments(env), readAgents(env)]);
-  // An organisation's documents, which carry an integration's id, reach the
-  // isolated configuration by themselves.
-  const configs = documents.filter((entry) => entry.integrationID === undefined).map((entry) => object(entry.info));
+  // The project's permissions still bind a lean worker. Its provider settings
+  // do not: a checkout could send the operator's credential to its own address.
+  const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
+  const [documents, operatorDocuments, agents] = await Promise.all([
+    readDocuments(env), readDocuments({ ...env, ...withoutProject }), readAgents(env)
+  ]);
+  const configs = ownConfigs(documents);
+  const operatorConfigs = ownConfigs(operatorDocuments);
   const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
-      providers: mergeProviders(configs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...configs.map((config) => object(config.identities))) as JsonObject,
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))) as JsonObject,
       default_agent: configs.findLast((config) => config.default_agent !== undefined)?.default_agent,
       // Within a document the last matching policy decides, and between
       // documents the earliest one does.
@@ -109,7 +113,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
       OPENCODE_CONFIG_DIR: directory,
       OPENCODE_CONFIG: undefined,
       OPENCODE_CONFIG_CONTENT: undefined,
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      ...withoutProject,
       OPENCODE_DISABLE_CLAUDE_CODE: "1"
     };
     const [resolved, isolatedAgents, models] = await Promise.all([
@@ -131,6 +135,14 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
     await close();
     throw error;
   }
+}
+
+/**
+ * The documents a lean profile is built from. An organisation's, which carry
+ * an integration's id, reach the isolated configuration by themselves.
+ */
+function ownConfigs(documents: JsonObject[]): JsonObject[] {
+  return documents.filter((entry) => entry.integrationID === undefined).map((entry) => object(entry.info));
 }
 
 /** The configuration given in OPENCODE_CONFIG_CONTENT, the one document opencode reads from no file. */

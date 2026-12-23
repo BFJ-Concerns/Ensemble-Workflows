@@ -16,6 +16,11 @@ const REQUEST_FAULTS: ReadonlySet<string> = new Set([
   "invalid_argument", "out_of_range", "not_found"
 ].map(letters));
 
+/** Whether a name, or a part of one such as `Error: Bad Request`, is a request fault's. */
+function isRequestFault(name: string): boolean {
+  return name.split(":").some((part) => REQUEST_FAULTS.has(letters(part)));
+}
+
 /** A name by its letters alone, since gateways write one name as `BAD_REQUEST`, `Bad Request` or `BadRequest`. */
 function letters(name: string): string {
   return name.toLowerCase().replace(/[^a-z]/g, "");
@@ -30,5 +35,5 @@ function letters(name: string): string {
  * and opencode's are by their status alone.
  */
 export function namesRequestFault(names: readonly (string | null)[], message: string): boolean {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(letters(name)));
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && isRequestFault(name));
 }

@@ -20598,13 +20598,19 @@ function saysRefused(text) {
 function providerErrorCodes(responseBody) {
   const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
   if (response === null) return [];
-  const error = isRecord(response.error) ? response.error : response;
-  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
-  return [...new Set(codes)];
+  return [...new Set([...namingFields(response), response.error].filter(isCode))];
 }
 function responseErrorNames(message) {
-  const body = jsonIn(message);
-  return body === null ? [] : providerErrorCodes(body.text);
+  const response = errorResponse(jsonIn(message)?.value);
+  if (response === null) return [];
+  return [...namingFields(response).filter((name) => typeof name === "string"), ...[response.error].filter(isCode)];
+}
+function namingFields(response) {
+  const error = isRecord(response.error) ? response.error : response;
+  return [error.code, error.type, error.status];
+}
+function isCode(value) {
+  return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
 var REFUSAL = (() => {
@@ -20694,11 +20700,14 @@ var REQUEST_FAULTS = new Set([
   "out_of_range",
   "not_found"
 ].map(letters));
+function isRequestFault(name) {
+  return name.split(":").some((part) => REQUEST_FAULTS.has(letters(part)));
+}
 function letters(name) {
   return name.toLowerCase().replace(/[^a-z]/g, "");
 }
 function namesRequestFault(names, message) {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(letters(name)));
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && isRequestFault(name));
 }
 
 // src/failure-classification.ts
@@ -28521,9 +28530,13 @@ async function removeSealed(directory) {
 import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
 import path23 from "node:path";
 var REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
 function agyReportedError(words) {
-  const reported = REPORTED_ERROR.exec(words);
+  return readError(REPORTED_ERROR, words);
+}
+function readError(form, words) {
+  const reported = form.exec(words);
   if (reported === null) return null;
   const [head, name = "", status] = reported;
   return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
@@ -28559,7 +28572,7 @@ var AgyServerLog = class {
       return null;
     }
     const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === void 0 ? null : agyReportedError(words.replace(TRANSPORT_ERROR, "").trimStart());
+    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trimStart());
   }
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
   async #file() {

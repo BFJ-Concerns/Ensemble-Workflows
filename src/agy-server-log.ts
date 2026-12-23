@@ -11,11 +11,19 @@ export interface AgyReportedError {
 }
 
 /**
- * How agy writes a provider's error: `INTERNAL (code 500): …`,
+ * How agy's words give a provider's error: `INTERNAL (code 500): …`,
  * `request failed (code 502): …` or `request failed with empty body (code 500)`.
  * The name is the provider's own text, in any case and with any spacing.
+ * Words with a colon first are read as a message that quotes an error.
  */
 const REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+
+/**
+ * The same in agy's log, where whatever stands before the status is the
+ * name, a colon in it or not. A request that got no response is logged as
+ * `request failed: …`.
+ */
+const LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 
 /**
  * What agy's log puts before that on its own connection to Google, the
@@ -25,7 +33,11 @@ const TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(
 
 /** The error agy's words open with, or null where they open with none. */
 export function agyReportedError(words: string): AgyReportedError | null {
-  const reported = REPORTED_ERROR.exec(words);
+  return readError(REPORTED_ERROR, words);
+}
+
+function readError(form: RegExp, words: string): AgyReportedError | null {
+  const reported = form.exec(words);
   if (reported === null) return null;
   const [head, name = "", status] = reported;
   return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
@@ -77,7 +89,7 @@ export class AgyServerLog {
       return null;
     }
     const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === undefined ? null : agyReportedError(words.replace(TRANSPORT_ERROR, "").trimStart());
+    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trimStart());
   }
 
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */

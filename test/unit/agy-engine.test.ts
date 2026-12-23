@@ -587,6 +587,10 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["Gateway failure", "error (code 501): Gateway failure", outage],
     ["Internal server error", "invalid_argument (code 501): Internal server error", other],
     ["Internal server error", "Bad Request (code 501): Internal server error", other],
+    ["Gateway failure", "Error: Internal Server Error (code 501): Gateway failure", outage],
+    ["Gateway failure", "Error: Bad Request (code 501): Gateway failure", other],
+    ["Gateway failure", "transport error (Unimplemented, HTTP 501): Gateway failure: Error: Bad Request (code 501): Gateway failure", other],
+    ["{\"error\":{\"code\":\"Bad Request\"}}", "request failed (code 501): {\"error\":{\"code\":\"Bad Request\"}}", other],
     // A provider can write what agy does of a lost connection or a timeout.
     [timedOut, `INVALID_ARGUMENT (code 501): ${timedOut}`, other],
     [disconnected, `INVALID_ARGUMENT (code 501): ${disconnected}`, other],
@@ -601,6 +605,7 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["Internal server error", null, outage],
     ["Bad Gateway", null, outage],
     ["Something odd happened", null, other],
+    ["The prompt is refused: it quotes INTERNAL (code 500)", null, other],
     ["invalid_argument (code 501): Internal server error", null, other],
     ["request failed with empty body (code 500)", null, outage]
   ] as const;

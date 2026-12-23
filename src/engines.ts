@@ -147,6 +147,9 @@ export interface EngineAttemptFailure {
     | "agy-worker-lost"
     | "agy-prompt-cut"
     | "agy-message-too-long"
+    | "agy-strip-refused"
+    | "agy-strip-unread"
+    | "agy-strip-unchecked"
     | "zcode-run-error"
     | "zcode-worker-lost";
   message: string;

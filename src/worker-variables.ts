@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { SubstrateRefusedError } from "./errors.js";
+import { withoutJsonComments } from "./opencode-json.js";
 
 import type { EngineName, EngineWorkerEnvironment, WorkerVariable } from "./types.js";
 
@@ -128,25 +129,40 @@ const DESCRIPTIVE_HEADER = new RegExp("^(?:accept(?:-.+)?|content-.+|user-agent|
 function headerCredentials(value: string): string[] {
   return value.split(/\r?\n/).flatMap((line) => {
     const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
-    return name !== undefined && sent !== undefined &&
-      (CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent))) ? [sent] : [];
+    return name !== undefined && sent !== undefined && isCredentialHeader(name, sent) ? [sent] : [];
   });
 }
 
-/** The credentials among the fields of a value that is JSON, as opencode's configuration is when a variable holds it. */
-function jsonCredentials(value: string): string[] {
-  if (!/^\s*[{[]/.test(value)) return [];
-  const found: string[] = [];
+function isCredentialHeader(name: string, sent: string): boolean {
+  return CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent));
+}
+
+/** A value that is a JSON object or list, comments allowed, as opencode's configuration is when a variable holds it; null for any other. */
+function jsonIn(value: string): object | null {
+  if (!/^(?:[{[]|\/[/*])/.test(value)) return null;
   try {
-    JSON.parse(value, (field, item: unknown) => {
-      // `{env:NAME}` and `{file:path}` say where opencode finds the key.
-      if (typeof item === "string" && CREDENTIAL_NAME.test(field) && !item.startsWith("{")) found.push(item);
-      return item;
-    });
+    const parsed: unknown = JSON.parse(withoutJsonComments(value));
+    return typeof parsed === "object" ? parsed : null;
   } catch {
-    return [];
+    return null;
   }
-  return found;
+}
+
+/** The fields that hold a credential in opencode's stored sign-ins, beside those whose name says so. */
+const SIGN_IN_FIELD = /^(?:access|refresh)$/i;
+
+/** The credentials in JSON: in a field named like one, among the headers it says to send, and in an address. */
+function jsonCredentials(value: unknown, field = "", inHeaders = false): string[] {
+  if (typeof value === "string") {
+    // `{env:NAME}` and `{file:path}` say where opencode finds the key.
+    if (/\{(?:env|file):/.test(value)) return [];
+    const named = inHeaders ? isCredentialHeader(field, value) : CREDENTIAL_NAME.test(field) || SIGN_IN_FIELD.test(field);
+    return named ? [value] : isUrl(value) ? urlCredentials(value) : [];
+  }
+  if (typeof value !== "object" || value === null) return [];
+  // What a list holds goes by the name of the list.
+  if (Array.isArray(value)) return value.flatMap((item) => jsonCredentials(item, field, inHeaders));
+  return Object.entries(value).flatMap(([name, item]) => jsonCredentials(item, name, /headers$/i.test(field)));
 }
 
 /** The key in a value that has its scheme before it, `Bearer <key>`. */
@@ -201,12 +217,15 @@ function rememberCredential(engine: EngineName, name: string, declaration: Worke
   // A provider quotes a key without the spaces around it, which a key file can easily end in.
   const trimmed = value.trim();
   if (known?.likely === true || trimmed === "" || /^(true|false)$/i.test(trimmed) || isPath(trimmed)) return;
-  const within = [...headerCredentials(trimmed), ...jsonCredentials(trimmed), ...(isUrl(trimmed) ? urlCredentials(trimmed) : [])];
+  const json = jsonIn(trimmed);
+  const parts = json !== null ? jsonCredentials(json) : isUrl(trimmed) ? urlCredentials(trimmed) : headerCredentials(trimmed);
+  // A part is sent, and quoted, without the spaces around it too.
+  const within = parts.flatMap((part) => [part, part.trim()]).filter((part) => part.trim() !== "" && !/^(true|false)$/i.test(part.trim()));
   if (within.length === 0 && (isUrl(trimmed) || (!named && isPlainSetting(trimmed)))) return;
   const likely = named || within.length > 0 || trimmed.length >= KEY_LENGTH;
   const values = [value, trimmed, ...within];
   // Several words under a credential's name can be a key and what goes with it; under any other name they are text.
-  const words = named && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  const words = named && json === null && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
   readings.set(key, { engine, entry, values: [...new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 

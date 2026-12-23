@@ -15915,6 +15915,40 @@ function assertValidRaiseHoldOptions(options) {
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path4 from "node:path";
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+function withoutJsonComments(text) {
+  const string = /"(?:[^"\\]|\\.)*"/g.source;
+  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
+  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
+  return uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? "");
+}
+
+// src/worker-variables.ts
 function readWorkerVariables(engine, declared) {
   return Object.fromEntries(Object.entries(declared ?? {}).map(([name, declaration]) => {
     const value = typeof declaration === "string" ? declaration : readValueFile(entryOf(engine, name), declaration.file);
@@ -15970,21 +16004,31 @@ var DESCRIPTIVE_HEADER = new RegExp("^(?:accept(?:-.+)?|content-.+|user-agent|re
 function headerCredentials(value) {
   return value.split(/\r?\n/).flatMap((line) => {
     const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
-    return name !== void 0 && sent !== void 0 && (CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent))) ? [sent] : [];
+    return name !== void 0 && sent !== void 0 && isCredentialHeader(name, sent) ? [sent] : [];
   });
 }
-function jsonCredentials(value) {
-  if (!/^\s*[{[]/.test(value)) return [];
-  const found = [];
+function isCredentialHeader(name, sent) {
+  return CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent));
+}
+function jsonIn(value) {
+  if (!/^(?:[{[]|\/[/*])/.test(value)) return null;
   try {
-    JSON.parse(value, (field, item) => {
-      if (typeof item === "string" && CREDENTIAL_NAME.test(field) && !item.startsWith("{")) found.push(item);
-      return item;
-    });
+    const parsed = JSON.parse(withoutJsonComments(value));
+    return typeof parsed === "object" ? parsed : null;
   } catch {
-    return [];
+    return null;
   }
-  return found;
+}
+var SIGN_IN_FIELD = /^(?:access|refresh)$/i;
+function jsonCredentials(value, field = "", inHeaders = false) {
+  if (typeof value === "string") {
+    if (/\{(?:env|file):/.test(value)) return [];
+    const named = inHeaders ? isCredentialHeader(field, value) : CREDENTIAL_NAME.test(field) || SIGN_IN_FIELD.test(field);
+    return named ? [value] : isUrl(value) ? urlCredentials(value) : [];
+  }
+  if (typeof value !== "object" || value === null) return [];
+  if (Array.isArray(value)) return value.flatMap((item) => jsonCredentials(item, field, inHeaders));
+  return Object.entries(value).flatMap(([name, item]) => jsonCredentials(item, name, /headers$/i.test(field)));
 }
 function afterScheme(value) {
   const [, key] = /^(?:bearer|basic|token|key|apikey|digest)\s+(\S+)$/i.exec(value.trim()) ?? [];
@@ -16011,11 +16055,13 @@ function rememberCredential(engine, name, declaration, value) {
   const named = isLikelyCredential(name, declaration);
   const trimmed = value.trim();
   if (known?.likely === true || trimmed === "" || /^(true|false)$/i.test(trimmed) || isPath(trimmed)) return;
-  const within = [...headerCredentials(trimmed), ...jsonCredentials(trimmed), ...isUrl(trimmed) ? urlCredentials(trimmed) : []];
+  const json = jsonIn(trimmed);
+  const parts = json !== null ? jsonCredentials(json) : isUrl(trimmed) ? urlCredentials(trimmed) : headerCredentials(trimmed);
+  const within = parts.flatMap((part) => [part, part.trim()]).filter((part) => part.trim() !== "" && !/^(true|false)$/i.test(part.trim()));
   if (within.length === 0 && (isUrl(trimmed) || !named && isPlainSetting(trimmed))) return;
   const likely = named || within.length > 0 || trimmed.length >= KEY_LENGTH;
   const values = [value, trimmed, ...within];
-  const words = named && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  const words = named && json === null && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
   readings.set(key, { engine, entry, values: [.../* @__PURE__ */ new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 function inlineCredentialEntries(environment) {
@@ -16157,7 +16203,7 @@ function readMachineConfig(configFile) {
   } catch (error) {
     throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
-  if (!isObject(parsed) || Array.isArray(parsed)) {
+  if (!isObject2(parsed) || Array.isArray(parsed)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
   }
   const newer = typeof parsed.schema_version === "number" && parsed.schema_version > CONFIG_SCHEMA_VERSION;
@@ -16201,7 +16247,7 @@ function validateSection(root, key, knownKeys, configFile, validate) {
   if (value === void 0) {
     return;
   }
-  if (!isObject(value) || Array.isArray(value)) {
+  if (!isObject2(value) || Array.isArray(value)) {
     throw fileValueError(configFile, key, "must be a JSON object");
   }
   assertKnownKeys(value, knownKeys, configFile, key);
@@ -16227,7 +16273,7 @@ function validateWorkerEnvironment(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "worker_environment", "must be a JSON object");
   }
   assertKnownKeys(section, ENGINES, configFile, "worker_environment");
@@ -16237,7 +16283,7 @@ function validateWorkerEnvironment(root, configFile) {
       continue;
     }
     const qualified = `worker_environment.${engine}`;
-    if (!isObject(variables) || Array.isArray(variables)) {
+    if (!isObject2(variables) || Array.isArray(variables)) {
       throw fileValueError(configFile, qualified, "must be a JSON object of variable names to values");
     }
     for (const [name, value] of Object.entries(variables)) {
@@ -16251,7 +16297,7 @@ function validateWorkerEnvironment(root, configFile) {
   }
 }
 function validateValueFile(value, key, configFile) {
-  if (!isObject(value) || Array.isArray(value)) {
+  if (!isObject2(value) || Array.isArray(value)) {
     throw fileValueError(configFile, key, 'must be a string, or { "file": "<path>" } naming the file that holds the value');
   }
   assertKnownKeys(value, ["file"], configFile, key);
@@ -16264,7 +16310,7 @@ function validateModelFamilies(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "model_families", "must be a JSON object of model names to family names");
   }
   for (const [model, family] of Object.entries(section)) {
@@ -16281,7 +16327,7 @@ function validateZCodeProviders(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "zcode_providers", "must be a JSON object of zcode provider ids to { stale_after_minutes? }");
   }
   for (const [provider, declaration] of Object.entries(section)) {
@@ -16289,7 +16335,7 @@ function validateZCodeProviders(root, configFile) {
       throw fileValueError(configFile, "zcode_providers", 'provider ids must be non-empty and hold no "/"');
     }
     const qualified = `zcode_providers.${provider}`;
-    if (!isObject(declaration) || Array.isArray(declaration)) {
+    if (!isObject2(declaration) || Array.isArray(declaration)) {
       throw fileValueError(configFile, qualified, "must be a JSON object carrying stale_after_minutes");
     }
     assertKnownKeys(declaration, ["stale_after_minutes"], configFile, qualified);
@@ -16304,7 +16350,7 @@ function validateOpenCodeModels(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "opencode_models", "must be a JSON object of model keys to declarations");
   }
   for (const [key, declaration] of Object.entries(section)) {
@@ -16321,7 +16367,7 @@ function validateOpenCodeModelDeclaration(key, declaration, configFile) {
     throw fileValueError(configFile, "opencode_models", "model keys must be non-empty");
   }
   const qualified = `opencode_models.${key}`;
-  if (!isObject(declaration) || Array.isArray(declaration)) {
+  if (!isObject2(declaration) || Array.isArray(declaration)) {
     throw fileValueError(configFile, qualified, "must be a JSON object");
   }
   assertKnownKeys(declaration, OPENCODE_MODEL_DECLARATION_KEYS, configFile, qualified);
@@ -16350,7 +16396,7 @@ function validateNamedTargetBindings(section, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "targets", "must be a JSON object of target names to { engine, model?, fallback? } bindings");
   }
   for (const [name, binding] of Object.entries(section)) {
@@ -16358,7 +16404,7 @@ function validateNamedTargetBindings(section, configFile) {
       throw fileValueError(configFile, "targets", "target names must be non-empty");
     }
     const qualified = `targets.${name}`;
-    if (!isObject(binding) || Array.isArray(binding)) {
+    if (!isObject2(binding) || Array.isArray(binding)) {
       throw fileValueError(configFile, qualified, "must be a JSON object naming engine, and optionally model and fallback");
     }
     assertKnownKeys(binding, ["engine", "model", "fallback"], configFile, qualified);
@@ -16377,7 +16423,7 @@ function validateNamedTargetBindings(section, configFile) {
 }
 function validateMachineFallback(section, targets, configFile) {
   if (section === void 0) return;
-  if (!isObject(section) || Array.isArray(section)) {
+  if (!isObject2(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "fallback", "must be a JSON object keyed by engine or engine:model");
   }
   for (const [key, chain] of Object.entries(section)) {
@@ -16412,12 +16458,12 @@ function validateConfiguredChain(chain, targets, configFile, key) {
         `entry ${index} names target ${JSON.stringify(entry.target)} beside a literal engine or model; an entry names one or the other`
       );
     }
-    const named = isObject(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : void 0;
+    const named = isObject2(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : void 0;
     if (named === void 0) {
       throw fileValueError(configFile, key, `entry ${index} names target ${JSON.stringify(entry.target)}, which this file does not bind`);
     }
     try {
-      if (isObject(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
+      if (isObject2(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
     } catch (error) {
       if (error instanceof AgentOptionRejectedError) throw fileValueError(configFile, key, error.message);
       throw error;
@@ -16605,7 +16651,7 @@ function isDirectory(candidate) {
     return false;
   }
 }
-function isObject(value) {
+function isObject2(value) {
   return typeof value === "object" && value !== null;
 }
 function isNodeError2(error, code) {
@@ -17995,7 +18041,7 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
     try {
       const agentJsonPath = path7.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
-      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject2(agentRecord.abandonment))) {
+      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject3(agentRecord.abandonment))) {
         continue;
       }
       if (agentRecord.schema_version === SCHEMA_VERSION) {
@@ -18073,7 +18119,7 @@ async function abandonedCostRollup(runDir) {
       if (!entry.isDirectory()) continue;
       const record = JSON.parse(await readFile4(path7.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
       const view = rollupViewOfArchivedRecord(record);
-      if (view === null || !isObject2(record) || record.status === "in-progress") return null;
+      if (view === null || !isObject3(record) || record.status === "in-progress") return null;
       views.push(view);
     }
     return buildCostRollup(views);
@@ -18082,7 +18128,7 @@ async function abandonedCostRollup(runDir) {
   }
 }
 function rollupViewOfArchivedRecord(value) {
-  if (!isObject2(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject3(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -18091,7 +18137,7 @@ function rollupViewOfArchivedRecord(value) {
   }
   const views = [];
   for (const attempt of attempts) {
-    if (!isObject2(attempt) || typeof attempt.attempt !== "number" || !isObject2(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
+    if (!isObject3(attempt) || typeof attempt.attempt !== "number" || !isObject3(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
       return null;
     }
     const failure = attempt.failure;
@@ -18100,11 +18146,11 @@ function rollupViewOfArchivedRecord(value) {
       engine: attempt.target.engine,
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
-      failureKind: isObject2(failure) && typeof failure.kind === "string" ? failure.kind : null,
+      failureKind: isObject3(failure) && typeof failure.kind === "string" ? failure.kind : null,
       tokenUsageEvents: attempt.token_usage_events
     });
   }
-  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject2(value.abandonment));
+  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject3(value.abandonment));
   return {
     id,
     engine,
@@ -18113,7 +18159,7 @@ function rollupViewOfArchivedRecord(value) {
     mayHaveUnlistedAttempt: !writerSettled && views.every((attempt) => attempt.settled)
   };
 }
-function isObject2(value) {
+function isObject3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isEngineName(value) {
@@ -28669,34 +28715,6 @@ import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path22 from "node:path";
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
-}
-
-// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -28751,7 +28769,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     configFile,
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      if (!Object.values(credentials).some((value) => isObject(value) && Object.keys(value).length > 0)) return;
       unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
@@ -28810,7 +28828,7 @@ async function prepareOpenCode1Launch(options) {
     if (list(original.plugin).length > 0 && !/^(1|true)$/i.test(env.OPENCODE_PURE ?? "")) {
       refuse("active external plugins can change agent permissions after configuration is loaded");
     }
-    const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
+    const injected = parseObject(withoutJsonComments(env.OPENCODE_CONFIG_CONTENT || "{}"));
     if (injected === null) return refuse("OPENCODE_CONFIG_CONTENT must be a JSONC object for a stripped worker");
     const denied = withStrippedPermissions(original, strip);
     const stripped = {
@@ -28926,12 +28944,6 @@ function verifyStrips(config, strip) {
     }
   }
 }
-function parseConfigContent(text) {
-  const string = /"(?:[^"\\]|\\.)*"/g.source;
-  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
-  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
-  return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
-}
 
 // src/opencode-2-launch-config.ts
 var OPENCODE_2_STRIP_TOOLS = {
@@ -28955,9 +28967,9 @@ async function prepareOpenCode2Launch(options) {
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
-  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
-    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
     return agents2.length > 0 ? agents2 : refuse("opencode was asked for its agents and named none");
   };
   const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
@@ -29051,13 +29063,13 @@ function overlay(base, over) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
-    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+    merged[key] = isObject(existing) && isObject(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }
 function overlayVariants(base, over) {
   const merged = [...base];
-  for (const variant of over.filter(isObject3)) {
+  for (const variant of over.filter(isObject)) {
     const index = merged.findIndex((entry) => object(entry).id === variant.id);
     if (index < 0) merged.push(variant);
     else merged[index] = overlay(object(merged[index]), variant);

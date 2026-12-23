@@ -31,3 +31,11 @@ export function object(value: unknown): JsonObject {
 export function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
+
+/** The plain JSON in a JSONC text, as opencode's configuration may be: its strings kept, its comments and trailing commas gone. */
+export function withoutJsonComments(text: string): string {
+  const string = /"(?:[^"\\]|\\.)*"/g.source;
+  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
+  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted?: string) => quoted ?? "");
+  return uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted?: string) => quoted ?? "");
+}

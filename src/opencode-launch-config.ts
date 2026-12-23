@@ -1,6 +1,6 @@
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError, LeanStartUnsupportedError } from "./errors.js";
-import { list, object, parseObject } from "./opencode-json.js";
+import { list, object, parseObject, withoutJsonComments } from "./opencode-json.js";
 import { createOpenCodeLeanProfile } from "./opencode-lean-profile.js";
 import type { JsonObject } from "./types.js";
 
@@ -73,7 +73,7 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
     if (list(original.plugin).length > 0 && !/^(1|true)$/i.test(env.OPENCODE_PURE ?? "")) {
       refuse("active external plugins can change agent permissions after configuration is loaded");
     }
-    const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
+    const injected = parseObject(withoutJsonComments(env.OPENCODE_CONFIG_CONTENT || "{}"));
     if (injected === null) return refuse("OPENCODE_CONFIG_CONTENT must be a JSONC object for a stripped worker");
     const denied = withStrippedPermissions(original, strip);
     const stripped = {
@@ -210,12 +210,4 @@ function verifyStrips(config: JsonObject, strip: readonly StrippableCapability[]
         `opencode's resolved configuration does not grant a blanket deny of ${tool}`);
     }
   }
-}
-
-/** Preserve JSONC strings while removing comments and trailing commas. */
-function parseConfigContent(text: string): JsonObject | null {
-  const string = /"(?:[^"\\]|\\.)*"/g.source;
-  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
-  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted?: string) => quoted ?? "");
-  return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted?: string) => quoted ?? ""));
 }

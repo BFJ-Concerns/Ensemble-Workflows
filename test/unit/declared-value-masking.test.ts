@@ -146,6 +146,38 @@ test("a key quoted in any field of a provider's JSON is masked, and a record's o
   }
 });
 
+test("every credential in a configuration given as JSON is masked as the provider quotes it", () => {
+  const key = (name: string) => `sk-local-${name}-7398`;
+  const configured = (options: unknown) => JSON.stringify({ provider: { p: { npm: "@ai-sdk/openai-compatible", options } } });
+  const cases: Array<[string, string, string]> = [
+    ["SPACED", configured({ apiKey: `${key("spaced")}   ` }), key("spaced")],
+    ["HEADER", configured({ headers: { "X-Gateway": key("header"), "X-Trace-Id": "trace-header-1" } }), key("header")],
+    ["SPACED_HEADER", configured({ headers: { "X-Gateway": ` ${key("spaced-header")}\t` } }), key("spaced-header")],
+    ["SCHEME", configured({ headers: { "X-Gateway": `Bearer ${key("scheme")}  ` } }), key("scheme")],
+    ["MODEL_HEADER", JSON.stringify({ provider: { p: { models: { m: { headers: { "X-Gateway": key("model-header") } } } } } }), key("model-header")],
+    ["LINE_COMMENT", `// local provider\n${configured({ apiKey: key("line") })}`, key("line")],
+    ["BLOCK_COMMENT", `/* a */ {"provider": /* b */ {"p": {"options": {"apiKey": "${key("block")}", /* c */},},}} // d`, key("block")],
+    ["COMMENTED_HEADER", `{\n  // the gateway's own\n  "headers": {"X-Gateway": "${key("commented//header")}"},\n}`, key("commented//header")],
+    ["ADDRESS", configured({ baseURL: `https://user:${key("address")}@gateway.example/v1` }), key("address")],
+    ["QUERY", configured({ baseURL: `https://gateway.example/v1?api_key=${key("query")}` }), key("query")],
+    ["LIST", configured({ apiKey: [key("list")] }), key("list")],
+    ["SIGN_IN", JSON.stringify({ p: { type: "oauth", access: key("access"), refresh: "r", expires: 1 } }), key("access")]
+  ];
+  for (const engine of ["codex", "opencode", "agy", "zcode"] as const) {
+    for (const [name, value, quoted] of cases) {
+      readWorkerVariables(engine, { [name]: `${value}\n` });
+      for (const evidence of ["failed", "transcript"] as const) {
+        assert.equal(maskDeclaredValues(engine, `Invalid token: ${quoted}.`, evidence), `Invalid token: <worker_environment.${engine}.${name}>.`, name);
+      }
+    }
+  }
+  readWorkerVariables("opencode", {
+    PLAIN_CONFIG_KEY: configured({ apiKey: "", headers: { "X-Api-Key": "false", "X-Team": "blue-team", Authorization: "Bearer {env:OTHER}", "X-Url": "https://gateway.example" } })
+  });
+  const text = "a false start for blue-team at https://gateway.example with @ai-sdk/openai-compatible, trace-header-1, Bearer {env:OTHER}";
+  assert.equal(maskDeclaredValues("opencode", text, "failed"), text);
+});
+
 test("masking leaves the structure of JSON whole, and a transcript the words of an ordinary setting", () => {
   readWorkerVariables("zcode", { LEVEL: "assistant", GATEWAY_KEY: "result" });
   const line = JSON.stringify({ type: "result", role: "assistant", result: 'said "result"', model: "result" });

@@ -287,7 +287,7 @@ test("a provider that names the credential it refuses is believed on 400, 403, 4
       engine,
       failure: { kind: engine === "codex" ? "AppServerRequestError" : engine === "claude" ? "claude-worker-diagnostic" : "opencode-run-error", message },
       appServerDiagnostic: engine === "codex" ? { code: "httpConnectionFailed", httpStatusCode: status, payload: JSON.stringify({ code }) } : null,
-      diagnostics: engine === "claude" ? { apiError: { status, code } } : engine === "opencode" ? { opencode: { http_status: status } } : undefined,
+      diagnostics: engine === "claude" ? { apiError: { status, code } } : engine === "opencode" ? { opencode: { http_status: status, ...(code === null ? {} : { provider_codes: [code] }) } } : undefined,
       credentials: [{ entry: `worker_environment.${engine}.DEMO_KEY`, file: "/keys/demo", certain: false }]
     });
     return { failure: diagnoseAttemptFailure(input), input };
@@ -307,10 +307,12 @@ test("a provider that names the credential it refuses is believed on 400, 403, 4
     }
     for (const status of [429, 503]) assert.notEqual(diagnosed(engine, status, "Invalid API key").failure.kind, "authentication-failure");
   }
-  for (const engine of ["codex", "claude"] as const) {
+  for (const engine of ["codex", "claude", "opencode"] as const) {
     for (const code of ["invalid_api_key", "invalid_token"]) {
       for (const status of [400, 403, 407, 422]) assert.equal(diagnosed(engine, status, "denied", code).failure.kind, "authentication-failure");
+      for (const status of [429, 503]) assert.notEqual(diagnosed(engine, status, "denied", code).failure.kind, "authentication-failure");
     }
+    assert.notEqual(diagnosed(engine, 403, "denied", "insufficient_permissions").failure.kind, "authentication-failure");
   }
 });
 

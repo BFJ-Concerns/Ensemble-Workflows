@@ -20088,7 +20088,7 @@ function diagnosedCause(evidence) {
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
-  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload].join("\n"))) {
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload, ...openCodeProviderCodes(evidence)].join("\n"))) {
     return authenticationFailure(evidence);
   }
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
@@ -20381,6 +20381,10 @@ function openCodeHttpStatus(evidence) {
   if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return void 0;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : void 0;
+}
+function openCodeProviderCodes(evidence) {
+  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : void 0;
+  return Array.isArray(codes) ? codes : [];
 }
 function classifyCodexFailure(kind, diagnostic) {
   const code = diagnostic?.code;
@@ -29923,10 +29927,11 @@ function openCodeFailureMessage(run, events) {
   }
   return `opencode run ${commandEnding(run)}`;
 }
-function conditionDiagnostics({ status, type }) {
+function conditionDiagnostics({ status, type, providerCodes }) {
   return {
     ...status === void 0 ? {} : { http_status: status },
-    ...type === void 0 ? {} : { error_type: type }
+    ...type === void 0 ? {} : { error_type: type },
+    ...providerCodes === void 0 ? {} : { provider_codes: providerCodes }
   };
 }
 function isRetryEvent(event) {
@@ -29979,9 +29984,11 @@ function errorFromEvent(event) {
   if (isRecord(error)) {
     const data2 = error.data;
     if (isRecord(data2) && typeof data2.message === "string") {
+      const providerCodes = error.name === "APIError" ? providerCodesIn(data2.responseBody) : [];
       return {
         message: data2.message,
-        ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {}
+        ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {},
+        ...providerCodes.length === 0 ? {} : { providerCodes }
       };
     }
     if (typeof error.message === "string") {
@@ -29996,6 +30003,20 @@ function errorFromEvent(event) {
     }
   }
   return null;
+}
+function providerCodesIn(responseBody) {
+  if (typeof responseBody !== "string") return [];
+  let body;
+  try {
+    body = JSON.parse(responseBody);
+  } catch {
+    return [];
+  }
+  const response = Array.isArray(body) ? body[0] : body;
+  if (!isRecord(response)) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
+  return [...new Set(codes)];
 }
 function numberField(record, key) {
   return numberValue(record[key]);

@@ -1088,13 +1088,16 @@ interface OpenCodeReportedFailure {
   status?: number;
   /** opencode 2's name for the condition, such as `provider.quota`. */
   type?: string;
+  /** The names the provider's own response gives the error, such as `invalid_api_key`, which its message need not repeat. */
+  providerCodes?: string[];
 }
 
 /** What an attempt records of the condition a failure names, which decides how it is classed. */
-function conditionDiagnostics({ status, type }: OpenCodeReportedFailure): { http_status?: number; error_type?: string } {
+function conditionDiagnostics({ status, type, providerCodes }: OpenCodeReportedFailure): { http_status?: number; error_type?: string; provider_codes?: string[] } {
   return {
     ...(status === undefined ? {} : { http_status: status }),
-    ...(type === undefined ? {} : { error_type: type })
+    ...(type === undefined ? {} : { error_type: type }),
+    ...(providerCodes === undefined ? {} : { provider_codes: providerCodes })
   };
 }
 
@@ -1163,9 +1166,11 @@ function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
   if (isRecord(error)) {
     const data = error.data;
     if (isRecord(data) && typeof data.message === "string") {
+      const providerCodes = error.name === "APIError" ? providerCodesIn(data.responseBody) : [];
       return {
         message: data.message,
-        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {})
+        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {}),
+        ...(providerCodes.length === 0 ? {} : { providerCodes })
       };
     }
     if (typeof error.message === "string") {
@@ -1180,6 +1185,28 @@ function errorFromEvent(event: unknown): OpenCodeReportedFailure | null {
     }
   }
   return null;
+}
+
+/**
+ * The codes in a provider's error response: `error.code`, `error.type` and
+ * `error.status` as OpenAI, Anthropic and Google write them, the same fields
+ * where a gateway gives them unwrapped, or OAuth's bare `error`.
+ */
+function providerCodesIn(responseBody: unknown): string[] {
+  if (typeof responseBody !== "string") return [];
+  let body: unknown;
+  try {
+    body = JSON.parse(responseBody);
+  } catch {
+    return [];
+  }
+  // Google's endpoints can answer with a list of one.
+  const response = Array.isArray(body) ? body[0] as unknown : body;
+  if (!isRecord(response)) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  const codes = [error.code, error.type, error.status, response.error]
+    .filter((code): code is string => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
+  return [...new Set(codes)];
 }
 
 function numberField(record: Record<string, unknown>, key: string): number | null {

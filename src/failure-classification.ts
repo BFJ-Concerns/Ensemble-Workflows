@@ -127,7 +127,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
-      CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload].join("\n"))) {
+      CREDENTIAL_REFUSAL.test([failure.message, apiError?.code, appServerDiagnostic?.payload, ...openCodeProviderCodes(evidence)].join("\n"))) {
     return authenticationFailure(evidence);
   }
   // Substrate failures may quote credential errors from recent stderr.
@@ -571,6 +571,12 @@ function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefine
   if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return undefined;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : undefined;
+}
+
+/** The error codes in the provider's response to opencode, which its message can leave out. */
+function openCodeProviderCodes(evidence: AttemptFailureEvidence): unknown[] {
+  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : undefined;
+  return Array.isArray(codes) ? codes : [];
 }
 
 function classifyCodexFailure(

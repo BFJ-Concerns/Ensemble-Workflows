@@ -1070,12 +1070,14 @@ The fields present throughout a record's lifetime are:
     `stderr` of the command that failed, which can be the version check
     before the export; the first two are `null` where opencode could not be
     started), `parse-failed` or `unusable` (each with an `error`), and on
-    a failure the provider's `http_status` and opencode 2's `error_type` (such
-    as `provider.quota`) where the error carried them. An attempt stopped by
+    a failure the provider's `http_status`, opencode 2's `error_type` (such
+    as `provider.quota`) and `provider_codes`, the names the provider's own
+    response gives the error (such as `invalid_api_key`), where the error
+    carried them. An attempt stopped by
     its deadline, for streaming only whitespace or by cancellation supplies
     none of these. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
-    `session_export`; its `http_status` and `error_type` are those of the
+    `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
     error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),

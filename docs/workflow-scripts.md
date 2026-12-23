@@ -1003,8 +1003,10 @@ Changed work is kept and reported, never merged automatically: committed work
 is on the reported branch, while uncommitted changes remain only in the kept
 worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
-since it was not proven unchanged. A linked worktree shares its repository's
-objects and refs, so isolation separates checkouts; it does not contain the
+since it was not proven unchanged. Git has two minutes for each step of
+opening or cleaning up a worktree, and an hour to write out the checkout; a
+step that takes longer is ended and counts as failed. A linked
+worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
 ## Failures

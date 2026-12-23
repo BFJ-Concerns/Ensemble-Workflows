@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 
 import { CodexAppServerTransport, LazyCodexAppServerTransport, appServerErrorFromPayload } from "../../src/app-server.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
-import { createDefaultEngineRegistry } from "../../src/engines.js";
+import { CodexEngineAdapter, createDefaultEngineRegistry, type PreviousAttemptFailure } from "../../src/engines.js";
 import { createRuntime, EnsembleRuntime } from "../../src/runtime.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
@@ -349,6 +349,7 @@ test("every failing terminal path carries the worker's partial text", async () =
             "nine tenths of an answer",
             `${terminal.name} lost the worker's partial text`
           );
+          assert.equal(partialTranscriptOf(error)?.partial, true, terminal.name);
           return true;
         }
       );
@@ -357,6 +358,19 @@ test("every failing terminal path carries the worker's partial text", async () =
     }
   }
 });
+
+for (const status of ["completed", "interrupted", "failed"] as const) {
+  test(`the transcript of a Codex turn whose completion notice says ${status} is ${status === "completed" ? "whole" : "partial"}`, async () => {
+    const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer(`completed-as-${status}`)));
+    try {
+      const result = await transport.runTurn(await transport.openThread({}), "report the ending", {});
+      assert.equal(result.text, "nine tenths of an answer");
+      assert.equal(result.transcripts?.[0]?.partial === true, status !== "completed");
+    } finally {
+      await transport.close();
+    }
+  });
+}
 
 test("the systemError failure-mode reports the protocol's missing diagnostic without inventing one", async () => {
   const codexBin = await fakeCodexFailingTurnServer("system-error");
@@ -414,7 +428,7 @@ test("a systemError followed by completion remains a diagnostic-less terminal fa
         assert.ok(error instanceof AppServerSystemError);
         assert.match(error.message, /systemError without a diagnostic/);
         assert.equal(partialWorkerTextOf(error), "nine tenths of an answer");
-        assert.equal(partialTranscriptOf(error)?.partial, false);
+        assert.equal(partialTranscriptOf(error)?.partial, true);
         return true;
       }
     );
@@ -851,7 +865,7 @@ for (const activity of ["foreign", "text", "tool", "reasoning"] as const) {
       t.mock.timers.tick(1);
       await assert.rejects(turn, (error: unknown) => {
         assert.ok(error instanceof WhitespaceStreamError);
-        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \tpartial answer\n" : " \t\n");
+        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \t\npartial answer\n" : " \t\n");
         return true;
       });
     } finally {
@@ -969,6 +983,30 @@ test("itemText reaches the terminal rejection when no deltas were streamed", asy
     );
   } finally {
     await transport.close();
+  }
+});
+
+test("a Codex turn that fails part-way through a message keeps it and the messages before it", async () => {
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer("message-cut-by-error")));
+  try {
+    const threadId = await transport.openThread({});
+    await assert.rejects(transport.runTurn(threadId, "go", {}), (error: unknown) => partialWorkerTextOf(error) === "Looking.\nThe answer");
+  } finally {
+    await transport.close();
+  }
+});
+
+test("a Codex turn that completes with its last message only streamed answers with that message", async () => {
+  for (const mode of ["messages-never-completed", "last-message-never-completed"] as const) {
+    const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer(mode)));
+    try {
+      const threadId = await transport.openThread({});
+      const result = await transport.runTurn(threadId, "go", {});
+      assert.equal(result.text, "The answer", mode);
+      assert.equal(result.deltaText, "Looki\nThe answer\nStale", "the streamed text keeps every frame on the thread");
+    } finally {
+      await transport.close();
+    }
   }
 });
 
@@ -1311,14 +1349,18 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
   const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
   try {
     const threadId = await transport.openThread({});
+    let abandonedRecorded = 0;
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60 }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => { abandonedRecorded += 1; } }),
       TurnTimeoutError
     );
+    assert.equal(abandonedRecorded, 0, "an acknowledged and started turn was taken for a recorded prompt");
 
     const observed: unknown[] = [];
+    let promptsRecorded = 0;
     const second = await transport.runTurn(threadId, "second turn, live", {
       timeoutMs: 2_000,
+      onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
     assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
@@ -1327,6 +1369,7 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
     // Settled by its own completion, not the straggler's: the fake's turn-2
     // answer arrives only after both turn-1 stragglers have been sent.
     assert.equal(second.text, "the live turn's own answer");
+    assert.equal(promptsRecorded, 1, "the abandoned turn's prompt was taken for the live turn's");
     // The straggler's `model/rerouted` named a model the live turn never
     // ran on; identity gating keeps the served-model slot honest too.
     assert.equal(second.resolvedModel, undefined);
@@ -1347,21 +1390,59 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
   try {
     const threadId = await transport.openThread({});
+    let abandonedRecorded = 0;
     await assert.rejects(
-      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60 }),
+      () => transport.runTurn(threadId, "first turn, abandoned", { timeoutMs: 60, onPromptRecorded: () => { abandonedRecorded += 1; } }),
       TurnTimeoutError
     );
+    assert.equal(abandonedRecorded, 0, "an acknowledged and started turn was taken for a recorded prompt");
     const observed: unknown[] = [];
+    let promptsRecorded = 0;
     const second = await transport.runTurn(threadId, "second turn, live", {
       timeoutMs: 2_000,
+      onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
     assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
       "the live observer must retain every captured frame, including abandoned-turn stragglers");
     assert.ok(JSON.stringify(observed).includes('"turnId":"turn-1"'));
     assert.equal(second.text, "the live turn's own answer");
+    assert.equal(promptsRecorded, 1, "the abandoned turn's prompt was taken for the live turn's");
   } finally {
     await transport.close();
+  }
+});
+
+test("a held turn is retried with its own prompt when an earlier turn's prompt is reported late", async () => {
+  const codexBin = await fakeCodexFailingTurnServer("unnamed-turn-reports-late");
+  const transport = await CodexAppServerTransport.start({ ...defaultTransportOptions(codexBin), requestTimeoutMs: 250 });
+  const adapter = new CodexEngineAdapter({ transport, concurrency: 1 });
+  try {
+    const session = adapter.createSession({}, { onLost: () => undefined });
+    const sent: string[] = [];
+    for (const prompt of ["first task", "second task"]) {
+      const turn = session.beginTurn(prompt, {});
+      let previousFailure: PreviousAttemptFailure | undefined;
+      for (const attempt of [1, 2]) {
+        await assert.rejects(turn.runAttempt({
+          attempt,
+          ...(previousFailure === undefined ? {} : { previousFailure }),
+          onTranscriptEvent: (event) => {
+            const row = event as { method?: string; params?: { input?: { text: string }[] } };
+            if (row.method === "turn/start") sent.push(row.params!.input![0]!.text);
+          }
+        }), (error: Error) => {
+          previousFailure = { kind: error.name, message: error.message };
+          return true;
+        });
+      }
+    }
+    assert.equal(sent.length, 4);
+    assert.match(sent[1]!, /^first task\n\nA previous attempt failed \(TurnTimeoutError\)/);
+    assert.equal(sent[2], "second task");
+    assert.match(sent[3]!, /^second task\n\nA previous attempt failed \(.*turn refused/);
+  } finally {
+    await adapter.close();
   }
 });
 
@@ -2202,6 +2283,7 @@ reader.on("line", (line) => {
 async function fakeCodexFailingTurnServer(
   mode:
     | "error-notification"
+    | `completed-as-${"completed" | "interrupted" | "failed"}`
     | "system-error"
     | "system-error-then-boundary-error"
     | "system-error-then-completed"
@@ -2227,6 +2309,9 @@ async function fakeCodexFailingTurnServer(
     | "terminated-garbage-line"
     | "delta-no-turn-start-ack"
     | "item-then-error"
+    | "message-cut-by-error"
+    | "messages-never-completed"
+    | "last-message-never-completed"
     | "promise-then-silence"
     | "promise-then-delta-recovery"
     | "promise-then-server-request-recovery"
@@ -2241,6 +2326,7 @@ async function fakeCodexFailingTurnServer(
     | "delayed-first-delta"
     | "recycled-thread-stragglers"
     | "recycled-thread-straggler-before-ack"
+    | "unnamed-turn-reports-late"
 ): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-fake-codex-failing-"));
   const bin = path.join(directory, "codex");
@@ -2258,6 +2344,8 @@ if (process.argv[2] !== "app-server") {
 const mode = ${JSON.stringify(mode)};
 let threadCounter = 0;
 let turnCounter = 0;
+let firstPromptId;
+let firstRequestId;
 const reader = createInterface({ input: process.stdin });
 const send = (message, afterWrite) => process.stdout.write(JSON.stringify(message) + "\\n", afterWrite);
 
@@ -2279,6 +2367,22 @@ reader.on("line", (line) => {
   if (message.method === "turn/start") {
     const threadId = message.params.threadId;
     turnCounter += 1;
+    if (turnCounter === 1) firstPromptId = message.params.clientUserMessageId;
+    if (mode === "unnamed-turn-reports-late") {
+      // Turn one's start is never answered in time and the rest are refused.
+      // Its answer and its prompt's record arrive while turn three waits.
+      if (turnCounter === 1) {
+        firstRequestId = message.id;
+        return;
+      }
+      if (turnCounter === 3) {
+        send({ id: firstRequestId, result: { turn: { id: "turn-1" } } });
+        send({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", clientId: firstPromptId, content: [] } } });
+      }
+      send({ id: message.id, error: { code: -32602, message: "turn refused" } });
+      return;
+    }
     if (mode.startsWith("held-loss-")) {
       if (turnCounter === 1) {
         send({ id: message.id, result: {} });
@@ -2310,6 +2414,26 @@ reader.on("line", (line) => {
       // only the transport's request deadline can end this call.
       return;
     }
+    if (mode === "message-cut-by-error" || mode === "messages-never-completed" || mode === "last-message-never-completed") {
+      // One write, so the client reads the response and every frame together.
+      const frames = [
+        { id: message.id, result: { turn: { id: "turn-1" } } },
+        { method: "turn/started", params: { threadId } },
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-1", delta: "Looki" } },
+        ...(mode === "messages-never-completed"
+          ? []
+          : [{ method: "item/completed", params: { threadId, item: { id: "message-1", itemType: "agentMessage", text: "Looking." } } }]),
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-2", delta: "The answer" } },
+        // An earlier turn's late frames are no part of this one's text.
+        { method: "item/agentMessage/delta", params: { threadId, turnId: "turn-0", itemId: "message-0", delta: "Stale" } },
+        { method: "item/completed", params: { threadId, turnId: "turn-0", item: { id: "message-0", itemType: "agentMessage", text: "Stale text." } } },
+        mode === "message-cut-by-error"
+          ? { method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } }
+          : { method: "turn/completed", params: { threadId } }
+      ];
+      process.stdout.write(frames.map((frame) => JSON.stringify(frame) + "\\n").join(""));
+      return;
+    }
     if (mode === "item-then-error") {
       send({ id: message.id, result: {} });
       send({ method: "turn/started", params: { threadId } });
@@ -2328,6 +2452,7 @@ reader.on("line", (line) => {
         return;
       }
       const stragglers = () => {
+        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", clientId: firstPromptId, content: [] } } });
         send({ method: "model/rerouted", params: { threadId, turnId: "turn-1", fromModel: "gpt-live", toModel: "gpt-straggler" } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1" } } });
         send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: false, error: { message: "abandoned turn fell over" } } });
@@ -2344,6 +2469,7 @@ reader.on("line", (line) => {
         setTimeout(stragglers, 50);
       }
       setTimeout(() => {
+        send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { type: "userMessage", id: "prompt-2", clientId: message.params.clientUserMessageId, content: [] } } });
         send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { itemType: "agentMessage", text: "the live turn's own answer" } } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-2" } } });
       }, 200);
@@ -2374,18 +2500,18 @@ reader.on("line", (line) => {
         return;
       }
       send({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: " \\t" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-1", delta: " \\t" } });
       if (mode !== "whitespace-stream") {
         send({ method: "test/clock", params: { threadId } });
         if (mode === "whitespace-with-text") {
-          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "partial answer" } });
+          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-2", delta: "partial answer" } });
         } else if (mode === "whitespace-with-tool") {
           send({ method: "item/mcpToolCall/progress", params: { threadId, turnId: "turn-1", itemId: "tool-1", message: "working" } });
         } else {
           send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-1", delta: "current turn" } });
         }
       }
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "\\n" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: mode === "whitespace-with-text" ? "message-2" : "message-1", delta: "\\n" } });
       send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-0", delta: "old turn" } });
       send({ method: "test/streamed", params: { threadId } });
       return;
@@ -2440,7 +2566,9 @@ reader.on("line", (line) => {
       return;
     }
     send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "nine tenths of an answer" } });
-    if (mode === "error-notification") {
+    if (mode.startsWith("completed-as-")) {
+      send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", items: [], status: mode.slice("completed-as-".length) } } });
+    } else if (mode === "error-notification") {
       send({ method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } });
     } else if (mode === "system-error") {
       send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });

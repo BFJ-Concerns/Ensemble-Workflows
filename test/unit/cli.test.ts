@@ -3972,6 +3972,7 @@ test("a workflow's failed worker is announced on stderr under its engine tag, wi
   assert.equal(stdout.text(), '{"answer":null}\n');
   assert.equal(
     stderr.text(),
+    "[codex] agent 1 (scout) attempt 1 failed and is being tried again — empty-output: agent returned empty text on attempt 1\n" +
     "[codex] agent 1 (scout) failed after 2 attempts — empty-output: agent returned empty text on attempt 2\n"
   );
 
@@ -3989,6 +3990,98 @@ test("a workflow's failed worker is announced on stderr under its engine tag, wi
   assert.equal(directExit, 1);
   assert.doesNotMatch(directStderr.text(), /failed after 1 attempt —/);
   assert.match(directStderr.text(), /engine refused the turn/);
+});
+
+test("an attempt that failed and was tried again is announced though a later one answered, pointing at a cut message's whole", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-attempt-retried-"));
+  const failure = `the provider refused: ${"quoted ".repeat(200)}sign in again`;
+  for (const direct of [false, true]) {
+    const script = path.join(directory, "workflow.js");
+    await writeFile(script, `export const meta = { name: "retried" };\nreturn await agent("work", { engine: "opencode", label: "trail" });\n`);
+    const engine = new FixedResponseEngine("opencode", "finished");
+    const createInvocation = engine.createInvocation.bind(engine);
+    engine.createInvocation = (prompt, options) => {
+      const invocation = createInvocation(prompt, options);
+      return {
+        runAttempt: async (context) => ({
+          ...await invocation.runAttempt(context),
+          ...(context.attempt === 1 ? { text: "", attemptFailure: { kind: "opencode-run-error", message: failure } } : {})
+        })
+      };
+    };
+    const stdout = new CaptureStream();
+    const stderr = new CaptureStream();
+    const exitCode = await runEnsembleCli(direct ? ["agent", "--engine=opencode", "--label=trail", "work"] : [script], {
+      cwd: directory, stdout, stderr,
+      runRecordDir: path.join(directory, "records"),
+      statusDir: null,
+      createRuntime: async () => fixedEngineRuntime(engine, 3)
+    });
+    assert.equal(exitCode, 0, stderr.text());
+    assert.equal(stdout.text(), '"finished"\n');
+    const lines = stderr.text().split("\n").filter((line) => line.startsWith("[opencode] "));
+    assert.equal(lines.length, 1, stderr.text());
+    assert.match(lines[0]!, /^\[opencode\] agent 1 \(trail\) attempt 1 failed and is being tried again — opencode-run-error: the provider refused: /);
+    const whole = / sign in again \(whole message: (\S+)\)$/.exec(lines[0]!)?.[1];
+    assert.ok(whole, lines[0]);
+    const record = JSON.parse(await readFile(whole, "utf8")) as { attempts: Array<{ failure: { message: string } | null }> };
+    assert.equal(record.attempts[0]?.failure?.message, failure);
+  }
+});
+
+test("a failure no record holds reaches stderr whole, from an attempt tried again and from the last", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-unrecorded-failure-"));
+  const script = path.join(directory, "workflow.js");
+  const failure = `Request failed: ${"trace ".repeat(100)}Quota exhausted. Switch accounts before trying again. ${"context ".repeat(90)}`.trim();
+  const sources = {
+    script: 'await agent("work", { engine: "opencode" })',
+    direct: null
+  };
+  for (const [shape, source] of Object.entries(sources)) {
+    for (const lostRecord of [false, true]) {
+      for (const failing of [1, 2]) {
+        if (source !== null) {
+          await writeFile(script, `export const meta = { name: "unrecorded" };\nreturn ${source};\n`);
+        }
+        const engine = new FixedResponseEngine("opencode", "finished");
+        const createInvocation = engine.createInvocation.bind(engine);
+        engine.createInvocation = (prompt, options) => {
+          const invocation = createInvocation(prompt, options);
+          return {
+            runAttempt: async (context) => ({
+              ...await invocation.runAttempt(context),
+              ...(context.attempt <= failing ? { text: "", attemptFailure: { kind: "opencode-run-error", message: failure } } : {})
+            })
+          };
+        };
+        const stderr = new CaptureStream();
+        await runEnsembleCli(source === null ? ["agent", "--engine=opencode", "work"] : [script], {
+          cwd: directory, stdout: new CaptureStream(), stderr,
+          runRecordDir: lostRecord ? path.join(directory, "records") : null,
+          statusDir: null,
+          createRuntime: async () => {
+            const runtime = fixedEngineRuntime(engine, 2);
+            const attach = runtime.setRunRecorder.bind(runtime);
+            // A record that cannot be written holds nothing, so it counts as none.
+            runtime.setRunRecorder = (recorder) => {
+              if (recorder !== null) recorder.recordAgent = async () => { throw new Error("no space left on device"); };
+              attach(recorder);
+            };
+            return runtime;
+          }
+        });
+        const text = stderr.text();
+        const where = `${shape}, ${lostRecord ? "record lost" : "recording off"}, ${failing} failing: ${text}`;
+        assert.doesNotMatch(text, /\[…\]|whole message:|full attempt evidence/, where);
+        const retried = text.split("\n").filter((line) => line.includes("is being tried again"));
+        assert.equal(retried.length, 1, where);
+        assert.ok(retried[0]!.endsWith(failure), where);
+        const settled = text.split("\n").filter((line) => line.includes(failure) && line !== retried[0]);
+        // A direct agent's diagnosis lists every attempt; a script's line gives the last.
+        assert.equal(settled.length, failing === 1 ? 0 : source === null ? 2 : 1, where);
+      }
+    }
+  }
 });
 
 async function runChainScript(
@@ -4100,6 +4193,8 @@ test("a declared chain left unconsulted by an unrecognised failure says so once,
     "[codex] agent 1 (scout) fallback chain not consulted — attempt 1 on codex/gpt-6-sol failed unclassified " +
       "(AppServerSystemError: turn notification failed (threadFailed): the thread failed); " +
       "the declared chain (1 entry) advances on availability failures only\n" +
+      "[codex] agent 1 (scout) attempt 1 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
+      "[codex] agent 1 (scout) attempt 2 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
       "[single-family] 1 worker resolved onto one model family: gpt\n"
   );
 });

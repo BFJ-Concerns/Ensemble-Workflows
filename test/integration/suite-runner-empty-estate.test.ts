@@ -49,8 +49,8 @@ test("suite runner runs every pattern it is given, and refuses the whole run whe
 
     const both = await runNode([runnerPath, ...patterns], environment);
     assert.equal(both.code, 0, both.stderr);
-    assert.match(both.stdout, /^ok \d+ - first pattern ran$/m);
-    assert.match(both.stdout, /^ok \d+ - second pattern ran$/m);
+    assert.match(both.stdout, /^ok \d+ - first pattern ran \(\/.*\/first\.test\.js, started /m);
+    assert.match(both.stdout, /^ok \d+ - second pattern ran \(\/.*\/second\.test\.js, started /m);
     assert.match(both.stdout, /^# pass 2$/m);
 
     const missing = path.join(directory, "missing", "*.test.js");

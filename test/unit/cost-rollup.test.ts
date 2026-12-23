@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { tokenUsageEventFromParams } from "../../src/budget.js";
 import { attemptEnding, buildCostRollup, type RollupAgentView, type RollupAttemptView } from "../../src/cost-rollup.js";
 import * as errors from "../../src/errors.js";
 import * as resourcePreflight from "../../src/resource-preflight.js";
@@ -16,10 +17,10 @@ const usage: TokenUsageEvent = {
   raw: {}
 };
 
-/** The name of every error class a substrate refusal is raised as, read from the modules that declare them. */
+/** The name of every error class raised before a worker spawns, read from the modules that declare them. */
 const refusalClassNames = [...new Set([...Object.values(errors), ...Object.values(resourcePreflight)]
-  .filter((value): value is typeof errors.SubstrateRefusedError =>
-    typeof value === "function" && (value === errors.SubstrateRefusedError || value.prototype instanceof errors.SubstrateRefusedError))
+  .filter((value): value is typeof errors.PreSpawnAuthorError =>
+    typeof value === "function" && (value === errors.PreSpawnAuthorError || value.prototype instanceof errors.PreSpawnAuthorError))
   .map((refusal) => refusal.name))];
 
 function attempt(number: number, overrides: Partial<RollupAttemptView> = {}): RollupAttemptView {
@@ -30,6 +31,8 @@ function attempt(number: number, overrides: Partial<RollupAttemptView> = {}): Ro
     settled: true,
     failureKind: null,
     tokenUsageEvents: [usage],
+    dispatched: true,
+    unreadSubagents: [],
     ...overrides
   };
 }
@@ -308,12 +311,14 @@ test("a Claude worker that never registered or came to life was not cut short by
   }
 });
 
-test("every error class a substrate refusal is recorded under reads as refused before a worker existed", () => {
-  assert.ok(refusalClassNames.length >= 6, refusalClassNames.join(", "));
+test("every error class raised before a worker spawns reads as refused before a worker existed", () => {
+  for (const name of ["ClaudeDispatchError", "ResourcePreflightRefusedError", "LeanStartUnsupportedError", "CapabilityStripUnsupportedError"]) {
+    assert.ok(refusalClassNames.includes(name), name);
+  }
   for (const name of refusalClassNames) {
     assert.equal(attemptEnding(attempt(1, { failureKind: name })), "refused", name);
   }
-  assert.equal(attemptEnding(attempt(1, { failureKind: "AgentPromptRejectedError" })), "settled");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "CodexSchemaSubsetUnsupportedError" })), "settled");
 });
 
 test("every engine's lost worker reads as lost", () => {
@@ -424,4 +429,119 @@ test("an attempt the record may not list books under the call's engine, leaving 
   assert.deepEqual(rollup.codex?.unresolved?.unobserved, [
     { agent: 3, attempt: null, reason: "record-unsettled", measured: "none" }
   ]);
+});
+
+const spentBy = (model: string | null): TokenUsageEvent => ({ ...usage, subagent: { model } });
+const totalOf = (leaf: { tokens: object } | undefined) => leaf !== undefined && "totalTokens" in leaf.tokens ? leaf.tokens.totalTokens : null;
+
+test("a subagent's spend books under the model that spent it, and beside its worker's where that is the same", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [usage, spentBy("claude-haiku-5-5"), spentBy("gpt-6-luna")] })
+  ])]).codex;
+  assert.deepEqual(Object.keys(leaves ?? {}).sort(), ["claude-haiku-5-5", "gpt-6-luna"]);
+  assert.equal(totalOf(leaves?.["gpt-6-luna"]), 28);
+  assert.equal(totalOf(leaves?.["claude-haiku-5-5"]), 14);
+  for (const leaf of Object.values(leaves ?? {})) {
+    assert.equal(leaf.complete, true);
+    assert.equal("unnamed_subagent_models" in leaf, false);
+  }
+});
+
+test("a subagent whose model is not named books under its worker's, and the leaf says so", () => {
+  const leaf = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [usage, spentBy(null), spentBy(null)] })
+  ])]).codex?.["gpt-6-luna"];
+  assert.equal(totalOf(leaf), 42);
+  assert.equal(leaf?.complete, true);
+  assert.deepEqual(leaf?.unnamed_subagent_models, [{ agent: 1, attempt: 1 }]);
+});
+
+test("a settled attempt with an unread subagent leaves the leaf that lacks its spend incomplete", () => {
+  const unlisted = buildCostRollup([agent(1, [attempt(1, { unreadSubagents: [null] })])]).codex;
+  assert.equal(unlisted?.["gpt-6-luna"]?.complete, false);
+  assert.deepEqual(unlisted?.["gpt-6-luna"]?.unobserved, [
+    { agent: 1, attempt: 1, reason: "subagents-unread", measured: "partial" }
+  ]);
+
+  const named = buildCostRollup([agent(1, [attempt(1, { unreadSubagents: ["claude-haiku-5-5"] })])]).codex;
+  assert.equal(named?.["gpt-6-luna"]?.complete, true);
+  assert.deepEqual(named?.["claude-haiku-5-5"], {
+    tokens: { unavailable: "subagents-unread" }, cost: { unavailable: "no-provider-cost-reported" }, complete: false,
+    unobserved: [{ agent: 1, attempt: 1, reason: "subagents-unread", measured: "none" }]
+  });
+});
+
+test("a worker that reported nothing is not covered by what its subagents reported", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [spentBy("claude-haiku-5-5")], unreadSubagents: [null] })
+  ])]).codex;
+  assert.equal(leaves?.["claude-haiku-5-5"]?.complete, true);
+  assert.deepEqual(leaves?.["gpt-6-luna"]?.unobserved, [
+    { agent: 1, attempt: 1, reason: "engine-reported-no-usage", measured: "none" }
+  ]);
+});
+
+test("an attempt cut short leaves its subagents' leaves incomplete with its own", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { failureKind: "TurnTimeoutError", tokenUsageEvents: [usage, spentBy("claude-haiku-5-5")] })
+  ])]).codex;
+  for (const model of ["gpt-6-luna", "claude-haiku-5-5"]) {
+    assert.deepEqual(leaves?.[model]?.unobserved, [
+      { agent: 1, attempt: 1, reason: "worker-timed-out", measured: "partial" }
+    ], model);
+  }
+});
+
+test("an archived attempt's subagents are read from its usage events and diagnostics", () => {
+  const read = (subagent_sessions: unknown) => rollupViewOfArchivedRecord(archivedRecord("complete", [{
+    ...archivedAttempt("complete"), token_usage_events: [usage, spentBy("claude-haiku-5-5")],
+    diagnostics: { opencode: { subagent_sessions } }
+  }]))?.attempts[0];
+  assert.deepEqual(read({ status: "counted", sessions: 1 })?.unreadSubagents, []);
+  assert.deepEqual(read({ status: "unavailable", error: "no answer" })?.unreadSubagents, [null]);
+  assert.deepEqual(read({
+    status: "incomplete", sessions: 2, unread: [{ session_id: "ses_b", model: "gateway/a" }, { session_id: null, model: null }]
+  })?.unreadSubagents, ["gateway/a", null]);
+  assert.deepEqual(read({ status: "incomplete", sessions: 1, unread: [], error: "no answer" })?.unreadSubagents, [null]);
+  assert.deepEqual(read(undefined)?.tokenUsageEvents[1]?.subagent, { model: "claude-haiku-5-5" });
+});
+
+test("an attempt recorded as sending nothing spent nothing, whatever its failure, unless the run's ending cut it short", () => {
+  const ending = (failureKind: string) => attemptEnding(attempt(1, { failureKind, dispatched: false }));
+  assert.equal(ending("Error"), "refused");
+  assert.equal(ending("TurnTimeoutError"), "refused");
+  assert.equal(ending("run-interrupted"), "interrupted");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "Error" })), "settled");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "agy-message-too-long" })), "refused");
+  const archived = rollupViewOfArchivedRecord(archivedRecord("failed", [
+    { ...archivedAttempt("failed"), failure: { kind: "Error" }, dispatched: false }
+  ]));
+  assert.equal(buildCostRollup([archived!]).codex?.unresolved?.complete, true);
+});
+
+test("usage that could not be read whole is a lower bound on its worker's leaf", () => {
+  const partial = { ...usage, last: { ...usage.last, unreadable: 1 } };
+  const leaf = (overrides: Partial<RollupAttemptView>) =>
+    buildCostRollup([agent(1, [attempt(1, { tokenUsageEvents: [usage, partial], ...overrides })])]).codex?.["gpt-6-luna"];
+  assert.deepEqual(leaf({})?.unobserved, [{ agent: 1, attempt: 1, reason: "usage-unreadable", measured: "partial" }]);
+  assert.equal(leaf({})?.complete, false);
+  // Usage of which nothing could be read is no figure at all, and never a zero one.
+  const nothing = { ...usage, last: { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, unreadable: 1 } };
+  assert.equal(leaf({ tokenUsageEvents: [usage, nothing] })?.unobserved[0]?.reason, "usage-unreadable");
+  const alone = leaf({ tokenUsageEvents: [nothing] });
+  assert.deepEqual(alone?.tokens, { unavailable: "engine-reported-no-usage" });
+  assert.deepEqual(alone?.unobserved, [{ agent: 1, attempt: 1, reason: "engine-reported-no-usage", measured: "none" }]);
+  assert.equal(leaf({ unreadSubagents: [null] })?.unobserved[0]?.reason, "subagents-unread");
+  assert.equal(leaf({ failureKind: "TurnTimeoutError" })?.unobserved[0]?.reason, "worker-timed-out");
+});
+
+test("a count codex gives unreadably or not at all never lowers its spend, and marks the usage", () => {
+  const counts = { cachedInputTokens: 0, inputTokens: 10, outputTokens: 4, totalTokens: 14 };
+  const read = (last: object) => tokenUsageEventFromParams({ threadId: "t", turnId: "u", tokenUsage: { last, total: counts } })?.last;
+  assert.deepEqual(read(counts), counts);
+  assert.deepEqual(read({ ...counts, inputTokens: -10, totalTokens: -6 }), { ...counts, inputTokens: 0, totalTokens: 4, unreadable: 1 });
+  assert.deepEqual(read({ ...counts, inputTokens: "10" }), { ...counts, inputTokens: 0, unreadable: 1 });
+  assert.deepEqual(read({ ...counts, inputTokens: undefined }), { ...counts, inputTokens: 0, unreadable: 1 });
+  assert.deepEqual(read([]), { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, unreadable: 1 });
+  assert.equal(tokenUsageEventFromParams({ threadId: "t", turnId: "u" })?.last.unreadable, 1);
 });

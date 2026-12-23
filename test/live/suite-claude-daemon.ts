@@ -5,8 +5,10 @@ import path from "node:path";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { launchEnvironment } from "../../src/engine-environment.js";
 import { claudeConfigDirectory } from "../../src/engine-resources.js";
+import { SubstrateRefusedError } from "../../src/errors.js";
 
 import { daemonStatus, selectClaudeExecutable, supervisorSnapshot } from "./claude-proof-support.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 /**
  * The live suite's shared Claude daemon.
@@ -103,6 +105,29 @@ export function suiteClaudeEnvironment(env: NodeJS.ProcessEnv = process.env, cwd
 }
 
 /**
+ * {@link establishSuiteClaudeDaemon} for this machine's own Claude home. A
+ * declared variable whose file cannot be read leaves no environment to start
+ * a daemon in, which is recorded like any other daemon that cannot be had.
+ */
+export async function establishMachineClaudeDaemon(cwd: string, scratch: string): Promise<SuiteClaudeDaemonHandle> {
+  let env: NodeJS.ProcessEnv;
+  try {
+    env = suiteClaudeEnvironment(process.env, cwd);
+  } catch (error) {
+    if (!(error instanceof SubstrateRefusedError)) throw error;
+    return {
+      record: {
+        home: claudeConfigDirectory(process.env, cwd),
+        origin: "unavailable",
+        attempt: { reason: error.message, status: null, exit: null }
+      },
+      release: () => Promise.resolve({ outcome: "not-owned" })
+    };
+  }
+  return establishSuiteClaudeDaemon({ env, cwd, scratch });
+}
+
+/**
  * Settles the daemon for the config home `env` resolves, once. A daemon
  * that cannot be established is a record, not an error, so one missing
  * engine never stops the other engines' tests from running.
@@ -124,6 +149,7 @@ export async function establishSuiteClaudeDaemon(options: {
     release: () => Promise.resolve({ outcome: "not-owned" })
   });
 
+  const startTimeoutMs = options.startTimeoutMs ?? defaultStartTimeoutMilliseconds;
   let executable: string;
   try {
     const selected = await selectClaudeExecutable("claude", options.scratch, env);
@@ -146,7 +172,7 @@ export async function establishSuiteClaudeDaemon(options: {
       child.once("exit", (code, signal) => resolve({ code, signal, error: null }));
     });
     spawned = { child, exited };
-    const deadline = Date.now() + (options.startTimeoutMs ?? defaultStartTimeoutMilliseconds);
+    const deadline = Date.now() + startTimeoutMs;
     while (servingPid(status) === null && exit === null && Date.now() < deadline) {
       exit = await within(exited, startPollMilliseconds);
       // Read after the wait, so a child that has ended is judged on a
@@ -164,7 +190,7 @@ export async function establishSuiteClaudeDaemon(options: {
   }
   if (serving === null) {
     return unavailable({
-      reason: exit === null ? "claude daemon run was not serving within the start timeout" : "claude daemon run ended without serving",
+      reason: exit === null ? `claude daemon run was not serving within ${startTimeoutMs}ms` : "claude daemon run ended without serving",
       status,
       exit
     });
@@ -200,7 +226,7 @@ export async function publishSuiteClaudeDaemon(record: SuiteClaudeDaemon, direct
 /**
  * The record the suite published before this test file started. Call it
  * inside the test that needs it, so a file's other tests still run where
- * no suite established one.
+ * no suite established one. Throws where a declared credential could not be read.
  */
 export async function suiteClaudeDaemon(): Promise<SuiteClaudeDaemon> {
   const file = process.env[SUITE_CLAUDE_DAEMON_RECORD_ENV];
@@ -210,7 +236,9 @@ export async function suiteClaudeDaemon(): Promise<SuiteClaudeDaemon> {
         "Run live test files through scripts/run-test-suite.mjs with ENSEMBLE_LIVE=1, which establishes it before the first file starts."
     );
   }
-  return JSON.parse(await readFile(file, "utf8")) as SuiteClaudeDaemon;
+  const record = JSON.parse(await readFile(file, "utf8")) as SuiteClaudeDaemon;
+  if (record.origin === "unavailable") assertWorkersHadCredentials(record.attempt.reason);
+  return record;
 }
 
 function servingPid(status: Awaited<ReturnType<typeof daemonStatus>>): number | null {

@@ -12,6 +12,7 @@ import {
   LEAN_START_FLAGS,
   WORKER_MARKER_VARIABLE
 } from "../../src/claude-control-plane.js";
+import { boundedEvidence } from "../../src/operator-diagnosis.js";
 import { SANDBOXED_WORKSPACE_VARIABLE } from "../../src/engine-environment.js";
 import { ClaudeDispatchError, ClaudeRegistrationTimeoutError, failedTurnResultOf } from "../../src/errors.js";
 import { SystemdWorkerScopes, containingSlice, type ScopePlacement, type WorkerScopes } from "../../src/worker-scopes.js";
@@ -941,7 +942,7 @@ async function installValveStubs(dir: string, mode = "exact") {
         console.error("no server running");
         process.exit(1);
       }
-      console.log("Input needed");
+      console.log(mode === "window-draft" ? "     Save and close the editor to continue\u2026" : "Input needed");
     }
     // Claude Code taking its prompt somewhere other than the valve's helper.
     if (step === "C-g" && (mode === "editor-unstartable" || (mode === "brief-editor-once" && JSON.parse(readFileSync(state, "utf8")).attachments === 1))) {
@@ -1055,6 +1056,11 @@ for (const mode of ["attach", "C-g", "Enter", "editor-missing-pane-gone"] as con
   });
 }
 
+/** A script's command line as a refusal quotes it: cut to a bound, which a long temporary directory passes on its own. */
+const quotedCommand = (...argv: string[]): string => `(${boundedEvidence(["/bin/sh", ...argv].join(" "), 200)})`;
+const openDraftAccount = (...argv: string[]): string =>
+  `an editor is already open on the session's prompt ${quotedCommand(...argv)}; Ensemble left it open and typed nothing. Closing it lets the message through`;
+
 test("a prompt Claude Code opens in another editor is taken back by attaching again, and an earlier draft is left open", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-other-editor-"));
   let draft: ReturnType<typeof spawn> | undefined;
@@ -1075,8 +1081,8 @@ test("a prompt Claude Code opens in another editor is taken back by attaching ag
     assert.equal(JSON.parse(rows.at(-1)!).message.content, "whole turn");
     const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
       .map(line => (JSON.parse(line) as { argv: string[] }).argv);
-    assert.deepEqual(calls.map(argv => argv.includes("new-session") ? "attach" : argv.at(-1)),
-      ["attach", "C-g", "kill-server", "attach", "C-g", "Enter", "kill-server"]);
+    assert.deepEqual(calls.map(argv => argv.includes("new-session") ? "attach" : argv.includes("capture-pane") ? "read-screen" : argv.at(-1)),
+      ["attach", "read-screen", "C-g", "kill-server", "attach", "C-g", "Enter", "kill-server"]);
     assert.deepEqual(await processesNaming(path.join(dir, "claude-prompt-0b1c-2d.md")), [], "the other editor was left running");
     assert.equal(drafting.exitCode ?? drafting.signalCode, null, "an editor open before the delivery was closed");
   } finally {
@@ -1085,8 +1091,37 @@ test("a prompt Claude Code opens in another editor is taken back by attaching ag
   }
 });
 
+test("a window editor somebody has open on the prompt is named at once, before any key is sent", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-window-draft-"));
+  let draft: ReturnType<typeof spawn> | undefined;
+  try {
+    const stub = await installValveStubs(dir, "window-draft");
+    draft = spawn(path.join(dir, "vi"), ["+1", path.join(dir, "claude-prompt-draft.md")], {
+      stdio: "ignore", env: { ...process.env, [WORKER_MARKER_VARIABLE]: stub.handle.name }
+    });
+    const drafting = draft;
+    await waitForCondition(async () => (await processesNaming(path.join(dir, "claude-prompt-draft.md"))).length > 0, "the draft's editor did not start");
+    const control = new ClaudeCliControlPlane({
+      claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0
+    });
+    const started = Date.now();
+    const result = await control.steer(stub.handle, "never submitted");
+    assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+    assert.ok(!result.submitted);
+    assert.equal(result.otherEditor, true);
+    assert.equal(result.reason, openDraftAccount(path.join(dir, "vi"), "+1", path.join(dir, "claude-prompt-draft.md")));
+    const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
+      .map(line => (JSON.parse(line) as { argv: string[] }).argv);
+    assert.ok(calls.every(argv => !argv.includes("send-keys")), "keys were sent at somebody's draft");
+    assert.equal(drafting.exitCode ?? drafting.signalCode, null, "somebody's editor was closed");
+  } finally {
+    draft?.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 for (const [mode, account] of [
-  ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\/vi \+1 .*\), and did so again .*restarting Claude Code's daemon cleared it/],
+  ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["editor-unstartable", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Dangling: ENOENT: .*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["window-editor-missing", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Code-missing: Executable not found in \$PATH: "code-missing"\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["no-editor", /^Claude Code found no prompt editor to open, although Ensemble had set one, and did so again .*restarting Claude Code's daemon cleared it/]
@@ -1104,6 +1139,9 @@ for (const [mode, account] of [
       assert.ok(!result.submitted);
       assert.equal(result.otherEditor, true);
       assert.match(result.reason, account);
+      if (mode === "other-editor") {
+        assert.ok(result.reason.includes(quotedCommand(path.join(dir, "vi"), "+1", path.join(dir, "claude-prompt-0b1c-2d.md"))), result.reason);
+      }
       assert.deepEqual(await processesNaming(path.join(dir, "claude-prompt-0b1c-2d.md")), [], "the other editor was left running");
       assert.doesNotMatch(await readFile(stub.transcript, "utf8"), /never submitted/);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -1180,12 +1218,53 @@ test("an editor that hides the prompt file is known by the session's terminal, a
     assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
     assert.ok(!result.submitted);
     assert.equal(result.otherEditor, true);
-    assert.match(result.reason, /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*sleeper wrapped-editor\), and did so again/);
+    assert.ok(result.reason.startsWith(
+      `Claude Code opened an editor other than the one Ensemble set for the prompt ${quotedCommand(sleeper, "wrapped-editor")}, and did so again`), result.reason);
     assert.deepEqual(await processesNaming(`${sleeper}\0wrapped-editor`), [], "the other editor was left running");
     assert.equal((await processesNaming(`${sleeper}\0worker-tool`)).length, 1, "the worker's own tool was closed");
     assert.equal(session.exitCode ?? session.signalCode, null, "the session was closed");
   } finally {
     for (const pid of await processesNaming(path.join(dir, "sleeper"))) process.kill(pid, "SIGKILL");
+    session?.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an editor somebody has open in the session's terminal is named at once, without attaching to it", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-terminal-draft-"));
+  let session: ReturnType<typeof spawn> | undefined;
+  try {
+    const stub = await installValveStubs(dir);
+    // A session whose own terminal is lent to vi, as Ctrl+G at an attached
+    // terminal leaves it.
+    const vi = path.join(dir, "vi");
+    await writeFile(vi, "#!/bin/sh\nwhile :; do sleep 0.1; done\n", { mode: 0o755 });
+    const body = path.join(dir, "session.mjs");
+    await writeFile(body, `
+      import { renameSync, writeFileSync } from "node:fs";
+      import { spawn } from "node:child_process";
+      spawn(${JSON.stringify(vi)}, ["claude-prompt-draft.md"], { stdio: "inherit" });
+      setInterval(() => {}, 1000);
+      writeFileSync(${JSON.stringify(path.join(dir, "session.pid.part"))}, String(process.pid));
+      renameSync(${JSON.stringify(path.join(dir, "session.pid.part"))}, ${JSON.stringify(path.join(dir, "session.pid"))});
+    `);
+    session = spawn("script", ["-qefc", `exec '${process.execPath}' '${body}'`, "/dev/null"], { stdio: ["pipe", "ignore", "ignore"] });
+    await waitForCondition(() => fileExists(path.join(dir, "session.pid")), "the session did not start");
+    await waitForCondition(async () => (await processesNaming(`${vi}\0claude-prompt-draft.md`)).length > 0, "the draft's editor did not start");
+    const control = new ClaudeCliControlPlane({
+      claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0
+    });
+    const started = Date.now();
+    const result = await control.steer(stub.handle, "never submitted");
+    assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
+    assert.ok(!result.submitted);
+    assert.equal(result.otherEditor, true);
+    assert.equal(result.reason, openDraftAccount(vi, "claude-prompt-draft.md"));
+    const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8").catch(() => "")).trim();
+    assert.doesNotMatch(calls, /new-session|send-keys/, "the valve attached to a session whose terminal is lent out");
+    assert.equal((await processesNaming(`${vi}\0claude-prompt-draft.md`)).length, 1, "somebody's editor was closed");
+  } finally {
+    for (const pid of await processesNaming(path.join(dir, "vi"))) process.kill(pid, "SIGKILL");
     session?.kill("SIGKILL");
     await rm(dir, { recursive: true, force: true });
   }

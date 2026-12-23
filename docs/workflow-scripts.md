@@ -106,6 +106,10 @@ engine. The prompt must be a non-empty string.
 - Without a schema, it returns the worker's final text (trimmed, non-empty),
   or `null` on the same terms.
 
+Either is read from the last message the worker's model wrote. A worker that
+writes its report and then a closing note is answered by the note; the
+report is in its transcript.
+
 A worker failure returns `null`; pre-spawn rejections and run endings throw.
 See [Failures](#failures). A Claude call with no `model` is flagged on stderr.
 
@@ -149,15 +153,16 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   When a chain reaches an opencode entry, Ensemble verifies its resolved
   configuration. When it reaches a ZCode entry with a strip, Ensemble checks
   the installed CLI's help for `--disallowed-tools`. If verification refuses
-  a strip or lean start, the call throws before launching that worker. An
-  uncaught refusal fails the run.
+  a strip or lean start, that worker is not launched: the call throws, and an
+  uncaught refusal fails the run, unless an earlier entry had a worker, when
+  the refusal is a failed attempt (see [What a call returns](#what-a-call-returns)).
 - An entry with no `effort` inherits the call's effort. If the call uses a raw
   opencode variant name, a Codex, Claude, agy or ZCode entry uses its
   engine's default.
   An opencode entry inherits that variant, and Ensemble refuses the chain
   before any worker spawns if the entry's model does not declare it.
 - `maxAttempts` counts answered attempts across the whole chain; a refusal
-  costs none.
+  that moves the call on costs none.
 - A step to the same engine keeps its concurrency slot; a step to another
   engine releases it and is admitted again under that engine's cap and
   budget.
@@ -168,7 +173,8 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   from a model's allowance or provider refusal while the app-server lives;
   use another engine for recovery from its death.
 - A chain whose every target refuses fails with the last target's own
-  failure.
+  failure. Where no target had a worker, that refusal is thrown; otherwise
+  the call resolves `null` (see [Failures](#failures)).
 - An empty or malformed chain, or an engine the run does not have, throws
   `FallbackTargetRejectedError` before any worker spawns. A named entry the
   configuration does not bind, or one naming a `target` beside an `engine`
@@ -328,9 +334,10 @@ include errors in how the script was written: a rejected `agent()` option, a
 malformed schema, an unresolvable `workflow()` reference or non-JSON `workflow()`
 arguments, a nesting violation, and a child workflow's load-time error (when
 several of a call's options fail the option check, one error names them all).
-They also include environmental dispatch refusals, such as
-`ResourcePreflightRefusedError`, `WorktreePlacementRejectedError`, or an
-engine substrate refusal; see [Failures](#failures).
+They also include environmental dispatch refusals met before the call has had
+a worker, such as `ResourcePreflightRefusedError`,
+`WorktreePlacementRejectedError`, or an engine substrate refusal; see
+[Failures](#failures).
 
 Validation is per call. An invalid `agent()` option in `parallel()` can be
 rejected after siblings have already started. If the error is uncaught, the
@@ -481,7 +488,14 @@ ceiling, counts every token class an engine reports, cached input included:
 - **opencode** counts input, cache reads and writes, output and reasoning,
   summed over the worker's steps, each of which is a call to the provider
   charged for its own input, plus any total a step reports without a
-  breakdown. The calls of a worker's own subagents are not counted.
+  breakdown. The calls of a worker's own subagents, and of theirs, are added
+  when its attempt ends, one stopped at its deadline included; until then a
+  worker that delegates has spent more than `spent()` shows. Where some of
+  them could not be read, the attempt's
+  [`subagent_sessions`](run-records.md#agent-records) says
+  so. An independent session a worker opens on opencode 2, one that is no
+  subagent of its own, is not counted. To keep subagents out of a budget
+  altogether, [strip `agents`](#permissions-and-strip).
 - **agy** uses the `totalTokens` reported in each turn's
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
@@ -493,8 +507,8 @@ Set a Claude ceiling with that in mind. The run record's
 [token usage](run-records.md#token-usage-and-cost) shows each class
 separately. opencode spend is read from
 the session export when one can be read, and otherwise from token-bearing step
-events in the output stream. Across a multi-step turn it counts the final
-input and cache-read figures once, plus every output and reasoning delta. A
+events in the output stream. Either way, input, cached input, output and
+reasoning are each summed over every step of the turn. A
 stream with no usable token data records no spend.
 
 `worktrees` lists the finished worktrees from `isolation: "worktree"` calls on
@@ -507,7 +521,7 @@ and a `state` saying where its work is:
 | `"uncommitted"` | The work is only in the worktree's files (staged, unstaged, or untracked); the branch still points at `baseCommit` |
 | `"committed"` | `tipCommit` holds all of the work |
 | `"committed-and-uncommitted"` | `tipCommit` holds commits, and the worktree also has uncommitted files |
-| `"unknown"` | Clean-up failed, so nothing is claimed about the worktree's contents; it is kept |
+| `"unknown"` | Clean-up failed, after the worker or after the worktree's making did, so nothing is claimed about the worktree's contents; what is there is kept |
 
 `tipCommit` is the commit the worktree ended on, or `null` when the state is
 `"unknown"`. `branch` names the branch checked out at finalisation, or is
@@ -661,8 +675,15 @@ is an availability failure, so a remaining fallback entry runs instead.
   and the schema's size. A held worker's later turns resume
   the ZCode session its first run created (`--resume`); if zcode no longer
   finds that session, the session is lost. A retry sends only the correction
-  if the session it resumes already accepted that turn. If a retry opens a
-  fresh session, it sends the opening instructions and task again.
+  if an earlier attempt at that turn made a model request in the session it
+  resumes, which zcode does only once it has stored the task. Otherwise it
+  sends the task again, with the opening instructions where the session has
+  none.
+- A zcode run in which no model was asked for anything gives no answer. zcode
+  ends one so, as finished, where a `UserPromptSubmit` hook of its
+  configuration blocks the prompt; the attempt fails as
+  `zcode-no-model-request`, with the hook's reason in its message, and is
+  retried within the attempt bound.
 - zcode closes every run it handles with a `result` line, so a run whose
   process ends without one — killed, or crashed — is a dead worker: an
   availability failure that advances a remaining fallback entry.
@@ -753,15 +774,16 @@ lift a run-wide one.
   either setting still leaves it the agent tools, and refuses the call where
   one does. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
-  then disables bundled skills and denies each discovered skill by name. That
-  wait is paid once per working directory in a run. Each later stripped
-  worker there lists the skills again as it starts, so a skill added during
-  the run is denied too. If discovery errors or never settles, the attempt
-  fails before the worker is given its task rather than run unstripped. Codex
-  has no skill tool: the strip removes the skill listing from the worker's
-  context and stops a `$name` mention loading a skill, and the worker keeps
-  every tool. Codex does not report which skills a thread has, so a `skills`
-  strip is set and not read back.
+  then disables bundled skills and denies each discovered skill by name. The
+  first stripped worker in a working directory pays that wait. Each later
+  stripped worker there lists the skills again as it starts, so a skill added
+  during the run is denied too. Where its listing shows a new skill, it waits
+  and samples again, to the same limits. If discovery errors or never
+  settles, the attempt fails before the worker is given its task rather than
+  run unstripped. Codex has no skill tool: the strip removes the skill
+  listing from the worker's context and stops a `$name` mention loading a
+  skill, and the worker keeps every tool. Codex does not report which skills
+  a thread has, so a `skills` strip is set and not read back.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble
@@ -846,18 +868,39 @@ lift a run-wide one.
   about a second to a turn. If a skill has been added, Ensemble excludes it
   and agy starts the turn again without it. Where agy does not start it
   again by itself, Ensemble sends a blank message, which the transcript
-  shows; the task is not sent twice. If agy cannot hide the new skill, the
-  worker's turn is stopped there and the call is refused, naming the skill.
-  A strip is also refused where agy does not run the hook or does not heed
-  it. This is tried before the first worker starts. agy lets a turn go ahead
-  when its hook does not run, so Ensemble also checks before it takes an
-  answer: agy's own record of the conversation, and of each subagent, `swarm`
-  worker or workflow agent it started, must show no model call the hook did
-  not ask about. An answer whose record cannot be read is refused, and so is
-  one with an unchecked turn behind it. In a held session every message after
-  an unchecked turn is refused too, because it stays in the conversation. The
-  error for a strip that fails while a worker runs says the worker had
-  started.
+  shows; the task is not sent twice. A strip is refused where agy does not
+  run the hook or does not heed it, which is tried before the first worker
+  starts. agy lets a turn go ahead when its hook does not run, so Ensemble
+  also checks before it takes an answer: agy's own record of the
+  conversation, and of each subagent, `swarm` worker or workflow agent it
+  started, must show no model call the hook did not ask about.
+
+  A strip that cannot be arranged before the worker is sent its prompt
+  throws. One found not to hold after that fails the attempt, which is
+  retried within the attempt bound like any other, and the call resolves
+  `null` when the attempts are spent. The worker's text is kept on the
+  attempt's record and is never the answer:
+
+  - `agy-strip-refused` (`agy.strip-refused`, unclassified): as a turn
+    started, agy still offered what the strip removes, such as a skill added
+    while the worker ran that agy cannot hide. The turn was stopped, and the
+    message names what was offered.
+  - `agy-strip-unread` (`agy.strip-unread`, availability): the check could
+    not be completed as a turn started, because agy's skills could not be
+    read, agy did not load the restrictions or a skill could not be written
+    to `skills.json`. The turn was stopped. The call moves to its next chain
+    entry where one remains.
+  - `agy-strip-unchecked` (`agy.strip-unchecked`, unclassified): the worker
+    answered, but agy's record shows a turn that ran without the check,
+    cannot be read, or does not yet show the answer's model call. Ensemble
+    waits a second for agy to write it.
+
+  A turn that ran without the check stays in the conversation, so a held
+  session cannot be answered after one. Ensemble stops its worker. Where that
+  turn belonged to the session's first message, the next attempt or message
+  opens another worker. Any later one loses the session (see
+  [Multi-turn sessions](#multi-turn-sessions)). A turn that gave no answer,
+  such as one that met a reached quota, fails for its own reason.
 
   The worker sees the private directory as a second workspace, whose top
   level is read-only. Its shell can still run `agy` itself.
@@ -903,14 +946,30 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   its models there and yours was not among them: only the project's
   configuration or an external plugin supplies its provider, definition or
   credential, or no opencode worker can reach it, because the provider no
-  longer offers it, has no credential or is turned off. opencode 2 passes
-  over a configuration file it cannot parse, and any provider in it.
+  longer offers it, has no credential or is turned off, or because opencode
+  could not read the configuration file that defines it.
+  opencode 1 stops at a configuration file it cannot parse. opencode 2 carries
+  on without it, and without any provider in it, and says so only in its log.
+  Ensemble reads that log where opencode 2 lacks a worker's model, so on both
+  releases the refusal of a lean start, or the failed attempt of any other
+  worker, names the file. Correct the file: a change to the call does not help.
+  Where the command that shows opencode 2's log fails, the refusal or failed
+  attempt instead says that whether opencode passed over a file is not known,
+  and names the command and how it ended.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
-  deadline. Of what the command wrote on standard error it shows only an
-  opening known to hold nothing from your configuration, such as the file
-  that is not valid JSON; opencode can print a configuration whole, keys
-  included, so the rest is withheld and the refusal says so.
+  deadline, and does not advise dropping `lean` or the strip, since an ordinary
+  worker can meet the same fault. The one exception is that log: the refusal is
+  then over the model opencode does not list, and says that dropping `lean` helps
+  only where the lean start left the model out.
+  Where the command's standard error begins with an opening known to
+  hold nothing from your configuration, such as the file that is not valid
+  JSON, the refusal shows that opening and does not mention any text after it.
+  Any other text there is withheld whole, since opencode can print a
+  configuration, keys included. The refusal then says so, and names the
+  directory to run the command in where that would meet the same configuration.
+  The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
+  worker's would, so `git`, `gh` and the like find your settings and sign-ins.
   A lean worker reaches its provider with the credential an ordinary worker
   would use: a key in your opencode configuration, one kept by
   `opencode auth login`, or one the provider finds in your environment or home
@@ -982,8 +1041,15 @@ Changed work is kept and reported, never merged automatically: committed work
 is on the reported branch, while uncommitted changes remain only in the kept
 worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
-since it was not proven unchanged. A linked worktree shares its repository's
-objects and refs, so isolation separates checkouts; it does not contain the
+since it was not proven unchanged. Git has two minutes for each step of
+opening or cleaning up a worktree, and an hour to write out the checkout; a
+step that takes longer is stopped and counts as failed. One that outlives even
+SIGKILL is left behind, and the step fails without waiting for it. A worktree that could not
+be made, whether git or a `post-checkout` hook failed or the run ended first,
+is removed whatever a hook put in it, with its branch. Where part of it cannot
+be removed, a hook committed to the branch, or a process a hook started may
+still write it back, stderr says so, and the worktree is recorded with the state `"unknown"`. A linked
+worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
 ## Failures
@@ -1001,6 +1067,19 @@ stderr shows a line for each failed worker:
 [codex] agent 3 (scan) failed after 3 attempts — <cause>
 ```
 
+An attempt that failed and is tried again on the same target has a line of its
+own, whether or not a later attempt answers, since what it spent and any change
+it made stand:
+
+```text
+[codex] agent 3 (scan) attempt 1 failed and is being tried again — <kind>: <message>
+```
+
+A message too long for its line is cut in the middle, at ` […] `, and the line
+then ends with the path of the agent record that holds the whole message. Where
+no record holds it, as with `ENSEMBLE_RUN_RECORD=0`, the line carries the
+message whole, however long.
+
 A script that wants a failed call to stop the run checks for `null`.
 
 Two kinds of failure still throw, so that a broken script or a stopped run
@@ -1010,8 +1089,7 @@ cannot pass silently:
   could not be opened, an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
-  be enforced (on agy, a `skills` strip can be found so while the worker
-  runs, and throws then too), or a budget refusal (`BudgetExceededError`). A budget refusal
+  be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
   sentinel record it as the run's error. Before an engine's first attempt in a
@@ -1054,6 +1132,18 @@ cannot pass silently:
   through any call or session turn it cut short or that starts after it, and
   through `parallel()` and `pipeline()` around a leg that rejects with it.
 
+A refusal throws only while the call has had no worker. Once any attempt of a
+call, on any chain entry, or any turn of a held session has had one, a later
+attempt that an engine, a resource check, a placement or a `strip` refuses is
+a failed attempt: it is recorded with its account, and the call moves along
+its chain or resolves `null`. An engine or resource refusal is retried within
+`maxAttempts`. A refusal of what the call asked for, such as a strip that
+turns out not to be enforceable, settles the call, since a retry would ask
+the same again. The agent record keeps each refusal. A call that resolves
+`null` after one also has its line on stderr and its place in the sentinel's
+count of failed workers. A budget refusal always throws, and so does
+`send()` on a session that is closed or still mid-turn.
+
 A schema value of JSON `null` that validates is a successful answer, not a
 failure.
 
@@ -1087,16 +1177,27 @@ terminal that attaches while Ensemble is delivering a message can therefore
 take the prompt to its own editor. Ensemble sees that its copy helper was not
 the editor opened, whether the other one is still open, has already exited or
 could not be started. It closes one that is still open and attaches once more,
-which delivers the message. An editor already open on the prompt before the
-delivery is left alone. If the second attachment goes the same way, the
-opening fails as `claude-prompt-editor`, an availability failure, without
-waiting out the thirty-second bound on the copy. The message names the command
-of an editor that was still open. For one that had exited or never started it
-says that Claude Code came back without Ensemble's helper having run, and
-quotes the reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`,
-where it showed one. Otherwise it says that Claude Code found no editor to
-open. A follow-up, correction or nudge fails as `claude-valve-error` with the
-same account.
+which delivers the message. If the second attachment goes the same way, or Ensemble
+cannot close the other editor and so does not attach again, the opening fails
+as `claude-prompt-editor`, an availability failure, without waiting out the
+thirty-second bound on the copy. The message names the command of an editor
+that was still open. For one that had exited or never started it says that
+Claude Code came back without Ensemble's helper having run, and quotes the
+reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`, where it
+showed one. Otherwise it says that Claude Code found no editor to open. A
+follow-up, correction or nudge fails as `claude-valve-error` with the same
+account.
+
+An editor already open on the prompt before the delivery is somebody's draft,
+and Ensemble never closes it. While it holds the session's terminal, or Claude
+Code shows that it is waiting for it to close, no message can reach the
+prompt. The delivery then fails at once, with nothing typed, as
+`claude-valve-error` on a message into a live session. The failure names the
+editor's command and says that closing it lets the message through. Each retry
+looks again, so the message goes once the editor is closed, but the attempts
+do not wait for that: with the editor still open they are spent within
+seconds, and the call or turn resolves `null`. An editor that names the prompt
+file while the prompt itself is free does not hold a delivery up.
 
 If no other terminal is attached to the session, restart Claude Code's daemon:
 that cleared the fault when it was last seen. A restart ends every background
@@ -1234,11 +1335,27 @@ a fresh session if the worker has stopped or tmux is unavailable for the
 correction. A held worker's turn fails with `ClaudeValveError` if tmux is
 unavailable for the correction. Opening delivery also requires tmux.
 
-Codex, opencode and one-shot agy and zcode calls retry with the failure
-appended to the prompt. A held agy session corrects in place while its worker
-lives (see [agy workers](#agy-workers)). A held zcode worker retries in its
-resumed session. The retry includes the task and its schema, if any, when
-ZCode has yet to confirm the turn started.
+opencode and one-shot Codex, agy and zcode calls retry with the task and the
+failure together: the failure follows the task on Codex and comes before it on
+the others. A held Codex session retries on its own thread. It is
+sent the failure alone, in words addressed to the worker that made it, once
+Codex has recorded the turn's prompt there, and the prompt with the failure
+appended until then, as when the thread failed to open or Codex refused the
+turn. Where a turn is given up while Codex had yet to answer the request that
+started it, Codex is asked to stop it before the retry is sent. Ensemble does
+not wait to hear that it has, so the two can overlap, but nothing the given-up
+turn still does counts towards a later one: not its text, its spend, nor its
+ending. A held agy session corrects in place while
+its worker lives (see [agy workers](#agy-workers)). A held zcode worker
+retries in its resumed session. On both, the retry includes the task and its
+schema, if any, unless the session is known to hold them.
+
+A worker whose own turn ran past `timeoutMs`, and which is asked again in the
+session that already holds its task, is told so: that the limit passed before
+it answered, that its work stands, that a command it started may still be
+running, and that the new turn has the same limit, which the message gives.
+Ensemble ends a Codex, agy or zcode turn at the limit. On Claude it only stops
+waiting, so the message can reach the worker while it is still at work.
 
 An opencode model absent from the machine registry, a missing model, or an
 unsupported registry variant is refused before worker admission: the call
@@ -1246,8 +1363,9 @@ throws, leaves no agent record, and adds nothing to the worker tally.
 
 Missing or rejected credentials advance the chain if an entry remains. If
 agy refuses to open a session because it is signed out and the chain is
-exhausted, the call throws `AgySubstrateRefusedError`. An uncaught refusal
-fails the run. If agy refuses a prompt for lack of sign-in, it records
+exhausted, a call that has had no worker throws `AgySubstrateRefusedError`,
+which fails the run if uncaught, and one that has had a worker resolves
+`null`. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
@@ -1323,34 +1441,60 @@ message has no text gave an empty answer, and the attempt fails as
 `empty-output`. A message with nothing to add after a finished answer
 leaves that answer standing. An attempt that ends without an answer,
 however it ends, keeps in its `raw_output` all the text opencode reported
-the worker had written, narration included.
+the worker had written, narration included, with a line break between one
+message and the next.
+
+A model that reaches its output limit part-way through an answer ends its
+message there. opencode 1 ends the turn with it, and the cut text is the
+answer. opencode 2 asks the model to go on in a further message, up to twice:
+the answer is then the last of those messages, which may hold only the end of
+the work or start it again, and the transcript holds them all. A turn still cut
+after that, or one that then stays empty, is an opencode run error.
 
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
 session's transcript shows it received exactly the text sent. Each receipt
 is read from the transcript boundary before its own submission; an earlier
-opening, follow-up or nudge cannot acknowledge a later message. Two failures
-are told apart:
+opening, follow-up or nudge cannot acknowledge a later message.
+
+Claude Code queues a message sent while the worker is busy. It hands the
+message to the turn that is running, or opens a turn with it once that one
+ends, and the transcript shows either as a receipt. A queued message has
+arrived, so the receipt deadline does not apply to it: the attempt waits for
+the worker to take it in, bounded by the call's `timeoutMs`. What the worker
+writes before it takes in a follow-up or a correction answers earlier work,
+and only what follows is collected as that message's answer. A nudge asks
+nothing new, so the answer to the turn it freed counts whenever it comes. An attempt that times out with its
+message still queued says so, and in a session the retry waits for the same
+message rather than sending another.
+
+Two failures are told apart:
 
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
-  refused message again, unchanged, in the same session, within the call's
+  refused message again in the same session, within the call's
   `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. A
-  correction still describes the failure it was written for, not the valve
-  error. A one-shot call redispatches
-  its task if the old session is gone or the valve is unavailable; a held
+  follow-up turn is followed by a note naming the failed attempt's kind and
+  message; where the follow-up opens with a skill's command, that note reaches
+  the skill at the end of its arguments. A correction or a nudge goes
+  unchanged, so a correction still describes the failure it was written for,
+  not the valve error. Where the worker has finished its turn since a
+  correction or nudge was refused, the retry sends nothing and collects that
+  turn's answer or failure. A one-shot call redispatches its task if the old
+  session is gone or the valve is unavailable; a held
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript
   shows the worker received different text, or shows no trace of it within
-  the receipt deadline. For different text, the message names the UTF-8 size
-  and SHA-256 digest of what was sent and of what arrived; for no trace, of
+  the receipt deadline, or shows it queued and then dropped, or left in the
+  queue of a session that has settled. For different text, the message names the UTF-8 size
+  and SHA-256 digest of what was sent and of what arrived; for the others, of
   what was sent alone. A submission that turns up after its turn has
   settled fails the attempt with a message saying so: one that arrived as
   sent names neither text, and one that arrived as different text names the
   size and digest of both. In a session, once a turn's text has been
   submitted without a verified receipt, the retry sends it again behind a
   preface telling the worker that an earlier copy did not arrive as sent
-  and is void. A one-shot call's retry dispatches its task afresh in a new
+  and is void, with the same note of the failed attempt after it. A one-shot call's retry dispatches its task afresh in a new
   session, with a note naming the failed attempt's kind and message. A
   reply to altered text is never returned as the turn's value.
 
@@ -1420,9 +1564,16 @@ in opencode's own list.
 
 If opencode does not cancel in that time, or its process was killed from
 outside, Ensemble deletes the session from opencode's store, subagents'
-sessions included. The attempt keeps the text, stream and any export it had
-already read. If the deletion fails, `diagnostics.unestablishedStops` and
-stderr name the session and the command that clears it.
+sessions included. It does the same after a run that failed by itself, unless
+the session records the failure the run reported: `opencode run` also exits
+with an error when its private server alone is killed, for want of memory say,
+and that leaves the worker's or a subagent's turn open. A run that ends on a
+provider's error keeps its session only where Ensemble could read the
+session's export and found that error recorded there; otherwise its session
+is deleted too. The attempt keeps the text, stream and any
+export it had already read. If the deletion fails,
+`diagnostics.unestablishedStops` and stderr name the session and the command
+that clears it.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its
@@ -1471,8 +1622,10 @@ engine's own diagnostic:
   that died or never started; a Claude API refusal carrying a 429, 503, or 529, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
-  before answering (`claude.worker-lost`). A held worker's loss after it has
-  shown life is `session-lost`, listed below. On any engine, availability
+  before answering (`claude.worker-lost`), or an opencode worker whose process
+  was ended by a signal before its turn completed, or whose private opencode 2
+  server died under it, whatever text it had written (`opencode.worker-lost`).
+  A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).
@@ -1517,10 +1670,12 @@ The variable does not bypass the one-time disclaimer.
 
 If Claude Code still refuses a dispatch before the session exists — a daemon
 that will not start, a directory it cannot resolve, a version that ignores the
-setting — the refusal is an availability failure that spends no attempt. It
-advances a fallback chain where one remains; otherwise `agent()` throws
-`ClaudeDispatchError` with Claude Code's own refusal text, which fails the run
-unless the script catches it.
+setting — the refusal is an availability failure. It advances a fallback chain
+where one remains, spending no attempt. With none, and no worker yet, `agent()`
+throws `ClaudeDispatchError` with Claude Code's own refusal text, which fails
+the run unless the script catches it. A call that has had a worker spends an
+attempt on the refusal instead, and resolves `null` once its attempts are
+gone.
 
 Codex has the same rule: an app-server that never started, or is already gone
 when a thread is opened, refuses the dispatch with
@@ -1587,9 +1742,10 @@ signed in to, and the `agy` binary is found on the worker environment's
 - **Before any prompt:** a model agy does not list throws
   `InvalidAgentOptionValueError` naming what agy offers. A server that
   will not start or initialise, a missing sign-in, or a session agy will
-  not open throws `AgySubstrateRefusedError`, a substrate refusal recorded
+  not open is an `AgySubstrateRefusedError`, a substrate refusal recorded
   as `agy.substrate-refused` (availability), which advances a remaining
-  chain entry without spending an attempt.
+  chain entry without spending an attempt. With none, it throws where the
+  call has had no worker.
 - **Effort:** when agy's listing supplies the model's canonical levels
   for [effort resolution](#per-engine-behaviour), Ensemble clamps the
   request to the nearest listed level within the machine bounds. It
@@ -1598,11 +1754,17 @@ signed in to, and the `agy` binary is found on the worker environment's
   session. It throws `InvalidAgentOptionValueError` if the model offers
   no level or the session cannot use the resolved level. A model with
   one level encoded in its name can clamp to that level.
-- **The answer** is the message text after the turn's last tool call. If
+- **The answer** is the last message with any text in it that the worker
+  writes after the turn's last tool call. A line it wrote before that message,
+  such as a status report as a subagent finishes, is no part of it. If
   agy returns `end_turn` while its shell commands are running, Ensemble keeps
   the worker open until agy reports that those commands have ended and the
   automatic follow-up has settled. The follow-up is the answer. The
-  attempt's delta text includes the interim messages. If agy sends no
+  attempt's delta text includes the interim messages, and an attempt whose
+  turn fails or is cut short keeps every message in its `raw_output`, each
+  starting on a line of its own. A turn that completes with nothing written
+  after its last tool call fails as `empty-output` with an empty `raw_output`;
+  its transcript holds what came before. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.
@@ -1610,7 +1772,14 @@ signed in to, and the `agy` binary is found on the worker environment's
   ends, so what that stop could not establish rides the attempt's
   `unestablishedStops`; a retry opens a fresh worker whose opening prompt
   says what failed. A held session's retry corrects in the same session
-  while its process lives, naming only the failure.
+  while its process lives. It names only the failure where the session is
+  known to hold the turn's task and the model was shown it: agy answered the
+  turn after working on it, or, for a turn stopped before that, agy's own
+  record of the conversation shows that very message. Otherwise it sends the
+  task again with the failure, as when the record cannot be read, when agy
+  cut the message, or when a stripped worker's turn ended before its check
+  let the model see it. A prompt agy refused or answered with an error is
+  always sent again, even where the refusal came after the turn's deadline.
 - **The deadline and whitespace bound** apply through the automatic
   follow-up. When either expires, Ensemble cancels the turn. It waits up
   to ten seconds for a prompt reply, or, after the original reply, a failed
@@ -1625,7 +1794,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is
   unclassified. Any other JSON-RPC error on a prompt (`agy-prompt-error`)
   is recorded with `rule: null`. In a held session, a worker that is gone
-  is `session-lost`.
+  is `session-lost`. A strip found not to hold while the worker runs has
+  kinds of its own (see [Permissions](#permissions-and-strip)).
 - **A reached quota, and agy's other notices:** when a model request fails,
   agy ends the turn normally and sends a notice of its own where the answer
   would be: a line opening with `⚠`, such as `⚠ Individual quota reached. …
@@ -1943,10 +2113,11 @@ Each entry shows the hold's id, state, scope, verdicts, a ready
 `holds answer` command for each verdict, the JSON and decision path for
 answering by hand, content, the latest rejection's reason and time, and the
 raising run's workflow name, phase, archive path, and agent counts as of the
-raise. A listed hold is `open` or `bounced`
-(a rejected answer is waiting to be corrected). A hold whose raiser is
-provably dead is retired by whichever listing or run observes it and reported
-as `retired`, so the listing only shows holds that can still be answered.
+raise. The archive path is left out where the run has none, as with recording
+off. A listed hold is `open` or `bounced` (a rejected answer is waiting to be
+corrected). A hold whose raiser is provably dead is retired by whichever
+listing or run observes it and reported as `retired`, so the listing only
+shows holds that can still be answered.
 
 Every raise, answer, rejected answer, and timeout is recorded in the raising
 run's `hold_events`, including who answered; accepted answers also carry their note. A retirement is

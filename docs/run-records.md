@@ -103,8 +103,9 @@ turn's reply, and zcode from each completed model request in its event
 stream. These are
 usage updates, not a token-by-token meter. Engines start at `spent: 0`, and a
 worker's `spent` stays `null` until its own usage is observed. On opencode,
-engine spend advances during execution while worker spend appears at
-settlement. agy applies the usage from the prompt reply when the attempt
+the engine's and the worker's spend both grow with each step the worker
+finishes, and its subagents' share is added when the attempt ends.
+agy applies the usage from the prompt reply when the attempt
 settles, so the worker's `spent` is `null` while its first attempt runs.
 A running retry can show spend from earlier attempts. Neither an engine's
 zero nor a worker's `null` proves that an active worker has consumed no
@@ -202,7 +203,7 @@ count of the same name (`cut-short` counts under `cutShort`):
 - `done` — the worker settled on its own account, successfully.
 - `failed` — the worker settled on its own account, with a failure.
 - `cut-short` — the run's ending tore the worker down, whether its turn was at
-  an engine or still waiting for admission. Its agent record carries the
+  an engine, its worktree was being made, or it was still waiting for admission. Its agent record carries the
   `run-failed`, `run-timed-out` or `run-interrupted` termination cause.
   Workers cut short because the script returned without awaiting them carry
   `run-interrupted` even when the run completed normally; the cause's message
@@ -695,9 +696,13 @@ families; their versions are listed in [Schema versions](#schema-versions).
   so a count recorded before the run ended is in the archive whether or not
   the run finished cleanly. `tallies_unavailable` is `"none-recorded"` while
   the map is empty and `null` once the script records a count, including zero.
-- `git`: start and end HEAD, dirty flag, and the archived diff's path when
-  tracked files differ (`null` when only untracked files do); all `null`
-  outside a git repository. These inspections disable git's optional locks,
+- `git`: `start` and `end`, the state of the repository the run was launched
+  in when the run began and ended. `end` is `null` until the run ends. Each
+  holds `root` (the absolute path of the working tree's top directory),
+  `head` (the commit checked out, `null` before the first one), `dirty`, and
+  `diffPath` (the archived diff's path when tracked files differ, `null` when
+  only untracked files do or nothing does). All four are `null` outside a git
+  repository. These inspections disable git's optional locks,
   so recording a run does not refresh or lock the repository's index.
 - `environment`: OS architecture, platform and release, Node version, and the
   versions of `agy`, `claude`, `codex`, `git`, `opencode`, and `zcode` where available.
@@ -985,23 +990,29 @@ The fields present throughout a record's lifetime are:
   nothing but one JSON scalar, the shape a fenced or prose-wrapped `null`,
   `false`, `0`, or `""` takes), or `null` until a valid value is selected.
 - `decode_failure`: `{ byte_length, line_prefix }` or `null`.
-- `raw_output`: final raw model text, or the latest raw failed output. `null`
+- `raw_output`: final raw model text, or the latest raw failed output, in which
+  text kept from several messages has a line break between them. `null`
   means no output was produced; `""` means the worker answered with empty
   text. Attempt records use the same convention. An opencode attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration.
+  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
+  failed or was cut short holds all of it too. One whose answer failed its
+  schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.
 - `usage`: `{ summary }` holding a usage summary (see below), or
   `{ unavailable }` with a reason: `"record-unsettled"` (the writer never settled the record — it is
   `in-progress`, or was abandoned after its run was killed — so the attempt
   in flight and its spend are unobserved), `"no-attempt-ran"`,
   `"substrate-never-started"` (every attempt was refused before a worker
-  existed, including a resource-preflight refusal), `"worker-interrupted"` or
+  existed, or before a held one was sent the turn, whatever stopped it: a
+  resource preflight, an engine that would not start, a lean start or a strip
+  that could not be arranged, a file the worker needed that could not be
+  written), `"worker-interrupted"` or
   `"worker-timed-out"` (the run cut the
   worker short before usage was reported), `"worker-lost"` (the worker was
   gone before final usage), `"whitespace-stream-stopped"` (the whitespace
   bound stopped the attempt before final usage), or `"engine-reported-no-usage"`
-  (a settled worker supplied no usage). Any usage the engine did report,
+  (a settled worker supplied no usage that could be read). Any usage the engine did report,
   including zero tokens, is retained as a summary instead of an absence reason.
 - `queued_ms`, `execution_ms`: time spent waiting for admission and time
   spent executing. `null` on an unsettled record means the interval has not
@@ -1041,9 +1052,15 @@ The fields present throughout a record's lifetime are:
     from the first turn, or `null` if that answer came from a literal entry.
   - `started_at`, `ended_at`, `duration_ms` (the engine's own measurement
     where it reports one, otherwise the attempt's recorded endpoints, so a
-    settled attempt never has a `null` duration), and `first_delta_ms`.
+    settled attempt never has a `null` duration), and `first_delta_ms` (from
+    the turn's start to the first text the worker streamed). `first_delta_ms`
+    is `null` where the engine reports no such moment, which on Claude and
+    opencode is every attempt, a completed one included, and on the other
+    engines one whose worker streamed no text.
   - `raw_output`, `validated_output`, `resolved_model` (including a held
-    session's observed model on later turns), and `resolved_effort`.
+    session's observed model on later turns), and `resolved_effort`. Each is
+    `null` where there is none: no text was received, no answer was accepted,
+    or the engine did not report the model or the effort.
   - `effort_resolution`: the target's harness resolution, with the same shape
     as the agent-level field; `null` for omitted effort or a raw opencode
     variant. An abandoned attempt retains the resolution persisted at start.
@@ -1053,6 +1070,8 @@ The fields present throughout a record's lifetime are:
     names that ending (`run-interrupted`, `run-timed-out`) and
     `observed_failure` keeps the symptom the turn saw (a closed app-server, an
     aborted poll); `null` when the engine's own failure is the cause.
+  - `dispatched`: `false` on an attempt that failed before anything was sent
+    to a model, and absent on every other.
   - `diagnostics` and `token_usage_events` (the engine-native usage events).
     Claude's `diagnostics.worktrees` lists `{ path, branch }` for each native
     worktree its transcript proves the session entered, including trees it
@@ -1068,14 +1087,26 @@ The fields present throughout a record's lifetime are:
     `diagnostics.opencode`: `session_export`, whose `status` is `available`,
     `no-session-id`, `command-failed` (with the `exit_code`, `signal` and
     `stderr` of the command that failed, which can be the version check
-    before the export; the first two are `null` where opencode could not be
-    started), `parse-failed` or `unusable` (each with an `error`), and on
-    a failure the provider's `http_status`, opencode 2's `error_type` (such
+    before the export; where that check failed or opencode could not be
+    started, `stderr` is Ensemble's own sentence about the command, and the
+    first two are `null` where opencode could not be started),
+    `parse-failed` or `unusable` (each with an `error`), and on a failure
+    the provider's `http_status`, opencode 2's `error_type` (such
     as `provider.quota`) and `provider_codes`, the names the provider's own
     response gives the error (such as `invalid_api_key`), where the error
-    carried them. An attempt stopped by
-    its deadline, for streaming only whitespace or by cancellation supplies
-    none of these. One stopped for a broken
+    carried them. `subagent_sessions`
+    says whether the attempt's usage takes in the sessions of the worker's
+    subagents: `{ status: "counted", sessions }`, with how many there were;
+    `{ status: "incomplete", sessions, unread }` where the spend of some could
+    not be read whole, with the `session_id` and `model` of each of those,
+    `null` where opencode gave none, and an `error` where opencode stopped
+    answering part-way or listed a session in a form that cannot be read, so
+    that there may have been more than `sessions`; or `{ status: "unavailable", error }` where
+    opencode could not be asked, or never named the worker's session, and the
+    usage is the worker's own alone. It is absent where no subagent was
+    found. An attempt stopped by its deadline or for streaming only whitespace
+    supplies `subagent_sessions` alone, and a cancelled one none of these: its
+    subagents are not counted. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
     `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
     error opencode was retrying on.
@@ -1115,14 +1146,14 @@ The fields present throughout a record's lifetime are:
     manager did not report the scope's processes; the process group's
     membership could not be read; or the command was cut short where no
     scope held it, so a process it had started outside its process group
-    was never visible. An opencode 2 session whose turn was cut off, and
-    which could not be deleted, is listed here too, even when the run's own
-    ending cut it short: `owner` names the session and `reason` gives the
-    command that clears it. `reason` is a description, not a fixed vocabulary.
-    The key is absent when the attempt has
-    no such stop. It does not change the attempt's `status` or the run's
-    outcome. A command the run's own ending cut short is reported by the
-    completion sentinel's `teardown_error` instead.
+    was never visible. An opencode 2 session whose turn was cut off, or may
+    have been, and which could not be deleted, is listed here too, even when
+    the run's own ending cut it short: `owner` names the session and
+    `reason` gives the command that clears it. `reason` is a description,
+    not a fixed vocabulary. The key is absent when the attempt has no such
+    stop. It does not change the attempt's `status` or the run's outcome. A
+    command the run's own ending cut short is reported by the completion
+    sentinel's `teardown_error` instead.
   - `app_server_diagnostic`: Codex's own account of the failure,
     `{ code, http_status_code, message, payload }`. `code` is the condition
     Codex named; `http_status_code` is the provider status Codex forwarded
@@ -1192,9 +1223,14 @@ The fields present throughout a record's lifetime are:
   on every attempt of a call with no chain, and on an attempt cut short by the
   run's own ending.
 - `transcripts`: array; each entry has `attempt`, `path`, `format`, `source`,
-  `session_id`, `thread_id`, and `partial` (`true` when the turn ended before
-  completion, always on an abandoned attempt's transcript, and on a live
-  file kept because the attempt settled without a captured transcript).
+  `session_id`, `thread_id`, and `partial` (`true` when the turn was stopped,
+  timed out or failed before it completed, always on an abandoned attempt's
+  transcript, and on a live file kept because the attempt settled without a
+  captured transcript). A turn whose last reply the engine says was cut
+  short, by an output or context limit or by a filter, did not complete,
+  though its text may stand as the answer. It is `false` for a turn the model
+  finished, even where the attempt then failed: Ensemble refused the answer,
+  or the worker or its server died with the turn over.
   Empty when none were archived.
 - `transcripts_unavailable`: `null` when `transcripts` has entries, otherwise
   why it is empty: `"record-unsettled"`, `"no-attempt-ran"`,
@@ -1206,17 +1242,28 @@ The fields present throughout a record's lifetime are:
 Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
-notification still links its captured request with `partial: true`. Claude
-transcripts are copied from the background session's JSONL before the session
-is removed. opencode
-transcripts keep the `opencode run --format json` event stream plus the
-session export when available. agy transcripts (`transcript.agy.jsonl`) hold,
-for each attempt, each message sent, every `session/update` the turn produced
-and each `session/prompt` reply, one JSON value per line; a turn that did not
-end on its own reply is marked `partial: true`. zcode transcripts keep the
-run's `--output-format stream-json` event lines, its closing `result` line
-included; a held session's transcripts are per turn, each naming the zcode
-session id it resumed.
+notification still links its captured request with `partial: true`, as does
+one whose completion notice says it failed or was interrupted. Claude
+transcripts are copied from the background session's JSONL before the
+session is removed; one is marked `partial: true` unless its last reply is
+the model's own, stopped with `end_turn` or `stop_sequence`, and no
+background task was still to wake it. A reply Claude Code wrote itself, such
+as an API refusal, does not count. opencode transcripts keep the `opencode
+run --format json` event stream plus the session export when available, and
+are marked `partial: true` where the turn failed, was cut off before it was
+over or with a call still being retried, or ended on a tool call the model
+never answered or on a reply that finished with `length` or
+`content-filter`. agy transcripts (`transcript.agy.jsonl`) hold, for each
+attempt, each message sent, every `session/update` the turn produced and
+each `session/prompt` reply, one JSON value per line; a turn is marked
+`partial: true` unless agy ended it with stop reason `end_turn` and an
+answer, not a notice that the model's request failed. zcode transcripts keep
+the run's `--output-format stream-json` event lines, its closing `result`
+line included, and are marked `partial: true` unless that line says the turn
+finished, or `turn.completed` does where the run died before that line, and
+the last reply did not stop with `length` or `content-filter`; a held
+session's transcripts are per turn, each naming the zcode session id it
+resumed.
 
 #### Failure classification rules
 
@@ -1255,7 +1302,7 @@ on the same target.
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
-| `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open, on two attachments, so the opening was never submitted (kind `claude-prompt-editor`) |
+| `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
 | `claude.no-first-life` | `availability` | The session registered but never wrote a transcript |
 | `claude.api-refusal` | `unclassified` | The API refused the turn with any other status or code |
 | `claude.client-diagnostic` | `unclassified` | Claude Code reported an error with no API status behind it |
@@ -1267,12 +1314,12 @@ on the same target.
 | `claude.command-not-skill` | `unclassified` | The task opened with a `/<name>` Claude Code took as a command, and no skill by that name ran; *settles* |
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
-| `opencode.worker-lost` | `availability` | The process died by signal before reporting an answer or a failure |
+| `opencode.worker-lost` | `availability` | A signal ended the worker's process before its turn completed or reported a failure, or its private opencode 2 server died or never became ready (kind `opencode-worker-lost`). The message says which, and the attempt keeps the text the worker had written |
 | `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |
-| `opencode.run-error` | `unclassified` | `opencode run` exited in error |
+| `opencode.run-error` | `unclassified` | `opencode run` exited in error, a provider's lost connection (`provider.transport`) included |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |
 | `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries |
@@ -1283,10 +1330,11 @@ on the same target.
 | `zcode.provider-not-configured` | `availability` | The provider has no usable configuration in ZCode |
 | `zcode.quota` | `availability` | The provider reported its quota exhausted (code `insufficient_quota`) |
 | `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model |
+| `zcode.no-model-request` | `unclassified` | The run finished without asking a model for anything, as when a `UserPromptSubmit` hook blocks the prompt (kind `zcode-no-model-request`, its message giving the hook's reason) |
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
-| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent; or its skills could not be read again as a turn of a stripped worker started, and that turn was stopped |
+| `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
@@ -1297,6 +1345,9 @@ on the same target.
 | `agy.background-silence` | `unclassified` | agy sent no session updates for 15 minutes while Ensemble waited for a background command or its automatic follow-up |
 | `agy.prompt-cut` | `unclassified` | agy's own record of the conversation shows it cut the turn's message, so the reply answered part of the prompt (kind `agy-prompt-cut`) |
 | `agy.message-too-long` | `unclassified` | The attempt's message had grown past what agy shows whole since the call was admitted, and was not sent (kind `agy-message-too-long`) |
+| `agy.strip-refused` | `unclassified` | As a turn of a stripped worker started, agy still offered what the strip removes, such as a skill it cannot hide, and that turn was stopped (kind `agy-strip-refused`) |
+| `agy.strip-unread` | `availability` | The check of what agy offers could not be completed as a turn of a stripped worker started, and that turn was stopped (kind `agy-strip-unread`) |
+| `agy.strip-unchecked` | `unclassified` | A stripped worker's answer was set aside: agy's record shows a turn that ran without its check, cannot be read, or does not show the answer's model call (kind `agy-strip-unchecked`) |
 | `agy.deadline` | `unclassified` | The call's `timeoutMs` cancelled the turn |
 | `null` | `unclassified` | No rule recognised the failure |
 
@@ -1338,6 +1389,11 @@ engine payload, or the adapter's derived payload). A breakdown has numeric
 `inputTokens`, `cachedInputTokens`, `outputTokens` and `totalTokens`, plus
 optional numeric `reasoningOutputTokens` and `cacheCreationInputTokens`.
 An absent optional field means the engine did not separate that class.
+A breakdown with `unreadable` sums that many model calls or turns whose spend
+the engine did not tell whole: a figure was missing, or was no token count, as
+a negative number is. What could be read is counted, so the breakdown is a
+lower bound. The field is absent where everything was read. An event whose
+`last` has `unreadable` and a `totalTokens` of `0` tells of no usage at all.
 These native breakdowns retain each engine's inclusion rules; they are not
 the disjoint summary vocabulary above.
 
@@ -1345,7 +1401,7 @@ the disjoint summary vocabulary above.
 |---|---|---|
 | Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
-| opencode | At most one derived event, with `last` equal to `total`, aggregated for that attempt. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
+| opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
 | zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result, or the sum of its completed model requests where the run ended without one. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 
@@ -1361,36 +1417,39 @@ as the baseline. For example, consecutive turns with cumulative totals of
 The Claude adapter deduplicates transcript rows by assistant message id
 before aggregating API calls. When a session export is available, the
 opencode adapter uses opencode's own total for the session, `info.tokens`,
-or the sum of its assistant messages' `tokens` where that is more. Only when
-no export is available does it sum the streamed `step_finish` events'
-`part.tokens`. Each step is one call to the provider and is charged for its
+the sum of its assistant messages' `tokens`, or the sum of the streamed
+`step_finish` events' `part.tokens`, whichever is most. Without an export the
+stream's sum stands. Each step is one call to the provider and is charged for its
 own input, so input, cached input, output and reasoning are each summed over
 every step. A step carrying only `total` contributes that figure as
 unclassified spend. opencode keeps a subagent's calls on the subagent's own
-session, and they are not in the attempt's usage. In an opencode breakdown, `cacheCreationInputTokens` is the write
+session. When the attempt ends, the adapter adds a usage event for each such
+session from its `tokens` and `cost`, those of a subagent's own subagents
+included. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
-unclassified spend. The opencode adapter fills an omitted native reasoning
-count with `0`.
+unclassified spend. A native count that opencode omits is `0` in the
+breakdown, which then has `unreadable`.
 
 `cost_rollup` keys spend per engine and per *served* model. An agent whose
 fallback chain crossed engines books each attempt under the engine that ran
 it. The literal `"unresolved"` is used when no served model was ever learned,
 never the requested model; for opencode the served model is the configured
-`provider_model`, and for zcode the `provider/model` its requests went to. A run whose agents started no attempt has an empty roll-up.
+`provider_model`, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
+model its own session ran on, so one attempt can book under several leaves. A run whose agents started no attempt has an empty roll-up.
 Figures are never summed across engines.
 
 A live or abandoned attempt with no served identity of its own books under
 its engine's `"unresolved"` leaf, even when an earlier attempt reported a
 model. A held turn keeps its session's known identity, including on retries.
 
-Each leaf has four fields:
+Each leaf has four fields, and a fifth where it applies:
 
 - `tokens`: a usage summary, or `{ "unavailable": <reason> }` when nothing
   booked under the leaf reported usage. It is never a zero summary. The reason
-  is a word of the agent record's `usage.unavailable`, taken from the leaf's
+  is taken from the leaf's
   `unobserved` entries: the first of `record-unsettled`, `worker-interrupted`,
-  `worker-timed-out`, `worker-lost`, `whitespace-stream-stopped` and
-  `engine-reported-no-usage` that any entry names, so spend that may exist
+  `worker-timed-out`, `worker-lost`, `whitespace-stream-stopped`,
+  `subagents-unread`, `usage-unreadable` and `engine-reported-no-usage` that any entry names, so spend that may exist
   outranks an engine's account of none. A leaf with no
   `unobserved` entries holds only refused attempts and reads
   `substrate-never-started`. Read `unobserved` for each attempt's own reason.
@@ -1406,7 +1465,7 @@ Each leaf has four fields:
   `{ "unavailable": "unlike-currencies" }` when attempts under one served model
   reported usable prices in different currencies; this reason takes precedence.
 - `complete`: `true` only when the figures contain all the spend of every
-  attempt booked under the leaf. Read `tokens` and `cost` as totals only when
+  attempt booked under the leaf, its subagents' included. Read `tokens` and `cost` as totals only when
   it is `true`; otherwise they are a lower bound.
 - `unobserved`: one entry for each attempt whose spend the figures leave out,
   ordered by agent and then attempt. It is empty exactly when `complete` is
@@ -1416,9 +1475,10 @@ Each leaf has four fields:
   `current_attempt`. `attempt` is `null` for an attempt that nothing
   numbered, which an abandoned record may have had without listing it (see
   below). `measured`
-  is `"partial"` when the figures include usage the attempt reported before
-  it ended, and `"none"` when they include nothing of it. `reason` uses the
-  words of the agent record's `usage.unavailable`:
+  is `"partial"` when the figures include usage the attempt reported, and
+  `"none"` when they include nothing of it. `reason` uses the
+  words of the agent record's `usage.unavailable`, and two of its own,
+  `subagents-unread` and `usage-unreadable`:
 
   | `reason` | The attempt |
   |---|---|
@@ -1427,7 +1487,19 @@ Each leaf has four fields:
   | `worker-timed-out` | was cut short by a run or turn deadline the runtime enforced, including a timed-out attempt the runtime then retried, so an agent whose record reads `complete` can still name one here |
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
+  | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
+  | `usage-unreadable` | settled with usage reported for its worker, while the spend of a model call or turn was missing from it or could not be read whole, so only the rest is in the figures. The breakdown on the usage event has `unreadable` |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
+
+  An attempt that was cut short has an entry on every leaf it booked under,
+  since a subagent may have been cut off with it. An unread subagent has its
+  entry under its own model where opencode named that, and otherwise under
+  the worker's.
+- `unnamed_subagent_models`: one `{ agent, attempt }` for each attempt whose
+  subagents' spend is in these figures although opencode did not name the
+  model that spent it. It books under the worker's model, so the figures may
+  hold another model's spend. The field is absent where there is no such
+  attempt.
 
 Each attempt is judged by its own entry, never by the agent's status. The run
 records an attempt as cut short when its `failure.kind` names a run ending
@@ -1437,7 +1509,8 @@ worker loss or a whitespace stop. An agent that reads
 for its next fallback target, say — has no attempt cut short, and the spend of
 the attempts it settled is booked as complete.
 
-An attempt refused before any worker existed spent nothing. It books its leaf
+An attempt refused before any worker existed, or before a held worker was sent
+the turn, spent nothing; its entry in `attempts` has `dispatched: false`. It books its leaf
 without an `unobserved` entry, so a leaf holding only such attempts reads
 `{ "unavailable": "substrate-never-started" }` with `complete: true`: the
 engine was tried and spent nothing. Several workers on one served model

@@ -167,11 +167,14 @@ read before each later turn of a
 missing, unreadable, empty, not a regular file or holds a NUL byte refuses the
 dispatch before the engine starts. The error names the entry and the file, and
 never the contents. The refusal advances the call's fallback chain, as for any
-engine that cannot be reached, and a run that never uses that engine does not
-need the file.
+engine that cannot be reached. A later turn of a held session has no chain, so
+there the refusal spends the turn's attempts and `send()` resolves `null`. A run that never uses that engine
+does not need the file.
 
 To move a key that is written inline without printing it, put your own engine
-and variable in both `jq` commands:
+and variable in both `jq` commands. They are written for a configuration in its
+default place, `~/.config/ensemble`; where `XDG_CONFIG_HOME` moves yours, change
+that directory in the `cd` and in the `file` value:
 
 ```sh
 cd ~/.config/ensemble && (
@@ -232,6 +235,10 @@ follows in case the provider reads none of them. Left out are an entry declared
 as an empty string and, unless its name has a credential's word in it or its
 value is kept in a file, one whose value is `true`, `false`, a path that exists
 or starts with `~/`, `./` or `../`, or a URL with no `@` or `?` in it.
+
+For a [lean](workflow-scripts.md#lean-workers) opencode worker the step that
+follows the entries is to drop `lean`, and no sign-in step is named: the lean
+start withholds credentials that signing in would not restore.
 
 Ensemble's own words never hold the value. A provider can quote the key it
 refuses, and its diagnostic is kept as it was written: in the error, in what a
@@ -342,9 +349,11 @@ Unexpected watch failures produce a bounded stderr notice and are retried.
 Codex
 placement is attempted before the app-server's protocol handshake. Placement
 is best-effort: without a reachable user manager workers run where they
-started; manager refusals do not fail dispatch. A placement is reported only
-once the user manager reports its scope active. When a process exits while the
-manager is moving a new scope's processes, the manager fails that scope with the
+started; manager refusals do not fail dispatch, and a manager that has not
+answered a request within five seconds counts as refusing it. A scope it was
+asked to create and may have made anyway is still stopped with the rest.
+A placement is reported only once the user manager reports its scope active.
+When a process exits while the manager is moving a new scope's processes, the manager fails that scope with the
 others already inside; Ensemble then creates a replacement scope, named as the
 first with `:<n>` before `.scope`, around the processes still running. Claude
 placement refusals are retried within the registration settle window and on
@@ -366,6 +375,13 @@ an attempt makes before the run ends discloses unconfirmed reach on the attempt
 record and stderr, without changing the attempt's or run's outcome. A command
 the run's own ending cuts short there produces a teardown failure because
 descendants that left the group cannot be confirmed stopped.
+
+The `git worktree add` that makes an isolated worktree takes a scope of its own
+under either setting, apart from the workers' scopes. It is stopped only when
+the worktree is given up; what a hook started for a worktree that was made
+keeps running. Without a scope, Ensemble ends the processes it can trace to
+that git and reports the worktree as not certainly gone, since one it could
+not trace may still write it back.
 
 Stopping a scope ends every process in it, including one a worker started in
 a session of its own or one reparented away from the worker. Each scope gets
@@ -430,7 +446,7 @@ Each key is a name; the value is its binding:
 | Field | Required | Description |
 |---|---|---|
 | `engine` | Yes | `codex`, `claude`, `opencode`, `agy` or `zcode` |
-| `model` | No | The model to dispatch. Without it, the call takes the script's `defaults` model for the bound engine, else the engine's own default, as a call that pins no model does |
+| `model` | No | The model to dispatch. Without it, the call takes the script's `defaults` model for the bound engine, else the engine's own default on Codex, Claude and agy, as a call that pins no model does. opencode and zcode have no default, so there the call is refused before it spawns |
 | `fallback` | No | A fallback chain array. An entry may name another target in this section and takes only its engine and model |
 
 A name may spell an engine's name: names are their own namespace, reached only

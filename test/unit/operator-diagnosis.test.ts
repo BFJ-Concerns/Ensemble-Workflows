@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { presentOperationalError, presentTerminalError } from "../../src/operator-diagnosis.js";
+import { boundedFailure, presentOperationalError, presentTerminalError } from "../../src/operator-diagnosis.js";
 import {
   AppServerExitedError,
   BudgetExceededError,
   CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError,
   EngineShutdownError,
   InvalidAgentSchemaError,
   TurnTimeoutError,
@@ -19,7 +20,7 @@ import { assertCompilableSchema } from "../../src/schema.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 
-const noContext = { archiveDir: null, lastAgentRecord: null };
+const noContext = { archiveDir: null, lastAgentRecord: null, agentRecordFile: null };
 
 function interruptError(signal: string): Error {
   const error = new Error(`Workflow interrupted by ${signal}`);
@@ -27,6 +28,41 @@ function interruptError(signal: string): Error {
   (error as Error & { signal: string }).signal = signal;
   return error;
 }
+
+test("a failure too long for its line keeps its cause and its advice, loses what it quotes, and says where the whole is", () => {
+  const cause = "reply valve failed to inject the follow-up turn: prompt editor did not finish copying within 30000ms; pane showed: ";
+  const advice = "; an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: " +
+    "another terminal attaching to the session can cause that";
+  const line = boundedFailure(`${cause}${"~ \n".repeat(400)}${advice}`, "/runs/abc/agents/000002/agent.json");
+  assert.ok(line.startsWith(cause), line);
+  assert.ok(line.endsWith(`${advice} (whole message: /runs/abc/agents/000002/agent.json)`), line);
+  assert.match(line, / \[…\] /);
+  assert.ok(line.length < 900);
+
+  // Nothing is cut from one that fits, so nothing is pointed at.
+  const listed = `agy still lists /home/someone/.gemini/skills/tide-tables: ${"its exclusions do not reach skills there, ".repeat(12)}`.trim();
+  assert.equal(boundedFailure(listed, "/runs/abc/agents/000002/agent.json"), listed);
+});
+
+test("a failure no record holds is printed whole, by an exhausted agent and by a Codex schema rejection", () => {
+  const recordFile = "/runs/abc/agents/000002/agent.json";
+  const cause = "Quota exhausted. Switch accounts before trying again.";
+  const message = `Request failed: ${"trace ".repeat(100)}${cause} ${"context ".repeat(90)}`.trim();
+  assert.equal(boundedFailure(message, null), message);
+
+  const exhausted = new Error("Agent exhausted its attempts without producing a result");
+  exhausted.name = "SingleAgentFailedError";
+  const record = { id: 2, attempts: [{ attempt: 1, failure: { kind: "opencode-run-error", message }, rawOutput: null }] } as unknown as RuntimeAgentRecord;
+  const diagnostic = { code: "other", httpStatusCode: null, message, payload: '{"detail":"unsupported keyword"}' };
+  const rejection = attachAppServerDiagnostic(new CodexSchemaSubsetUnsupportedError({ code: "other", message }, diagnostic), diagnostic);
+  for (const error of [exhausted, rejection]) {
+    const alone = presentTerminalError(error, { ...noContext, lastAgentRecord: record }) ?? "";
+    assert.ok(alone.includes(message), alone);
+    assert.doesNotMatch(alone, /\[…\]|whole message:/);
+    const recorded = presentTerminalError(error, { archiveDir: "/runs/abc", lastAgentRecord: record, agentRecordFile: recordFile }) ?? "";
+    assert.ok(recorded.includes(` […] `) && recorded.includes(`(whole message: ${recordFile})`), recorded);
+  }
+});
 
 test("an interrupt the user requested renders as one line, not a stack into the signal handler", () => {
   const line = presentTerminalError(interruptError("SIGINT"), { ...noContext, archiveDir: "/data/runs/abc" });
@@ -61,7 +97,7 @@ test("an exhausted direct agent surfaces each worker diagnosis beside its harnes
     ]
   } as unknown as RuntimeAgentRecord;
 
-  const rendered = presentTerminalError(failed, { archiveDir: "/data/runs/x", lastAgentRecord: record });
+  const rendered = presentTerminalError(failed, { archiveDir: "/data/runs/x", lastAgentRecord: record, agentRecordFile: "/data/runs/x/agents/000001/agent.json" });
   assert.ok(rendered !== null);
   const lines = rendered.split("\n");
   assert.equal(lines[0], "Agent exhausted its attempts without producing a result");
@@ -87,7 +123,7 @@ test("every diagnosis-less raw-output route omits the worker-diagnosis label", (
     ]
   } as unknown as RuntimeAgentRecord;
 
-  const rendered = presentTerminalError(failed, { archiveDir: null, lastAgentRecord: record });
+  const rendered = presentTerminalError(failed, { ...noContext, lastAgentRecord: record });
   assert.ok(rendered !== null);
   const lines = rendered.split("\n");
   assert.equal(lines.length, 4);
@@ -118,7 +154,7 @@ test("an oversized worker diagnosis is bounded with the full evidence behind the
     ]
   } as unknown as RuntimeAgentRecord;
 
-  const rendered = presentTerminalError(failed, { archiveDir: "/data/runs/x", lastAgentRecord: record });
+  const rendered = presentTerminalError(failed, { archiveDir: "/data/runs/x", lastAgentRecord: record, agentRecordFile: "/data/runs/x/agents/000007/agent.json" });
   assert.ok(rendered !== null);
   const lines = rendered.split("\n");
   // Beyond the bound the slice keeps exactly the limit then marks the cut;
@@ -151,6 +187,18 @@ test("a dead app-server discriminates how it died from the evidence the error ca
 
   const unknown = new AppServerExitedError("codex app-server exited before responding");
   assert.match(presentTerminalError(unknown, noContext) ?? "", /exited unexpectedly/);
+});
+
+test("a refusal by a dead app-server keeps the server's last words, however far in they come", () => {
+  const died = new AppServerExitedError(
+    `codex app-server exited with code 1\nRecent stderr:\n${"throw new Error(message) ".repeat(40)}\nError: \u001B[31mthe cause\u001B[0m`
+  );
+  attachWorkerExitStatus(died, { exitCode: 1, signal: null });
+  const refused = new CodexSubstrateRefusedError("/repo", died, presentOperationalError(died)!);
+
+  const presented = presentOperationalError(refused);
+  assert.match(presented ?? "", /^CodexSubstrateRefusedError: Codex app-server could not serve a thread in \/repo: Codex app-server exited with code 1\n/);
+  assert.match(presented ?? "", /\n {2}Error: the cause$/);
 });
 
 test("an unknown error is not diagnosed: the caller keeps its stack as evidence", () => {
@@ -302,7 +350,7 @@ test("worker-controlled terminal control sequences never reach operator stderr",
     attempts: [{ attempt: 1, failure: { kind: "invalid-json", message: "no JSON" }, rawOutput: hostile }]
   } as unknown as RuntimeAgentRecord;
 
-  const rendered = presentTerminalError(failed, { archiveDir: null, lastAgentRecord: record });
+  const rendered = presentTerminalError(failed, { ...noContext, lastAgentRecord: record });
   assert.ok(rendered !== null);
   // eslint-disable-next-line no-control-regex -- the control bytes are the subject of the assertion
   assert.equal(/[\x00-\x08\x0b-\x1f]/.test(rendered), false, "no control bytes in the rendered surface");
@@ -324,7 +372,7 @@ test("a single-agent headline does not repeat its last attempt diagnostic", () =
     id: 7,
     attempts: [{ attempt: 1, failure: { kind: "authentication-failure", message }, rawOutput: null }]
   } as unknown as RuntimeAgentRecord;
-  const rendered = presentTerminalError(failed, { archiveDir: null, lastAgentRecord: record });
+  const rendered = presentTerminalError(failed, { ...noContext, lastAgentRecord: record });
   assert.ok(rendered !== null);
   assert.equal(rendered.split(message).length - 1, 1);
   assert.match(rendered, /attempt 1 \(authentication-failure\):/);
@@ -400,7 +448,7 @@ test("an exhausted agent's attempt line keeps vocabulary kinds but never prints 
       { attempt: 2, failure: { kind: "empty-output", message: "agent returned empty text on attempt 2" }, rawOutput: null }
     ]
   } as unknown as RuntimeAgentRecord;
-  const rendered = presentTerminalError(failed, { archiveDir: null, lastAgentRecord: record }) ?? "";
+  const rendered = presentTerminalError(failed, { ...noContext, lastAgentRecord: record }) ?? "";
   const lines = rendered.split("\n");
   assert.equal(lines[1], "  attempt 1: Codex rejected outputSchema before generation");
   assert.equal(lines[2], "  attempt 2 (empty-output): agent returned empty text on attempt 2");

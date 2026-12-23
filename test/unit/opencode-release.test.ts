@@ -163,6 +163,7 @@ function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeo
     options: timeoutMs === undefined ? {} : { timeoutMs },
     runner: {
       run: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, ...run }),
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => exported === null
         ? { status: "command-failed", exitCode: 1, signal: null, stderr: "Session not found" }
         : { status: "ok", stdout: exported },
@@ -220,6 +221,8 @@ test("an opencode worker's answer is the text of the message that ended its turn
   for (const [name, messages, expected] of [
     ["narration before the answer", [narration, answer], answer.text],
     ["an answer cut at the output limit", [narration, { text: "The ans", finish: "length" }], "The ans"],
+    ["an answer a filter stopped", [narration, { text: "The ans", finish: "content-filter" }], "The ans"],
+    ["an answer whose provider named no reason", [narration, { text: "The answer.", finish: "unknown" }], "The answer."],
     ["a message with nothing to add after the answer", [narration, answer, silence], answer.text],
     ["narration, then a final message with no text", [narration, silence], null],
     ["an answer the worker then went back on with more work", [answer, narration, silence], null],
@@ -230,11 +233,12 @@ test("an opencode worker's answer is the text of the message that ended its turn
       const result = await attempt({ stdout: stream }, exported);
       if (expected === null) {
         assert.equal(result.attemptFailure?.kind, "empty-output", name);
-        assert.equal(result.text, messages.map((message) => "text" in message ? message.text : "").join(""), `${name}: the record keeps what was written`);
+        assert.equal(result.text, messages.map((message) => "text" in message ? message.text : "").filter(Boolean).join("\n"), `${name}: the record keeps what was written`);
       } else {
         assert.equal(result.attemptFailure, undefined, name);
         assert.equal(result.text, expected, name);
       }
+      assert.equal(result.transcripts?.[0]?.partial === true, ["tool-calls", "length", "content-filter"].includes(messages.at(-1)!.finish), name);
     }
   }
 });
@@ -254,6 +258,7 @@ test("an opencode worker that only narrated is retried as one that gave an empty
         prompts.push(prompt);
         return { exitCode: 0, signal: null, stdout: runs[prompts.length - 1]!.stream, stderr: "", durationMs: 1 };
       },
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => ({ status: "ok", stdout: runs[prompts.length - 1]!.exports[1]! }),
       deleteSession: async () => null
     } })])
@@ -280,6 +285,7 @@ test("a refused strip or lean start on opencode throws, and no fallback entry ta
           models.push(providerModel);
           throw refusal;
         },
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("no worker ran"),
         deleteSession: async () => null
       } })])
@@ -293,11 +299,11 @@ test("a refused strip or lean start on opencode throws, and no fallback entry ta
 });
 
 test("an opencode attempt cut short keeps the text of every step it had finished", async () => {
-  const { stream } = session({ text: "First. ", finish: "tool-calls" }, { text: "Second.", finish: "tool-calls" });
+  const { stream } = session({ text: "First.", finish: "tool-calls" }, { text: "Second.", finish: "tool-calls" });
   await assert.rejects(attempt({ stdout: stream, exitCode: null, signal: "SIGTERM", deadlineExpired: true }, null, 50), (error: unknown) =>
-    partialWorkerTextOf(error) === "First. Second." && failedTurnResultOf(error)?.text === "First. Second.");
+    partialWorkerTextOf(error) === "First.\nSecond." && failedTurnResultOf(error)?.text === "First.\nSecond.");
   const failed = await attempt({ stdout: stream, stderr: "disk full", exitCode: 1 }, null);
-  assert.equal(failed.text, "First. Second.");
+  assert.equal(failed.text, "First.\nSecond.");
 
   const invocation: OpenCodeEngineInvocation = new OpenCodeEngineInvocation({
     prompt: "answer", cwd: process.cwd(), providerModel: "gateway/proof", modelKey: "proof", options: {},
@@ -306,12 +312,13 @@ test("an opencode attempt cut short keeps the text of every step it had finished
         void invocation.close();
         return { exitCode: null, signal: "SIGTERM", stdout: stream, stderr: "", durationMs: 1 };
       },
+      subagentSessions: async () => ({ sessions: [] }),
       exportSession: async () => assert.fail("a cancelled run must not export"),
       deleteSession: async () => null
     }
   });
   await assert.rejects(invocation.runAttempt({ attempt: 1 }), (error: unknown) =>
-    error instanceof EngineShutdownError && partialWorkerTextOf(error) === "First. Second.");
+    error instanceof EngineShutdownError && partialWorkerTextOf(error) === "First.\nSecond.");
 });
 
 const retrying = { type: "retry", sessionID: "ses_a", attempt: 1, error: { type: "provider.rate-limit", message: "slow down", status: 429 } };
@@ -367,7 +374,7 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
     const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
     assert.deepEqual(killed.attemptFailure, {
-      kind: "opencode-worker-lost", message: "opencode run was ended by signal SIGKILL"
+      kind: "opencode-worker-lost", message: "the worker was lost: its opencode process was ended by signal SIGKILL before its turn completed"
     });
     const interrupted = await attempt({ stdout }, exported);
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");
@@ -385,7 +392,7 @@ async function withRetryingOpenCode(
   const line = (event: object) => `echo '${JSON.stringify({ sessionID: "ses_a", ...event })}'`;
   await writeFile(bin, `#!/bin/sh
 [ "$1" = --version ] && { echo 'opencode v2.6.7'; exit 0; }
-[ "$1" = --standalone ] && exit 0
+[ "$1" = --standalone ] && { echo '{"data":[{"id":"ses_a"}]}'; exit 0; }
 retry() { ${line({ type: "retry", error: retrying.error })}; }
 finish() { ${line({ type: "step_finish", part: { type: "step-finish", reason: "tool-calls" } })}; }
 say() { ${line({ type: "text", part: { type: "text", text: "WORDS" } })}; }

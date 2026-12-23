@@ -54,6 +54,16 @@ export interface AttemptFailureEvidence {
 const SESSION_LOST_KIND = "session-lost";
 
 /**
+ * The kinds a harness's own observation gives, with no provider diagnostic
+ * behind them to re-read. They keep their kind whatever their message says,
+ * since it can quote a path or a hook's reason that reads like a refused
+ * credential.
+ */
+const HARNESS_OBSERVED_KINDS: ReadonlySet<string> = new Set([
+  SESSION_LOST_KIND, "agy-strip-refused", "agy-strip-unread", "agy-strip-unchecked", "zcode-no-model-request"
+]);
+
+/**
  * The failed-attempt kinds that settle their call at once: the attempt is
  * recorded and spent like any other, no further attempt runs, and the call
  * resolves its ordinary failed value. A kind belongs here only when a retry
@@ -102,10 +112,7 @@ export const LEAN_OPENCODE_ADVICE = "The worker was lean. If its provider needs 
 /** The failure under the cause its evidence establishes, or the failure itself where it establishes none. */
 function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
-  // The engine's own observation of its held worker, with no provider
-  // diagnostic behind it to re-read: it keeps its kind whatever its message
-  // or the session's last transcript row says.
-  if (failure.kind === SESSION_LOST_KIND) {
+  if (HARNESS_OBSERVED_KINDS.has(failure.kind)) {
     return failure;
   }
   // An opencode tool can report its own missing credentials after dispatch.
@@ -388,6 +395,7 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // substrate died before it answered.
   ["zcode-worker-lost", { class: "availability", rule: "zcode.worker-dead" }],
   ["zcode-run-error", { class: "unclassified", rule: "zcode.run-error" }],
+  ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 
@@ -438,7 +446,9 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
 /**
  * The agy engine's failure kinds (`src/agy-engine.ts`). A refused start, a
  * missing sign-in at `session/new` and a session agy would not open are
- * thrown as `AgySubstrateRefusedError`, a substrate refusal. A prompt error
+ * thrown as `AgySubstrateRefusedError`, a substrate refusal. A strip found
+ * not to hold on a worker at work has kinds of its own, where one refused
+ * before the prompt is sent throws. A prompt error
  * with any other JSON-RPC code is left `rule: null` beside agy's own
  * message.
  *
@@ -470,6 +480,12 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
+  // agy still offered what the strip removes, such as a skill it cannot hide. Found before a worker starts, that refuses the call outright, so no chain is consulted.
+  ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
+  // The check of what agy offers could not be completed, so the turn was stopped before its model was called.
+  ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],
+  // The worker answered, and nothing shows that each of its turns was checked first.
+  ["agy-strip-unchecked", { class: "unclassified", rule: "agy.strip-unchecked" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "agy.deadline" }]
 ]);
 

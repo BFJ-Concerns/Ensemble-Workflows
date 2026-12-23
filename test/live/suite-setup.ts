@@ -6,9 +6,8 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { CodexAppServerTransport } from "../../src/app-server.js";
 
 import {
-  establishSuiteClaudeDaemon,
+  establishMachineClaudeDaemon,
   publishSuiteClaudeDaemon,
-  suiteClaudeEnvironment,
   type SuiteClaudeDaemonHandle
 } from "./suite-claude-daemon.js";
 
@@ -31,7 +30,7 @@ export async function globalSetup(): Promise<void> {
   try {
     scratch = await mkdtemp(path.join(tmpdir(), "ensemble-live-suite-"));
     await initialiseCodexState();
-    claudeDaemon = await establishSuiteClaudeDaemon({ env: suiteClaudeEnvironment(), cwd: process.cwd(), scratch });
+    claudeDaemon = await establishMachineClaudeDaemon(process.cwd(), scratch);
     await publishSuiteClaudeDaemon(claudeDaemon.record, scratch);
     const { record } = claudeDaemon;
     report("claude daemon", {

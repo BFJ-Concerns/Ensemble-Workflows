@@ -40,6 +40,7 @@ import type {
   OpenCodeRunner,
   OpenCodeSessionExportResult
 } from "../../src/opencode-engine.js";
+import type { SubagentSessions } from "../../src/opencode-subagent-sessions.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -93,6 +94,10 @@ class FakeOpenCodeRunner implements OpenCodeRunner {
     return { ...this.#runResult, ...this.#runResults.shift() };
   }
 
+  async subagentSessions(): Promise<SubagentSessions> {
+    return { sessions: [] };
+  }
+
   async exportSession(sessionId: string): Promise<OpenCodeSessionExportResult> {
     this.exports.push(sessionId);
     return this.#exportResult;
@@ -115,6 +120,10 @@ class HangingOpenCodeRunner implements OpenCodeRunner {
         { once: true }
       );
     });
+  }
+
+  async subagentSessions(): Promise<SubagentSessions> {
+    return { sessions: [] };
   }
 
   async exportSession(): Promise<OpenCodeSessionExportResult> {
@@ -589,6 +598,17 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
   const reach = { kind: "scope" as const, unit: "fixture.scope" };
   const launches: Array<readonly string[]> = [];
   t.mock.method(commands, "contain", async (_name: string, _file: string, args: readonly string[]) => {
+    if (args.includes("api")) {
+      const listing = new ChildProcess();
+      const listed = new PassThrough();
+      Object.assign(listing, { stdout: listed, stderr: new PassThrough() });
+      setImmediate(() => {
+        listed.write(JSON.stringify({ data: [{ id: "whitespace" }] }));
+        listing.emit("exit", 0, null);
+        listing.emit("close", 0, null);
+      });
+      return { child: listing, reach, stop: async () => ({ outcome: { kind: "stopped" as const }, attemptAccount: null }) };
+    }
     launches.push(args);
     if (launches.length === 1) return { child, reach, stop };
     assert.equal(launches.length, 2, "only the retry should launch after the stop");
@@ -1846,7 +1866,12 @@ test("opencode records a missing stream session id separately without attempting
 
   assert.equal(result.text, "answer without a session id");
   assert.deepEqual(result.diagnostics, {
-    opencode: { session_export: { status: "no-session-id" } }
+    opencode: {
+      session_export: { status: "no-session-id" },
+      subagent_sessions: {
+        status: "unavailable", error: "opencode did not name the worker's session, so its subagents could not be looked for"
+      }
+    }
   });
   assert.deepEqual(runner.exports, []);
 });

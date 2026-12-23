@@ -16,11 +16,12 @@ import {
   attachPartialWorkerText,
   attachWorkerExitStatus,
   failedTurnResultOf,
-  partialWorkerTextOf
+  partialWorkerTextOf,
+  untilDispatched
 } from "./errors.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage } from "./usage-summary.js";
+import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -57,6 +58,8 @@ import type {
   PreviousAttemptFailure
 } from "./engines.js";
 import type { LeanStartSupport } from "./lean-start.js";
+import { MessageTexts } from "./message-texts.js";
+import { replyCutShort } from "./reply-ending.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
 import type { EngineName, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
@@ -84,6 +87,8 @@ export interface ZCodeRunOptions {
   disallowedTools?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Called once zcode has started; whatever is thrown before it, no worker ran. */
+  onStarted?: () => void;
   onFirstData?: () => void;
   onData?: (chunk: string) => void;
   onCommandStop?: (stop: CommandStop) => void;
@@ -126,6 +131,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
       timeoutMs: options.timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: options.signal,
+      onStarted: options.onStarted,
       onFirstData: options.onFirstData,
       onData: options.onData,
       onCommandStop: options.onCommandStop,
@@ -481,16 +487,17 @@ class ZCodeEngineInvocation implements EngineInvocation {
   }
 
   async runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
       return runZCodeAttempt(this.#settings, {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume: undefined,
         signal: this.#abort.signal,
-        context
+        context,
+        dispatched
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -515,8 +522,8 @@ class ZCodeEngineInvocation implements EngineInvocation {
 /**
  * One held zcode worker: a persisted ZCode session, created by its first
  * run and resumed by every later one, so the session's context and prompt
- * cache accumulate. A retry sends only the correction if ZCode accepted
- * the turn's prompt. The session is lost when ZCode no longer finds it.
+ * cache accumulate. A retry sends only the correction if ZCode is known to
+ * have stored the turn's prompt. The session is lost when ZCode no longer finds it.
  */
 class ZCodeWorkerSession implements EngineWorkerSession {
   #settings: ZCodeTurnSettings;
@@ -561,7 +568,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     const resume = this.#sessionId ?? undefined;
     const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === undefined;
-    const settlement = (async () => {
+    const settlement = untilDispatched(async (dispatched) => {
       const sent: DeliverableMessage = !opening && turnDelivered && failure !== undefined
         ? { message: inSessionCorrection(failure), taskFile: null }
         : await zcodeMessage(prompt, (task) => {
@@ -575,9 +582,10 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         resume,
         signal: this.#abort.signal,
         context,
+        dispatched,
         onPromptDelivered
       });
-    })();
+    });
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -682,6 +690,8 @@ interface ZCodeAttemptRequest {
   resume: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
+  /** Told as the attempt's first run starts. */
+  dispatched: () => void;
   onPromptDelivered?: () => void;
 }
 
@@ -757,6 +767,7 @@ async function runZCodeTurn(
       disallowedTools: disallowedToolsFor(options.strip),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       signal: request.signal,
+      onStarted: request.dispatched,
       ...(context.onLiveEvidence !== undefined ? { onFirstData: context.onLiveEvidence } : {}),
       onData: (chunk) => stream.push(chunk),
       onCommandStop
@@ -780,7 +791,8 @@ async function runZCodeTurn(
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
-  const text = evidence.response ?? evidence.streamedText;
+  // An attempt that gives no answer keeps all the worker wrote.
+  const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,
     deltaText: evidence.streamedText,
@@ -812,7 +824,7 @@ async function runZCodeTurn(
   }
   const failure = evidence.failure(run);
   return {
-    result: failure === null ? base : { ...base, attemptFailure: failure, workerExit },
+    result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,
     sessionMissing: failure?.kind === "zcode-run-error" && /^zcode run failed: Session not found\b/.test(failure.message)
   };
@@ -852,16 +864,27 @@ class ZCodeStream {
   #events: unknown[] = [];
   #result: Record<string, unknown> | null = null;
   #sessionId: string | null = null;
-  #messageText = new Map<string, string>();
-  #lastTextMessage: string | null = null;
+  #messages = new MessageTexts();
+  /** Whether the run asked a model for anything. */
+  #modelAsked = false;
+  /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
+  #blockReason: string | null = null;
   #firstTextAt: number | null = null;
-  #requests = new Set<string>();
-  #requestTotal: TokenUsageBreakdown | null = null;
+  /** Each completed request's usage, by its id. */
+  #requests = new Map<string, TokenUsageBreakdown>();
+  /** The run's own usage, from its closing result. */
+  #resultUsage: TokenUsageBreakdown | null = null;
   #reported: TokenUsageBreakdown | null = null;
   #liveUsage: TokenUsageEvent[] = [];
   #resolvedModel: string | null = null;
   #resolvedEffort: string | null = null;
   #turnError: Record<string, unknown> | null = null;
+  /** Why the worker's own last model reply ended (`stop`, `tool-calls`, `length`, `content-filter`). */
+  #lastReplyFinish: unknown = null;
+  /** The session the run's turns are in, by the first turn it started. */
+  #turnSession: unknown = null;
+  /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
+  #turnSucceeded = false;
 
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(
@@ -903,31 +926,43 @@ class ZCodeStream {
     observe(() => this.#context.onOutput?.());
     if (!isRecord(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
-    if (event.type === "turn.started" || (event.type === "result" && event.outcome === "finished")) {
-      this.#onPromptDelivered?.();
-    }
     if (event.type === "result") {
       this.#result = event;
-      const usage = isRecord(event.usage) ? usageBreakdown(event.usage) : null;
-      if (usage !== null) this.#report(usage);
+      if (event.usage !== undefined && event.usage !== null) this.#resultUsage = usageBreakdown(event.usage);
+      this.#report();
       return;
     }
     const payload = isRecord(event.payload) ? event.payload : null;
     if (payload === null) return;
+    if (event.type === "turn.started") this.#turnSession ??= event.sessionId;
+    if ((event.type === "turn.started" || event.type === "turn.completed") && event.sessionId === this.#turnSession) {
+      this.#turnSucceeded = event.type === "turn.completed" && payload.resultType === "success";
+    }
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
-      const message = typeof payload.assistantMessageId === "string" ? payload.assistantMessageId : "";
-      this.#messageText.set(message, (this.#messageText.get(message) ?? "") + payload.delta);
-      this.#lastTextMessage = message;
+      this.#messages.add(payload.assistantMessageId, payload.delta);
+      this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord(payload.error)) {
       this.#turnError = payload.error;
+    } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
+      this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
+    } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
+      this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
   }
 
-  /** A model request's start names the served model; its completion carries its usage. */
+  /**
+   * A model request's start names the served model; its completion carries its
+   * usage. A request is also the first sign that the session holds the run's
+   * prompt. `turn.started` comes before zcode runs its prompt hooks and stores
+   * the prompt: a run killed there leaves a session that never saw it, and one
+   * a hook blocks still ends `finished` (zcode 0.17.1).
+   */
   #request(payload: Record<string, unknown>): void {
+    this.#onPromptDelivered?.();
+    this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId as string}/${payload.modelId}` : null;
     const reasoning = isRecord(payload.modelCall) && isRecord(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown"
@@ -941,18 +976,23 @@ class ZCodeStream {
       this.#resolvedEffort = effective;
       observe(() => this.#context.onIdentity?.({ resolvedModel: model, resolvedEffort: effective }));
     }
-    const usage = isRecord(payload.usage) && payload.durationMs !== undefined ? usageBreakdown(payload.usage) : null;
-    if (usage === null || this.#requests.has(payload.requestId as string)) return;
-    this.#requests.add(payload.requestId as string);
-    this.#requestTotal = this.#requestTotal === null ? usage : addUsage(this.#requestTotal, usage);
-    this.#report(this.#requestTotal);
+    if (payload.durationMs === undefined) return;
+    const requestId = payload.requestId as string;
+    const usage = usageBreakdown(payload.usage);
+    if (!tellsMoreUsage(usage, this.#requests.get(requestId) ?? null)) return;
+    this.#requests.set(requestId, usage);
+    this.#report();
   }
 
   /** Reports the run's spend so far, as the delta from what was reported before. */
-  #report(total: TokenUsageBreakdown): void {
+  #report(): void {
+    const requests = [...this.#requests.values()].reduce<TokenUsageBreakdown | null>((sum, usage) => sum === null ? usage : addUsage(sum, usage), null);
+    const total = tellsMoreUsage(requests, this.#resultUsage) ? requests : this.#resultUsage;
+    // Spend of which nothing could be read is no report of any.
+    if (total === null || total.totalTokens === 0) return;
     const last = subtractUsage(total, this.#reported);
-    if (last.totalTokens <= 0) return;
     this.#reported = total;
+    if (last.totalTokens === 0 && last.unreadable === undefined) return;
     const event = this.#usageEvent(last, total);
     this.#liveUsage.push(event);
     observe(() => this.#context.onUsage?.(event));
@@ -968,15 +1008,27 @@ class ZCodeStream {
     };
   }
 
+  /**
+   * Whether the worker finished its turn: by the closing result, or by the
+   * turn's own end where the process died waiting for background work. zcode
+   * reports success even where a filter stopped the last reply.
+   */
+  #turnFinished(): boolean {
+    const succeeded = this.#result === null ? this.#turnSucceeded : this.#result.outcome === "finished";
+    return succeeded && !replyCutShort(this.#lastReplyFinish);
+  }
+
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
-    const streamedText = this.#lastTextMessage === null ? "" : this.#messageText.get(this.#lastTextMessage) ?? "";
     const turnError = this.#turnError;
     const content = transcriptContent(this.#allEvents());
     return {
-      response,
-      streamedText,
+      /** The last message's text, as zcode's closing result gives it. */
+      answer: response ?? this.#messages.latest,
+      /** zcode's closing response where a model can have written it, else empty. */
+      modelResponse: this.#modelAsked ? response ?? "" : "",
+      streamedText: this.#messages.all,
       firstTextAt: this.#firstTextAt,
       sessionId: this.#sessionId,
       resolvedModel: this.#resolvedModel,
@@ -987,6 +1039,7 @@ class ZCodeStream {
         format: "jsonl" as const,
         source: ZCODE_TRANSCRIPT.source,
         content,
+        ...(this.#turnFinished() ? {} : { partial: true }),
         ...(this.#sessionId !== null ? { sessionId: this.#sessionId } : {})
       }],
       diagnostics: (run: StreamedCommandResult): JsonObject => ({
@@ -1008,9 +1061,11 @@ class ZCodeStream {
        * Why the run failed; null for a run that finished. zcode closes every
        * run it handles, a refused or failed one included, with its `result`
        * line, so a process that ended without one died under the worker:
-       * killed, or crashed past zcode's own handling.
+       * killed, or crashed past zcode's own handling. A run that finished
+       * without asking a model for anything answered nothing: its response is
+       * a prompt hook's reason for blocking the prompt, or zcode's own words.
        */
-      failure: (run: StreamedCommandResult): { kind: "zcode-run-error" | "zcode-worker-lost"; message: string } | null => {
+      failure: (run: StreamedCommandResult): { kind: "zcode-run-error" | "zcode-no-model-request" | "zcode-worker-lost"; message: string } | null => {
         const stderr = run.stderr.trim().replace(/^Error: /, "").split("\n")[0] ?? "";
         if (result === null) {
           const ending = run.signal !== null ? `was killed by ${run.signal}` : `exited with code ${run.exitCode ?? "unknown"}`;
@@ -1020,7 +1075,15 @@ class ZCodeStream {
           };
         }
         const outcome = result.outcome;
-        if (outcome === "finished" && run.exitCode === 0) return null;
+        if (outcome === "finished" && run.exitCode === 0) {
+          if (this.#modelAsked) return null;
+          return {
+            kind: "zcode-no-model-request",
+            message: this.#blockReason !== null
+              ? `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${this.#blockReason}`
+              : `zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: ${response || "nothing"}`
+          };
+        }
         const runError = (message: string) => ({ kind: "zcode-run-error" as const, message: `zcode run failed: ${message}` });
         if (outcome === "cancelled") return runError("the run was cancelled");
         if (typeof result.error === "string") return runError(result.error);
@@ -1032,23 +1095,29 @@ class ZCodeStream {
 }
 
 /** zcode's usage fields as a breakdown: input includes its cached share, output its reasoning. */
-function usageBreakdown(usage: Record<string, unknown>): TokenUsageBreakdown | null {
-  const input = numberOr0(usage.inputTokens);
-  const output = numberOr0(usage.outputTokens);
-  const cacheRead = numberOr0(usage.cacheReadTokens);
-  const cacheWrite = typeof usage.cacheWriteTokens === "number" ? usage.cacheWriteTokens : undefined;
-  const total = typeof usage.totalTokens === "number" ? usage.totalTokens : input + output;
-  if (total === 0 && input === 0 && output === 0) return null;
+function usageBreakdown(reported: unknown): TokenUsageBreakdown {
+  const usage = isRecord(reported) ? reported : {};
+  const counts = new TokenCountReader();
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share zcode leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const cacheRead = counts.optional(usage.cacheReadTokens) ?? 0;
+  const cacheWrite = counts.optional(usage.cacheWriteTokens);
+  const reasoning = counts.optional(usage.reasoningTokens);
   return {
     cachedInputTokens: cacheRead + (cacheWrite ?? 0),
     ...(cacheWrite !== undefined ? { cacheCreationInputTokens: cacheWrite } : {}),
     inputTokens: input,
     outputTokens: output,
-    ...(typeof usage.reasoningTokens === "number" ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
-    totalTokens: total
+    ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
+    totalTokens: reportedTotal ?? input + output,
+    ...counts.mark
   };
 }
 
+/** Sums two requests' usage. A class either left out is no part of the sum. */
 function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenUsageBreakdown {
   const creation = left.cacheCreationInputTokens === undefined || right.cacheCreationInputTokens === undefined
     ? undefined : left.cacheCreationInputTokens + right.cacheCreationInputTokens;
@@ -1060,7 +1129,8 @@ function addUsage(left: TokenUsageBreakdown, right: TokenUsageBreakdown): TokenU
     inputTokens: left.inputTokens + right.inputTokens,
     outputTokens: left.outputTokens + right.outputTokens,
     ...(reasoning !== undefined ? { reasoningOutputTokens: reasoning } : {}),
-    totalTokens: left.totalTokens + right.totalTokens
+    totalTokens: left.totalTokens + right.totalTokens,
+    ...unreadableMark((left.unreadable ?? 0) + (right.unreadable ?? 0))
   };
 }
 
@@ -1078,9 +1148,6 @@ function parseLine(line: string): unknown {
   }
 }
 
-function numberOr0(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;

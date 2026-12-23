@@ -24,6 +24,7 @@ import {
   firstDeltaMsOf,
   partialTranscriptOf,
   partialWorkerTextOf,
+  untilDispatched,
   workerExitStatusOf
 } from "./errors.js";
 import { AgyEngineAdapter } from "./agy-engine.js";
@@ -33,7 +34,7 @@ import { presentOperationalError } from "./operator-diagnosis.js";
 import { createOpenCodeModelRegistry, defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { Scheduler } from "./scheduler.js";
 import { normaliseForCodexOutputSchema } from "./schema.js";
-import { previousFailureNotice } from "./worker-instructions.js";
+import { inSessionCorrection, previousFailureNotice } from "./worker-instructions.js";
 import {
   defaultClaudeConcurrency,
   defaultCodexConcurrency,
@@ -147,7 +148,11 @@ export interface EngineAttemptFailure {
     | "agy-worker-lost"
     | "agy-prompt-cut"
     | "agy-message-too-long"
+    | "agy-strip-refused"
+    | "agy-strip-unread"
+    | "agy-strip-unchecked"
     | "zcode-run-error"
+    | "zcode-no-model-request"
     | "zcode-worker-lost";
   message: string;
 }
@@ -162,6 +167,12 @@ export interface EngineAttemptFailure {
 export interface PreviousAttemptFailure {
   kind: string;
   message: string;
+  /**
+   * The call's own time limit, where that is what ended the attempt. Absent
+   * for every other deadline, such as a request Codex left unanswered. The
+   * next attempt runs under the same limit.
+   */
+  turnLimitMs?: number;
 }
 
 export interface EngineAttemptContext extends LiveTranscriptObserver, TurnProgressObserver {
@@ -472,7 +483,10 @@ export class CodexEngineAdapter implements EngineAdapter {
    *   (`multi_agent_v1`, or `collaboration` under the feature) and
    *   `list_agent_models`, which it registers only beside `spawn_agent`.
    *   Managed configuration can outrank the overlay, so both settings are
-   *   read back from the started thread before it is given a turn.
+   *   checked before the thread is given a turn. `multi_agent_v2` is read
+   *   back from the thread. `agents.enabled` is read from the configuration
+   *   of the thread's directory, which leaves the overlay out, and judged by
+   *   whether the layer that set it outranks a thread's own settings.
    * - `skills`: there is no dedicated skill tool on these versions. Skills
    *   appear as an instruction listing; a `$name` mention invokes a skill
    *   by injecting its body. Disabling bundled skills and every discovered
@@ -498,7 +512,7 @@ export class CodexEngineAdapter implements EngineAdapter {
     agents: {
       route: "config",
       detail:
-        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; both settings are read back from the started thread before its first turn"
+        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which refuses the strip where a layer that outranks the thread's own settings turns it on"
     }
   };
 
@@ -568,7 +582,9 @@ export class CodexEngineAdapter implements EngineAdapter {
  * reused by every later one, so the session's context — and its prompt
  * cache — accumulates on the server side. Retries stay in-session too: a
  * failed attempt's correction rides the same thread as a follow-up turn,
- * unlike the one-shot invocation whose retries open a fresh thread.
+ * unlike the one-shot invocation whose retries open a fresh thread. A retry
+ * carries the turn's prompt as well until Codex has recorded it on the
+ * thread.
  */
 class CodexWorkerSession implements EngineWorkerSession {
   #options: EngineTurnOptions;
@@ -599,30 +615,37 @@ class CodexWorkerSession implements EngineWorkerSession {
   }
 
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation {
+    /** Whether the thread holds this turn's prompt. */
+    let promptRecorded = false;
     return {
-      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context)
+      runAttempt: (context) =>
+        this.#runTurnAttempt(prompt, turn.schema, context, promptRecorded, () => { promptRecorded = true; })
     };
   }
 
   async #runTurnAttempt(
     prompt: string,
     schema: JsonSchema | undefined,
-    context: EngineAttemptContext
+    context: EngineAttemptContext,
+    promptRecorded: boolean,
+    onPromptRecorded: () => void
   ): Promise<EngineAttemptResult> {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    // In-session correction: the thread already holds the prompt and the
-    // failed reply, so the correction names only the failure — restating
-    // the whole prompt would spend cache re-reading what the thread knows.
-    const message =
-      context.previousFailure === undefined
-        ? prompt
-        : previousFailureNotice(context.previousFailure);
+    // Where the thread holds the prompt, a correction names only the failure:
+    // restating the prompt would spend cache re-reading what the thread knows.
+    // An attempt can also fail before the prompt gets there — the thread did
+    // not open, or Codex refused the turn — and the failure alone would then
+    // reach a worker never told its task.
+    const message = promptRecorded && context.previousFailure !== undefined
+      ? inSessionCorrection(context.previousFailure)
+      : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
+        onPromptRecorded,
         ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
         ...(schema !== undefined ? { schema: normaliseForCodexOutputSchema(schema) } : {}),
         ...(this.#options.model !== undefined ? { model: this.#options.model } : {}),
@@ -1155,7 +1178,16 @@ export async function createDefaultEngineRegistry(
  * that answer is what the record's `resolved_model` / `resolved_effort`
  * carry (`ThreadStartOptions.effort`). Neither is re-sent on the turn.
  */
-async function openCodexThread(
+function openCodexThread(
+  transport: RuntimeTransport,
+  options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
+  cwd: string | undefined
+): Promise<string> {
+  // No turn is sent here, so whatever fails, nothing was spent.
+  return untilDispatched(() => startCodexThread(transport, options, cwd));
+}
+
+async function startCodexThread(
   transport: RuntimeTransport,
   options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
   cwd: string | undefined

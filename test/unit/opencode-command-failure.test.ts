@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { openCodeCommandFailure, safeOpenCodeAccount } from "../../src/opencode-command-failure.js";
-import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
+import { OpenCodeCliRunner, OpenCodeEngineInvocation } from "../../src/opencode-engine.js";
+import { passedOverAccount, passedOverConfigurations, readPassedOver } from "../../src/opencode-passed-over-configuration.js";
 
 import type { StrippableCapability } from "../../src/capability-stripping.js";
 
@@ -82,6 +83,8 @@ test("a refused opencode strip says how the command it needed ended, and what of
         const message = await refusal(runner, directory, { strip: ["skills"] });
         assert.ok(message.includes(expected), message);
         assert.equal(message.includes(`run the command in ${directory} to read it`), message.includes("withheld"));
+        // A command that failed fails an ordinary worker too; one whose answer could not be used says nothing of that.
+        assert.equal(message.includes("Remove the strip request"), expected.startsWith("but"), message);
       });
     }
   }
@@ -95,6 +98,7 @@ test("a lean opencode refusal tells a model that is not listed from a listing th
     ["1.19.6", `"debug config"|"own-debug config") echo '{}';;\n${served}`, "models"],
     ["v2.6.7", `"debug agents"|"own-debug agents") echo '[{"id":"build","permissions":[]}]';;
 "api get"*) echo '[]';;
+"--print-logs api get"*) echo 'level=INFO message="cli starting"' >&2; echo '[]';;
 "own-api get"*) echo '[{"type":"document","info":{"policies":[{"action":"skill.use","resource":"*","effect":"deny"}]}}]';;`, "--standalone models"]
   ] as const;
   for (const [version, cases, shown] of releases) {
@@ -105,8 +109,41 @@ test("a lean opencode refusal tells a model that is not listed from a listing th
       await withOpenCode(version, `${cases}\nown-models) ${behaviour};;`, async (runner, directory) => {
         const message = await refusal(runner, directory, { lean: true });
         assert.match(message, expected);
+        assert.doesNotMatch(message, /Remove the lean request/);
         // By hand the command would read another configuration.
         assert.doesNotMatch(message, /run the command in/);
+      });
+    }
+  }
+});
+
+/** Ways opencode 2's configuration-log command fails, what each is told as, and whether that withholds what it wrote. */
+const failedLogs = [
+  ["echo 'Error: Standalone server exited before reporting readiness' >&2; exit 1",
+    "failed with exit code 1: Standalone server exited before reporting readiness", false],
+  [`echo 'level=WARN message="{ \\"apiKey\\": \\"${key}\\" }"' >&2; exit 3`,
+    "failed with exit code 3. What it wrote on standard error is withheld, because it can quote the configuration, keys included", true],
+  ["exit 1", "failed with exit code 1", false],
+  ["kill -KILL $$", "was ended by signal SIGKILL", false]
+] as const;
+const unknownPassedOver = (cwd: string, ending: string, withheld: boolean) =>
+  "Whether opencode passed over a configuration file it could not parse is not known, because the command that shows it failed: " +
+  `\`opencode --standalone --print-logs api get '/api/config?${new URLSearchParams({ "location[directory]": cwd })}'\` ${ending}` +
+  (withheld ? `; run the command in ${cwd} to read it` : "");
+
+test("a lean opencode 2 refusal over an unlisted model says where opencode's log of passed-over files could not be read", async () => {
+  for (const [behaviour, ending, withheld] of failedLogs) {
+    for (const strip of [[], ["skills"]] satisfies StrippableCapability[][]) {
+      await withOpenCode("v2.6.7", `"debug agents") echo '[{"id":"build","permissions":[]}]';;
+"own-debug agents") echo '[{"id":"build","permissions":[{"action":"skill","resource":"*","effect":"deny"}]}]';;
+"api get"*) echo '[]';;
+"--print-logs api get"*) ${behaviour};;
+"own-api get"*) echo '[{"type":"document","info":{"policies":[{"action":"skill.use","resource":"*","effect":"deny"}]}}]';;
+own-models) echo gateway/other;;`, async (runner, cwd) => {
+        const message = await refusal(runner, cwd, { lean: true, strip });
+        assert.match(message, /opencode does not list it there\. Either only the project's/);
+        assert.ok(message.endsWith("or is defined in a configuration file opencode could not read. " +
+          `${unknownPassedOver(cwd, ending, withheld)}. The worker was not dispatched. Removing the lean request helps only in the first case.`), message);
       });
     }
   }
@@ -123,6 +160,63 @@ test("a lean opencode 1 refusal says how the server it asked failed", async () =
     await withOpenCode("1.19.6", `"debug config") echo '{}';;\nserve*) ${behaviour};;`, async (runner, directory) => {
       assert.match(await refusal(runner, directory, { lean: true }), expected);
     });
+  }
+});
+
+/** opencode 2's own warnings (2.6.7): on a file it rejects whole, and on one setting it skips. */
+const rejected = (source: string, action = "rejected malformed JSON or JSONC document") =>
+  `timestamp=2026-12-23T13:55:09.607Z level=WARN run=b974269c message="configuration normalization diagnostic" source=${source} path=$ kind=invalid action="${action}" role=server`;
+const skipped = 'level=WARN message="configuration normalization diagnostic" source=/etc/skipped.json path=$.provider.stub kind=invalid action="skipped malformed recognized value"';
+
+test("the files opencode 2 carried on without are read from its log, each once", () => {
+  assert.deepEqual(passedOverConfigurations([
+    'level=INFO message="watcher started" path=/etc', rejected("/home/a/opencode.json"), skipped,
+    rejected("/home/a/opencode.json"), rejected('"/work/a \\"b\\" c/opencode.jsonc"'),
+    rejected("OPENCODE_CONFIG_CONTENT", "rejected configuration because its root is not an object")
+  ].join("\n")), ["/home/a/opencode.json", '/work/a "b" c/opencode.jsonc', "OPENCODE_CONFIG_CONTENT"]);
+});
+
+test("a configuration-log command that cannot be run leaves the passed-over files unknown", async () => {
+  const reading = await readPassedOver("/work", async () => { throw new Error("opencode could not be started (ENOENT)"); });
+  assert.match(passedOverAccount(reading) ?? "",
+    /is not known, because .+: `opencode --standalone --print-logs api get '[^']+'` could not be run: opencode could not be started \(ENOENT\)$/);
+});
+
+test("an opencode worker failed by a configuration file that cannot be parsed is told of the file, and of nothing in it", async () => {
+  let worker = "";
+  const attempt = async (version: string, cases: string, strip: StrippableCapability[] = []): Promise<string> => {
+    let message = "";
+    await withOpenCode(version, cases, async (runner, cwd) => {
+      const { attemptFailure } = await new OpenCodeEngineInvocation({
+        prompt: "fixture", cwd, providerModel, modelKey: "proof", options: { strip }, runner
+      }).runAttempt({ attempt: 1 });
+      worker = cwd;
+      assert.equal(attemptFailure?.kind, "opencode-run-error");
+      message = attemptFailure.message;
+    });
+    return message;
+  };
+  // opencode 1 stops at the file and prints it whole.
+  assert.equal(await attempt("1.19.6", `run*) printf 'Error: Config file at /home/a/opencode.json is not valid JSON(C): \n--- JSONC Input ---\n{ "apiKey": "${key}" "x" }\n' >&2; exit 1;;`),
+    "opencode run failed: Config file at /home/a/opencode.json is not valid JSON(C)");
+  // opencode 2 carries on without the file, and names it only in its log.
+  const failing = (type: string) => `run*) echo '{"type":"error","sessionID":"","error":{"type":"${type}","message":"Model unavailable: ${providerModel}"}}'; exit 1;;`;
+  const log = (lines: string) => `"--print-logs api get"*) echo '${lines}' >&2; echo '[]';;`;
+  assert.match(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(rejected("/home/a/opencode.json"))}`),
+    /^opencode run failed: Model unavailable: gateway\/proof\. opencode could not parse \/home\/a\/opencode\.json and carried on without/);
+  const plain = `opencode run failed: Model unavailable: ${providerModel}`;
+  assert.equal(await attempt("v2.6.7", `${failing("provider.no-route")}\n${log(skipped)}`), plain, "every file was parsed");
+  assert.equal(await attempt("v2.6.7", `${failing("provider.internal")}\n${log(rejected("/home/a/opencode.json"))}`), plain, "the model was reached");
+  for (const [behaviour, ending, withheld] of failedLogs) {
+    const cases = `${failing("provider.no-route")}
+"debug agents") echo '[{"id":"build","permissions":[{"action":"skill","resource":"*","effect":"deny"}]}]';;
+"api get"*) echo '[]';;
+"--print-logs api get"*) ${behaviour};;`;
+    const ordinary = await attempt("v2.6.7", cases);
+    assert.equal(ordinary, `${plain}. ${unknownPassedOver(worker, ending, withheld)}`);
+    // By hand the command would not read a stripped worker's configuration.
+    const stripped = await attempt("v2.6.7", cases, ["skills"]);
+    assert.equal(stripped, `${plain}. ${unknownPassedOver(worker, ending, withheld).replace(/; run the command in .*/, "")}`);
   }
 });
 

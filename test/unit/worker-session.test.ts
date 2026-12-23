@@ -13,6 +13,7 @@ import {
   MultiTurnUnsupportedError,
   SessionBusyError,
   SessionClosedError,
+  TurnTimeoutError,
   UnrecognisedAgentOptionError
 } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -28,8 +29,9 @@ import type {
 } from "../../src/claude-control-plane.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
-import type { EngineAdapter, EngineAttemptResult } from "../../src/engines.js";
+import type { EngineAdapter, EngineAttemptResult, PreviousAttemptFailure } from "../../src/engines.js";
 import type { OpenCodeRunner } from "../../src/opencode-engine.js";
+import { previousFailureNotice } from "../../src/worker-instructions.js";
 import type { FallbackTarget, RuntimeTransport, ThreadStartOptions, TurnResult, TurnStartOptions } from "../../src/types.js";
 
 const ignoreAttemptStart: RunRecordWriter["recordAttemptStart"] = async () => undefined;
@@ -75,20 +77,27 @@ function spendEvent(
   };
 }
 
+/** One scripted turn: its answer, or the error it fails on, and whether Codex records its prompt first (it does unless told otherwise). */
+type ScriptedTurn = EngineAttemptResult | { fails: Error; promptRecorded: boolean };
+
 class ScriptedTransport implements RuntimeTransport {
   readonly cwd = "/fake/repo";
   readonly openedThreads: ThreadStartOptions[] = [];
   readonly turns: Array<{ threadId: string; prompt: string; options: TurnStartOptions }> = [];
+  /** Failures the next thread openings meet, in order, before one succeeds. */
+  readonly openFailures: Error[] = [];
 
-  #responses: EngineAttemptResult[];
+  #responses: ScriptedTurn[];
   #onTurn: ((result: TurnResult) => void) | undefined;
 
-  constructor(responses: EngineAttemptResult[], onTurn?: (result: TurnResult) => void) {
+  constructor(responses: ScriptedTurn[], onTurn?: (result: TurnResult) => void) {
     this.#responses = [...responses];
     this.#onTurn = onTurn;
   }
 
   async openThread(options: ThreadStartOptions): Promise<string> {
+    const failure = this.openFailures.shift();
+    if (failure !== undefined) throw failure;
     this.openedThreads.push(options);
     return `thread-${this.openedThreads.length}`;
   }
@@ -99,6 +108,11 @@ class ScriptedTransport implements RuntimeTransport {
     if (response === undefined) {
       throw new Error("ScriptedTransport ran out of responses");
     }
+    if ("fails" in response) {
+      if (response.promptRecorded) options.onPromptRecorded?.();
+      throw response.fails;
+    }
+    options.onPromptRecorded?.();
     this.#onTurn?.(response);
     return response;
   }
@@ -179,8 +193,65 @@ test("a session turn's schema failure corrects in-session, on the same thread", 
   assert.equal(transport.openedThreads.length, 1);
   assert.equal(transport.turns.length, 2);
   assert.equal(transport.turns[1]?.threadId, "thread-1");
-  assert.match(transport.turns[1]?.prompt ?? "", /invalid-json/);
+  assert.match(transport.turns[1]?.prompt ?? "", /^Your last final message was not valid JSON for the required schema\./);
   assert.ok(!(transport.turns[1]?.prompt ?? "").includes("produce the flag"));
+  await runtime.close();
+});
+
+test("a codex session whose thread fails to open sends its task when a retry opens one", async () => {
+  const transport = new ScriptedTransport([turnResult("not json at all"), turnResult('{"ok": true}')]);
+  transport.openFailures.push(new Error("thread/start failed: no such luck"));
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3 });
+
+  assert.deepEqual(await session.send("produce the flag", { schema: { type: "object" } }), { ok: true });
+
+  assert.equal(transport.turns.length, 2);
+  assert.match(transport.turns[0]!.prompt, /^produce the flag\n\nA previous attempt failed \(.*\): .*no such luck.* Correct it this time\.$/);
+  // The thread now holds the task, so the next correction names only the failure.
+  assert.match(transport.turns[1]!.prompt, /^Your last final message was not valid JSON for the required schema\./);
+  assert.ok(!transport.turns[1]!.prompt.includes("produce the flag"));
+  await runtime.close();
+});
+
+test("a codex session's later turn is retried with its own prompt until the thread holds it", async () => {
+  const transport = new ScriptedTransport([
+    turnResult("first answer"),
+    { fails: new Error("turn/start refused"), promptRecorded: false },
+    { fails: new Error("the stream ended early"), promptRecorded: true },
+    turnResult("second answer")
+  ]);
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3 });
+
+  assert.equal(await session.send("first prompt"), "first answer");
+  assert.equal(await session.send("second prompt"), "second answer");
+
+  assert.equal(transport.openedThreads.length, 1);
+  const [first, refused, resent, corrected] = transport.turns.map((turn) => turn.prompt);
+  assert.equal(first, "first prompt");
+  assert.equal(refused, "second prompt");
+  assert.match(resent!, /^second prompt\n\nA previous attempt failed \(.*\): .*turn\/start refused/);
+  assert.match(corrected!, /^Your last turn did not complete \(.*the stream ended early\)/);
+  assert.ok(!corrected!.includes("second prompt"));
+  await runtime.close();
+});
+
+test("a held codex worker is told its turn ran out of time only where the call's own limit ended it", async () => {
+  const limit = 90_000;
+  const transport = new ScriptedTransport([
+    { fails: new TurnTimeoutError("turn on thread-1 timed out", { kind: "turn", timeoutMs: limit, threadId: "thread-1" }), promptRecorded: true },
+    { fails: new TurnTimeoutError("turn/start request 7 timed out", { kind: "request", timeoutMs: 500, method: "turn/start" }), promptRecorded: true },
+    turnResult("the answer")
+  ]);
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3, timeoutMs: limit });
+
+  assert.equal(await session.send("the task"), "the answer");
+
+  const [, timedOut, unanswered] = transport.turns.map((turn) => turn.prompt);
+  assert.match(timedOut!, /^Your last turn ran out of time: its limit of 1 minute 30 seconds passed .* new turn with the same limit of 1 minute 30 seconds: /);
+  assert.match(unanswered!, /^Your last turn did not complete \(TurnTimeoutError: turn\/start request 7 timed out\)/);
   await runtime.close();
 });
 
@@ -738,6 +809,8 @@ interface ScriptedClaudeTurn {
    * ignores them.
    */
   arrival?: ((sent: string) => string) | "withheld" | "refused";
+  /** Why the valve refused, for a turn whose arrival is `"refused"`. */
+  refusal?: string;
   /** How many polls the session stays busy on this turn before its reply is written. Default 0. */
   busyPolls?: number;
 }
@@ -806,7 +879,7 @@ class SessionFakeControlPlane implements ClaudeControlPlane {
     this.steeredMidTurn.push(this.#open !== null);
     const turn = this.#turns.shift() ?? {};
     if (turn.arrival === "refused") {
-      return { submitted: false, reason: "fake valve refused" };
+      return { submitted: false, reason: turn.refusal ?? "fake valve refused" };
     }
     if (turn.arrival === "withheld") {
       this.#withheld = { message, turn };
@@ -982,7 +1055,7 @@ test("a whitespace follow-up's replacement retains its boundary under native tri
       assert.equal(await held.send(prompt), "replacement reply");
       assert.equal(controlPlane.steered.length, 2);
       assert.match(controlPlane.steered[1]!, REPLACEMENT);
-      assert.ok(controlPlane.steered[1]!.endsWith(`\n\n${controlPlane.steered[0]}`));
+      assert.ok(controlPlane.steered[1]!.includes(`\n\n${controlPlane.steered[0]}\n\nA previous attempt failed (claude-delivery-error): `));
       assert.ok(controlPlane.steered[1]!.includes(prompt));
       assert.deepEqual(controlPlane.steeredMidTurn, [false, false]);
       assert.deepEqual(records.at(-1)?.attempts.map(attempt => attempt.failure?.kind ?? null), ["claude-delivery-error", null]);
@@ -1108,7 +1181,7 @@ test("a follow-up the session received altered is never submitted again as it wa
       assert.equal(controlPlane.steered.length, 2);
       assert.equal(controlPlane.steered[0], "wanted fixture");
       assert.match(controlPlane.steered[1] ?? "", REPLACEMENT);
-      assert.ok(controlPlane.steered[1]?.endsWith("\n\nwanted fixture"));
+      assert.match(controlPlane.steered[1] ?? "", /\n\nwanted fixture\n\nA previous attempt failed \(claude-delivery-error\): .* Correct it this time\.$/);
       // And nothing was submitted into a turn still running: the altered
       // turn was followed to its end before the retry sent anything.
       assert.deepEqual(controlPlane.steeredMidTurn, [false, false]);
@@ -1194,17 +1267,27 @@ test("a submitted follow-up that never lands is replaced, not repeated", async (
   );
 });
 
-test("a follow-up the valve never submitted is sent again as it was", async () => {
+test("a follow-up the valve never submitted is sent again with the latest failure after it", async () => {
   await withClaudeRuntime(
-    [{ text: "first reply" }, { arrival: "refused" }, { text: "second reply" }],
+    [
+      { text: "first reply" },
+      { arrival: "refused", refusal: "the first refusal" },
+      { arrival: "refused", refusal: "the second refusal" },
+      { text: "second reply" }
+    ],
     async (runtime, controlPlane) => {
       const records = captureRecords(runtime);
-      const session = runtime.createWorkerSession({ engine: "claude" });
+      const session = runtime.createWorkerSession({ engine: "claude", maxAttempts: 3 });
       assert.equal(await session.send("orient yourself"), "first reply");
 
       // Nothing reached the session, so there is no earlier copy to replace.
       assert.equal(await session.send("now fix the tests"), "second reply");
-      assert.deepEqual(controlPlane.steered, ["now fix the tests", "now fix the tests"]);
+      const failures = records.at(-1)!.attempts.map((attempt) => attempt.failure);
+      const after = (failure: PreviousAttemptFailure | null | undefined) => `now fix the tests\n\n${previousFailureNotice(failure!)}`;
+      assert.deepEqual(controlPlane.steered, ["now fix the tests", after(failures[0]), after(failures[1])]);
+      assert.match(controlPlane.steered[1]!, /the first refusal/);
+      assert.match(controlPlane.steered[2]!, /the second refusal/);
+      assert.doesNotMatch(controlPlane.steered[2]!, /the first refusal/);
       assert.equal(records.at(-1)?.attempts[0]?.failure?.kind, "claude-valve-error");
       await runtime.close();
     }
@@ -1232,7 +1315,8 @@ test("a refused nudge while draining an earlier turn cannot answer a new unsent 
 
         assert.equal(await session.send("current task"), "current turn completed");
         assert.equal(controlPlane.dispatchCount, 1);
-        assert.equal(controlPlane.steered.at(-1), "current task", "the current prompt must actually reach the held session");
+        assert.match(controlPlane.steered.at(-1) ?? "", /^current task\n\nA previous attempt failed \(claude-delivery-error\)/,
+          "the current prompt must actually reach the held session");
         assert.equal(controlPlane.steered[3], controlPlane.steered[4], "retry only the refused nudge");
         const settled = records.at(-1);
         assert.deepEqual(settled?.attempts.map(attempt => attempt.failure?.kind ?? null), ["claude-valve-error", "claude-delivery-error", null]);
@@ -1264,7 +1348,7 @@ test("a held session whose opening prompt arrived altered is never launched agai
       assert.equal(opening, "orient yourself");
       assert.equal(controlPlane.steered.length, 1);
       assert.match(controlPlane.steered[0] ?? "", REPLACEMENT);
-      assert.ok(controlPlane.steered[0]?.endsWith(`\n\n${opening}`));
+      assert.ok(controlPlane.steered[0]?.includes(`\n\n${opening}\n\nA previous attempt failed (claude-delivery-error): `));
       assert.deepEqual(controlPlane.steeredMidTurn, [false]);
 
       const settled = records.at(-1);

@@ -21,7 +21,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
 import { WhitespaceStream } from "../../src/whitespace-stream.js";
-import { laterTurnPrompt, openingPrompt, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
+import { laterTurnPrompt, openingPrompt, previousFailureNotice, taskFilePointer, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import {
   ZCodeEngineAdapter,
   assertZCodePromptFits,
@@ -244,6 +244,47 @@ test("a zcode worker answers through one run, recording the served model, its sp
   }
 });
 
+test("a zcode count that is no count of tokens is left out and marks the spend", async () => {
+  const bad = { ...USAGE, inputTokens: -1200, totalTokens: -1170 };
+  const run = finishedRun("sess_a", "pong");
+  const events = (run.events as JsonObject[]).map((event) => event.type === "result" ? { ...event, usage: bad }
+    : event.type === "session.updated" && (event.payload as JsonObject).usage !== undefined
+      ? { ...event, payload: { ...(event.payload as JsonObject), usage: bad } } : event);
+  const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ ...run, events }]));
+  try {
+    await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol" });
+    const [event] = records.at(-1)!.attempts[0]!.tokenUsageEvents;
+    assert.deepEqual([event?.last.inputTokens, event?.last.totalTokens, event?.last.unreadable], [0, 30, 1]);
+    assert.equal(runtime.budget.spent("zcode"), 30);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a zcode request whose usage cannot be read marks the spend, unless the run's own usage tells it", async () => {
+  const request = (requestId: string, usage?: unknown) => ({ type: "session.updated", sessionId: "s",
+    payload: { requestId, providerId: "gateway", modelId: "gpt-6.2-sol", durationMs: 4, ...(usage === undefined ? {} : { usage }) } });
+  const spend = async (events: object[], usage?: unknown) => {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ events: [...events,
+      { type: "result", sessionId: "s", response: "ok", outcome: "finished", ...(usage === undefined ? {} : { usage }) }] }]));
+    try {
+      await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol" });
+      return records.at(-1)!.attempts[0]!.tokenUsageEvents.map(({ last }) => [last.totalTokens, last.unreadable]);
+    } finally {
+      await runtime.close();
+    }
+  };
+  for (const bad of [undefined, null, "12", {}, { inputTokens: 0 }]) {
+    for (const events of [[request("a", USAGE), request("b", bad)], [request("b", bad), request("a", USAGE)]]) {
+      assert.deepEqual(await spend(events), [[1230, 1]], JSON.stringify(bad));
+      assert.deepEqual(await spend(events, "malformed"), [[1230, 1]]);
+      assert.deepEqual(await spend(events, { ...USAGE, totalTokens: 2000 }), [[2000, undefined]]);
+    }
+    assert.deepEqual(await spend([request("b", bad)]), []);
+    assert.deepEqual(await spend([request("a", bad), request("a", USAGE)]), [[1230, undefined]]);
+  }
+});
+
 test("a zcode call with no effort runs at zcode's own highest canonical level for the model", async () => {
   const runner = new FakeZCodeRunner([finishedRun("sess_a", "ok"), finishedRun("sess_b", "ok", "z-ai/glm-5.3-flash")]);
   const { runtime } = runtimeWith(runner);
@@ -333,6 +374,57 @@ test("a provider refusal zcode could not outlast is an availability failure that
     assert.equal(output, "from the fallback");
     assert.deepEqual(runner.runs.map((run) => run.model), ["gpt-6.2-sol", "claude-opus-5-5[1m]"]);
     assert.deepEqual(records.at(-1)!.attempts[0]?.classification, { class: "availability", rule: "zcode.rate-limit" });
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a zcode prompt a hook blocked is a failed attempt with the hook's reason, and never the worker's answer", async () => {
+  const started = { type: "turn.started", sessionId: "sess_a", payload: { turnNumber: 0 } };
+  const hook = (payload: JsonObject) => ({ type: "session.updated", sessionId: "sess_a", payload: { hookEventName: "UserPromptSubmit", ...payload } });
+  const ended = (response: string) => ({ type: "result", sessionId: "sess_a", response, outcome: "finished" });
+  // Words that would read as a refused credential in a provider's mouth.
+  const reason = "API key is missing";
+  for (const [events, message] of [
+    [[started, hook({}), hook({ outcome: "blocked", blockReason: reason }), ended(reason)],
+      `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${reason}`],
+    [[started, hook({ outcome: "success" }), ended("Context is up to date")],
+      "zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: Context is up to date"]
+  ] as const) {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ events: [...events] }]), { maxAttempts: 1 });
+    try {
+      assert.equal(await runtime.agent("open the vault", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), null);
+      const attempt = records.at(-1)!.attempts[0]!;
+      assert.deepEqual({ kind: attempt.failure?.kind, message: attempt.failure?.message }, { kind: "zcode-no-model-request", message });
+      assert.deepEqual(attempt.classification, { class: "unclassified", rule: "zcode.no-model-request" });
+      assert.ok(!attempt.rawOutput, "no worker wrote the hook's words");
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("a zcode run that streamed text is answered by its last message, with no request event or closing response", async () => {
+  const wrote = (assistantMessageId: string, delta: string) => ({ type: "model.streaming", sessionId: "sess_a", payload: { assistantMessageId, kind: "text_delta", delta } });
+  const { runtime } = runtimeWith(new FakeZCodeRunner([
+    { events: [wrote("msg-0", "Looking."), wrote("msg-1", "The answer."), { type: "result", sessionId: "sess_a", outcome: "finished" }] }
+  ]), { maxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "The answer.");
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a zcode run cut short keeps every message its worker wrote, each on its own line", async () => {
+  const [started, request, ...rest] = finishedRun("sess_a", "Now the second file.").events;
+  const first = { type: "model.streaming", sessionId: "sess_a", payload: { assistantMessageId: "msg-0", kind: "text_delta", delta: "Reading the first file." } };
+  const { runtime, records } = runtimeWith(new FakeZCodeRunner([
+    { events: [started!, request!, first, ...rest.slice(0, 2)], exitCode: null, signal: "SIGTERM", deadlineExpired: true }
+  ]), { maxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 50 }), null);
+    assert.equal(records.at(-1)!.attempts[0]?.rawOutput, "Reading the first file.\nNow the second file.");
   } finally {
     await runtime.close();
   }
@@ -613,9 +705,40 @@ test("a held zcode retry includes the task when the CLI failed before accepting 
   }
 });
 
-test("a held zcode retry sends only the correction after a failed turn started in the same session", async () => {
+test("a held zcode retry includes the task until a run of that turn has made a model request", async () => {
+  const started = { type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 0 } };
+  // zcode announces the turn before its prompt hooks run and the prompt is stored.
+  const killed: ScriptedRun = { exitCode: null, signal: "SIGKILL", events: [started] };
+  // A prompt hook that blocks the turn ends it as finished, its reason in the answer's place.
+  const blocked: ScriptedRun = { events: [started, { type: "result", sessionId: "sess_held", response: "Prompt blocked", outcome: "finished" }] };
+  for (const unsent of [killed, blocked]) {
+    for (const position of ["opening", "follow-up"] as const) {
+      const runner = new FakeZCodeRunner([
+        ...(position === "opening" ? [] : [finishedRun("sess_held", "first answer")]), unsent, finishedRun("sess_held", '{"ok": true}')
+      ]);
+      const { runtime } = runtimeWith(runner);
+      try {
+        const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
+        if (position === "follow-up") assert.equal(await session.send("first prompt"), "first answer");
+        const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
+        assert.deepEqual(await session.send("TASKMARK", { schema }), { ok: true });
+        const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
+        const previousFailure = { kind, message };
+        assert.equal(runner.runs.at(-1)!.prompt, position === "opening"
+          ? openingPrompt({ task: "TASKMARK", schema, previousFailure })
+          : `${previousFailureNotice(previousFailure)}\n\n${laterTurnPrompt({ task: "TASKMARK", schema })}`);
+        await session.close();
+      } finally {
+        await runtime.close();
+      }
+    }
+  }
+});
+
+test("a held zcode retry sends only the correction after a failed turn reached the model in the same session", async () => {
   const failed = failedRun("sess_held", "provider failed mid-turn");
-  failed.events.unshift({ type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 1 } });
+  failed.events.unshift({ type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 1 } },
+    { type: "session.updated", sessionId: "sess_held", payload: { requestId: "req-1", providerId: "gateway", modelId: "gpt-6.2-sol" } });
   const runner = new FakeZCodeRunner([
     finishedRun("sess_held", "first answer"),
     failed,
@@ -638,7 +761,8 @@ test("a held zcode retry sends only the correction after a failed turn started i
 
 test("a held zcode retry resends an opening task whose only delivery was in a different session", async () => {
   const failed = failedRun(null, "session id was missing");
-  failed.events.unshift({ type: "turn.started", payload: { turnNumber: 0 } });
+  failed.events.unshift({ type: "turn.started", payload: { turnNumber: 0 } },
+    { type: "session.updated", payload: { requestId: "req-1", providerId: "gateway", modelId: "gpt-6.2-sol" } });
   const runner = new FakeZCodeRunner([
     failed,
     failedRun("sess_new", "could not open the working directory"),
@@ -1012,7 +1136,38 @@ test("a zcode turn that streams only whitespace, or passes its deadline, spends 
       const failed = records.at(-1)!.attempts[0]!;
       assert.equal(failed.failure?.kind, ending === "whitespace" ? "WhitespaceStreamError" : "TurnTimeoutError", ending);
       assert.equal(failed.rawOutput, "   ", ending);
+      assert.deepEqual(records.at(-1)!.attempts.map(({ transcripts }) => transcripts[0]?.partial === true), [true, false], ending);
       assert.equal(records.at(-1)!.attempts.length, 2);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("a zcode transcript is partial unless the worker finished its turn, whatever then became of the process", async () => {
+  const { events } = finishedRun("sess_e", "Done.");
+  const [completed, result] = [events.at(-2)!, events.at(-1)!];
+  const reply = (stopReason: string, querySource = "main_turn") =>
+    ({ type: "session.updated", sessionId: "sess_e", payload: { querySource, stopReason, content: "Done.", toolCallCount: 0 } });
+  const turn = (type: string, payload: object, sessionId = "sess_e") => ({ type, sessionId, payload });
+  const begun = events.slice(0, -2);
+  const killed = { exitCode: null, signal: "SIGKILL" } as const;
+  for (const [name, run, partial] of [
+    ["finished", { events: [...begun, reply("stop"), completed, result] }, false],
+    ["stopped by a filter", { events: [...begun, reply("content-filter"), completed, result] }, true],
+    ["went on after the output limit", { events: [...begun, reply("length"), reply("stop"), completed, result] }, false],
+    ["finished before another request was cut", { events: [...begun, reply("stop"), reply("length", "session_title"), completed, result] }, false],
+    ["ran out of output", { events: [...begun, reply("length"), { ...result, outcome: "failed", error: "exceeded the output token maximum" }], exitCode: 1 }, true],
+    ["was killed after its turn", { events: [...begun, reply("stop"), completed], ...killed }, false],
+    ["passed its deadline after its turn", { events: [...begun, reply("stop"), completed], ...killed, deadlineExpired: true }, false],
+    ["was killed in a turn background work opened", { events: [...begun, reply("stop"), completed, turn("turn.started", {})], ...killed }, true],
+    ["was killed while only a subagent had finished", { events: [...begun, turn("turn.completed", { resultType: "success" }, "sess_sub")], ...killed }, true],
+    ["was cancelled", { events: [...begun, turn("turn.completed", { resultType: "cancelled" })], ...killed }, true]
+  ] as const) {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ ...run, events: [...run.events] }]), { maxAttempts: 1 });
+    try {
+      await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 60_000 }).catch(() => null);
+      assert.equal(records.at(-1)!.attempts[0]!.transcripts[0]?.partial === true, partial, name);
     } finally {
       await runtime.close();
     }
@@ -1028,6 +1183,7 @@ test("a killed zcode attempt keeps the text it had streamed", async () => {
     const attempt = records.at(-1)!.attempts[0]!;
     assert.equal(attempt.failure?.kind, "zcode-worker-lost");
     assert.equal(attempt.rawOutput, "par");
+    assert.equal(attempt.transcripts[0]?.partial, true);
   } finally {
     await runtime.close();
   }

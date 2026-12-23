@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import { ClaudeTranscriptError } from "./errors.js";
+import { addUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
 
 import type { TokenUsageBreakdown } from "./types.js";
 
@@ -24,16 +25,20 @@ export interface TranscriptEntry {
   isCompactSummary?: boolean;
   origin?: { kind?: unknown };
   message?: TranscriptMessage;
-  /** A `system` row's own text, such as Claude Code's notice of an unknown command. Read by `unrunCommand`. */
+  /** A `system` row's own text, such as Claude Code's notice of an unknown command (`unrunCommand`), or the prompt a `queue-operation` row is about. */
   content?: unknown;
+  /** What a `queue-operation` row did with its prompt: `enqueue`, `dequeue` or `remove`. Read by `submissionReceipt`. */
+  operation?: unknown;
+  /** Why a `remove` took a prompt off the queue: `absorbed_mid_turn` where the running turn took it in. */
+  reason?: unknown;
   /** Claude Code's persisted EnterWorktree state, or null after exiting it. */
   worktreeSession?: unknown;
   /**
    * Claude Code's record of a queued prompt absorbed into a turn already
    * in flight (`attachment.type === "queued_command"`, the prompt in
-   * `attachment.prompt`): a task notification that lands mid-turn reaches
-   * the model this way rather than as a `user` row. Read by
-   * `outstandingBackgroundTasks`.
+   * `attachment.prompt`): a message or a task notification that lands
+   * mid-turn reaches the model this way rather than as a `user` row. Read
+   * by `submittedUserText` and `outstandingBackgroundTasks`.
    */
   attachment?: unknown;
   /**
@@ -98,9 +103,16 @@ function expandedCommand(content: string): ExpandedCommand | null {
  * Claude records an expanded slash command as command-name/command-args;
  * reconstruct that submission, its name and arguments joined by one space,
  * so its arguments receive the same equality check as plain text.
- * Ordinary submissions remain unwrapped strings.
+ * Ordinary submissions remain unwrapped strings. One the session took in
+ * during a running turn is an `attachment` row, whose `commandMode` tells
+ * it from a task notification.
  */
 export function submittedUserText(entry: TranscriptEntry): string | null {
+  if (entry.type === "attachment") {
+    const attachment = asRecord(entry.attachment);
+    return attachment?.type === "queued_command" && attachment.commandMode === "prompt" && typeof attachment.prompt === "string"
+      ? attachment.prompt : null;
+  }
   if (entry.type !== "user" || entry.isMeta || entry.isCompactSummary || entry.origin?.kind === "task-notification") return null;
   const content = entry.message?.content;
   if (typeof content !== "string") return null;
@@ -129,7 +141,11 @@ function commandReceives(content: string, message: string): boolean {
  * What the transcript shows the session received for one submitted message
  * — the only evidence that a submission was delivered.
  *
- * - `verified` — the session holds the message exactly as sent.
+ * - `verified` — the session holds the message exactly as sent, in the
+ *   entry at `at`. What the model writes after that entry can answer it.
+ * - `queued` — Claude Code has the message exactly as sent, and is keeping
+ *   it until the running turn can take it in or ends. The model has not
+ *   seen it yet.
  * - `differing` — the session took a submission in its place whose text is
  *   not the message (`received`). A turn is running, or ran, on text nobody
  *   sent; its reply answers that text and is never the message's answer.
@@ -137,7 +153,8 @@ function commandReceives(content: string, message: string): boolean {
  *   none will land: a later read from the same mark may find one.
  */
 export type SubmissionReceipt =
-  | { state: "verified" }
+  | { state: "verified"; at: number }
+  | { state: "queued" }
   | { state: "differing"; received: string }
   | { state: "missing" };
 
@@ -145,11 +162,17 @@ export type SubmissionReceipt =
  * Read the receipt for `message`, submitted when the transcript held `mark`
  * entries: the first submission recorded at or after the mark, compared
  * with the message for equality and nothing looser, save the unrecorded
- * separator of an expanded command (`commandReceives`). Pure, so the same
- * submission can be judged again from the same mark for as long as its
- * receipt is missing.
+ * separator of an expanded command (`commandReceives`). A message Claude
+ * Code queued is already known to have arrived as sent, so a different
+ * submission ahead of it is another message's and is passed over, as are
+ * the messages the caller names as still queued `ahead` of it. Pure, so
+ * the same submission can be judged again from the same mark for as long as
+ * its receipt is missing or queued.
  */
-export function submissionReceipt(entries: TranscriptEntry[], mark: number, message: string): SubmissionReceipt {
+export function submissionReceipt(
+  entries: TranscriptEntry[], mark: number, message: string, ahead: readonly string[] = []
+): SubmissionReceipt {
+  const queued = isQueued(entries, mark, message);
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const received = entry === undefined ? null : submittedUserText(entry);
@@ -157,10 +180,29 @@ export function submissionReceipt(entries: TranscriptEntry[], mark: number, mess
       continue;
     }
     const content = entry?.message?.content;
-    return received === message || content === message || (typeof content === "string" && commandReceives(content, message))
-      ? { state: "verified" } : { state: "differing", received };
+    if (received === message || content === message || (typeof content === "string" && commandReceives(content, message))) {
+      return { state: "verified", at: index };
+    }
+    if (!queued && !ahead.includes(received)) return { state: "differing", received };
   }
-  return { state: "missing" };
+  return { state: queued ? "queued" : "missing" };
+}
+
+/**
+ * Whether Claude Code queued `message` at or after `mark` and has not
+ * dropped it since (rows measured on Claude Code 2.1.341 and 2.1.357). It
+ * leaves the queue for the model by a `dequeue`, which names no prompt, or
+ * by a `remove` with the reason `absorbed_mid_turn`; the row that delivers
+ * it follows either.
+ */
+function isQueued(entries: TranscriptEntry[], mark: number, message: string): boolean {
+  let queued = false;
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.operation === "enqueue") queued = true;
+    if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
+  }
+  return queued;
 }
 
 /**
@@ -282,8 +324,12 @@ export function finalAssistantText(entries: TranscriptEntry[], fromIndex = 0): s
   return null;
 }
 
-/** Text and tool or reasoning activity recorded since the previous transcript read. */
-export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<string | null> {
+/**
+ * Text, with what tells its message from another, and tool or reasoning
+ * activity (null), recorded since the previous transcript read. Claude Code
+ * writes one message across several entries that share its id.
+ */
+export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<{ message: unknown; text: string } | null> {
   for (const entry of entries.slice(fromIndex)) {
     const content = entry.message?.content;
     if (entry.type === "user" && Array.isArray(content) &&
@@ -291,13 +337,14 @@ export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number
       yield null;
     }
     if (entry.type !== "assistant" || entry.message?.model === SYNTHETIC_MODEL_PLACEHOLDER) continue;
+    const message = entry.message?.id ?? entry;
     if (typeof content === "string") {
-      yield content;
+      yield { message, text: content };
     } else if (Array.isArray(content)) {
       for (const block of content) {
         const part = asRecord(block);
         if (part?.type === "text" && typeof part.text === "string") {
-          yield part.text;
+          yield { message, text: part.text };
         } else if (part?.type === "thinking" || part?.type === "redacted_thinking" ||
                    part?.type === "tool_use" || part?.type === "server_tool_use") {
           yield null;
@@ -425,6 +472,15 @@ export function turnComplete(entries: TranscriptEntry[], fromIndex = 0): boolean
   return false;
 }
 
+/** The stop reasons of a reply the model finished. Any other (`max_tokens`, `model_context_window_exceeded`, `refusal`) cut it short. */
+const FINISHED_REPLY = new Set<unknown>(["end_turn", "stop_sequence"]);
+
+/** Whether the model finished the last reply at or after `fromIndex`, rather than being stopped partway through it. */
+export function finishedReply(entries: TranscriptEntry[], fromIndex = 0): boolean {
+  const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
+  return FINISHED_REPLY.has(last?.message?.stop_reason);
+}
+
 /**
  * The turn's token usage, counted once per API call over the assistant
  * entries at or after `fromIndex`.
@@ -443,7 +499,8 @@ export function turnComplete(entries: TranscriptEntry[], fromIndex = 0): boolean
  * of the same session and is never counted again, so a held session's later
  * turn attributes only the calls it made. Claude does not report a separate
  * reasoning measurement, so the optional field stays absent and thinking
- * rides `outputTokens`. Returns all-zero when no assistant usage is present.
+ * rides `outputTokens`. A call whose usage is missing or unreadable is counted
+ * as `unreadable`. Returns all-zero when there is no call.
  */
 export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsageBreakdown {
   const start = Math.max(0, fromIndex);
@@ -455,51 +512,49 @@ export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsag
     }
   }
 
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheRead = 0;
-  let cacheCreation = 0;
-  let sawUsage = false;
-
+  const calls = new Map<string | number, TokenUsageBreakdown>();
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === undefined || entry.type !== "assistant") {
       continue;
     }
-    const usage = asRecord(entry.message?.usage);
-    if (usage === null) {
+    const { id, usage, model } = entry.message ?? {};
+    // A reply Claude Code composed itself was no call, so it has no spend to tell.
+    if ((typeof id === "string" && counted.has(id)) || (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER)) {
       continue;
     }
-    const id = entry.message?.id;
-    if (typeof id === "string") {
-      if (counted.has(id)) {
-        continue;
-      }
-      counted.add(id);
-    }
-    sawUsage = true;
-    inputTokens += numeric(usage.input_tokens);
-    outputTokens += numeric(usage.output_tokens);
-    cacheRead += numeric(usage.cache_read_input_tokens);
-    cacheCreation += numeric(usage.cache_creation_input_tokens);
+    const call = typeof id === "string" ? id : index;
+    const told = callUsage(usage);
+    // Another row of the call can tell what the first did not.
+    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
   }
 
-  if (!sawUsage) {
-    return zeroUsage();
-  }
+  let total: TokenUsageBreakdown | null = null;
+  for (const call of calls.values()) total = addUsage(total, call);
+  return total ?? zeroUsage();
+}
 
-  // Claude separates cache reads from cache creation and they mean different
-  // things to a consumer scoring cache efficiency, so the creation share is
-  // carried beside the combined figure: `cachedInputTokens` stays the sum
-  // (the budget's admission arithmetic is unchanged), and
-  // `cacheCreationInputTokens` says how much of it was writes.
-  const cachedInputTokens = cacheRead + cacheCreation;
+/**
+ * One call's usage. Claude separates cache reads from cache creation and they
+ * mean different things to a consumer scoring cache efficiency, so the
+ * creation share is carried beside the combined figure: `cachedInputTokens`
+ * stays the sum (the budget's admission arithmetic is unchanged), and
+ * `cacheCreationInputTokens` says how much of it was writes.
+ */
+function callUsage(reported: unknown): TokenUsageBreakdown {
+  const usage = asRecord(reported);
+  const counts = new TokenCountReader();
+  const inputTokens = counts.required(usage?.input_tokens) ?? 0;
+  const outputTokens = counts.required(usage?.output_tokens) ?? 0;
+  const cacheCreationInputTokens = counts.optional(usage?.cache_creation_input_tokens) ?? 0;
+  const cachedInputTokens = (counts.optional(usage?.cache_read_input_tokens) ?? 0) + cacheCreationInputTokens;
   return {
     cachedInputTokens,
-    cacheCreationInputTokens: cacheCreation,
+    ...(usage === null ? {} : { cacheCreationInputTokens }),
     inputTokens,
     outputTokens,
-    totalTokens: inputTokens + cachedInputTokens + outputTokens
+    totalTokens: inputTokens + cachedInputTokens + outputTokens,
+    ...counts.mark
   };
 }
 
@@ -819,10 +874,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function numeric(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function zeroUsage(): TokenUsageBreakdown {

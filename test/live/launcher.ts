@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
+import { credentialRefusal } from "./worker-credentials.js";
+
 /** The bundled launcher a skill install runs, invoked by absolute node path. */
 export const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
@@ -12,7 +14,7 @@ export interface LauncherResult {
   stderr: string;
 }
 
-/** Runs the bundled launcher with `args`, collecting stdout, stderr and the exit code as a caller would. */
+/** Runs the bundled launcher with `args`, collecting stdout, stderr and the exit code as a caller would. Rejects where a worker was stopped for want of a credential. */
 export function runLauncher(
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; signal: AbortSignal; timeoutMs?: number }
@@ -49,8 +51,11 @@ export function runLauncher(
     });
     child.once("close", (code) => {
       cleanup();
+      const refusal = credentialRefusal(stderr);
       if (options.signal.aborted) {
         reject(options.signal.reason);
+      } else if (refusal !== null) {
+        reject(refusal);
       } else {
         resolve({ code, stdout, stderr });
       }
@@ -71,6 +76,7 @@ export interface ArchivedAgent {
   status: string;
   resolved_cwd: string;
   parse_route: string | null;
+  prompt: string;
   raw_output: string | null;
   validated_output: unknown;
   session: { id: string; turn: number } | null;

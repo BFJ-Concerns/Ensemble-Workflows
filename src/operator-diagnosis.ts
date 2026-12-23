@@ -2,6 +2,7 @@ import {
   BudgetExceededError,
   CODEX_SCHEMA_REJECTION_REMEDY,
   CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError,
   EngineShutdownError,
   HoldTimeoutError,
   PreSpawnAuthorError,
@@ -37,6 +38,8 @@ export interface TerminalPresentationContext {
   archiveDir: string | null;
   /** The last settled agent record — the per-attempt evidence an exhausted direct agent leaves. */
   lastAgentRecord: RuntimeAgentRecord | null;
+  /** The file that holds the failed worker's record; null where none does, and then no failure message is cut. */
+  agentRecordFile: string | null;
 }
 
 /** One operator-facing diagnosis: a cause-first line, then indented detail lines. */
@@ -55,8 +58,8 @@ export function presentTerminalError(error: unknown, context: TerminalPresentati
  * teardown lines, the pre-run configuration catch. Same seam, same lines,
  * minus the salvage pointers only the terminal catch can name.
  */
-export function presentOperationalError(error: unknown): string | null {
-  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null });
+export function presentOperationalError(error: unknown, recordFile: string | null = null): string | null {
+  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null, agentRecordFile: recordFile });
 }
 
 function diagnose(error: unknown, context: TerminalPresentationContext): string[] | null {
@@ -85,7 +88,7 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     // operator open the archive to learn what stderr already knew.
     const attempts = context.lastAgentRecord?.attempts ?? [];
     const repeatsAttempt = attempts.some(attempt => attempt.failure?.message === error.message);
-    const lines = [repeatsAttempt ? "Agent failed without producing a result" : bounded(error.message)];
+    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message, context.agentRecordFile)];
     for (const attempt of attempts) {
       if (attempt.failure !== null) {
         const diagnosis = attempt.rawOutput === null ? "" : bounded(attempt.rawOutput);
@@ -95,12 +98,11 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
         // name tells them nothing the message does not, so it stays in the
         // archive.
         const kind = INTERNAL_CLASS_NAME.test(attempt.failure.kind) ? "" : ` (${attempt.failure.kind})`;
-        lines.push(`attempt ${attempt.attempt}${kind}: ${bounded(attempt.failure.message)}${workerDiagnosis}`);
+        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message, context.agentRecordFile)}${workerDiagnosis}`);
       }
     }
-    const record = context.lastAgentRecord;
-    if (context.archiveDir !== null && record !== null) {
-      lines.push(`full attempt evidence: ${context.archiveDir}/agents/${String(record.id).padStart(6, "0")}/agent.json`);
+    if (context.agentRecordFile !== null) {
+      lines.push(`full attempt evidence: ${context.agentRecordFile}`);
     }
     return lines;
   }
@@ -119,8 +121,7 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     return [`Configuration error: ${error.message}`];
   }
   if (error instanceof CodexSchemaSubsetUnsupportedError) {
-    // Cause and remedy first; the app-server's diagnostic once, bounded —
-    // the server echoes its message inside the data field, and the echo is
+    // Cause and remedy first; the app-server's diagnostic once — the server echoes its message inside the data field, and the echo is
     // dropped so the diagnostic reaches the reader once.
     const lines = [
       "Codex rejected outputSchema before generation: the schema is outside Codex's accepted subset or malformed.",
@@ -129,8 +130,8 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     const diagnostic = appServerDiagnosticOf(error);
     if (diagnostic !== null) {
       const rest = payloadBesideMessage(diagnostic);
-      const payload = rest.trim().length === 0 ? "" : `; data: ${bounded(rest)}`;
-      lines.push(`server diagnostic (${String(diagnostic.code)}): ${bounded(diagnostic.message)}${payload}`);
+      const payload = rest.trim().length === 0 ? "" : `; data: ${rest}`;
+      lines.push(`server diagnostic (${String(diagnostic.code)}): ${boundedFailure(`${diagnostic.message}${payload}`, context.agentRecordFile)}`);
     }
     return lines;
   }
@@ -214,6 +215,13 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     }
     return lines;
   }
+  if (error instanceof CodexSubstrateRefusedError) {
+    // Its message already holds the dead server's diagnosis, laid out by
+    // this seam where the refusal was raised. Kept whole here too, because
+    // the server's own last words come at the end of it, where a bounded
+    // excerpt would lose them.
+    return [`${error.name}: ${stripControl(error.message)}`];
+  }
   if (error instanceof HoldTimeoutError || error instanceof PreSpawnAuthorError) {
     // Already clean-line families; the caller's formatError owns them.
     return null;
@@ -257,6 +265,28 @@ function bounded(text: string, limit = 400): string {
  */
 export function boundedEvidence(text: string, limit = 400): string {
   return bounded(text, limit);
+}
+
+/** The most of a failure's opening, where it says what happened, and of its close, where it says what to do. */
+const FAILURE_HEAD = 400;
+const FAILURE_TAIL = 400;
+
+/**
+ * A failure's message on one line, terminal control stripped. A long one is
+ * cut in the middle: a failure names its cause first and its remedy last, and
+ * what it quotes — a terminal's screen, a list — lies between. `recordFile`
+ * is the file that holds the uncut message, which a cut line ends by naming.
+ * Where there is none this line is the message's only copy, so it is whole.
+ */
+export function boundedFailure(text: string, recordFile: string | null): string {
+  const flat = bounded(text, Infinity);
+  if (recordFile === null || flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
+  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} […] ${flat.slice(-FAILURE_TAIL).trimStart()} (whole message: ${recordFile})`;
+}
+
+/** Where a run's archive keeps a worker's record. */
+export function agentRecordFile(archiveDir: string, agentId: number): string {
+  return `${archiveDir}/agents/${String(agentId).padStart(6, "0")}/agent.json`;
 }
 
 function isInterrupt(error: unknown): error is Error & { signal: string } {

@@ -12,17 +12,24 @@ import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
 import type { HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
+import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import type { DepartureSource } from "./probe-departures.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const consumer = path.resolve("test/consumers/read-live-status.mjs");
+/** How the reader exits where all it read was right and a worker ended before it was seen at work. */
+const UNOBSERVED_EXIT_CODE = 3;
 
 for (const engine of ["claude", "codex"] as const) {
   test(`live ${engine} status alone supervises queued, isolated and held workers`, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1"
       : engine === "codex" && liveCodexModel === undefined ? "ENSEMBLE_LIVE_CODEX_MODEL is unset" : false,
     timeout: 1_200_000
-  }, async () => {
+  }, (t) => untilProcedureFollowed(t, async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-live-status-"));
+    const recordStore = path.join(directory, "records");
+    const departures = archivedDepartures(recordStore);
     const repo = path.join(directory, "repo");
     const probes: HeldProbe[] = ["first", "queued", "held-first", "held-second"].map((name) => ({
       paths: probePaths(directory, name), evidence: { kind: "marker", content: `${name}_${randomUUID()}` },
@@ -30,6 +37,7 @@ for (const engine of ["claude", "codex"] as const) {
       holdLimitSeconds: 120
     }));
     let reader: Promise<ProcessResult> | undefined;
+    let failure: unknown;
     let testFailed = false;
     try {
       await mkdir(repo);
@@ -75,20 +83,30 @@ for (const engine of ["claude", "codex"] as const) {
       }));
       // Keep the machine configuration that routes/authenticates the engines.
       // Do not relocate XDG_DATA_HOME: Claude's supervisor can outlive a run.
-      reader = runNode([consumer, spec], {
-        ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: path.join(directory, "records"),
+      reader = runNodeWithMachineConfiguration([consumer, spec], {
+        ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: recordStore,
         ENSEMBLE_STATUS: "1", ENSEMBLE_STATUS_DIR: statusDirectory,
         ENSEMBLE_CONCURRENCY_CODEX: "1", ENSEMBLE_CONCURRENCY_CLAUDE: "1"
       }, 1_110_000);
+      const exited = new AbortController();
+      void reader.then(
+        ({ code, stderr }) => exited.abort(new (code === 0 || code === UNOBSERVED_EXIT_CODE ? EndedWhileHeld : Error)(`status reader exited before its observation: ${code}\n${stderr}`)),
+        (error: unknown) => exited.abort(error)
+      );
       for (const [index, probe] of probes.entries()) {
-        await waitForReady(probe.paths.ready, reader);
+        // Until this probe is released, it and every later one keep the run open.
+        const holding = probes.slice(index);
+        // The reader sees these only while this probe's worker is in its turn.
+        const acknowledged = (marker: string): Promise<void> =>
+          waitForAcknowledgement(acknowledgements, marker, exited.signal, holding, departures);
+        await waitUntilHeld(probe, departures, 210_000, exited.signal, holding);
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(), probe.evidence.kind === "marker" ? probe.evidence.content : "");
-        await waitForAcknowledgement(acknowledgements, `${index + 1}:growth`, reader);
-        await waitForAcknowledgement(acknowledgements, `${index + 1}:usage`, reader);
-        await waitForAcknowledgement(acknowledgements, `${index + 1}:matched`, reader);
+        await acknowledged(`${index + 1}:growth`);
+        await acknowledged(`${index + 1}:usage`);
+        await acknowledged(`${index + 1}:matched`);
         if (index === 0) {
-          await waitForAcknowledgement(acknowledgements, "2:queued", reader);
-          await waitForAcknowledgement(acknowledgements, "1:worktree", reader);
+          await acknowledged("2:queued");
+          await acknowledged("1:worktree");
         }
         await writeFile(probe.paths.release, "");
       }
@@ -111,13 +129,19 @@ for (const engine of ["claude", "codex"] as const) {
       else assert.notEqual(held[0][1].latest.transcript, held[1][1].latest.transcript);
     } catch (error) {
       testFailed = true;
+      failure = error;
       throw error;
     } finally {
       await Promise.all(probes.map((probe) => writeFile(probe.paths.release, "")));
-      if (reader) await Promise.allSettled([reader]);
+      const [ended] = await Promise.allSettled(reader ? [reader] : []);
       await removeTestDirectory(directory, testFailed);
+      await auditDeparture(failure, [() => {
+        if (ended?.status === "rejected") throw ended.reason;
+        // A worker that departed may end too soon for the reader to see it at work, and nothing worse.
+        if (ended?.value.code !== UNOBSERVED_EXIT_CODE) assert.equal(ended?.value.code, 0, ended?.value.stderr);
+      }]);
     }
-  });
+  }));
 }
 
 // Placement fails after admission, before either engine is contacted. This
@@ -175,27 +199,12 @@ function placementFailureStep(options: object, prompt: string, cwd: string): str
   }`;
 }
 
-async function rejectEarly(reader: Promise<ProcessResult>): Promise<never> {
-  const result = await reader;
-  assert.fail(`status reader exited before its observation: ${result.code}\n${result.stderr}`);
-}
-
-async function waitForAcknowledgement(file: string, marker: string, reader: Promise<ProcessResult>): Promise<void> {
-  const deadline = Date.now() + 120_000;
+async function waitForAcknowledgement(file: string, marker: string, exited: AbortSignal, holding: readonly HeldProbe[], departures: DepartureSource): Promise<void> {
+  const limitMs = 120_000;
+  const deadline = Date.now() + limitMs;
   while (!(await readFile(file, "utf8")).split("\n").includes(marker)) {
-    assert.ok(Date.now() < deadline, `status reader never acknowledged ${marker}`);
-    await Promise.race([delay(100), rejectEarly(reader)]);
-  }
-}
-
-
-async function waitForReady(file: string, reader: Promise<ProcessResult>): Promise<void> {
-  const deadline = Date.now() + 210_000;
-  for (;;) {
-    try { await access(file); return; } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    assert.ok(Date.now() < deadline, `probe never created ${file}`);
-    await Promise.race([delay(100), rejectEarly(reader)]);
+    await assertStillHeld(exited, holding, departures);
+    await assertUnlessDeparted(Date.now() < deadline, `status reader never acknowledged ${marker} within ${limitMs}ms`, holding.slice(0, 1), departures);
+    await delay(100);
   }
 }

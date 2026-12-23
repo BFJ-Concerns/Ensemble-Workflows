@@ -144,7 +144,7 @@ export interface SystemdWorkerScopesOptions {
   env?: NodeJS.ProcessEnv;
   /** The proc filesystem a placed process's cgroup is confirmed from. Defaults to `/proc`. */
   procDir?: string;
-  /** How long a scope creation may take to move its processes before the placement is reported refused. */
+  /** How long the manager may take to answer each call of a placement, and then to move its processes, before the placement is reported refused. */
   moveTimeoutMs?: number;
   /** The cgroup v2 mount a scope's emptiness is confirmed from. Defaults to `/sys/fs/cgroup`. */
   cgroupRoot?: string;
@@ -168,11 +168,13 @@ export class SystemdWorkerScopes implements WorkerScopes {
   /** The unit each group's processes are placed in now, by group. */
   #units = new Map<string, string>();
   /**
-   * Units of each group the manager failed. They stay owned — stopped by
-   * `stop()` and `close()` with the group's current unit — because a
-   * process that never moved on to a replacement is still in one.
+   * Units of each group that no placement joins again: ones the manager
+   * failed, and ones it was asked to create without answering in time. They
+   * stay owned — stopped by `stop()` and `close()` with the group's current
+   * unit — because a process may still be in one, or be moved into one by a
+   * request the manager acts on late.
    */
-  #failedUnits = new Map<string, Set<string>>();
+  #abandonedUnits = new Map<string, Set<string>>();
   /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
   #generations = new Map<string, number>();
   /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
@@ -252,17 +254,25 @@ export class SystemdWorkerScopes implements WorkerScopes {
           return { kind: "placed", unit, pids };
         }
         this.#units.delete(group);
-        this.#failedUnits.set(group, (this.#failedUnits.get(group) ?? new Set<string>()).add(unit));
+        this.#abandon(group, unit);
         unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
         continue;
       }
-      if (/No such process/.test(outcome)) {
+      if (held === undefined && outcome.unanswered) {
+        this.#abandon(group, unit);
+      }
+      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
         unplaced = "the processes to place exited while being placed";
         continue;
       }
-      return { kind: "refused", reason: outcome };
+      return { kind: "refused", reason: outcome.reason };
     }
     return { kind: "refused", reason: unplaced };
+  }
+
+  /** Keep owning a unit that no later placement joins. */
+  #abandon(group: string, unit: string): void {
+    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? new Set<string>()).add(unit));
   }
 
   /**
@@ -304,7 +314,7 @@ export class SystemdWorkerScopes implements WorkerScopes {
    * unit's state can change between the two calls, and a second flip is
    * reported rather than chased.
    */
-  async #start(unit: string, pids: readonly number[], joinExisting: boolean): Promise<string | null> {
+  async #start(unit: string, pids: readonly number[], joinExisting: boolean): Promise<ManagerRefusal | null> {
     // Delegate=yes is what lets later processes join: the manager refuses
     // to migrate processes into a non-delegated unit, and a group gains
     // members after its first — a run's later workers, a Codex app-server
@@ -321,17 +331,17 @@ export class SystemdWorkerScopes implements WorkerScopes {
       String(properties.length),
       ...properties.flat(),
       "0"
-    ]);
-    if (started === null || !joinExisting || !/already loaded/.test(started)) {
+    ], this.#moveTimeoutMs);
+    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
       return started;
     }
     return this.#attach(unit, pids, false);
   }
 
   /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
-  async #attach(unit: string, pids: readonly number[], recreateGone: boolean): Promise<string | null> {
-    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)]);
-    if (attached === null || !recreateGone || !/not loaded/.test(attached)) {
+  async #attach(unit: string, pids: readonly number[], recreateGone: boolean): Promise<ManagerRefusal | null> {
+    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
+    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
       return attached;
     }
     return this.#start(unit, pids, false);
@@ -426,10 +436,10 @@ export class SystemdWorkerScopes implements WorkerScopes {
     return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
   }
 
-  /** Every unit the manager owns for a group: the current one and any the manager failed. */
+  /** Every unit the manager owns for a group: the current one and any abandoned since. */
   #ownedUnits(group: string): string[] {
     const current = this.#units.get(group);
-    return [...(current !== undefined ? [current] : []), ...(this.#failedUnits.get(group) ?? [])];
+    return [...(current !== undefined ? [current] : []), ...(this.#abandonedUnits.get(group) ?? [])];
   }
 
   /** Give up ownership of a unit confirmed empty. */
@@ -437,10 +447,10 @@ export class SystemdWorkerScopes implements WorkerScopes {
     if (this.#units.get(group) === unit) {
       this.#units.delete(group);
     }
-    const failed = this.#failedUnits.get(group);
-    failed?.delete(unit);
-    if (failed?.size === 0) {
-      this.#failedUnits.delete(group);
+    const abandoned = this.#abandonedUnits.get(group);
+    abandoned?.delete(unit);
+    if (abandoned?.size === 0) {
+      this.#abandonedUnits.delete(group);
     }
   }
 
@@ -516,7 +526,7 @@ export class SystemdWorkerScopes implements WorkerScopes {
     // refused above.
     await Promise.all([...this.#groupTurns.values()]);
     this.#groupTurns.clear();
-    const owned = [...new Set([...this.#units.keys(), ...this.#failedUnits.keys()])].flatMap((group) =>
+    const owned = [...new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap((group) =>
       this.#ownedUnits(group).map((unit) => ({ group, unit }))
     );
     const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
@@ -535,11 +545,10 @@ export class SystemdWorkerScopes implements WorkerScopes {
 
   /**
    * One call on the manager object. Null when it succeeded; otherwise the
-   * bounded text of its refusal. `timeoutMs` bounds a call a stop waits on
-   * (0, the default, leaves it unbounded); a call that outlives it is
-   * reported as refused.
+   * bounded text of its refusal. A call that outlives `timeoutMs` is
+   * reported as refused and unanswered.
    */
-  async #manager(method: string, signature: string, args: readonly string[], timeoutMs = 0): Promise<string | null> {
+  async #manager(method: string, signature: string, args: readonly string[], timeoutMs: number): Promise<ManagerRefusal | null> {
     try {
       await runLauncherCommand(
         this.#busctlBin,
@@ -558,9 +567,16 @@ export class SystemdWorkerScopes implements WorkerScopes {
       );
       return null;
     } catch (error) {
-      return commandRefusal(error);
+      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
     }
   }
+}
+
+/** Why a call on the manager did not succeed. */
+interface ManagerRefusal {
+  reason: string;
+  /** The manager gave no answer in time, so it may yet do what it was asked. */
+  unanswered: boolean;
 }
 
 /** The manager for a machine without a reachable systemd user manager: workers dispatch as they always have. */
@@ -682,8 +698,8 @@ function userManagerAnswers(busctlBin: string, env: NodeJS.ProcessEnv): Promise<
 
 /** Why a systemd client gave no answer: what it said on stderr, or how it ended. */
 function commandRefusal(error: unknown): string {
-  const said = error instanceof LauncherCommandError ? error.stderr.trim() : "";
-  return boundedEvidence(said || (error instanceof Error ? error.message : String(error)));
+  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
+  return boundedEvidence(error instanceof Error ? error.message : String(error));
 }
 
 /**

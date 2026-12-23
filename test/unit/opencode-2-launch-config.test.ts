@@ -19,7 +19,9 @@ const agentTools = [
 type Agent = { id: string; mode?: string; hidden?: boolean; permissions: JsonObject[] };
 
 /** What a launch asked of opencode, answered from the documents and agents a test gives for each environment. */
-function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unknown[]; agents: Agent[]; models?: string }>): OpenCodeLaunchRequest["run"] {
+function opencode(
+  answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unknown[]; agents: Agent[]; models?: string }>, log = ""
+): OpenCodeLaunchRequest["run"] {
   return async (args, env) => {
     assert.equal(args[0], "--standalone", "a command without a server of its own answers for another environment");
     const { documents = [], agents, models = providerModel } = await answer(env);
@@ -27,6 +29,10 @@ function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unkn
       case "api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree": return { stdout: JSON.stringify(documents) };
       case "debug agents": return { stdout: JSON.stringify(agents) };
       case "models": return { stdout: `${models}\n` };
+      // Asked only where the model is not listed, and of the configuration an ordinary worker would get.
+      case "--print-logs api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree":
+        assert.equal(env.OPENCODE_CONFIG_DIR, undefined);
+        return { stdout: "[]", stderr: log };
       default: return assert.fail(`unexpected opencode command ${args.join(" ")}`);
     }
   };
@@ -195,15 +201,19 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
 });
 
 test("an opencode 2 lean start that still carries context, or cannot reach its model, is refused and leaves no profile", async () => {
-  const cases: Array<[string, JsonObject | null, string | undefined, RegExp]> = [
+  const cases: Array<[string, JsonObject | null, string | undefined, RegExp, string?]> = [
     ["instructions", { instructions: ["managed.md"] }, undefined, /still loads instructions, skills or MCP servers/],
     ["skills", { skills: ["/managed/skills"] }, undefined, /still loads/],
     ["an MCP server", { mcp: { servers: { off: { disabled: true }, on: {} } } }, undefined, /still loads/],
     ["an agent prompt", { agents: { build: { system: "managed" } } }, undefined, /still loads/],
     ["a policy that admits skills", { policies: [allow("skill.use", "managed")] }, undefined, /still loads/],
-    ["no such model", null, "gateway/other", /cannot reach the registered model "gateway\/proof"/]
+    ["no such model", null, "gateway/other",
+      /cannot reach the registered model "gateway\/proof".*or is defined in a configuration file opencode could not read\. .*Removing the lean request helps only in the first case\.$/],
+    ["a file opencode could not parse", null, "gateway/other",
+      /cannot reach the registered model "gateway\/proof".*opencode could not parse \/operator\/opencode\.json and carried on.*The worker was not dispatched\.$/,
+      'level=WARN message="configuration normalization diagnostic" source=/operator/opencode.json path=$ kind=invalid action="rejected malformed JSON or JSONC document"\n']
   ];
-  for (const [name, managed, models, expected] of cases) {
+  for (const [name, managed, models, expected, log] of cases) {
     const env = {};
     let directory: string | undefined;
     await assert.rejects(launch({
@@ -215,7 +225,7 @@ test("an opencode 2 lean start that still carries context, or cannot reach its m
           ...operator, ...(models === undefined ? {} : { models }),
           documents: managed === null ? [] : [{ type: "document", path: "/etc/opencode/opencode.json", info: managed }]
         };
-      })
+      }, log)
     }), (error: unknown) => {
       assert.ok(error instanceof LeanStartUnsupportedError, name);
       assert.match(error.message, expected, name);

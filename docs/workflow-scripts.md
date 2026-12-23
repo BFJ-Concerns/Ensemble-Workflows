@@ -157,7 +157,7 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   An opencode entry inherits that variant, and Ensemble refuses the chain
   before any worker spawns if the entry's model does not declare it.
 - `maxAttempts` counts answered attempts across the whole chain; a refusal
-  costs none.
+  that moves the call on costs none.
 - A step to the same engine keeps its concurrency slot; a step to another
   engine releases it and is admitted again under that engine's cap and
   budget.
@@ -168,7 +168,8 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   from a model's allowance or provider refusal while the app-server lives;
   use another engine for recovery from its death.
 - A chain whose every target refuses fails with the last target's own
-  failure.
+  failure. Where no target had a worker, that refusal is thrown; otherwise
+  the call resolves `null` (see [Failures](#failures)).
 - An empty or malformed chain, or an engine the run does not have, throws
   `FallbackTargetRejectedError` before any worker spawns. A named entry the
   configuration does not bind, or one naming a `target` beside an `engine`
@@ -328,9 +329,10 @@ include errors in how the script was written: a rejected `agent()` option, a
 malformed schema, an unresolvable `workflow()` reference or non-JSON `workflow()`
 arguments, a nesting violation, and a child workflow's load-time error (when
 several of a call's options fail the option check, one error names them all).
-They also include environmental dispatch refusals, such as
-`ResourcePreflightRefusedError`, `WorktreePlacementRejectedError`, or an
-engine substrate refusal; see [Failures](#failures).
+They also include environmental dispatch refusals met before the call has had
+a worker, such as `ResourcePreflightRefusedError`,
+`WorktreePlacementRejectedError`, or an engine substrate refusal; see
+[Failures](#failures).
 
 Validation is per call. An invalid `agent()` option in `parallel()` can be
 rejected after siblings have already started. If the error is uncaught, the
@@ -1090,6 +1092,17 @@ cannot pass silently:
   through any call or session turn it cut short or that starts after it, and
   through `parallel()` and `pipeline()` around a leg that rejects with it.
 
+A refusal throws only while the call has had no worker. Once any attempt of a
+call, on any chain entry, or any turn of a held session has had one, a later
+attempt that an engine, a resource check, a placement or a `strip` refuses is
+a failed attempt: it is recorded with its account, and the call moves along
+its chain or resolves `null`. An engine or resource refusal is retried within
+`maxAttempts`. A refusal of what the call asked for, such as a strip that
+turns out not to be enforceable, settles the call, since a retry would ask
+the same again. Stderr, the agent record and the sentinel's count of failed
+workers show each such call. A budget refusal always throws, and so does
+`send()` on a session that is closed or still mid-turn.
+
 A schema value of JSON `null` that validates is a successful answer, not a
 failure.
 
@@ -1588,10 +1601,12 @@ The variable does not bypass the one-time disclaimer.
 
 If Claude Code still refuses a dispatch before the session exists — a daemon
 that will not start, a directory it cannot resolve, a version that ignores the
-setting — the refusal is an availability failure that spends no attempt. It
-advances a fallback chain where one remains; otherwise `agent()` throws
-`ClaudeDispatchError` with Claude Code's own refusal text, which fails the run
-unless the script catches it.
+setting — the refusal is an availability failure. It advances a fallback chain
+where one remains, spending no attempt. With none, and no worker yet, `agent()`
+throws `ClaudeDispatchError` with Claude Code's own refusal text, which fails
+the run unless the script catches it. A call that has had a worker spends an
+attempt on the refusal instead, and resolves `null` once its attempts are
+gone.
 
 Codex has the same rule: an app-server that never started, or is already gone
 when a thread is opened, refuses the dispatch with

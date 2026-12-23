@@ -33076,6 +33076,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       lastTurnEndedAt: null,
       inFlight: false,
       records: [],
+      worker: { spawned: false },
       effortResolution: null,
       pendingTurn: null,
       closed: false,
@@ -33188,6 +33189,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
             targets,
             { label: options.label ?? null, phase },
             options.maxAttempts,
+            state.worker,
             agentId,
             agentRecord,
             queuedAt,
@@ -33238,24 +33240,17 @@ var EnsembleRuntime = class _EnsembleRuntime {
     agentRecord.resolvedCwd = state.placement.cwd;
     this.progress.noteAgentWorktree(agentId, state.placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    let preparedStrip;
-    const preparationStartedAt = Date.now();
-    try {
+    const attempts = { target, ledger, chainRemains };
+    const { cwd } = state.placement;
+    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
       if (state.engineSession === null) {
         state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, options);
       }
       target.effortResolution = state.effortResolution;
-      preparedStrip = state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, state.placement.cwd) : void 0;
-    } catch (error) {
-      if (error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord,
-        agentId,
-        error,
-        preparationStartedAt,
-        { target, ledger, chainRemains }
-      )) return { status: "refused" };
-      throw error;
-    }
+      return state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd) : void 0;
+    });
+    if ("outcome" in preparation) return preparation.outcome;
+    const preparedStrip = preparation.prepared;
     if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -33299,7 +33294,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
       ...options.model !== void 0 ? { model: options.model } : {}
     };
-    const attempts = { target, ledger, chainRemains };
     let outcome;
     try {
       if (turn.schema !== void 0) {
@@ -33414,6 +33408,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       chainTargets(engine.name, options, chain, agentRecord.namedTarget?.name ?? null, remap),
       { label: options.label ?? null, phase: agentRecord.phase },
       options.maxAttempts,
+      { spawned: false },
       agentId,
       agentRecord,
       queuedAt,
@@ -33435,12 +33430,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * invocation, bounded attempts — resolving `refused` to hand the chain
    * on.
    */
-  async #runChained(engine, targets, identity, maxAttempts, agentId, agentRecord, initialQueuedAt, runTarget) {
+  async #runChained(engine, targets, identity, maxAttempts, worker, agentId, agentRecord, initialQueuedAt, runTarget) {
     let queuedAt = initialQueuedAt;
     const ledger = {
       maxAttempts: maxAttempts ?? this.#defaultMaxAttempts,
       dispatched: 0,
-      answered: 0
+      answered: 0,
+      worker
     };
     const position = { next: 0 };
     let admittedEngine = engine;
@@ -33452,7 +33448,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         agentId,
         agentRecord,
         queuedAt,
-        () => this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, async () => {
+        () => this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, worker, async () => {
           for (; position.next < targets.length; position.next += 1) {
             const target = targets[position.next];
             if (target.engine !== admittedEngine.name) {
@@ -33553,7 +33549,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       throw error;
     }
   }
-  async #executeAgent(engineName, identity, agentId, agentRecord, queuedAt, run) {
+  async #executeAgent(engineName, identity, agentId, agentRecord, queuedAt, worker, run) {
     const executionStartedAt = Date.now();
     this.progress.startAgent(agentId);
     const executingRecords = this.#executingAgentRecords.get(engineName) ?? /* @__PURE__ */ new Set();
@@ -33600,9 +33596,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.rawOutput = lastRawOutput(agentRecord);
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
-      if (this.#crossesSpawnBoundary(error) || agentRecord.attempts.length === 0) {
+      if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
         if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
-          this.#announceFailure(engineName, identity, agentId, agentRecord, error);
+          this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
           markRunEnding(error);
@@ -33619,19 +33615,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   /**
-   * The two throws the attempt loops never retry and `#executeAgent` never
-   * resolves as a value, judged from the error alone: a member of the
-   * pre-spawn author family (raised before any worker existed — a rejected
-   * option, a strip found unenforceable as the thread is configured, a
-   * substrate that refused the dispatch), and the run's own settlement (the
-   * run ending is not the worker failing). Every other thrown failure is a
-   * dispatched worker's, consumes an attempt, and retries within the bound
-   * like an empty answer does — one rule on every engine. The third
-   * boundary throw, a rejection that reached `#executeAgent` with no attempt
-   * on the record, is the record's to judge, not the error's.
+   * The throws the attempt loops never retry and `#executeAgent` never
+   * resolves as a value: the run's own settlement (the run ending is not
+   * the worker failing); a member of the pre-spawn author family met before
+   * the call had a worker (a rejected option, a strip found unenforceable
+   * as the thread is configured, a substrate that refused the dispatch);
+   * and a session its own script closed under a turn that had yet to start,
+   * which is the script's call ordering whenever it is met. Every other
+   * thrown failure, a refusal met once a worker has existed included,
+   * consumes an attempt and retries within the bound like an empty answer
+   * does — one rule on every engine. One more boundary throw, a rejection
+   * that reached `#executeAgent` with no attempt on the record, is judged
+   * there.
    */
-  #crossesSpawnBoundary(error) {
-    return error instanceof PreSpawnAuthorError || this.#runSettlementCause(error) !== null;
+  #crossesSpawnBoundary(error, worker) {
+    return this.#runSettlementCause(error) !== null || error instanceof SessionClosedError || error instanceof PreSpawnAuthorError && !worker.spawned;
   }
   /** The last settled agent record, or null before any settlement. */
   lastAgentRecord() {
@@ -33658,12 +33656,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * targets the call reached — the call's own target and one more per
    * advance, read from the attempts' own decisions — so an exhausted chain
    * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared.
+   * failure of its own. Null where no chain was declared. `unanswered`
+   * marks a call leaving as the refusal of its last target, which spent no
+   * attempt.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown) {
+  #announceFailure(engine, identity, agentId, agentRecord, thrown, unanswered = false) {
     const failure = settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown);
-    const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -34130,7 +34130,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * moves on, the refused target's placement already closed here).
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
-    const placement = await this.#placement.open(options);
+    const attempts = { target, ledger, chainRemains };
+    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#placement.open(options));
+    if ("outcome" in placed) return placed.outcome;
+    const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -34138,19 +34141,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#recordLeanRouteFor(agentRecord, engine, options.lean);
     let invocation;
     let completion;
-    const attempts = { target, ledger, chainRemains };
-    const preparationStartedAt = Date.now();
     try {
-      const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
-      target.effortResolution = effortResolution;
-      const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
-      if (this.#closed) throw new EngineShutdownError(engine.name);
-      invocation = engine.createInvocation(prompt, {
-        ...this.#engineTurnOptions(options, placement.cwd),
-        ...effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution },
-        ...preparedStrip !== void 0 ? { preparedStrip } : {}
+      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
+        const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
+        target.effortResolution = effortResolution;
+        const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
+        if (this.#closed) throw new EngineShutdownError(engine.name);
+        return engine.createInvocation(prompt, {
+          ...this.#engineTurnOptions(options, placement.cwd),
+          ...effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution },
+          ...preparedStrip !== void 0 ? { preparedStrip } : {}
+        });
       });
-      if (options.schema !== void 0) {
+      if ("outcome" in preparation) {
+        completion = { ok: true, execution: preparation.outcome };
+      } else if (options.schema !== void 0) {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runSchemaAgent(
@@ -34163,19 +34169,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
           )
         };
       } else {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runTextAgent(engine.name, invocation, options, agentId, agentRecord, attempts)
         };
       }
     } catch (error) {
-      completion = invocation === void 0 && error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord,
-        agentId,
-        error,
-        preparationStartedAt,
-        attempts
-      ) ? { ok: true, execution: { status: "refused" } } : { ok: false, error };
+      completion = { ok: false, error };
     } finally {
       try {
         try {
@@ -34292,6 +34293,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...previousFailure !== void 0 ? { previousFailure } : {}
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -34324,13 +34326,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
           return { status: "failed", value: null, cause: error };
         }
-        previousFailure = thrown.failure;
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -34361,6 +34363,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...previousFailure !== void 0 ? { previousFailure } : {}
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -34415,13 +34418,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
           return { status: "failed", value: null, cause: error };
         }
-        previousFailure = thrown.failure;
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -34515,7 +34518,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * A thrown failure (the Codex transport's shape, and any engine's
    * unexpected rejection): recorded with the terminalisation invariant's
    * evidence and its class. A run-settlement cause is never a refusal —
-   * the run is ending, not the target.
+   * the run is ending, not the target. `leaves` says the loop rethrows it
+   * (`#crossesSpawnBoundary`).
    */
   #recordThrownFailure(record, attempt, error, startedAt, attempts) {
     const observed2 = diagnoseAttemptFailure({
@@ -34541,7 +34545,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const appServerDiagnostic = appServerDiagnosticOf(error);
     const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused2 = settlement === null && classification.class === "availability" && attempts.chainRemains;
-    if (!refused2 && !(error instanceof SubstrateRefusedError)) {
+    if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
+    const leaves = !refused2 && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
+    if (!refused2 && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
     }
     const partialTranscript = partialTranscriptOf(error);
@@ -34550,8 +34556,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...partialTranscript !== null ? { transcripts: [partialTranscript] } : {},
       ...firstDeltaMs !== null ? { firstDeltaMs } : {}
     } : null);
-    const settles = settlesWithoutRetry(failure);
-    const retries = !refused2 && !this.#crossesSpawnBoundary(error) && !settles && boundRemains(attempts.ledger);
+    const settles = settlesWithoutRetry(failure) || error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError);
+    const retries = !refused2 && !leaves && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
       attemptRecord(
@@ -34570,13 +34576,33 @@ var EnsembleRuntime = class _EnsembleRuntime {
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
       )
     );
-    return { refused: refused2, failure: observed2, settles };
+    return { refused: refused2, leaves, failure: observed2, settles };
   }
-  /** A probe substrate refused before a requested worker could be constructed. */
-  #recordPreparationFailure(record, agentId, error, startedAt, attempts) {
-    const attempt = ++attempts.ledger.dispatched;
-    this.progress.noteAttempt(agentId, attempt);
-    return this.#recordThrownFailure(record, attempt, error, startedAt, attempts).refused;
+  /**
+   * What a target needs before its attempts can run: a placement, a resolved
+   * effort, a verified strip. A refusal here is an attempt of its own on two
+   * accounts. A substrate's is recorded with its class, so the chain can
+   * take the call. And once the call has had a worker, any refusal is
+   * recorded and settled or retried as a failed attempt is, since the call
+   * is then owed a value. Everything else is thrown whole.
+   */
+  async #prepareTarget(record, agentId, attempts, prepare) {
+    const { ledger } = attempts;
+    for (; ; ) {
+      const startedAt = Date.now();
+      try {
+        return { prepared: await prepare() };
+      } catch (error) {
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || !(ledger.worker.spawned || error instanceof SubstrateRefusedError)) throw error;
+        const attempt = ++ledger.dispatched;
+        this.progress.noteAttempt(agentId, attempt);
+        const thrown = this.#recordThrownFailure(record, attempt, error, startedAt, attempts);
+        if (thrown.refused) return { outcome: { status: "refused" } };
+        if (thrown.leaves) throw error;
+        if (thrown.settles || !boundRemains(ledger)) return { outcome: { status: "failed", value: null, cause: error } };
+        await this.#recordAttemptBeforeRetry(record, attempt, ledger);
+      }
+    }
   }
   /**
    * The idle gap at which a held worker on this engine and model reads

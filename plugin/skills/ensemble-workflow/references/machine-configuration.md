@@ -181,7 +181,7 @@ holds a NUL byte refuses the dispatch before the engine starts. The error
 names the entry, as `worker_environment.<engine>.<VARIABLE>`, and the file,
 and never what the file holds. The call's fallback chain then advances, as
 for any engine that cannot be reached. A later turn of a held session has
-no chain, so there `send()` throws the refusal. A run that dispatches
+no chain, so there `send()` resolves `null`. A run that dispatches
 nothing to that engine never reads the file and does not need it. Such a
 file is the operator's to mend, so report the entry and the file. Look at a
 key file by its listing and its size (`ls -l`, `wc -c`), never by printing

@@ -5,7 +5,7 @@
 // value it does not offer and -32000 for a missing sign-in.
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
-//   { signedOut?: true, modelListOnce?: path, signInAfterFirstRefusal?: path,
+//   { signedOut?: true, renewals?: string[], modelListOnce?: path, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
@@ -14,6 +14,8 @@
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
+// `renewals` are entries logged as the server starts: how agy's attempts to
+// renew an expired sign-in ended.
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // With modelListOnce, a session opened before that file exists offers neither
@@ -193,6 +195,14 @@ function nextTurn() {
   return turns[turnIndex] ?? [];
 }
 
+/** Adds an entry to the server's log. */
+function serverLog(text) {
+  const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "log");
+  mkdirSync(logs, { recursive: true });
+  appendFileSync(path.join(logs, `acp-server-20261223_183151-${process.pid}.log`), `E1223 18:31:52.459176     339 errorreport.go:271] ${text}\n`);
+}
+for (const renewal of script.renewals ?? []) serverLog(renewal);
+
 const frame = (value) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
 const send = (value) => process.stdout.write(frame(value));
 const update = (sessionId, body) => frame({ method: "session/update", params: { sessionId, update: body } });
@@ -277,9 +287,7 @@ async function playTurn(id, sessionId, prompt, steps) {
       recordResponse(conversation);
     }
     if (step.log !== undefined) {
-      const logs = path.join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "log");
-      mkdirSync(logs, { recursive: true });
-      appendFileSync(path.join(logs, `acp-server-20261223_183151-${process.pid}.log`), `E1223 18:31:52.459176     339 errorreport.go:271] ${step.log}\n`);
+      serverLog(step.log);
     }
     if (step.update !== undefined) process.stdout.write(update(sessionId, step.update));
     if (step.listSkills === true) {

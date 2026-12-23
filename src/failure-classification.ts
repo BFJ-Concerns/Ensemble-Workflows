@@ -533,7 +533,7 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
  */
 const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
-  // agy could not fetch its model list, so nothing the call asked for could be set.
+  // The network kept agy from renewing its sign-in, or agy could not fetch its model list, so nothing the call asked for could be set.
   ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
@@ -548,7 +548,7 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
   // agy reported its provider's server error, past its own retries.
   ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
-  // agy lost its connection past its own retries, or had no model to run on because it could not fetch its list.
+  // agy lost its connection past its own retries, could not renew its sign-in for a network error, or had no model to run on because it could not fetch its list.
   ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],

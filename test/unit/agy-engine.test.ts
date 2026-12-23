@@ -32,6 +32,7 @@ const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 /** What the scripted agent is told to do (`test/fixtures/acp/scripted-agent.mjs` lists the steps). */
 interface AgentScript {
   signedOut?: boolean;
+  renewals?: string[];
   modelListOnce?: string;
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
@@ -270,6 +271,33 @@ test("agy with no sign-in is a substrate refusal, classed as availability", asyn
   assert.deepEqual(attempt?.classification, { class: "availability", rule: "agy.substrate-refused" });
 });
 
+/** What agy 1.6.3 logs of an expired sign-in it could not renew: with no way to its provider, and where the provider refused it. */
+const RENEWAL_CUT_OFF = 'token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": dial tcp 127.0.0.1:18499: connect: connection refused';
+const RENEWAL_REFUSED = 'token refresh failed: oauth2: "invalid_grant" "Bad Request"';
+
+test("an agy whose sign-in could not be renewed for a network error is out of reach, and the chain moves on", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { signedOut: true, renewals: [RENEWAL_REFUSED, RENEWAL_CUT_OFF] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  for (const asked of [{}, { model: "tiered-model" }]) {
+    assert.equal(await runtime.agent("go", { engine: "agy", ...asked, fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+    const attempts = runtime.lastAgentRecord()?.attempts;
+    assert.equal(attempts?.length, 2, "nothing is retried on agy");
+    assert.equal(attempts?.[0]?.failure?.kind, "AgyProviderUnreachableError");
+    assert.deepEqual(attempts?.[0]?.classification, { class: "availability", rule: "agy.provider-unreachable" });
+    const message = attempts?.[0]?.failure?.message ?? "";
+    assert.match(message, /could not renew its sign-in because its provider could not be reached: .*Authentication required/);
+    assert.ok(message.includes(RENEWAL_CUT_OFF), message);
+    assert.doesNotMatch(message, /not signed in|run `agy`/);
+  }
+});
+
+test("an agy whose expired sign-in was refused on renewal is signed out", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { signedOut: true, renewals: [RENEWAL_CUT_OFF, RENEWAL_REFUSED] });
+  await assert.rejects(runtime.agent("go", { engine: "agy" }), /agy is not signed in: run `agy` once/);
+  assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, { class: "availability", rule: "agy.substrate-refused" });
+});
+
 test("an agy session-opening refusal advances to the next fallback entry without spending an attempt", async (t) => {
   const { dir } = await scriptedAgy(t);
   const { runtime } = await scriptedRuntime(t, {
@@ -405,6 +433,21 @@ test("a prompt agy refuses for want of a sign-in is an availability failure", as
   const first = runtime.lastAgentRecord()?.attempts[0];
   assert.equal(first?.failure?.kind, "agy-sign-in-required");
   assert.deepEqual(first?.classification, { class: "availability", rule: "agy.sign-in-required" });
+});
+
+test("a prompt agy refuses because it could not renew its sign-in in that turn is a provider out of reach", async (t) => {
+  const refused = { error: { code: -32000, message: "Authentication required" } };
+  const cases: Array<[AgentScript, string, string]> = [
+    [{ turns: [[{ log: RENEWAL_CUT_OFF }, refused]] }, "agy-provider-unreachable", "agy.provider-unreachable"],
+    [{ renewals: [RENEWAL_CUT_OFF], turns: [[refused]] }, "agy-sign-in-required", "agy.sign-in-required"]
+  ];
+  for (const [script, kind, rule] of cases) {
+    const { runtime } = await scriptedRuntime(t, script, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    assert.equal(attempt?.failure?.kind, kind);
+    assert.deepEqual(attempt?.classification, { class: "availability", rule });
+  }
 });
 
 test("a malformed prompt reply fails as output without advancing the fallback chain", async (t) => {

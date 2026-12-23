@@ -1408,7 +1408,8 @@ which fails the run if uncaught, and one that has had a worker resolves
 `null`. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
-to sign in through `agy`. A credential the model provider refuses is
+to sign in through `agy`. A sign-in that agy could not renew for a network
+error is a provider [out of reach](#agy-workers) instead. A credential the model provider refuses is
 recorded on every engine as `authentication-failure`, with the engine's
 diagnostic and a recovery step: `codex login` or checking the credentials
 configured for the model provider on Codex, `claude auth login`,
@@ -1859,7 +1860,11 @@ signed in to, and the `agy` binary is found on the worker environment's
   its model list. A call that names a model or an effort is then refused in
   the same way, as an `AgyProviderUnreachableError` under
   `agy.provider-unreachable`. A call that names neither is sent, and agy
-  ends its turn in a notice, below.
+  ends its turn in a notice, below. agy also says that a sign-in is required
+  where its own has expired and a network error kept agy from renewing it.
+  Its log tells the two apart, and that refusal is an
+  `AgyProviderUnreachableError` too, whatever the call names: signing in
+  again is not what mends it.
 - **Effort:** when agy's listing supplies the model's canonical levels
   for [effort resolution](#per-engine-behaviour), Ensemble clamps the
   request to the nearest listed level within the machine bounds. It
@@ -1906,7 +1911,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   is lost. A deadline records `agy.deadline` (unclassified). A whitespace
   stop records `WhitespaceStreamError` with class and rule `output`.
 - **Failures agy returns:** a prompt refused for want of a sign-in
-  (`agy-sign-in-required`, `agy.sign-in-required`) and a worker process
+  (`agy-sign-in-required`, `agy.sign-in-required`), or for one a network
+  error kept agy from renewing (`agy-provider-unreachable`,
+  `agy.provider-unreachable`), and a worker process
   that ended mid-turn (`agy-worker-lost`, `agy.worker-lost`) are
   availability; a turn agy itself ended other than normally — a refusal, a
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is

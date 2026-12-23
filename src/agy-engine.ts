@@ -340,7 +340,8 @@ class AgyWorker {
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, with its `AgyProviderUnreachableError`
-   * where a setting was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
+   * where the network kept agy from renewing its sign-in, or where a setting
+   * was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
@@ -389,6 +390,10 @@ class AgyWorker {
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
           error instanceof AgyProviderUnreachableError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
+        const networkError = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalNetworkError();
+        if (networkError !== null) {
+          throw new AgyProviderUnreachableError(signInNotRenewed(error, networkError), error);
+        }
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
       throw refusal(`${AGY_ACP} opened no session in ${settings.cwd}`, error);
@@ -648,6 +653,8 @@ interface AgyTurn {
   notice: string | null;
   /** The provider's error behind that notice, or null where agy's log shows none. */
   loggedError: AgyReportedError | null;
+  /** The network error that kept agy from renewing its sign-in, where agy refused the prompt for want of one and its log shows it; else null. */
+  renewalNetworkError: string | null;
   /** Every message of the turn. */
   written: MessageTexts;
   startedAt: number;
@@ -732,7 +739,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, loggedError: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, loggedError: null, renewalNetworkError: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -945,6 +952,9 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
+  if (ending.kind === "rejected" && ending.error.code === AGY_AUTHENTICATION_REQUIRED) {
+    turn.renewalNetworkError = await worker.log.renewalNetworkError();
+  }
   return turn;
 }
 
@@ -1122,6 +1132,10 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
       return evidence;
     }
     case "rejected":
+      if (turn.renewalNetworkError !== null) {
+        evidence.attemptFailure = { kind: "agy-provider-unreachable", message: signInNotRenewed(ending.error, turn.renewalNetworkError) };
+        return evidence;
+      }
       evidence.attemptFailure = ending.error.code === AGY_AUTHENTICATION_REQUIRED
         ? { kind: "agy-sign-in-required", message: `agy refused the prompt for want of a sign-in (run \`agy\` and sign in): ${ending.error.message}` }
         : { kind: "agy-prompt-error", message: ending.error.message };
@@ -1154,6 +1168,11 @@ const NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 
 /** Why a session has no models, for the operator. */
 const NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+
+/** agy's refusal for want of a sign-in that it could not renew for `networkError`, its log's words. The sign-in itself may be good. */
+function signInNotRenewed(refused: AcpRequestError, networkError: string): string {
+  return `agy could not renew its sign-in because its provider could not be reached: ${refused.message} (in agy's log: ${networkError})`;
+}
 
 /**
  * Whether the provider's error is an outage: a 5xx, or the 408 agy words as

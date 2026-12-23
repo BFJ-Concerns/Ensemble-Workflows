@@ -47,7 +47,16 @@ function readError(form: RegExp, words: string): AgyReportedError | null {
 const FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
 
 /**
- * The log agy's server keeps, read for the error behind a notice. The notice
+ * An attempt to renew an expired sign-in that failed, as agy 1.6.3 logs it.
+ * One it calls a network error was never answered, and the sign-in may still
+ * be good. Any other was refused, as in `token refresh failed: oauth2:
+ * "invalid_grant" …`. agy answers both with `Authentication required`.
+ */
+const FAILED_RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (token refresh failed( due to network error)?: .*)$/gm;
+
+/**
+ * The log agy's server keeps, read for the error behind a notice and for
+ * why a sign-in was not renewed. The notice
  * can leave out the provider's status and name: agy 1.6.3 gives only the
  * message of a JSON error that reaches it through a model gateway
  * (`AGY_LLM_GATEWAY_URL`), so a 500 and a 400 can read the same, and puts
@@ -80,16 +89,28 @@ export class AgyServerLog {
 
   /** The provider's error that last failed the turn, or null where the log shows none. */
   async turnError(): Promise<AgyReportedError | null> {
-    let log: string;
+    const words = [...(await this.#read()).matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
+  }
+
+  /**
+   * agy's words for the network error that kept it from renewing its
+   * sign-in, or null where its last failed renewal was refused or the log
+   * shows none. Read from the server's start where no turn has begun.
+   */
+  async renewalNetworkError(): Promise<string | null> {
+    const [, words, network] = [...(await this.#read()).matchAll(FAILED_RENEWAL)].at(-1) ?? [];
+    return words === undefined || network === undefined ? null : words;
+  }
+
+  /** What the log holds since the turn began; empty where it cannot be read. */
+  async #read(): Promise<string> {
     try {
       const file = await this.#file();
-      if (file === null) return null;
-      log = (await readFile(file)).subarray(this.#turnStart).toString("utf8");
+      return file === null ? "" : (await readFile(file)).subarray(this.#turnStart).toString("utf8");
     } catch {
-      return null;
+      return "";
     }
-    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
 
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */

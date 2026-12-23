@@ -20097,6 +20097,13 @@ function diagnosedCause(evidence) {
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
+  const unsetKey = engine === "codex" && status == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
+  if (unsetKey !== void 0) {
+    return {
+      kind: "authentication-failure",
+      message: `codex authentication failed. Its model provider takes its key from the environment variable ${unsetKey}, which is unset or empty for the worker. Declare it under \`worker_environment\` in Ensemble's configuration, or set it where Ensemble is launched. Engine diagnostic: ${failure.message}`
+    };
+  }
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
@@ -20116,6 +20123,7 @@ function diagnosedCause(evidence) {
   return failure;
 }
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
+var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 function codexTurnErrorOf({ appServerDiagnostic }) {
   if (appServerDiagnostic?.payload == null) return [];
   try {

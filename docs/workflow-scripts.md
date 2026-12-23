@@ -1256,7 +1256,8 @@ to sign in through `agy`. Codex, Claude, opencode and zcode record
 on Codex, `claude auth login`, `opencode auth login`, or configuring
 the provider's credentials in ZCode). For a lean opencode worker the step is
 to drop `lean`, since signing in may not supply what the lean start withheld.
-Where the machine configuration declares a credential for the engine's workers,
+Where Codex finds the variable its model provider takes a key from unset, the
+message names that variable. Where the machine configuration declares a credential for the engine's workers,
 the message names [that entry](configuration.md#when-a-declared-key-is-refused)
 ahead of any other step.
 Their credential failures follow the

@@ -342,6 +342,22 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
 });
 
+test("Codex's refusal for a provider key variable that is not set is a missing sign-in that names the variable", () => {
+  const refusal = (said: string, httpStatusCode: number | null = null) => evidence({
+    engine: "codex",
+    failure: { kind: "AppServerRequestError", message: `turn notification failed (other): ${said}` },
+    appServerDiagnostic: { code: "other", httpStatusCode, payload: JSON.stringify({ error: { message: said, codexErrorInfo: "other" } }) }
+  });
+  const input = refusal("Missing environment variable: `GATEWAY_KEY`.");
+  const failure = diagnoseAttemptFailure(input);
+  assert.equal(failure.kind, "authentication-failure");
+  assert.match(failure.message, /environment variable GATEWAY_KEY.*worker_environment.*Missing environment variable: `GATEWAY_KEY`\.$/);
+  assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: "codex.authentication-failure" });
+  for (const other of [refusal("The worker printed: Missing environment variable: `GATEWAY_KEY`."), refusal("Missing environment variable: `GATEWAY_KEY`.", 400)]) {
+    assert.deepEqual(diagnoseAttemptFailure(other), other.failure);
+  }
+});
+
 test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {
   const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, { lean = false, certain = engine === "claude" } = {}) => diagnoseAttemptFailure(evidence({
     engine, lean, failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" },

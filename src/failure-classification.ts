@@ -137,6 +137,14 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
+  const unsetKey = engine === "codex" && status == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined) : undefined;
+  if (unsetKey !== undefined) {
+    return {
+      kind: "authentication-failure",
+      message: `codex authentication failed. Its model provider takes its key from the environment variable ${unsetKey}, which is unset or empty for the worker. ` +
+        `Declare it under \`worker_environment\` in Ensemble's configuration, or set it where Ensemble is launched. Engine diagnostic: ${failure.message}`
+    };
+  }
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
@@ -167,6 +175,12 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
  * gives other refusals too: a bad request, a model the account may not use.
  */
 const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 422]);
+
+/**
+ * Codex's refusal of a turn whose model provider names a variable (`env_key`)
+ * that holds nothing. It comes from Codex itself, before any request.
+ */
+const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 
 /** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
 function codexTurnErrorOf({ appServerDiagnostic }: AttemptFailureEvidence): string[] {

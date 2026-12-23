@@ -441,7 +441,7 @@ Each turn is one headless run of the ZCode CLI.
 | What the failure says | What to do |
 |---|---|
 | `authentication-failure` whose message names a `worker_environment` entry | The provider refused the worker's credentials, and the machine configuration declares that entry for the engine's workers as its key or as what could be one. Signing in does not change a declared key. Give the user each entry the message names, with the file it is read from or the fact that it is written inline. Whatever the message says after `Otherwise:` comes second. See *When a declared key is refused* in [machine-configuration.md](machine-configuration.md) |
-| Any other `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker it is a sign-in step: give it to the user, because signing in is the user's to do |
+| Any other `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker it is a sign-in step, or on Codex a key variable to supply where the message says one is unset: give it to the user, because either is the user's to do |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |

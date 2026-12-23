@@ -295,7 +295,7 @@ test("a provider that names the credential it refuses is believed on 400, 403, 4
   for (const engine of ["codex", "claude", "opencode"] as const) {
     for (const status of [400, 403, 407, 422]) {
       for (const said of ["Invalid API key", "API key not valid. Please pass a valid API key.", "Incorrect API key provided: x", "Your access token has expired",
-        "OAuth token has been revoked", "The API key is disabled", "Missing API key", "authentication_error: no"]) {
+        "OAuth token has been revoked", "The API key is disabled", "Missing API key", "Invalid token", "invalid_token", "authentication_error: no"]) {
         const { failure, input } = diagnosed(engine, status, said);
         assert.equal(failure.kind, "authentication-failure", `${engine} ${status} ${said}`);
         assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
@@ -307,7 +307,11 @@ test("a provider that names the credential it refuses is believed on 400, 403, 4
     }
     for (const status of [429, 503]) assert.notEqual(diagnosed(engine, status, "Invalid API key").failure.kind, "authentication-failure");
   }
-  for (const engine of ["codex", "claude"] as const) assert.equal(diagnosed(engine, 403, "denied", "invalid_api_key").failure.kind, "authentication-failure");
+  for (const engine of ["codex", "claude"] as const) {
+    for (const code of ["invalid_api_key", "invalid_token"]) {
+      for (const status of [400, 403, 407, 422]) assert.equal(diagnosed(engine, status, "denied", code).failure.kind, "authentication-failure");
+    }
+  }
 });
 
 test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {

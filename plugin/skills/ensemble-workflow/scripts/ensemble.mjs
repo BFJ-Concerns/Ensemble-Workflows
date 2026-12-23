@@ -20119,6 +20119,8 @@ var CREDENTIAL_REFUSAL = (() => {
   return new RegExp([
     `\\b(?:invalid|incorrect|expired|revoked|missing|malformed|wrong)[ _-](?:\\S+ )?${credential}`,
     `\\b${credential}(?: provided)?[ _-](?:(?:is|are|was|were|has|have)(?: been)? )?${refused2}\\b`,
+    // The error code a refused bearer token has in RFC 6750, and its words.
+    "\\binvalid[ _]token\\b",
     "\\bauthentication[ _-](?:error|failed|required)\\b",
     "\\bunauthenticated\\b"
   ].join("|"), "i");

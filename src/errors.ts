@@ -668,8 +668,8 @@ export class AgySubstrateRefusedError extends SubstrateRefusedError {
 
 /**
  * agy could not get from its provider what a session needs, so no prompt was
- * sent. Either its sign-in had expired and a network error kept agy from
- * renewing it, or it opened a session with no model to run on, having failed
+ * sent. Either its sign-in had expired and the provider was out of reach, or
+ * answering with errors, when agy tried to renew it, or it opened a session with no model to run on, having failed
  * to fetch its model list: the provider is out of reach, or answers with an
  * error, and agy does not say which. The call then asked for a model or a
  * level, which cannot be set or judged without the list.

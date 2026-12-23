@@ -5,7 +5,7 @@
 // value it does not offer and -32000 for a missing sign-in.
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
-//   { signedOut?: true, renewals?: string[], modelListOnce?: path, signInAfterFirstRefusal?: path,
+//   { signedOut?: true, unanswered?: true, renewals?: string[], modelListOnce?: path, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
@@ -14,6 +14,7 @@
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
+// `unanswered` leaves session/new without a reply.
 // `renewals` are entries logged as the server starts: how agy's attempts to
 // renew an expired sign-in ended.
 // With signInAfterFirstRefusal, the first session/new across processes
@@ -344,6 +345,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return send({ id, result: { protocolVersion: script.protocolVersion ?? 1, agentCapabilities: {}, agentInfo: { name: "Scripted ACP agent", version: "0" }, authMethods: [] } });
   }
   if (method === "session/new") {
+    if (script.unanswered === true) return;
     if (script.signedOut === true || (script.signInAfterFirstRefusal !== undefined && !existsSync(script.signInAfterFirstRefusal))) {
       if (script.signInAfterFirstRefusal !== undefined) writeFileSync(script.signInAfterFirstRefusal, "");
       return send({ id, error: { code: -32000, message: "Authentication required" } });

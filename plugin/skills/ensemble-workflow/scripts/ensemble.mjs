@@ -21008,7 +21008,7 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
-  // The network kept agy from renewing its sign-in, or agy could not fetch its model list, so nothing the call asked for could be set.
+  // An outage kept agy from renewing its sign-in, or agy could not fetch its model list, so nothing the call asked for could be set.
   ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
@@ -21023,7 +21023,7 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
   // agy reported its provider's server error, past its own retries.
   ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
-  // agy lost its connection past its own retries, could not renew its sign-in for a network error, or had no model to run on because it could not fetch its list.
+  // agy lost its connection past its own retries, could not renew its sign-in for an outage, or had no model to run on because it could not fetch its list.
   ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
@@ -28813,7 +28813,8 @@ function readError(form, words) {
   return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
 }
 var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
-var FAILED_RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (token refresh failed( due to network error)?: .*)$/gm;
+var RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
+var UNJUDGED_RENEWAL = /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
 var AgyServerLog = class {
   #directory;
   #pid;
@@ -28839,13 +28840,19 @@ var AgyServerLog = class {
     return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
   /**
-   * agy's words for the network error that kept it from renewing its
-   * sign-in, or null where its last failed renewal was refused or the log
-   * shows none. Read from the server's start where no turn has begun.
+   * agy's words for its last failed renewal of its sign-in, where the
+   * provider was out of reach or answered with an error; null where the
+   * provider refused the sign-in or the log shows no renewal. Read from the
+   * server's start where no turn has begun.
    */
-  async renewalNetworkError() {
-    const [, words, network] = [...(await this.#read()).matchAll(FAILED_RENEWAL)].at(-1) ?? [];
-    return words === void 0 || network === void 0 ? null : words;
+  async renewalOutage() {
+    let expired = false;
+    let failed = null;
+    for (const [, loadedExpired, words] of (await this.#read()).matchAll(RENEWAL)) {
+      if (loadedExpired !== void 0) expired = loadedExpired === "true";
+      else if (words !== void 0 && (expired || words.startsWith("token refresh"))) failed = words;
+    }
+    return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
   }
   /** What the log holds since the turn began; empty where it cannot be read. */
   async #read() {
@@ -29093,7 +29100,7 @@ var AgyWorker = class _AgyWorker {
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, with its `AgyProviderUnreachableError`
-   * where the network kept agy from renewing its sign-in, or where a setting
+   * where an outage kept agy from renewing its sign-in, or where a setting
    * was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
@@ -29141,11 +29148,12 @@ var AgyWorker = class _AgyWorker {
       settings.guard?.close();
       await client.close();
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
-      if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
-        const networkError = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalNetworkError();
-        if (networkError !== null) {
-          throw new AgyProviderUnreachableError(signInNotRenewed(error, networkError), error);
-        }
+      const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
+      if (signInRefused || error instanceof AcpRequestTimeoutError) {
+        const outage = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalOutage();
+        if (outage !== null) throw new AgyProviderUnreachableError(signInNotRenewed(error, outage), error);
+      }
+      if (signInRefused) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
       throw refusal(`${AGY_ACP} opened no session in ${settings.cwd}`, error);
@@ -29386,7 +29394,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     finalText: "",
     notice: null,
     loggedError: null,
-    renewalNetworkError: null,
+    renewalOutage: null,
     written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
@@ -29579,7 +29587,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
   if (ending.kind === "rejected" && ending.error.code === AGY_AUTHENTICATION_REQUIRED) {
-    turn.renewalNetworkError = await worker.log.renewalNetworkError();
+    turn.renewalOutage = await worker.log.renewalOutage();
   }
   return turn;
 }
@@ -29730,8 +29738,8 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       return evidence;
     }
     case "rejected":
-      if (turn.renewalNetworkError !== null) {
-        evidence.attemptFailure = { kind: "agy-provider-unreachable", message: signInNotRenewed(ending.error, turn.renewalNetworkError) };
+      if (turn.renewalOutage !== null) {
+        evidence.attemptFailure = { kind: "agy-provider-unreachable", message: signInNotRenewed(ending.error, turn.renewalOutage) };
         return evidence;
       }
       evidence.attemptFailure = ending.error.code === AGY_AUTHENTICATION_REQUIRED ? { kind: "agy-sign-in-required", message: `agy refused the prompt for want of a sign-in (run \`agy\` and sign in): ${ending.error.message}` } : { kind: "agy-prompt-error", message: ending.error.message };
@@ -29754,8 +29762,9 @@ var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i
 var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
 var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
-function signInNotRenewed(refused2, networkError) {
-  return `agy could not renew its sign-in because its provider could not be reached: ${refused2.message} (in agy's log: ${networkError})`;
+function signInNotRenewed(failed, outage) {
+  const why = outage.startsWith("token refresh failed: oauth2: ") ? "answered with an error" : "could not be reached";
+  return `agy could not renew its sign-in because its provider ${why}: ${failed.message} (in agy's log: ${outage})`;
 }
 function isProviderOutage(error, words) {
   return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));

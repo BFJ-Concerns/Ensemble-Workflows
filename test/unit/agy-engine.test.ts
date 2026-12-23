@@ -32,6 +32,7 @@ const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 /** What the scripted agent is told to do (`test/fixtures/acp/scripted-agent.mjs` lists the steps). */
 interface AgentScript {
   signedOut?: boolean;
+  unanswered?: boolean;
   renewals?: string[];
   modelListOnce?: string;
   signInAfterFirstRefusal?: string;
@@ -292,10 +293,52 @@ test("an agy whose sign-in could not be renewed for a network error is out of re
   }
 });
 
-test("an agy whose expired sign-in was refused on renewal is signed out", async (t) => {
-  const { runtime } = await scriptedRuntime(t, { signedOut: true, renewals: [RENEWAL_CUT_OFF, RENEWAL_REFUSED] });
-  await assert.rejects(runtime.agent("go", { engine: "agy" }), /agy is not signed in: run `agy` once/);
-  assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, { class: "availability", rule: "agy.substrate-refused" });
+const LOADED_EXPIRED = "keyringAuth: loaded token, expiry=2026-12-20 16:40:43 +0000 UTC expired=true";
+const LOADED_CURRENT = "keyringAuth: loaded token, expiry=2026-12-30 16:40:43 +0000 UTC expired=false"; // A date, and no credential. gitleaks:allow
+const RENEWAL_TIMED_OUT = "keyringAuth: timed out after 15s, skipping keyring auth";
+
+test("only a renewal the provider refused leaves agy signed out, whatever else stopped it", async (t) => {
+  const post = 'token refresh failed: Post "https://oauth2.googleapis.com/token": ';
+  const [unreachable, erring, signedOut] = [/provider could not be reached: /, /provider answered with an error: /, /agy is not signed in: run `agy` once/];
+  // Each as agy 1.6.3 logged it, but for the keyring that would not open.
+  await Promise.all(([
+    [[`${post}Bad Gateway`], unreachable],
+    [[`${post}Proxy Authentication Required`], unreachable],
+    [[`${post}context deadline exceeded`], unreachable],
+    [[`${post}tls: failed to verify certificate: x509: certificate signed by unknown authority`], unreachable],
+    [[LOADED_EXPIRED, RENEWAL_TIMED_OUT, LOADED_EXPIRED, RENEWAL_TIMED_OUT], unreachable],
+    [["token refresh failed: oauth2: cannot fetch token: 500 Internal Server Error\nResponse: <html>oops</html>"], erring],
+    [["token refresh failed: oauth2: cannot parse json: invalid character '<' looking for beginning of value"], erring],
+    [['token refresh failed: oauth2: "temporarily_unavailable" "later"'], erring],
+    [[RENEWAL_CUT_OFF, RENEWAL_REFUSED], signedOut],
+    [['token refresh failed: oauth2: "invalid_client" "x"'], signedOut],
+    [[RENEWAL_TIMED_OUT], signedOut],
+    [[LOADED_CURRENT, RENEWAL_TIMED_OUT], signedOut],
+    [[], signedOut]
+  ] as Array<[string[], RegExp]>).map(async ([renewals, said]) => {
+    const { runtime } = await scriptedRuntime(t, { signedOut: true, renewals });
+    await assert.rejects(runtime.agent("go", { engine: "agy" }), said, renewals.join(" | "));
+    assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, {
+      class: "availability", rule: said === signedOut ? "agy.substrate-refused" : "agy.provider-unreachable"
+    }, renewals.join(" | "));
+  }));
+});
+
+test("an agy still waiting on a renewal when its session is given up on is out of reach", async (t) => {
+  for (const [renewals, expected] of [
+    [[LOADED_EXPIRED, RENEWAL_TIMED_OUT, LOADED_EXPIRED], /could not renew its sign-in because its provider could not be reached: .*session\/new went unanswered.*timed out after 15s/],
+    [[], /opened no session in .*session\/new went unanswered/]
+  ] as Array<[string[], RegExp]>) {
+    const { bin, dir } = await scriptedAgy(t);
+    const commands = new CommandContainment(new NoWorkerScopes());
+    const adapter = new AgyEngineAdapter({
+      bin, cwd: dir, commands, requestTimeoutMs: 1_500, workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify({ unanswered: true, renewals }), HOME: dir }
+    });
+    t.after(async () => { await adapter.close(); await commands.close(); });
+    const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, cwd: dir, engines: new EngineRegistry([adapter]) });
+    t.after(() => runtime.close());
+    await assert.rejects(runtime.agent("go", { engine: "agy" }), expected);
+  }
 });
 
 test("an agy session-opening refusal advances to the next fallback entry without spending an attempt", async (t) => {
@@ -439,6 +482,8 @@ test("a prompt agy refuses because it could not renew its sign-in in that turn i
   const refused = { error: { code: -32000, message: "Authentication required" } };
   const cases: Array<[AgentScript, string, string]> = [
     [{ turns: [[{ log: RENEWAL_CUT_OFF }, refused]] }, "agy-provider-unreachable", "agy.provider-unreachable"],
+    [{ turns: [[{ log: LOADED_EXPIRED }, { log: RENEWAL_TIMED_OUT }, refused]] }, "agy-provider-unreachable", "agy.provider-unreachable"],
+    [{ turns: [[{ log: RENEWAL_REFUSED }, refused]] }, "agy-sign-in-required", "agy.sign-in-required"],
     [{ renewals: [RENEWAL_CUT_OFF], turns: [[refused]] }, "agy-sign-in-required", "agy.sign-in-required"]
   ];
   for (const [script, kind, rule] of cases) {

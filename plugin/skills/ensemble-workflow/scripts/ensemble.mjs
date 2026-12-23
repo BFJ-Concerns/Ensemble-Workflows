@@ -25501,8 +25501,10 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }
       if (typeof params.delta === "string") {
         turn.deltaTexts.add(params.itemId, params.delta);
-        turn.written.add(params.itemId, params.delta);
-        if (speaksForTurn) turn.whitespace.observeText(params.delta);
+        if (speaksForTurn) {
+          turn.written.add(params.itemId, params.delta);
+          turn.whitespace.observeText(params.delta);
+        }
       }
       return;
     }
@@ -25511,8 +25513,10 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
-        turn.written.complete(item.id, item.text);
-        if (speaksForTurn) turn.whitespace.observeText(item.text);
+        if (speaksForTurn) {
+          turn.written.complete(item.id, item.text);
+          turn.whitespace.observeText(item.text);
+        }
       }
       if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
         try {
@@ -25773,7 +25777,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.written.latest;
+    const text = turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result = {
       text,
@@ -27924,7 +27928,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
       whitespace.observeText(text);
       const opensMessage = update.body.messageId === void 0 || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      if (latest.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      if (!opensMessage || text.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {
         const last = commands.size === 0;

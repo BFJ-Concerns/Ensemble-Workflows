@@ -1006,8 +1006,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
     }
 
     // Correlation is consulted where identity decides the outcome — the
-    // silence clock, the turn's settlement, and its served-model stamp — and
-    // nowhere else. Text, usage, and item accounting still take every frame
+    // silence clock, the turn's settlement, its served-model stamp, and the
+    // text its attempt answers with or keeps — and nowhere else. Streamed
+    // deltas, usage, and item accounting still take every frame
     // on the thread: a gate ahead of all handlers was tried and silently
     // dropped those on any identity mismatch, so each handler that cares
     // reads `speaksForTurn` itself.
@@ -1066,8 +1067,10 @@ export class CodexAppServerTransport implements RuntimeTransport {
       }
       if (typeof params.delta === "string") {
         turn.deltaTexts.add(params.itemId, params.delta);
-        turn.written.add(params.itemId, params.delta);
-        if (speaksForTurn) turn.whitespace.observeText(params.delta);
+        if (speaksForTurn) {
+          turn.written.add(params.itemId, params.delta);
+          turn.whitespace.observeText(params.delta);
+        }
       }
       return;
     }
@@ -1077,8 +1080,10 @@ export class CodexAppServerTransport implements RuntimeTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
-        turn.written.complete(item.id, item.text);
-        if (speaksForTurn) turn.whitespace.observeText(item.text);
+        if (speaksForTurn) {
+          turn.written.complete(item.id, item.text);
+          turn.whitespace.observeText(item.text);
+        }
       }
       // Codex emits the prompt as a userMessage item once it has written it
       // to the thread's history, whatever then becomes of the turn. The
@@ -1385,7 +1390,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.written.latest;
+    const text = turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result: TurnResult = {
       text,

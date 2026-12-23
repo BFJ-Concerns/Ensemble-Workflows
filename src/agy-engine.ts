@@ -773,8 +773,8 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       // A chunk that continues a message is the worker's own words.
       const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      // A blank message after a notice says nothing of whose words the notice is.
-      if (latest.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      // Blank text after a notice, unless it names the notice's own message, says nothing of whose words the notice is.
+      if (!opensMessage || text.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       // agy sends no usage after a notice that ends the automatic follow-up.
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {

@@ -467,10 +467,9 @@ Each turn is one headless run of the ZCode CLI.
   ZCode's configuration blocking the prompt: the failure's message then
   says so and gives the hook's reason. Where no hook reported a block, the
   message says that no model was asked and quotes what ZCode said. Those
-  words are in the failure's message alone: they are never returned as the
-  answer and never kept in `raw_output`. The failure is unclassified, so
-  it is retried on `zcode` within the attempt bound and no fallback entry
-  takes the call.
+  words are never returned as the answer and never kept in `raw_output`.
+  The failure is unclassified, so it is retried on `zcode` within the
+  attempt bound and no fallback entry takes the call.
 
   Go by the kind and not by the reason's words. A hook says what its
   author wrote, and a reason such as `API key is missing` reads like a

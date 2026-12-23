@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
+import { CLAUDE_TASK_END_LINE } from "../../src/claude-engine.js";
 import { finalAssistantText, parseTranscriptText, turnComplete, type TranscriptEntry } from "../../src/claude-transcript.js";
 import { selectLastValidJsonFromText } from "../../src/schema.js";
 import type { JsonSchema } from "../../src/types.js";
@@ -51,7 +52,13 @@ async function projectWithSkill(dir: string): Promise<string> {
 
 interface AgentRecord {
   status: string;
-  attempts: Array<{ failure: { kind: string; message: string } | null; classification: unknown }>;
+  attempts: Array<{
+    status: string;
+    failure: { kind: string; message: string } | null;
+    classification: unknown;
+    raw_output: unknown;
+    validated_output: unknown;
+  }>;
   transcripts: Array<{ path: string }>;
 }
 
@@ -86,61 +93,91 @@ async function runWorkflow(dir: string, body: string): Promise<{ output: unknown
   return { output: JSON.parse(result.stdout), calls };
 }
 
-/** What an attempt settles on when its worker's reply is `reply`. */
-function outcomeOf(reply: string, schema: JsonSchema | undefined): { failure: string | null; answer: unknown } {
-  if (reply.trim() === "") return { failure: "empty-output", answer: null };
-  if (schema === undefined) return { failure: null, answer: reply.trim() };
+/** What an attempt settles on when its worker's reply is `reply`: the value it validates, or its output failure. */
+function outcomeOf(reply: string, schema: JsonSchema | undefined): { failure: string | null; validated: unknown } {
+  if (reply.trim() === "") return { failure: "empty-output", validated: null };
+  if (schema === undefined) return { failure: null, validated: reply };
   const selection = selectLastValidJsonFromText(reply, schema);
-  return selection.kind === "valid" ? { failure: null, answer: selection.parsed.value } : { failure: selection.kind, answer: null };
+  return selection.kind === "valid" ? { failure: null, validated: selection.parsed.value } : { failure: selection.kind, validated: null };
 }
 
 /** Ensemble's account of a panel or question it closed, which goes ahead of the message that closed it. */
 const closedPromptAccount = /^Ensemble closed a prompt you were waiting on [^\n]*\n\n/;
 
+/** Whether a submission is Ensemble's correction of an output failure, whichever attempt it answers. */
+function isCorrection(text: string): boolean {
+  return ["empty-output", "invalid-json", "schema-validation"].some(kind => {
+    const [head = "", tail = ""] = inSessionCorrection({ kind, message: "\0" }).split("\0");
+    return text.startsWith(head) && text.endsWith(tail);
+  });
+}
+
+interface TurnExpectation {
+  schema?: JsonSchema;
+  /** The call's attempt bound. More than one is for a held session, whose transcript carries every attempt. */
+  maxAttempts?: number;
+  /** The turn follows others in its session; any other call's message must be the first the session was sent. */
+  followUp?: boolean;
+}
+
 /**
  * The session received the call's message, and each attempt settled on the
  * reply its worker's turn left: the first on the message, and any after it
  * on the correction Ensemble sent for the failure before. The attempts end
- * at the first usable reply or at `maxAttempts`, and more than one is for a
- * held session, whose transcript carries them all. `isMessage` recognises
- * the message among the session's submissions, which can also hold earlier
- * turns and a nudge to a worker that stopped to ask. Returns the message as
- * recorded and the entries after it.
+ * at the first usable reply or at the bound, with no correction after.
+ * `isMessage` recognises the message among the session's submissions, which
+ * can also hold a nudge to a worker that stopped to ask. Returns the
+ * message as recorded and the entries after it.
  */
-function assertTurn(call: Call | undefined, isMessage: (text: string) => boolean, answer: unknown, { schema, maxAttempts = 1 }: { schema?: JsonSchema; maxAttempts?: number } = {}): { text: string; after: TranscriptEntry[] } {
+function assertTurn(call: Call | undefined, isMessage: (text: string) => boolean, answer: unknown, { schema, maxAttempts = 1, followUp = false }: TurnExpectation = {}): { text: string; after: TranscriptEntry[] } {
   assert.ok(call, "the run recorded the call");
-  const failures = call.record.attempts.map(attempt => attempt.failure);
+  const attempts = call.record.attempts;
+  const recorded = JSON.stringify(attempts.map(attempt => attempt.failure));
   const submissions = call.transcript.map(entry =>
     entry.type === "user" && !entry.isMeta && typeof entry.message?.content === "string" ? entry.message.content : null);
-  const index = submissions.findLastIndex(text => text !== null && isMessage(text));
-  assert.ok(index >= 0, `the session did not record the message as expected: ${JSON.stringify({ failures, submissions: submissions.filter(text => text !== null) }).slice(0, 2_000)}`);
-  const outcomes: Array<ReturnType<typeof outcomeOf>> = [];
+  const index = followUp
+    ? submissions.findLastIndex(text => text !== null && isMessage(text))
+    : submissions.findIndex(text => text !== null);
+  const text = submissions[index] ?? "";
+  assert.ok(index >= 0 && isMessage(text), `the session was not sent the message as expected: ${JSON.stringify({ recorded, submissions: submissions.filter(sent => sent !== null) }).slice(0, 2_000)}`);
+  const replies: Array<{ reply: string; outcome: ReturnType<typeof outcomeOf> }> = [];
   let start = index;
   while (true) {
-    const failure = failures[outcomes.length];
-    const correction = failure ? inSessionCorrection(failure) : null;
-    const next = submissions.findIndex((text, at) => at > start && text !== null && text.replace(closedPromptAccount, "") === correction);
+    const next = submissions.findIndex((sent, at) => at > start && sent !== null && isCorrection(sent.replace(closedPromptAccount, "")));
     const turn = call.transcript.slice(start + 1, next < 0 ? undefined : next);
-    assert.ok(turnComplete(turn), `the worker's turn did not end: ${JSON.stringify(failures)}`);
-    const outcome = outcomeOf(finalAssistantText(turn) ?? "", schema);
-    outcomes.push(outcome);
-    if (outcome.failure === null || outcomes.length === maxAttempts) break;
-    assert.ok(next >= 0, `the worker was not asked again after ${outcome.failure}: ${JSON.stringify(failures)}`);
+    assert.ok(turnComplete(turn), `the worker's turn did not end: ${recorded}`);
+    const reply = finalAssistantText(turn) ?? "";
+    const outcome = outcomeOf(reply, schema);
+    replies.push({ reply, outcome });
+    if (outcome.failure === null || replies.length === maxAttempts) {
+      assert.ok(next < 0, `the worker was asked again after its call had settled: ${recorded}`);
+      break;
+    }
+    const failure = attempts[replies.length - 1]?.failure;
+    assert.ok(next >= 0 && failure, `the worker was not asked again after ${outcome.failure}: ${recorded}`);
+    assert.equal(submissions[next]?.replace(closedPromptAccount, ""), inSessionCorrection(failure), "the correction names the failure recorded before it");
     start = next;
   }
-  const settled = outcomes.at(-1)!;
-  assert.deepEqual(failures.map(failure => failure?.kind ?? null), outcomes.map(outcome => outcome.failure), `each attempt settles on its worker's reply: ${JSON.stringify(failures)}`);
+  assert.deepEqual(attempts.map(attempt => ({
+    status: attempt.status, failure: attempt.failure?.kind ?? null, classification: attempt.classification,
+    raw_output: attempt.raw_output, validated_output: attempt.validated_output
+  })), replies.map(({ reply, outcome }) => ({
+    status: outcome.failure === null ? "complete" : "failed", failure: outcome.failure,
+    classification: outcome.failure === null ? null : { class: "output", rule: "output" },
+    raw_output: reply, validated_output: outcome.validated
+  })), "each attempt is recorded as its worker's reply calls for");
+  const settled = replies.at(-1)!.outcome;
   assert.equal(call.record.status, settled.failure === null ? "complete" : "failed");
-  assert.deepEqual(answer, settled.answer, "the call returns what its own worker replied");
-  return { text: submissions[index] ?? "", after: call.transcript.slice(index + 1) };
+  assert.deepEqual(answer, typeof settled.validated === "string" ? settled.validated.trim() : settled.validated, "the call returns what its own worker replied");
+  return { text, after: call.transcript.slice(index + 1) };
 }
 
 /**
  * The message reached the session as plain text, exactly. `afterPanel` is
- * for a turn sent while a panel stood open.
+ * for a follow-up sent while a panel stood open.
  */
 function assertPlainTurn(call: Call | undefined, message: string, answer: unknown, { afterPanel = false, maxAttempts = 1 } = {}): void {
-  assertTurn(call, text => text === message || (afterPanel && text.replace(closedPromptAccount, "") === message), answer, { maxAttempts });
+  assertTurn(call, text => text === message || (afterPanel && text.replace(closedPromptAccount, "") === message), answer, { maxAttempts, followUp: afterPanel });
 }
 
 const skillCommand = /^<command-message>[^]*?<\/command-message>\n<command-name>\/harbour-signal<\/command-name>\n<command-args>([^]*)<\/command-args>$/;
@@ -150,7 +187,7 @@ const skillCommand = /^<command-message>[^]*?<\/command-message>\n<command-name>
  * recorded as the command, and the skill's body follows it with the same
  * arguments in place. Returns those arguments.
  */
-function assertSkillRan(call: Call | undefined, answer: unknown, options: { schema?: JsonSchema; maxAttempts?: number } = {}): string {
+function assertSkillRan(call: Call | undefined, answer: unknown, options: TurnExpectation = {}): string {
   const { text, after } = assertTurn(call, candidate => skillCommand.test(candidate), answer, options);
   const args = skillCommand.exec(text)?.[1] ?? "";
   const body = after.flatMap(entry =>
@@ -182,7 +219,8 @@ test("a one-shot Claude worker runs a project skill named at the head of its tas
     assert.equal(calls.length, 2);
     const args = calls.map((call, index) => assertSkillRan(call, (output as unknown[])[index]));
     assert.equal(args[0], names[0]);
-    assert.ok(args[1]?.startsWith(`${names[1]}\n`), "the task's trailing newline arrives with its argument");
+    // The task's own newline, then the two that set the closing line apart.
+    assert.equal(args[1], `${names[1]}\n\n\n${CLAUDE_TASK_END_LINE}`);
     for (const each of args) assert.equal(each.includes("automated worker dispatched"), false);
     console.log(JSON.stringify({ case: "one-shot", asked: names.map(name => `SIGNAL-${name.toUpperCase()}-KESTREL`), answer: output }));
   } catch (error) {

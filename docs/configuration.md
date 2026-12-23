@@ -167,11 +167,14 @@ read before each later turn of a
 missing, unreadable, empty, not a regular file or holds a NUL byte refuses the
 dispatch before the engine starts. The error names the entry and the file, and
 never the contents. The refusal advances the call's fallback chain, as for any
-engine that cannot be reached, and a run that never uses that engine does not
-need the file.
+engine that cannot be reached. A later turn of a held session has no chain, so
+there the refusal is thrown from `send()`. A run that never uses that engine
+does not need the file.
 
 To move a key that is written inline without printing it, put your own engine
-and variable in both `jq` commands:
+and variable in both `jq` commands. They are written for a configuration in its
+default place, `~/.config/ensemble`; where `XDG_CONFIG_HOME` moves yours, change
+that directory in the `cd` and in the `file` value:
 
 ```sh
 cd ~/.config/ensemble && (
@@ -398,7 +401,7 @@ Each key is a name; the value is its binding:
 | Field | Required | Description |
 |---|---|---|
 | `engine` | Yes | `codex`, `claude`, `opencode`, `agy` or `zcode` |
-| `model` | No | The model to dispatch. Without it, the call takes the script's `defaults` model for the bound engine, else the engine's own default, as a call that pins no model does |
+| `model` | No | The model to dispatch. Without it, the call takes the script's `defaults` model for the bound engine, else the engine's own default on Codex, Claude and agy, as a call that pins no model does. opencode and zcode have no default, so there the call is refused before it spawns |
 | `fallback` | No | A fallback chain array. An entry may name another target in this section and takes only its engine and model |
 
 A name may spell an engine's name: names are their own namespace, reached only

@@ -20,8 +20,8 @@ and, when you are a worker, into the run archive. Two commands between them
 show everything else in the file:
 
 ```sh
-jq 'del(.worker_environment)' ~/.config/ensemble/config.json
-jq '.worker_environment // {} | map_values(map_values(if type == "string" then "<written inline>" else . end))' ~/.config/ensemble/config.json
+jq 'del(.worker_environment)' "${XDG_CONFIG_HOME:-$HOME/.config}/ensemble/config.json"
+jq '.worker_environment // {} | map_values(map_values(if type == "string" then "<written inline>" else . end))' "${XDG_CONFIG_HOME:-$HOME/.config}/ensemble/config.json"
 ```
 
 The first prints every other section. The second prints each engine's
@@ -180,10 +180,12 @@ A file that is missing, unreadable, empty, not a regular file, or that
 holds a NUL byte refuses the dispatch before the engine starts. The error
 names the entry, as `worker_environment.<engine>.<VARIABLE>`, and the file,
 and never what the file holds. The call's fallback chain then advances, as
-for any engine that cannot be reached. A run that dispatches nothing to
-that engine never reads the file and does not need it. Such a file is the
-operator's to mend, so report the entry and the file. Look at a key file by
-its listing and its size (`ls -l`, `wc -c`), never by printing it.
+for any engine that cannot be reached. A later turn of a held session has
+no chain, so there `send()` throws the refusal. A run that dispatches
+nothing to that engine never reads the file and does not need it. Such a
+file is the operator's to mend, so report the entry and the file. Look at a
+key file by its listing and its size (`ls -l`, `wc -c`), never by printing
+it.
 
 One consequence for nested runs: the run's own settings
 (`ENSEMBLE_AGENT_CEILING`, the five concurrency variables,

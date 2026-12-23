@@ -212,6 +212,9 @@ export type { UsageSummary } from "./usage-summary.js";
 export type {
   IsolatedWorktree,
   IsolatedWorktreeRecord,
+  RunWorktree,
+  WorktreeAttempt,
+  WorktreeAttribution,
   WorktreeIsolationManager,
   WorktreeState
 } from "./worktree-isolation.js";

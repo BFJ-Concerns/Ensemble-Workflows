@@ -38,5 +38,6 @@
   "transcripts_unavailable",
   "usage",
   "validated_output",
-  "worktree"
+  "worktree",
+  "worktrees"
 ]

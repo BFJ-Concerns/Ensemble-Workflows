@@ -5,6 +5,7 @@ import path from "node:path";
 import { CheckoutProcesses, createCheckoutScopes } from "./checkout-processes.js";
 import { WorktreeCreationError, WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
 import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
+import type { EngineName } from "./types.js";
 import type { WorkerScopes } from "./worker-scopes.js";
 
 export interface IsolatedWorktree {
@@ -51,6 +52,34 @@ export type IsolatedWorktreeRecord = Omit<IsolatedWorktree, "branch"> & { branch
     }
   | { state: "unknown"; tipCommit: null; changed: true; removed: false }
 );
+
+/** An attempt of one of the run's calls, as a worktree names it. */
+export interface WorktreeAttempt {
+  /** The agent record the attempt is in. A held session's turns each have their own. */
+  agentId: number;
+  /** The label of the call or session. */
+  label: string | null;
+  engine: EngineName;
+  /** The model the attempt was dispatched on, or the one it reported where the call left the choice to the engine; null where neither is known. */
+  model: string | null;
+  attempt: number;
+}
+
+/** Whose work a worktree holds. */
+export interface WorktreeAttribution {
+  /** The first attempt placed in the worktree. `attempt` is null where the call recorded none there. */
+  madeBy: Omit<WorktreeAttempt, "attempt"> & { attempt: number | null };
+  /**
+   * The attempt in this worktree that gave the call's answer, or null where
+   * none did: the call failed, or its answer came from another worktree. It
+   * differs from `madeBy` after a retry, and in a held session, whose turns
+   * and fallback targets share one worktree.
+   */
+  answeredBy: WorktreeAttempt | null;
+}
+
+/** A finished worktree of the run, with whose work it holds. */
+export type RunWorktree = IsolatedWorktreeRecord & WorktreeAttribution;
 
 /** The record of a worktree whose finalisation failed: kept, with nothing claimed about its contents. */
 export function unknownWorktreeRecord(worktree: IsolatedWorktree): IsolatedWorktreeRecord {

@@ -176,7 +176,9 @@ test("exposes worktrees as a workflow-visible side channel", async () => {
         state: "committed",
         tipCommit: "fake-tip",
         changed: true,
-        removed: false
+        removed: false,
+        madeBy: { agentId: 1, label: "write", engine: "codex", model: "m", attempt: 1 },
+        answeredBy: null
       }
     ]
   };
@@ -188,11 +190,13 @@ test("exposes worktrees as a workflow-visible side channel", async () => {
     source: `
       export const meta = { name: "worktrees" };
 
-      return worktrees.map((worktree) => ({ path: worktree.path, changed: worktree.changed }));
+      return worktrees.map((worktree) => ({ path: worktree.path, changed: worktree.changed, madeBy: worktree.madeBy, answeredBy: worktree.answeredBy }));
     `
   });
 
-  assert.deepEqual(result.result, [{ path: "/tmp/worktree", changed: true }]);
+  assert.deepEqual(result.result, [{
+    path: "/tmp/worktree", changed: true, madeBy: { agentId: 1, label: "write", engine: "codex", model: "m", attempt: 1 }, answeredBy: null
+  }]);
 });
 
 test("workflow({ scriptPath }) runs a saved child with supplied args", async () => {

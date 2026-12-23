@@ -950,6 +950,25 @@ The fields present throughout a record's lifetime are:
   Cleanup retains that branch if it holds commits absent from `base_commit`,
   even when the final checkout is clean at the base; finalisation then reports
   `unknown` and a diagnostic naming the retained branch and its commit.
+- `worktrees`: every isolated worktree the call kept, in the order they
+  finished; empty where it kept none. A call that moved to a fallback can keep
+  one for each target it tried, and `worktree` is the last alone. Each entry has
+  `path`, and `branch`, `base_commit`, `state` and `tip_commit` as in `worktree`.
+  Two more fields say whose work it holds, each as
+  `{ agent_id, label, engine, model, attempt }`:
+
+  - `made_by`: the first attempt placed in the worktree. Its `attempt` is `null`
+    where none was recorded there, as for a worktree that could not be made.
+  - `answered_by`: the attempt in this worktree that gave this record's answer,
+    or `null` where the worktree does not hold it. After a retry it is a later
+    attempt than `made_by`.
+
+  `model` is the one the attempt was dispatched on, or the one it reported where
+  the call named none, or `null`. All the turns of a held session share one
+  worktree: `made_by` names the attempt of the turn that opened it, by that
+  turn's `agent_id`, and `answered_by` is each record's own. A version-7 record
+  from an older Ensemble checkout can lack `worktrees`; read a missing one as
+  unrecorded, never as none kept.
 - `phase`: the explicit agent/session option, or the current run phase set by
   `phase(title)` when the agent or session turn queues; `null` if neither is
   set. Later phase changes do not alter an existing agent record.

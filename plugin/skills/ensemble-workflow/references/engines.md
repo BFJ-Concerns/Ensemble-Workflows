@@ -614,7 +614,10 @@ temporary branch, so several workers can edit one repository at once.
   holds all of it.
 - The script reads the outcome from `worktrees`
   ([script-api.md](script-api.md)), and stderr reports each kept worktree
-  in a `[worktree]` line with its path and branch.
+  in a `[worktree]` line with its path and branch, the engine, model and
+  attempt that made it, and whether it holds the call's answer.
+- A call that moves to a fallback works in a new worktree there. The refused
+  worker's worktree is kept too where it changed anything.
 - A session placed in a worktree works in that one worktree for its whole
   life.
 - Isolation separates checkouts. It does not contain the worker, which can

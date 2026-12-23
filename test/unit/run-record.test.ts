@@ -1067,7 +1067,28 @@ for (const branch of ["ensemble-workflows/example", null]) {
         tipCommit: "fedcba9876543210",
         changed: true,
         removed: false
-      }
+      },
+      worktrees: [{
+        path: "/tmp/refused-worktree",
+        branch: "ensemble-workflows/refused",
+        baseCommit: "0123456789abcdef",
+        state: "unknown",
+        tipCommit: null,
+        changed: true,
+        removed: false,
+        madeBy: { agentId: 1, label: "repair", engine: "agy", model: "gemini", attempt: null },
+        answeredBy: null
+      }, {
+        path: "/tmp/example-worktree",
+        branch,
+        baseCommit: "0123456789abcdef",
+        state: "committed",
+        tipCommit: "fedcba9876543210",
+        changed: true,
+        removed: false,
+        madeBy: { agentId: 1, label: "repair", engine: "codex", model: null, attempt: 1 },
+        answeredBy: { agentId: 1, label: "repair", engine: "codex", model: null, attempt: 2 }
+      }]
     });
 
     const agent = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000001/agent.json"), "utf8")) as {
@@ -1075,6 +1096,7 @@ for (const branch of ["ensemble-workflows/example", null]) {
       resolved_cwd: string;
       isolation: string | null;
       worktree: unknown;
+      worktrees: unknown;
       parse_route: string | null;
     };
     assert.equal(agent.schema_version, 7);
@@ -1098,6 +1120,23 @@ for (const branch of ["ensemble-workflows/example", null]) {
       changed: true,
       removed: false
     });
+    assert.deepEqual(agent.worktrees, [{
+      path: "/tmp/refused-worktree",
+      branch: "ensemble-workflows/refused",
+      base_commit: "0123456789abcdef",
+      state: "unknown",
+      tip_commit: null,
+      made_by: { agent_id: 1, label: "repair", engine: "agy", model: "gemini", attempt: null },
+      answered_by: null
+    }, {
+      path: "/tmp/example-worktree",
+      branch,
+      base_commit: "0123456789abcdef",
+      state: "committed",
+      tip_commit: "fedcba9876543210",
+      made_by: { agent_id: 1, label: "repair", engine: "codex", model: null, attempt: 1 },
+      answered_by: { agent_id: 1, label: "repair", engine: "codex", model: null, attempt: 2 }
+    }]);
   });
 }
 
@@ -1398,6 +1437,7 @@ function agentRecord(
     resolvedCwd: "/fixture/repo",
     isolation: null,
     worktree: null,
+    worktrees: [],
     label: null,
     phase: null,
     status: "complete" as const,

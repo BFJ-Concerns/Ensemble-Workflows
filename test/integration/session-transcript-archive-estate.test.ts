@@ -67,6 +67,7 @@ function agentWithSuppressedTranscript(): RuntimeAgentRecord {
     resolvedCwd: process.cwd(),
     isolation: null,
     worktree: null,
+    worktrees: [],
     label: null,
     phase: null,
     status: "complete",

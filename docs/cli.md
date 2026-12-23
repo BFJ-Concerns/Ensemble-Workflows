@@ -144,7 +144,13 @@ stderr reports `[worktree] <phrase> <path> (<branch>)`. The phrase is
 all work is committed, `committed with uncommitted edits` when files still
 need committing, or `unchanged and removed` when nothing was left to keep.
 Branches containing changed work are kept. A detached checkout reports
-`(detached at <commit>)` in place of the branch. Workflow runs report the same
+`(detached at <commit>)` in place of the branch. The line goes on to say whose
+work the worktree holds: `: made by agent <id> (<label>) attempt <n> on
+<engine>/<model>`, and for a kept one `; holds the answer` or `; does not hold
+the answer`. A call that fell back to another target can keep a worktree for
+each. Where a later attempt or session turn in the same worktree gave the
+answer, the line names it: `; holds the answer, from attempt <n> on
+<engine>/<model>`. Workflow runs report the same
 lines for changed worktrees, omitting unchanged ones. A finalisation failure
 reports `[worktree] finalisation failed for <path> (<branch>): <message>`;
 the retained result's state is `unknown`. A worktree whose making failed or was
@@ -154,7 +160,9 @@ the worker's result state is `unknown`. On a machine where git could not be
 given a systemd scope, a process one of its hooks or filters started may be
 running unseen, so stderr reports
 `[worktree] not certainly gone: <path> (<branch>): <why>` with the same state,
-though nothing is there: look again before relying on it. Cleanup also retains a created
+though nothing is there: look again before relying on it. These three lines
+end with whose worktree it was in the same words, or with `; made for agent <id>
+(<label>) on <engine>/<model>, which recorded no attempt in it`. Cleanup also retains a created
 branch holding commits absent from its base, even when the worker checked
 out the base again; the diagnostic names that branch and its commit.
 

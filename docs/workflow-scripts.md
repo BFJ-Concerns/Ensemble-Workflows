@@ -539,6 +539,23 @@ and its current contents are unestablished. Every turn of a held session
 receives this final worktree block when the session closes. `changed` is `true` for every state except `"unchanged"`, and
 `removed` is `true` only for `"unchanged"`.
 
+Two more fields say whose work the worktree holds, each as
+`{ agentId, label, engine, model, attempt }`:
+
+- `madeBy` is the first attempt placed in the worktree. Its `attempt` is `null`
+  where the call recorded none there, as for a worktree that could not be made.
+- `answeredBy` is the attempt in this worktree that gave the call's answer, or
+  `null` where none did.
+
+A call that moves to a [fallback](#fallback-chains) works in a new worktree for
+each target, and keeps every one that changed. The entry whose `answeredBy` is
+not `null` holds the answer's work; the others hold what a refused target left.
+After a retry in the same worktree, `answeredBy` is a later attempt than
+`madeBy`. The turns of a held session share one worktree, whose `answeredBy` is
+the latest turn that answered. `model` is the one the attempt was dispatched on,
+or the one it reported where the call named none, or `null`; `agentId` is the
+agent record's `id`, which each turn of a session has of its own.
+
 `args` is the array of positional string arguments from the command line, or
 the parsed value of `--json-args` (a JSON `null` arrives as an empty array).
 
@@ -1063,7 +1080,9 @@ fallback step to another target opens its own.
 When the worker finishes, an unchanged worktree and its branch are removed.
 Changed work is kept and reported, never merged automatically: committed work
 is on the reported branch, while uncommitted changes remain only in the kept
-worktree. If clean-up itself fails, the call fails, the error is reported,
+worktree. That includes the work of a target the call moved on from; the report
+says which attempt made each worktree and which one holds the answer (see
+[`worktrees`](#budget-worktrees-and-args)). If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
 since it was not proven unchanged. Git has two minutes for each step of
 opening or cleaning up a worktree, and an hour to write out the checkout; a

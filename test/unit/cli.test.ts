@@ -648,6 +648,44 @@ for (const mode of ["workflow", "agent"] as const) {
   }
 }
 
+test("CLI says which attempt made each worktree and whether it holds the answer", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-worktree-attribution-"));
+  const refused = { agentId: 1, label: "repair", engine: "agy", model: "gemini", attempt: 1 };
+  const answering = { agentId: 1, label: "repair", engine: "zcode", model: "gateway/luna", attempt: 2 };
+  const tree = { path: "/repo/w", branch: "b", state: "committed", changed: true, removed: false };
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ["worktree/finished", { ...tree, madeBy: refused, answeredBy: null },
+      "committed /repo/w (b): made by agent 1 (repair) attempt 1 on agy/gemini; does not hold the answer"],
+    ["worktree/finished", { ...tree, madeBy: answering, answeredBy: answering },
+      "committed /repo/w (b): made by agent 1 (repair) attempt 2 on zcode/gateway/luna; holds the answer"],
+    ["worktree/finished", { ...tree, madeBy: refused, answeredBy: answering },
+      "committed /repo/w (b): made by agent 1 (repair) attempt 1 on agy/gemini; holds the answer, from attempt 2 on zcode/gateway/luna"],
+    ["worktree/finished", { ...tree, madeBy: { ...refused, label: null, model: null }, answeredBy: { ...answering, agentId: 3, attempt: 1 } },
+      "committed /repo/w (b): made by agent 1 attempt 1 on agy; holds the answer, from agent 3 attempt 1 on zcode/gateway/luna"],
+    ["worktree/finished", { ...tree, state: "unchanged", changed: false, removed: true, madeBy: refused, answeredBy: refused },
+      "unchanged and removed /repo/w (b): made by agent 1 (repair) attempt 1 on agy/gemini"],
+    ["worktree/finalisationFailed", { path: "/repo/w", branch: "b", message: "git failed", madeBy: refused, answeredBy: null },
+      "finalisation failed for /repo/w (b): git failed; made by agent 1 (repair) attempt 1 on agy/gemini; does not hold the answer"],
+    ["worktree/leftBehind", { path: "/repo/w", branch: "b", remains: "the branch b", unseen: null, madeBy: { ...refused, attempt: null }, answeredBy: null },
+      "left behind /repo/w (b): its making did not finish, and this could not be removed: the branch b; " +
+        "made for agent 1 (repair) on agy/gemini, which recorded no attempt in it"]
+  ];
+  try {
+    const runtime = fakeRuntime();
+    runtime.onEvent = (listener) => {
+      for (const [method, params] of cases) listener({ method, params, receivedAt: 0 });
+      return () => {};
+    };
+    const stderr = new CaptureStream();
+    assert.equal(await runEnsembleCli(["agent", "--engine=codex", "--isolation=worktree", "work"], {
+      cwd: directory, stdout: new CaptureStream(), stderr, runRecordDir: null, createRuntime: async () => runtime
+    }), 0);
+    assert.deepEqual(stderr.text().trimEnd().split("\n"), cases.map(([, , line]) => `[worktree] ${line}`));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI names the commit of a detached finished worktree", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-detached-worktree-"));
   try {
@@ -1679,7 +1717,7 @@ test("ensemble agent reports an unchanged worktree branch before removing it", a
     assert.equal(stdout.text(), '"unchanged"\n');
     assert.match(
       stderr.text(),
-      /\[worktree\] unchanged and removed .* \(ensemble-workflows\/[^)]+\)\n/
+      /\[worktree\] unchanged and removed .* \(ensemble-workflows\/[^)]+\): made by agent 1 attempt 1 on codex\n/
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

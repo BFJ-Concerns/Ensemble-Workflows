@@ -1333,7 +1333,9 @@ test("worktree isolation uses the isolated cwd and records the finished worktree
       state: "committed",
       tipCommit: "fake-base-1-tip",
       changed: true,
-      removed: false
+      removed: false,
+      madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 },
+      answeredBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 }
     }
   ]);
   assert.deepEqual(worktreeManager.finished, [
@@ -1357,7 +1359,9 @@ test("worktree isolation uses the isolated cwd and records the finished worktree
         tipCommit: "fake-base-1-tip",
         state: "committed",
         changed: true,
-        removed: false
+        removed: false,
+        madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 },
+        answeredBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 }
       }
     }
   ]);
@@ -1394,7 +1398,9 @@ test("a held session publishes its worktree state only when the session closes",
         tipCommit: "fake-base-1-tip",
         state: "committed",
         changed: true,
-        removed: false
+        removed: false,
+        madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 },
+        answeredBy: { agentId: 2, label: null, engine: "codex", model: null, attempt: 1 }
       }
     }]);
     await session.close();
@@ -1505,7 +1511,8 @@ test("a missing worktree path remains discoverable and reports its finalisation 
   });
   assert.deepEqual(worktreeManager.finished, [worktree]);
   assert.deepEqual(runtime.worktrees, [
-    { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false }
+    { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false,
+      madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 }, answeredBy: null }
   ]);
   assert.deepEqual(records.at(-1)?.worktree, {
     branch: worktree.branch,
@@ -1522,7 +1529,9 @@ test("a missing worktree path remains discoverable and reports its finalisation 
         agentId: 1,
         path: worktree.path,
         branch: worktree.branch,
-        message: finalisationError.message
+        message: finalisationError.message,
+        madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 },
+        answeredBy: null
       }
     }
   ]);
@@ -1565,7 +1574,8 @@ test("a worker error remains primary when worktree finalisation also fails", asy
   // failure that followed is reported as its event, not promoted over it.
   assert.equal(records.at(-1)?.attempts.at(-1)?.failure?.message, workerError.message);
   assert.deepEqual(runtime.worktrees, [
-    { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false }
+    { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false,
+      madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: 1 }, answeredBy: null }
   ]);
   assert.equal(records.at(-1)?.worktree?.branch, worktree.branch);
   assert.deepEqual(events, [
@@ -5757,7 +5767,8 @@ for (const held of [false, true]) {
     });
     assert.deepEqual(runtime.worktrees.map((worktree) => worktree.path), [left.path]);
     assert.deepEqual(events.filter((event) => event.method === "worktree/leftBehind").map((event) => event.params), [
-      { agentId: record.id, path: left.path, branch: left.branch, remains: "the directory /fake/half-made", unseen: null }
+      { agentId: record.id, path: left.path, branch: left.branch, remains: "the directory /fake/half-made", unseen: null,
+        madeBy: { agentId: 1, label: null, engine: "codex", model: null, attempt: null }, answeredBy: null }
     ]);
   });
 }

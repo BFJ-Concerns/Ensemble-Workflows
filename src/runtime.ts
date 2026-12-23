@@ -135,7 +135,7 @@ import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
 import { declaredCredentials } from "./worker-variables.js";
 import { parseZCodeModel } from "./zcode-model.js";
-import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
+import type { IsolatedWorktreeRecord, RunWorktree, WorktreeAttempt, WorktreeAttribution, WorktreeIsolationManager } from "./worktree-isolation.js";
 
 /**
  * Refuses before spawn a call the target's engine cannot be given: zcode
@@ -302,6 +302,33 @@ function optionsForTarget<T extends { engine?: EngineName; model?: string; effor
   });
 }
 
+/** A placement, with the target it was opened for and how many attempts its call had recorded by then. */
+interface OpenedPlacement extends AgentPlacement {
+  openedFor: { record: RuntimeAgentRecord; target: ChainTarget; attemptsBefore: number };
+}
+
+/**
+ * The attempt that made a placement's worktree: the first its call recorded
+ * after the placement opened. It is always the target's own, since a call
+ * moves to another target only on a recorded refusal of this one.
+ */
+function worktreeMaker({ record, target, attemptsBefore }: OpenedPlacement["openedFor"]): WorktreeAttribution["madeBy"] {
+  const first = record.attempts[attemptsBefore];
+  return first === undefined
+    ? { agentId: record.id, label: record.label, engine: target.engine, model: target.model ?? null, attempt: null }
+    : worktreeAttempt(record, first);
+}
+
+function worktreeAttempt(record: RuntimeAgentRecord, { target, resolvedModel, attempt }: RuntimeAgentAttemptRecord): WorktreeAttempt {
+  return { agentId: record.id, label: record.label, engine: target.engine, model: target.model ?? resolvedModel, attempt };
+}
+
+/** The attempt that answered a call whose last attempt is its answer, or null for a call with none. */
+function lastWorktreeAttempt(record: RuntimeAgentRecord): WorktreeAttempt | null {
+  const last = record.attempts.at(-1);
+  return last === undefined ? null : worktreeAttempt(record, last);
+}
+
 interface UnsettledAgentRecord {
   record: RuntimeAgentRecord;
   stage: "dispatching" | "admitting";
@@ -463,7 +490,7 @@ interface WorkerSessionState {
   stalenessThresholdMs: number | null;
   markStaleness: boolean;
   engineSession: EngineWorkerSession | null;
-  placement: AgentPlacement | null;
+  placement: OpenedPlacement | null;
   turnCount: number;
   lastTurnEndedAt: number | null;
   inFlight: boolean;
@@ -577,7 +604,7 @@ export class WorkerSession<Identified extends boolean = false> {
 
 export class EnsembleRuntime {
   readonly budget: TokenBudget;
-  readonly worktrees: IsolatedWorktreeRecord[] = [];
+  readonly worktrees: RunWorktree[] = [];
   /** Live, in-memory view of what the run is doing. Always maintained; persisting it is opt-in at the CLI. */
   readonly progress: RunProgress;
 
@@ -1587,7 +1614,7 @@ export class EnsembleRuntime {
     }
     // Placement is the session's, opened once at its first turn and closed
     // with the session — a worktree session works one tree for its life.
-    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
+    state.placement ??= await this.#openPlacement(options, agentRecord, target);
     if (state.closed || this.#closed) {
       // close() ran while placement was opening: it saw nothing to
       // finalise, so the placement just created is this path's to close,
@@ -1775,25 +1802,15 @@ export class EnsembleRuntime {
       try {
         const worktree = await this.#placement.close(placement);
         if (worktree !== null) {
-          await this.#publishSessionWorktree(state, worktree);
-          this.#emitWorktreeFinished(worktree);
+          this.#emitWorktreeFinished(await this.#publishSessionWorktree(state, placement, worktree));
         }
       } catch (error) {
         if (placement.worktree !== undefined) {
           // Finalisation did not prove the branch unchanged or removed:
           // retain the recoverable identity conservatively, as agent
           // placement does.
-          await this.#publishSessionWorktree(state, unknownWorktreeRecord(placement.worktree));
-          this.#emitEvent({
-            method: "worktree/finalisationFailed",
-            params: {
-              sessionId: state.id,
-              path: placement.worktree.path,
-              branch: placement.worktree.branch,
-              message: failureFromError(error).message
-            },
-            receivedAt: Date.now()
-          });
+          const worktree = await this.#publishSessionWorktree(state, placement, unknownWorktreeRecord(placement.worktree));
+          this.#emitFinalisationFailed({ sessionId: state.id }, worktree, error);
         }
       }
     }
@@ -2789,7 +2806,7 @@ export class EnsembleRuntime {
     chainRemains: boolean
   ): Promise<AgentExecutionOutcome> {
     const attempts = { target, ledger, chainRemains };
-    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentId, agentRecord));
+    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentRecord, target));
     if ("outcome" in placed) return placed.outcome;
     const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
@@ -2848,25 +2865,22 @@ export class EnsembleRuntime {
         try {
           const worktree = await this.#placement.close(placement);
           if (worktree !== null) {
-            this.#publishWorktree(agentRecord, worktree);
-            this.#emitWorktreeFinished(worktree);
+            const answered = completion?.ok === true && completion.execution.status === "complete";
+            this.#emitWorktreeFinished(this.#publishWorktree(agentRecord, {
+              ...worktree,
+              madeBy: worktreeMaker(placement.openedFor),
+              answeredBy: answered ? lastWorktreeAttempt(agentRecord) : null
+            }));
           }
         } catch (error) {
           if (placement.worktree !== undefined) {
             // Finalisation did not prove that the branch was unchanged or
-            // removed. Retain the recoverable identity conservatively.
-            const worktree = unknownWorktreeRecord(placement.worktree);
-            this.#publishWorktree(agentRecord, worktree);
-            this.#emitEvent({
-              method: "worktree/finalisationFailed",
-              params: {
-                agentId,
-                path: worktree.path,
-                branch: worktree.branch,
-                message: failureFromError(error).message
-              },
-              receivedAt: Date.now()
+            // removed. Retain the recoverable identity conservatively. The
+            // call fails on this, so it has no answer for the worktree to hold.
+            const worktree = this.#publishWorktree(agentRecord, {
+              ...unknownWorktreeRecord(placement.worktree), madeBy: worktreeMaker(placement.openedFor), answeredBy: null
             });
+            this.#emitFinalisationFailed({ agentId }, worktree, error);
           }
           if (completion?.ok !== false) {
             completion = { ok: false, error };
@@ -2896,20 +2910,23 @@ export class EnsembleRuntime {
    * and could not all be taken away again, or may be written back, is
    * published as one left behind.
    */
-  async #openPlacement(options: Partial<AgentOptions>, agentId: number, agentRecord: RuntimeAgentRecord): Promise<AgentPlacement> {
+  async #openPlacement(options: Partial<AgentOptions>, agentRecord: RuntimeAgentRecord, target: ChainTarget): Promise<OpenedPlacement> {
+    const openedFor = { record: agentRecord, target, attemptsBefore: agentRecord.attempts.length };
     try {
-      return await this.#placement.open({
+      const placement = await this.#placement.open({
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.isolation !== undefined ? { isolation: options.isolation } : {})
       }, this.#runEnded.signal);
+      return { ...placement, openedFor };
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const worktree = unknownWorktreeRecord(error.left);
-        this.#publishWorktree(agentRecord, worktree);
+        const { path, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+          ...unknownWorktreeRecord(error.left), madeBy: worktreeMaker(openedFor), answeredBy: null
+        });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
+          params: { agentId: agentRecord.id, path, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
@@ -2917,20 +2934,28 @@ export class EnsembleRuntime {
     }
   }
 
-  async #publishSessionWorktree(state: WorkerSessionState, worktree: IsolatedWorktreeRecord): Promise<void> {
+  /** Each turn's record says whether the worktree holds that turn's answer, and the run's list names the latest turn that answered. */
+  async #publishSessionWorktree(state: WorkerSessionState, { openedFor }: OpenedPlacement, finished: IsolatedWorktreeRecord): Promise<RunWorktree> {
+    const madeBy = worktreeMaker(openedFor);
+    const answerOf = (record: RuntimeAgentRecord): WorktreeAttempt | null => record.answeredBy === null ? null : lastWorktreeAttempt(record);
+    const latest = state.records.findLast((record) => record.answeredBy !== null);
+    const worktree = { ...finished, madeBy, answeredBy: latest === undefined ? null : answerOf(latest) };
     this.worktrees.push(worktree);
     for (const record of state.records) {
-      this.#setWorktreeRecord(record, worktree);
+      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answerOf(record) });
       await this.#recordAgentSafely(record);
     }
+    return worktree;
   }
 
-  #publishWorktree(agentRecord: RuntimeAgentRecord, worktree: IsolatedWorktreeRecord): void {
+  #publishWorktree(agentRecord: RuntimeAgentRecord, worktree: RunWorktree): RunWorktree {
     this.worktrees.push(worktree);
     this.#setWorktreeRecord(agentRecord, worktree);
+    return worktree;
   }
 
-  #setWorktreeRecord(agentRecord: RuntimeAgentRecord, worktree: IsolatedWorktreeRecord): void {
+  #setWorktreeRecord(agentRecord: RuntimeAgentRecord, worktree: RunWorktree): void {
+    if (worktree.changed) agentRecord.worktrees.push(worktree);
     agentRecord.worktree = {
       branch: worktree.branch,
       baseCommit: worktree.baseCommit,
@@ -2947,7 +2972,7 @@ export class EnsembleRuntime {
    * `worktree/finalisationFailed` instead, so `state` here is never
    * `unknown`.
    */
-  #emitWorktreeFinished(worktree: IsolatedWorktreeRecord): void {
+  #emitWorktreeFinished(worktree: RunWorktree): void {
     this.#emitEvent({
       method: "worktree/finished",
       params: {
@@ -2956,7 +2981,24 @@ export class EnsembleRuntime {
         tipCommit: worktree.tipCommit,
         state: worktree.state,
         changed: worktree.changed,
-        removed: worktree.removed
+        removed: worktree.removed,
+        madeBy: worktree.madeBy,
+        answeredBy: worktree.answeredBy
+      },
+      receivedAt: Date.now()
+    });
+  }
+
+  #emitFinalisationFailed(owner: { agentId: number } | { sessionId: number }, worktree: RunWorktree, error: unknown): void {
+    this.#emitEvent({
+      method: "worktree/finalisationFailed",
+      params: {
+        ...owner,
+        path: worktree.path,
+        branch: worktree.branch,
+        message: failureFromError(error).message,
+        madeBy: worktree.madeBy,
+        answeredBy: worktree.answeredBy
       },
       receivedAt: Date.now()
     });
@@ -3719,6 +3761,7 @@ export class EnsembleRuntime {
       resolvedCwd: resolveAgentCwd(this.#placement.baseCwd, options.cwd),
       isolation: options.isolation ?? null,
       worktree: null,
+      worktrees: [],
       effortResolution: null,
       label: options.label ?? null,
       phase: options.phase ?? null,

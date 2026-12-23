@@ -20,12 +20,12 @@ import type {
 } from "./types.js";
 import type { WorkerSession } from "./runtime.js";
 import type { HoldDecision, RaiseHoldOptions } from "./holds.js";
-import type { IsolatedWorktreeRecord } from "./worktree-isolation.js";
+import type { RunWorktree } from "./worktree-isolation.js";
 import type { OpenCodeModelRegistry } from "./opencode-model-registry.js";
 
 export interface WorkflowRuntime {
   readonly budget: Budget;
-  readonly worktrees: readonly IsolatedWorktreeRecord[];
+  readonly worktrees: readonly RunWorktree[];
   /**
    * The opencode registry this runtime's dispatch consults, so load-time
    * validation reads the same one. Optional: a runtime that does not expose
@@ -146,7 +146,7 @@ export interface WorkflowHooks {
    */
   lookupDispatch: (options?: Partial<AgentRequest>) => DispatchLookup;
   budget: Budget;
-  worktrees: readonly IsolatedWorktreeRecord[];
+  worktrees: readonly RunWorktree[];
   args: unknown;
 }
 

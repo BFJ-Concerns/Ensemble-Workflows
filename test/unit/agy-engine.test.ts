@@ -159,11 +159,17 @@ test("an agy turn that completes with nothing written after its last tool call g
 });
 
 test("agy's notice is not the answer where a blank message follows it", async (t) => {
-  for (const blank of [write("m2", "\n"), say("\n")]) {
-    const { runtime } = await scriptedRuntime(t, { turns: [[notice("Individual quota reached. Resets in 1h."), blank, UNMETERED]] }, 1);
+  for (const blanks of [[write("m2", "\n")], [write("m2", "\n"), write("m2", "\n")], [say("\n")]]) {
+    const { runtime } = await scriptedRuntime(t, { turns: [[notice("Individual quota reached. Resets in 1h."), ...blanks, UNMETERED]] }, 1);
     assert.equal(await runtime.agent("go", { engine: "agy" }), null);
     assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-quota-reached");
   }
+});
+
+test("a worker's line in the form of agy's notice is its answer where blank text continues that message", async (t) => {
+  const line = "⚠ Individual quota reached. Resets in 1h.";
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", `\n${line}\n`), write("m1", "\n"), UNMETERED]] }, 1);
+  assert.equal((await runtime.agent("go", { engine: "agy" }))?.trim(), line);
 });
 
 test("an agy message with nothing in it leaves the answer before it standing", async (t) => {

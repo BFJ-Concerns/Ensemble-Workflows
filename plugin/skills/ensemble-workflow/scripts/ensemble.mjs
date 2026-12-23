@@ -25225,11 +25225,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         params,
         recordedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      const result = asJsonObject(await this.#request("turn/start", params));
-      const startedTurn = asJsonObject(result?.turn);
-      if (typeof startedTurn?.id === "string") {
-        state.turnId = startedTurn.id;
-      }
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (result) => {
+        const startedTurn = asJsonObject(asJsonObject(result)?.turn);
+        if (typeof startedTurn?.id === "string") {
+          state.turnId = startedTurn.id;
+        }
+      });
       return await state.promise;
     } catch (error) {
       if (this.#turns.get(threadId) === state) {
@@ -25289,7 +25290,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     this.#sendNotification("initialized", {});
   }
-  #request(method, params, timeoutMs = this.#requestTimeoutMs) {
+  /** Sends a request. `onResult` sees the result before any later frame is handled. */
+  #request(method, params, timeoutMs = this.#requestTimeoutMs, onResult) {
     const id = this.#nextId + 1;
     this.#nextId = id;
     const payload = JSON.stringify({ id, method, params });
@@ -25304,7 +25306,11 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           })
         );
       }, timeoutMs);
-      this.#pending.set(id, { method, resolve, reject, timeout });
+      const settle = (result) => {
+        onResult?.(result);
+        resolve(result);
+      };
+      this.#pending.set(id, { method, resolve: settle, reject, timeout });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error) => {
         this.#pending.delete(id);
@@ -27911,6 +27917,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   };
   let seen = false;
   let messageId;
+  let noticeMessageId;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -27928,7 +27935,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
       whitespace.observeText(text);
       const opensMessage = update.body.messageId === void 0 || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      if (!opensMessage || text.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      const continuesNotice = messageId !== void 0 && messageId === noticeMessageId;
+      if (continuesNotice || text.trim().length > 0) {
+        turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+        noticeMessageId = turn.notice === null ? void 0 : messageId;
+      }
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {
         const last = commands.size === 0;

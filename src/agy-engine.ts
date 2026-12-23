@@ -754,6 +754,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   };
   let seen = false;
   let messageId: unknown;
+  let noticeMessageId: unknown;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -774,7 +775,11 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
       messageId = update.body.messageId;
       // Blank text after a notice, unless it names the notice's own message, says nothing of whose words the notice is.
-      if (!opensMessage || text.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      const continuesNotice = messageId !== undefined && messageId === noticeMessageId;
+      if (continuesNotice || text.trim().length > 0) {
+        turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+        noticeMessageId = turn.notice === null ? undefined : messageId;
+      }
       // agy sends no usage after a notice that ends the automatic follow-up.
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {

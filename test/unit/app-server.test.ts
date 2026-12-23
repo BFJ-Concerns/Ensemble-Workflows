@@ -987,7 +987,9 @@ test("a Codex turn that completes with its last message only streamed answers wi
     const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer(mode)));
     try {
       const threadId = await transport.openThread({});
-      assert.equal((await transport.runTurn(threadId, "go", {})).text, "The answer", mode);
+      const result = await transport.runTurn(threadId, "go", {});
+      assert.equal(result.text, "The answer", mode);
+      assert.equal(result.deltaText, "Looki\nThe answer\nStale", "the streamed text keeps every frame on the thread");
     } finally {
       await transport.close();
     }
@@ -2398,20 +2400,23 @@ reader.on("line", (line) => {
       return;
     }
     if (mode === "message-cut-by-error" || mode === "messages-never-completed" || mode === "last-message-never-completed") {
-      const cut = mode === "message-cut-by-error";
-      send({ id: message.id, result: { turn: { id: "turn-1" } } });
-      send({ method: "turn/started", params: { threadId } });
-      send({ method: "item/agentMessage/delta", params: { threadId, itemId: "message-1", delta: "Looki" } });
-      if (mode !== "messages-never-completed") {
-        send({ method: "item/completed", params: { threadId, item: { id: "message-1", itemType: "agentMessage", text: "Looking." } } });
-      }
-      send({ method: "item/agentMessage/delta", params: { threadId, itemId: "message-2", delta: "The answer" } });
-      // An earlier turn's late frames are no part of this one's text.
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-0", itemId: "message-0", delta: "Stale" } });
-      send({ method: "item/completed", params: { threadId, turnId: "turn-0", item: { id: "message-0", itemType: "agentMessage", text: "Stale text." } } });
-      send(cut
-        ? { method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } }
-        : { method: "turn/completed", params: { threadId } });
+      // One write, so the client reads the response and every frame together.
+      const frames = [
+        { id: message.id, result: { turn: { id: "turn-1" } } },
+        { method: "turn/started", params: { threadId } },
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-1", delta: "Looki" } },
+        ...(mode === "messages-never-completed"
+          ? []
+          : [{ method: "item/completed", params: { threadId, item: { id: "message-1", itemType: "agentMessage", text: "Looking." } } }]),
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-2", delta: "The answer" } },
+        // An earlier turn's late frames are no part of this one's text.
+        { method: "item/agentMessage/delta", params: { threadId, turnId: "turn-0", itemId: "message-0", delta: "Stale" } },
+        { method: "item/completed", params: { threadId, turnId: "turn-0", item: { id: "message-0", itemType: "agentMessage", text: "Stale text." } } },
+        mode === "message-cut-by-error"
+          ? { method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } }
+          : { method: "turn/completed", params: { threadId } }
+      ];
+      process.stdout.write(frames.map((frame) => JSON.stringify(frame) + "\\n").join(""));
       return;
     }
     if (mode === "item-then-error") {

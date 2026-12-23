@@ -724,11 +724,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
         params,
         recordedAt: new Date().toISOString()
       });
-      const result = asJsonObject(await this.#request("turn/start", params));
-      const startedTurn = asJsonObject(result?.turn);
-      if (typeof startedTurn?.id === "string") {
-        state.turnId = startedTurn.id;
-      }
+      // Frames read together with the response are handled before an awaiting
+      // caller resumes, so the turn is named while the response is handled.
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (result) => {
+        const startedTurn = asJsonObject(asJsonObject(result)?.turn);
+        if (typeof startedTurn?.id === "string") {
+          state.turnId = startedTurn.id;
+        }
+      });
       return await state.promise;
     } catch (error) {
       // A turn/start request failure is a terminal path like any other.
@@ -800,7 +803,13 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#sendNotification("initialized", {});
   }
 
-  #request(method: string, params: JsonObject, timeoutMs = this.#requestTimeoutMs): Promise<unknown> {
+  /** Sends a request. `onResult` sees the result before any later frame is handled. */
+  #request(
+    method: string,
+    params: JsonObject,
+    timeoutMs = this.#requestTimeoutMs,
+    onResult?: (result: unknown) => void
+  ): Promise<unknown> {
     const id = this.#nextId + 1;
     this.#nextId = id;
 
@@ -818,7 +827,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
         );
       }, timeoutMs);
 
-      this.#pending.set(id, { method, resolve, reject, timeout });
+      const settle = (result: unknown): void => {
+        onResult?.(result);
+        resolve(result);
+      };
+      this.#pending.set(id, { method, resolve: settle, reject, timeout });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error: unknown) => {
         this.#pending.delete(id);

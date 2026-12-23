@@ -11,7 +11,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
 import { RunRecordWriter } from "../../src/run-record.js";
-import { assertAgentHadCredentials } from "./worker-credentials.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 const exec = promisify(execFile);
 const isLive = process.env.ENSEMBLE_LIVE === "1";
@@ -44,6 +44,7 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
     cwd: repo, workerEnvironment: ambient.workerEnvironment,
     defaultTurnTimeoutMs: 240_000, defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   let testFailed = false;
   try {
     const writer = await RunRecordWriter.start({
@@ -66,7 +67,6 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
           "Return the file contents after the commit succeeds.",
         { engine: "claude", model: "sonnet", cwd, ...(placement === "isolation" ? { isolation: "worktree" as const } : {}) }
       );
-      assertAgentHadCredentials(runtime.lastAgentRecord());
       assert.notEqual(result, null, `${placement} did not complete`);
       const record = JSON.parse(await readFile(path.join(writer.archiveDir, `agents/${String(ordinal).padStart(6, "0")}/agent.json`), "utf8"));
       const placed = placement === "isolation" ? runtime.worktrees.at(-1)?.path : cwd;
@@ -88,7 +88,7 @@ test("live Claude edits its placed checkout, subdirectory and Ensemble worktree"
     await writer.finish({ status: "complete", exitCode: 0, result: true });
   } catch (error) {
     testFailed = true;
-    throw error;
+    throw explain(error);
   } finally {
     await runtime.close();
     for (const tree of runtime.worktrees) {

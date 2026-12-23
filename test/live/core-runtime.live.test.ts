@@ -11,7 +11,7 @@ import { createRuntime, resolveAmbientSettings } from "../../src/index.js";
 import { validateJsonSchema } from "../../src/schema.js";
 import { archivedAgent, archivedAgents, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexOptions, liveCodexScriptOptions } from "./live-models.js";
-import { assertAgentHadCredentials } from "./worker-credentials.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 import type { RuntimeEvent } from "../../src/types.js";
 
@@ -108,6 +108,7 @@ test("live one-process runtime runs at least eight turns concurrently", liveOpti
     defaultTurnTimeoutMs: 180_000,
     defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   const events: RuntimeEvent[] = [];
   runtime.onEvent((event) => {
     if (event.method === "turn/started" || event.method === "turn/completed") {
@@ -122,7 +123,6 @@ test("live one-process runtime runs at least eight turns concurrently", liveOpti
         })
       )
     );
-    assertAgentHadCredentials(runtime.lastAgentRecord());
     // Attempt lifetimes include lazy startup and thread creation. Only the
     // engine's turn events establish that model turns actually overlap.
     const peak = peakInFlight(events);
@@ -133,6 +133,8 @@ test("live one-process runtime runs at least eight turns concurrently", liveOpti
       ]),
       ["at least eight Codex turns were in flight at once", () => assert.ok(peak >= 8, `peak in-flight ${peak}`)]
     ]);
+  } catch (error) {
+    throw explain(error);
   } finally {
     await runtime.close();
   }
@@ -275,6 +277,7 @@ test("live library runtime raises no server requests to an autonomous writable w
     defaultTurnTimeoutMs: 180_000,
     defaultMaxAttempts: 1
   });
+  const explain = explainMissingCredentials(runtime);
   const serverRequests: RuntimeEvent[] = [];
   runtime.onEvent((event) => {
     if (event.method === "server/request/denied") {
@@ -287,7 +290,6 @@ test("live library runtime raises no server requests to an autonomous writable w
       "Use the shell to create written.txt in the current working directory containing exactly WRITTEN. Then reply with the single word done.",
       { engine: "codex", ...liveCodexOptions() }
     );
-    assertAgentHadCredentials(runtime.lastAgentRecord());
     const written = await readFile(path.join(directory, "written.txt"), "utf8").then((text) => text.trim(), () => null);
     assertEach([
       ["the engine raised no server request", () => assert.deepEqual(serverRequests.map((event) => event.params), [])],
@@ -295,7 +297,7 @@ test("live library runtime raises no server requests to an autonomous writable w
     ]);
   } catch (error) {
     testFailed = true;
-    throw error;
+    throw explain(error);
   } finally {
     await runtime.close();
     await removeTestDirectory(directory, testFailed);

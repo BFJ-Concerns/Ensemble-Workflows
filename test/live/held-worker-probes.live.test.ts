@@ -9,7 +9,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
-import { assertAgentHadCredentials } from "./worker-credentials.js";
+import { explainMissingCredentials } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
 
@@ -35,6 +35,7 @@ for (const engine of ["claude", "codex"] as const) {
         defaultTurnTimeoutMs: 600_000,
         defaultMaxAttempts: 1
       });
+      const explain = explainMissingCredentials(runtime);
       const session = runtime.createWorkerSession({ engine, cwd: directory, label: `held-probe-${engine}` });
       const first: HeldProbe = {
         paths: probePaths(directory, "first"),
@@ -67,8 +68,7 @@ for (const engine of ["claude", "codex"] as const) {
       } catch (error) {
         testFailed = true;
         t.diagnostic(JSON.stringify(runtime.lastAgentRecord()?.attempts.map(({ failure }) => failure)));
-        assertAgentHadCredentials(runtime.lastAgentRecord());
-        throw error;
+        throw explain(error);
       } finally {
         // Release both probes whatever happened above, so a failed
         // observation never leaves a worker polling out its hold limit.

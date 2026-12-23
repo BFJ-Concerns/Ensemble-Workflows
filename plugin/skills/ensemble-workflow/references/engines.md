@@ -430,12 +430,16 @@ Each worker is one session of Google's Antigravity CLI.
   its own in place of an answer, such as `⚠ Individual quota reached. …
   Resets in 3h12m5s.` The runtime fails the attempt for availability as
   `agy-quota-reached`, with the notice in the message, so the call moves to
-  its next fallback entry. The notice is never returned as the answer. An
-  overloaded provider does the same as `agy-overloaded`, one that answers
+  its next fallback entry. The notice is never returned as the answer. A
+  rate limit that outlasted `agy`'s own retries does the same as
+  `agy-rate-limited`, a credential the provider refuses as
+  `authentication-failure`, an overloaded provider as `agy-overloaded`, one that answers
   with a server error as `agy-provider-error`, and one `agy` cannot reach as
   `agy-provider-unreachable`. Any other such
   notice fails as `agy-turn-error` and is retried on `agy`, unless its words
-  show a failure known on every engine, such as a refused sign-in.
+  show a failure known on every engine, such as a refused sign-in. Where
+  the notice leaves out the provider's status and the name of its error, the
+  failure's message adds them from `agy`'s own log.
 - **The answer** is the last message with any text in it that the worker
   writes after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime

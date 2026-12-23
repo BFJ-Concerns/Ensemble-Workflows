@@ -138,7 +138,8 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ??
+    agyLoggedError(evidence)?.status ?? codexBadRequestStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
       saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
@@ -146,8 +147,8 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // Substrate failures may quote credential errors from recent stderr.
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
-  // agy passes on a provider's own words with no status this reads, so a
-  // credential they refuse is read below, as in any other notice of agy's.
+  // agy's notice can refuse a credential in words alone, under a server
+  // error's status or none, so those words are read below.
   if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
@@ -165,8 +166,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return { kind: "effort-rejected", message: failure.message };
   }
   // An explicit status outranks incidental error words in a gateway message.
-  const authentication = status != null ? status === 401 :
-    apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
+  // agy's notice is read for them whatever status its log gives.
+  const authentication = status != null && engine !== "agy" ? status === 401 :
+    status === 401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
     /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
     return authenticationFailure(evidence);
@@ -213,10 +215,19 @@ function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefine
 /** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
 function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
   const { engine, failure, diagnostics } = evidence;
+  const logged = agyLoggedError(evidence);
+  if (logged !== null) return refusesCredential([logged.message], [logged.name]);
   return refusesCredential(
     engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+
+/** The provider's error agy's server logged behind the notice that ended the turn (`diagnostics.agy.logged_error`), or null. */
+function agyLoggedError({ engine, diagnostics }: AttemptFailureEvidence): { status: number; name: string; message: string } | null {
+  const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : undefined;
+  const [status, name, message] = ["status", "name", "message"].map((key) => objectField(logged, key));
+  return typeof status === "number" && typeof name === "string" && typeof message === "string" ? { status, name, message } : null;
 }
 
 /** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
@@ -265,7 +276,7 @@ function signInStep(engine: EngineName): string {
   return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
-      : engine === "agy" ? "Run `agy` and sign in."
+      : engine === "agy" ? "Run `agy` and sign in, or, where agy uses a model gateway, correct the key in `AGY_LLM_GATEWAY_API_KEY`."
       : "Run `opencode auth login` for the provider you selected.";
 }
 
@@ -531,6 +542,8 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-invalid-prompt-reply", { class: "output", rule: "agy.invalid-prompt-reply" }],
   // agy reported its account's quota used up in place of an answer.
   ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+  // agy's log gives the provider's 429 behind its notice, past agy's own retries.
+  ["agy-rate-limited", { class: "availability", rule: "agy.rate-limit" }],
   // agy reported its provider overloaded, past its own retries.
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
   // agy reported its provider's server error, past its own retries.

@@ -89,7 +89,7 @@ export class AgyServerLog {
       return null;
     }
     const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trimStart());
+    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
 
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */

@@ -23,8 +23,16 @@ export interface StreamedCommandOptions {
   /** Omitted, the command is not stopped on a deadline. */
   timeoutMs: number | undefined;
   killGraceMs: number;
+  /** How long a stop gives the command's own process to wind up before it reaches the rest (`ContainOptions.windUpMs`). */
+  windUpMs?: number | undefined;
   /** Aborting stops the command's containment (SIGTERM, escalating to SIGKILL). */
   signal: AbortSignal | undefined;
+  /**
+   * For a command that runs until it is told to end: aborting tells its own
+   * process so, once its work is done. The exit that follows is the
+   * command's own, and no work was cut short.
+   */
+  finished?: AbortSignal | undefined;
   /** Called once, on the first stdout chunk: the earliest observable sign of worker output. */
   onFirstData?: (() => void) | undefined;
   /** Receives each stdout chunk so live accounting can advance before exit. */
@@ -55,6 +63,15 @@ export interface StreamedCommandResult {
   whitespaceLimitReached?: boolean;
   /** How the command broke its retry promises, worded to follow its name, where it was stopped for that. */
   brokenRetryPromise?: string | undefined;
+}
+
+/** How a command ended, worded to follow its name. `timeoutMs` is the deadline it was given. */
+export function commandEnding(
+  { exitCode, signal, deadlineExpired }: Pick<StreamedCommandResult, "exitCode" | "signal" | "deadlineExpired">, timeoutMs?: number
+): string {
+  if (deadlineExpired === true) return `was stopped at its deadline${timeoutMs === undefined ? "" : ` of ${timeoutMs}ms`}`;
+  if (exitCode !== null) return `${exitCode === 0 ? "ended" : "failed"} with exit code ${exitCode}`;
+  return signal === null ? "ended with no exit code or signal" : `was ended by signal ${signal}`;
 }
 
 /**
@@ -97,7 +114,8 @@ export async function runStreamedCommand(options: StreamedCommandOptions): Promi
     let command: ContainedCommand;
     try {
       command = await containment.contain(options.label, options.file, options.args, {
-        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"]
+        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        ...(options.windUpMs === undefined ? {} : { windUpMs: options.windUpMs })
       });
     } catch (error) {
       throw unstartable(options.label, error);
@@ -132,11 +150,11 @@ function unstartable(label: string, error: unknown): unknown {
 function collectProcess(
   command: ContainedCommand,
   startedAt: number,
-  options: Pick<StreamedCommandOptions, "timeoutMs" | "killGraceMs" | "watchLine" | "retryPromises" | "onFirstData" | "onData" | "onCommandStop"> & {
+  options: Pick<StreamedCommandOptions, "finished" | "timeoutMs" | "killGraceMs" | "watchLine" | "retryPromises" | "onFirstData" | "onData" | "onCommandStop"> & {
     abortSignal: AbortSignal | undefined;
   }
 ): Promise<StreamedCommandResult> {
-  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { finished, timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout: string[] = [];
@@ -172,6 +190,7 @@ function collectProcess(
       settled = true;
       clearTimeout(drainTimer);
       abortSignal?.removeEventListener("abort", terminate);
+      finished?.removeEventListener("abort", finish);
       child.stdout?.destroy();
       child.stderr?.destroy();
       // An unconfirmed stop must not leave the child's handle holding up the
@@ -203,6 +222,9 @@ function collectProcess(
     };
     const terminate = (): void => {
       if (!settled) stop();
+    };
+    const finish = (): void => {
+      if (!exited) child.kill("SIGTERM");
     };
     // Exit ends execution time; draining a completed process is not a timeout.
     const timeout = timeoutMs === undefined || exited ? undefined : setTimeout(() => {
@@ -258,6 +280,7 @@ function collectProcess(
       settle();
     });
     abortSignal?.addEventListener("abort", terminate, { once: true });
+    finished?.addEventListener("abort", finish, { once: true });
     if (exited) stop();
     // Containment setup is asynchronous; cancellation can race the hand-off.
     if (abortSignal?.aborted) terminate();

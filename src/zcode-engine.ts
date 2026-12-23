@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { CANONICAL_EFFORT_DOMAIN, isCanonicalEffort } from "./effort-resolution.js";
-import { launchEnvironment } from "./engine-environment.js";
+import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AgentPromptRejectedError,
   CapabilityStripUnsupportedError,
@@ -58,7 +58,7 @@ import type {
 } from "./engines.js";
 import type { LeanStartSupport } from "./lean-start.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
-import type { EngineName, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent } from "./types.js";
+import type { EngineName, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 /**
  * The `zcode` engine drives the owner's fork of ZCode one headless run per
@@ -100,14 +100,19 @@ export interface ZCodeRunner {
 export class ZCodeCliRunner implements ZCodeRunner {
   readonly bin: string;
   #killGraceMs: number;
-  #env: NodeJS.ProcessEnv;
+  #readEnvironment: () => NodeJS.ProcessEnv;
   #commands: CommandContainment | undefined;
 
-  constructor(bin = "zcode", options: { killGraceMs?: number; workerEnv?: Record<string, string>; commands?: CommandContainment } = {}) {
+  constructor(bin = "zcode", options: { killGraceMs?: number; workerEnv?: Readonly<Record<string, WorkerVariable>>; commands?: CommandContainment } = {}) {
     this.bin = bin;
     this.#killGraceMs = options.killGraceMs ?? DEFAULT_STOP_BOUNDS.stopGraceMs;
-    this.#env = launchEnvironment("zcode", options.workerEnv);
+    this.#readEnvironment = launchEnvironmentReader("zcode", options.workerEnv);
     this.#commands = options.commands;
+  }
+
+  /** What the next command is launched with; each use reads the declared values kept in files. */
+  get #env(): NodeJS.ProcessEnv {
+    return this.#readEnvironment();
   }
 
   async run(options: ZCodeRunOptions): Promise<StreamedCommandResult> {

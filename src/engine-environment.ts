@@ -1,8 +1,9 @@
 import path from "node:path";
 
 import { withoutRunScopedVariables } from "./ambient-settings.js";
+import { readWorkerVariables } from "./worker-variables.js";
 
-import type { EngineName } from "./types.js";
+import type { EngineName, WorkerVariable } from "./types.js";
 
 /**
  * Declares the workspace sandboxed to every `claude` process the Claude
@@ -41,10 +42,13 @@ export const SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
  * declaration of the same name, because every `claude` launched must see it
  * or dispatch fails on trust; and a relative `CLAUDE_CONFIG_DIR` is made
  * absolute against the launcher's working directory.
+ *
+ * A declared value kept in a file is read on every call, and one that cannot
+ * be read throws a `SubstrateRefusedError` (`readWorkerVariables`).
  */
 export function launchEnvironment(
   engine: EngineName,
-  declared: Readonly<Record<string, string>> | undefined,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined,
   inherited: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
   const env = writtenEnvironment(engine, declared, inherited);
@@ -58,6 +62,20 @@ export function launchEnvironment(
     }
   }
   return env;
+}
+
+/**
+ * `launchEnvironment` for an adapter that launches many processes: the
+ * inherited variables are the launcher's as they stand now, and each call
+ * reads again the declared values kept in files, so a key replaced during a
+ * run reaches the next worker.
+ */
+export function launchEnvironmentReader(
+  engine: EngineName,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined
+): () => NodeJS.ProcessEnv {
+  const inherited = { ...process.env };
+  return () => launchEnvironment(engine, declared, inherited);
 }
 
 /**
@@ -76,8 +94,8 @@ export function launchEnvironment(
  */
 export function writtenEnvironment(
   engine: EngineName,
-  declared: Readonly<Record<string, string>> | undefined,
+  declared: Readonly<Record<string, WorkerVariable>> | undefined,
   inherited: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
-  return engine === "claude" ? { ...withoutRunScopedVariables(inherited), ...declared } : { ...inherited, ...declared };
+  return { ...(engine === "claude" ? withoutRunScopedVariables(inherited) : inherited), ...readWorkerVariables(engine, declared) };
 }

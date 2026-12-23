@@ -57,7 +57,8 @@ function openCodeRuntime(): EnsembleRuntime {
     modelRegistry: createOpenCodeModelRegistry(OPENCODE_MODELS),
     runner: {
       run: async () => ({ exitCode: 0, signal: null, durationMs: 1, stderr: "", stdout: JSON.stringify({ type: "text", sessionID: "ses_lookup", part: { type: "text", text: "answer" } }) }),
-      exportSession: async () => ({ status: "command-failed", exitCode: 1, signal: null, stderr: "no session" })
+      exportSession: async () => ({ status: "command-failed", exitCode: 1, signal: null, stderr: "no session" }),
+      deleteSession: async () => null
     }
   });
   return new EnsembleRuntime({ engines: new EngineRegistry([adapter]), cwd: "/fake/repo", defaultMaxAttempts: 1 });

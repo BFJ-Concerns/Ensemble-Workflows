@@ -97,6 +97,10 @@ class FakeOpenCodeRunner implements OpenCodeRunner {
     this.exports.push(sessionId);
     return this.#exportResult;
   }
+
+  async deleteSession(): Promise<string | null> {
+    throw new Error("no turn was left open");
+  }
 }
 
 class HangingOpenCodeRunner implements OpenCodeRunner {
@@ -115,6 +119,10 @@ class HangingOpenCodeRunner implements OpenCodeRunner {
 
   async exportSession(): Promise<OpenCodeSessionExportResult> {
     throw new Error("a cancelled run must not export");
+  }
+
+  async deleteSession(): Promise<string | null> {
+    throw new Error("no turn was left open");
   }
 }
 
@@ -570,8 +578,8 @@ test("opencode resets the whitespace bound on activity and retries a one-shot st
   const commands = new CommandContainment(new NoWorkerScopes());
   const stop = t.mock.fn(async () => {
     await Promise.resolve();
-    child.emit("exit", null, "SIGTERM");
-    child.emit("close", null, "SIGTERM");
+    child.emit("exit", 143, null);
+    child.emit("close", 143, null);
     return { outcome: { kind: "stopped" as const }, attemptAccount: null };
   });
   const retryChild = new ChildProcess();
@@ -1050,15 +1058,22 @@ test("opencode launches with verified strip or lean settings and refuses an unve
   try {
     await writeFile(bin, `#!/usr/bin/env node
       import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { createServer } from "node:http";
       const env = process.env;
       const original = ${JSON.stringify(original)};
       const content = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}");
-      const profile = () => JSON.parse(readFileSync(env.OPENCODE_CONFIG, "utf8"));
+      const profile = () => Object.assign({}, ...["opencode.json", "opencode.jsonc"]
+        .map((name) => JSON.parse(readFileSync(env.OPENCODE_CONFIG_DIR + "/" + name, "utf8"))));
       switch (process.argv[2]) {
         case "debug":
           console.log(JSON.stringify(env.OPENCODE_TEST_HOME ? profile() :
             existsSync(${JSON.stringify(rejectStrip)}) ? original : { ...original, ...content }));
           break;
+        case "serve": {
+          const server = createServer((_request, response) => response.end(JSON.stringify({ ...original, ...content })));
+          server.listen(0, "127.0.0.1", () => console.log("opencode server listening on http://127.0.0.1:" + server.address().port));
+          break;
+        }
         case "models":
           console.log("openrouter/z-ai/glm-5.2");
           break;
@@ -1224,6 +1239,33 @@ for (const { rule, run } of unavailableOpenCodeRuns) {
     }
   });
 }
+
+test("a provider's 403 advances the chain of a lean opencode worker and not of an ordinary one", async () => {
+  for (const lean of [true, false]) {
+    const runner = new FakeOpenCodeRunner({
+      runResults: [{
+        exitCode: 1,
+        stdout: JSON.stringify({ type: "error", sessionID: "ses_refused", error: { name: "APIError", data: { statusCode: 403, message: "blocked" } } })
+      }],
+      exportText: null,
+      runResult: { stdout: JSON.stringify({ type: "text", part: { type: "text", text: "backup answered" } }) }
+    });
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]),
+      defaultMaxAttempts: 1
+    });
+    try {
+      assert.equal(await runtime.agent("fallback", {
+        engine: "opencode", model: "glm-5.2", lean, fallback: [{ engine: "opencode", model: "glm-5.2" }]
+      }), lean ? "backup answered" : null);
+      const refused = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(refused?.failure?.kind, lean ? "authentication-failure" : "opencode-run-error");
+      assert.equal(/Drop `lean` from the call/.test(refused?.failure?.message ?? ""), lean);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
 
 test("opencode run parses final text, usage, transcript, and effort variant", async () => {
   const runner = new FakeOpenCodeRunner();
@@ -1497,7 +1539,7 @@ test("opencode fallback usage below the ceiling admits the next call", async () 
   assert.equal(runtime.budget.spent("opencode"), 83_656);
 });
 
-test("opencode stream and export share snapshot-input and delta-output accounting", async () => {
+test("opencode stream and export both count the input and output of every step", async () => {
   const stream = await readFile("test/fixtures/opencode/multi-step-tool-calls.jsonl", "utf8");
   const fallbackRunner = new FakeOpenCodeRunner({
     runResult: { stdout: stream },
@@ -1511,17 +1553,17 @@ test("opencode stream and export share snapshot-input and delta-output accountin
   });
   fallbackRuntime = new EnsembleRuntime({
     engines: new EngineRegistry([fallbackAdapter]),
-    budgetCeilings: { opencode: 16_095 },
+    budgetCeilings: { opencode: 30_907 },
     defaultMaxAttempts: 1
   });
 
   assert.equal(await fallbackRuntime.agent("multi-step turn", { engine: "opencode", model: "glm-5.2" }), "DONE");
   assert.deepEqual(fallbackRuntime.budget.events[0]?.event.last, {
     cachedInputTokens: 12_268,
-    inputTokens: 3_244,
+    inputTokens: 18_056,
     outputTokens: 45,
     reasoningOutputTokens: 538,
-    totalTokens: 16_095
+    totalTokens: 30_907
   });
   await assert.rejects(
     fallbackRuntime.agent("blocked after fallback usage", { engine: "opencode", model: "glm-5.2" }),
@@ -1541,7 +1583,7 @@ test("opencode stream and export share snapshot-input and delta-output accountin
   });
   exportRuntime = new EnsembleRuntime({
     engines: new EngineRegistry([exportAdapter]),
-    budgetCeilings: { opencode: 16_095 },
+    budgetCeilings: { opencode: 30_907 },
     defaultMaxAttempts: 1
   });
 

@@ -680,6 +680,14 @@ export class ClaudeFirstLifeTimeoutError extends ClaudeWorkerError {}
  */
 export class ClaudeRegistrationTimeoutError extends ClaudeWorkerError {}
 
+/**
+ * The session registered, but Claude Code opened an editor other than
+ * Ensemble's copy helper for the prompt, could not start one, or found none,
+ * so the opening was never submitted. Availability-classed like
+ * `ClaudeRegistrationTimeoutError`: the session never held the prompt.
+ */
+export class ClaudePromptEditorError extends ClaudeWorkerError {}
+
 export class ClaudeBlockedError extends ClaudeWorkerError {}
 
 /**
@@ -808,7 +816,11 @@ export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
  * operator-facing line never couples to prose the harness itself wrote.
  */
 export type TurnTimeoutDeadline =
-  | { readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string }
+  | {
+      readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string;
+      /** Another thing to change than the deadline, where the engine knows of one. */
+      readonly advice?: string;
+    }
   | { readonly kind: "request"; readonly timeoutMs: number; readonly method: string };
 
 export class TurnTimeoutError extends EnsembleError {

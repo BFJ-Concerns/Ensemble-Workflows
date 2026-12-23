@@ -3,8 +3,6 @@ import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import type {
@@ -19,6 +17,7 @@ import type {
 import { DIGEST_RECIPE, canonicalJson, compareCodeUnits, sha256 } from "./canonical-document.js";
 import { RunRecordStartError } from "./errors.js";
 import { harnessVersion } from "./harness-version.js";
+import { runLauncherCommand } from "./launcher-command.js";
 import { LIVE_TRANSCRIPTS, transcriptLine } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
 import { addUsageSummary, summariseUsage } from "./usage-summary.js";
@@ -46,7 +45,6 @@ import type { NamedTargetResolution, NamedTargets } from "./named-targets.js";
 import type { UsageSummary } from "./usage-summary.js";
 import type { WorktreeState } from "./worktree-isolation.js";
 
-const execFileAsync = promisify(execFile);
 /**
  * Run-record documents share a versioned vocabulary. An agent record's
  * `worktree.branch` names the branch checked out when the worktree was
@@ -2247,7 +2245,7 @@ async function queryOpenCodeVersion(archiveDir: string): Promise<string | null> 
 
 async function commandVersion(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string | null> {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, { timeout: 5_000, env });
+    const { stdout, stderr } = await runLauncherCommand(command, args, { timeoutMs: 5_000, ...(env !== undefined ? { env } : {}) });
     return (stdout || stderr).trim() || null;
   } catch {
     return null;
@@ -2256,7 +2254,7 @@ async function commandVersion(command: string, args: string[], env?: NodeJS.Proc
 
 async function git(args: string[], cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", ["--no-optional-locks", ...args], { cwd, timeout: 10_000, maxBuffer: 20 * 1024 * 1024 });
+    const { stdout } = await runLauncherCommand("git", ["--no-optional-locks", ...args], { cwd, timeoutMs: 10_000, maxOutputBytes: 20 * 1024 * 1024 });
     return stdout.trim();
   } catch {
     return null;

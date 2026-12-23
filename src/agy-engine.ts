@@ -30,7 +30,7 @@ import {
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
-import { launchEnvironment } from "./engine-environment.js";
+import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AcpExitedError,
   AcpProtocolError,
@@ -86,7 +86,7 @@ import type {
   PreviousAttemptFailure,
   StripPreparationContext
 } from "./engines.js";
-import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent } from "./types.js";
+import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 /**
  * The Antigravity engine: workers on Google's Antigravity CLI, each one an
@@ -251,6 +251,7 @@ export const AGY_PERMISSION_POLICY: AcpPermissionPolicy = (request) => acpPermis
 export interface AgyLaunch {
   /** The `agy` binary. Defaults to `agy` on the launch environment's PATH. */
   bin: string;
+  /** Read once for each server started: the adapter's reads the declared values kept in files. */
   env: NodeJS.ProcessEnv;
   commands: CommandContainment;
   clientInfo: { name: string; version: string };
@@ -323,13 +324,15 @@ class AgyWorker {
    */
   static async open(launch: AgyLaunch, settings: AgyWorkerSettings): Promise<AgyWorker> {
     let client: AcpClient;
+    let env: NodeJS.ProcessEnv;
     try {
+      env = launch.env;
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
         args: ["acp", ...customisationArgs(settings.customisation, settings.workspaces)],
         cwd: settings.cwd,
-        env: { ...launch.env, ...settings.guard?.env },
+        env: { ...env, ...settings.guard?.env },
         commands: launch.commands,
         clientInfo: launch.clientInfo,
         permissionPolicy: AGY_PERMISSION_POLICY,
@@ -352,7 +355,7 @@ class AgyWorker {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       const effort = await applySettings(session, settings);
-      const recordOf = (conversation: string): string => agyConversationRecordPath(launch.env, settings.cwd, conversation);
+      const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
       return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
@@ -1346,7 +1349,7 @@ export interface AgyEngineAdapterOptions {
   /** The `agy` binary. Defaults to `agy`, found on the launch environment's PATH. */
   bin?: string;
   /** The machine's declared variables for agy's processes. */
-  workerEnv?: Record<string, string>;
+  workerEnv?: Readonly<Record<string, WorkerVariable>>;
   /**
    * The run's command containment, which every `agy acp` process starts
    * inside. Omitted, the adapter owns containment of its own and closes it
@@ -1391,9 +1394,10 @@ export class AgyEngineAdapter implements EngineAdapter {
     this.#scheduler = new Scheduler(this.concurrency);
     this.#cwd = options.cwd ?? process.cwd();
     this.#ownsCommands = options.commands === undefined;
+    const readEnvironment = launchEnvironmentReader("agy", options.workerEnv);
     this.#launch = {
       bin: options.bin ?? "agy",
-      env: launchEnvironment("agy", options.workerEnv),
+      get env() { return readEnvironment(); },
       commands: options.commands ?? new CommandContainment(new NoWorkerScopes()),
       clientInfo: options.clientInfo ?? { name: "ensemble-workflows", version: "0" },
       ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
@@ -1401,7 +1405,7 @@ export class AgyEngineAdapter implements EngineAdapter {
       ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {})
     };
     this.#strips = new AgyStripPreparer({
-      env: this.#launch.env,
+      get env() { return readEnvironment(); },
       probe: (request) => readPromptSurface(this.#launch, request)
     });
   }

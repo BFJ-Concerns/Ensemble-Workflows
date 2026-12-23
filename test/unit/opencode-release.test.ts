@@ -4,11 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { CapabilityStripUnsupportedError, SubstrateRefusedError } from "../../src/errors.js";
+import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import {
+  CapabilityStripUnsupportedError, EngineShutdownError, LeanStartUnsupportedError, SubstrateRefusedError, failedTurnResultOf, partialWorkerTextOf
+} from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
-import { createRuntime, type EnsembleRuntime } from "../../src/runtime.js";
-import { testOpenCodeModels } from "../fixtures/opencode/models.js";
+import { createRuntime, EnsembleRuntime } from "../../src/runtime.js";
+import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/opencode/models.js";
 
 const fixture = (name: string) => readFile(path.join("test/fixtures/opencode", name), "utf8");
 
@@ -127,10 +130,10 @@ test("an opencode that cannot name its version is refused as the worker's substr
     const runner = new OpenCodeCliRunner(bin);
     const run = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" });
     await assert.rejects(run(), (error: unknown) => error instanceof SubstrateRefusedError &&
-      error.message === "`opencode --version` failed: no such interpreter");
+      error.message === "`opencode --version` failed with exit code 126: no such interpreter");
     // After a worker has run, the same trouble costs only its export.
     assert.deepEqual(await runner.exportSession("ses_a", directory), {
-      status: "command-failed", exitCode: null, signal: null, stderr: "`opencode --version` failed: no such interpreter"
+      status: "command-failed", exitCode: 126, signal: null, stderr: "`opencode --version` failed with exit code 126: no such interpreter"
     });
     await setVersion("opencode v2.6.7");
     assert.equal((await run()).exitCode, 0);
@@ -162,7 +165,8 @@ function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeo
       run: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, ...run }),
       exportSession: async () => exported === null
         ? { status: "command-failed", exitCode: 1, signal: null, stderr: "Session not found" }
-        : { status: "ok", stdout: exported }
+        : { status: "ok", stdout: exported },
+      deleteSession: async () => null
     }
   }).runAttempt({ attempt: 1 });
 }
@@ -178,9 +182,136 @@ test("an opencode 2 session gives the same answer and usage from its stream and 
     assert.equal(result.attemptFailure, undefined);
     assert.equal(result.text, "```text\n/work\nMARK-9316\n```");
     assert.deepEqual(result.tokenUsageEvents[0]?.last, {
-      cachedInputTokens: 5_292, cacheCreationInputTokens: 0, inputTokens: 53, outputTokens: 48, reasoningOutputTokens: 0, totalTokens: 5_393
+      cachedInputTokens: 5_292, cacheCreationInputTokens: 0, inputTokens: 5_348, outputTokens: 48, reasoningOutputTokens: 0, totalTokens: 10_688
     });
   }
+});
+
+test("an opencode attempt's spend is opencode's own total for the session, unless its messages show more", async () => {
+  const stdout = lines({ type: "step_start", sessionID: "ses_a", part: { type: "step-start" } });
+  const tokens = (input: number) => ({ input, output: 10, reasoning: 0, cache: { read: 0, write: 0 } });
+  const messages = [100, 200].map((input) => ({ type: "assistant", content: [{ type: "text", text: "answer" }], tokens: tokens(input) }));
+  for (const [info, total] of [[{ tokens: tokens(900) }, 910], [{ tokens: tokens(0) }, 320], [{}, 320]] as const) {
+    const result = await attempt({ stdout }, JSON.stringify({ info, messages }));
+    assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, total);
+  }
+});
+
+/** One session as each source tells it: the run's stream, and the export each release prints. */
+function session(...messages: Array<{ text?: string; finish: string; summary?: boolean }>): { stream: string; exports: string[] } {
+  const content = (text: string | undefined) => text === undefined ? [] : [{ type: "text", text }];
+  return {
+    stream: lines(...messages.flatMap(({ text, finish }) => [
+      { type: "step_start", sessionID: "ses_a", part: { type: "step-start" } },
+      ...content(text).map((part) => ({ type: "text", sessionID: "ses_a", part })),
+      { type: "step_finish", sessionID: "ses_a", part: { type: "step-finish", reason: finish } }
+    ])),
+    exports: [
+      JSON.stringify({ messages: messages.map(({ text, ...info }) => ({ info: { role: "assistant", ...info }, parts: content(text) })) }),
+      JSON.stringify({ messages: messages.map(({ text, ...fields }) => ({ type: "assistant", ...fields, content: content(text) })) })
+    ]
+  };
+}
+
+test("an opencode worker's answer is the text of the message that ended its turn, from either release's export and from the stream", async () => {
+  const narration = { text: "Looking at the file.", finish: "tool-calls" };
+  const answer = { text: "The answer.", finish: "stop" };
+  const silence = { finish: "stop" };
+  for (const [name, messages, expected] of [
+    ["narration before the answer", [narration, answer], answer.text],
+    ["an answer cut at the output limit", [narration, { text: "The ans", finish: "length" }], "The ans"],
+    ["a message with nothing to add after the answer", [narration, answer, silence], answer.text],
+    ["narration, then a final message with no text", [narration, silence], null],
+    ["an answer the worker then went back on with more work", [answer, narration, silence], null],
+    ["a turn that ended on tool calls", [narration], null]
+  ] as const) {
+    const { stream, exports } = session(...messages);
+    for (const exported of [null, ...exports]) {
+      const result = await attempt({ stdout: stream }, exported);
+      if (expected === null) {
+        assert.equal(result.attemptFailure?.kind, "empty-output", name);
+        assert.equal(result.text, messages.map((message) => "text" in message ? message.text : "").join(""), `${name}: the record keeps what was written`);
+      } else {
+        assert.equal(result.attemptFailure, undefined, name);
+        assert.equal(result.text, expected, name);
+      }
+    }
+  }
+});
+
+test("the summary opencode 1 writes when it compacts a session is not the worker's answer", async () => {
+  const { stream, exports } = session({ text: "The answer.", finish: "stop" }, { text: "## Goal", finish: "stop", summary: true }, { finish: "stop" });
+  assert.equal((await attempt({ stdout: stream }, exports[0]!)).text, "The answer.");
+});
+
+test("an opencode worker that only narrated is retried as one that gave an empty answer", async () => {
+  const runs = [session({ text: "Looking.", finish: "tool-calls" }, { finish: "stop" }), session({ text: "The answer.", finish: "stop" })];
+  const prompts: string[] = [];
+  const runtime = new EnsembleRuntime({
+    defaultMaxAttempts: 2,
+    engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
+      run: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { exitCode: 0, signal: null, stdout: runs[prompts.length - 1]!.stream, stderr: "", durationMs: 1 };
+      },
+      exportSession: async () => ({ status: "ok", stdout: runs[prompts.length - 1]!.exports[1]! }),
+      deleteSession: async () => null
+    } })])
+  });
+  assert.equal(await runtime.agent("answer", { engine: "opencode", model: testOpenCodeModels[0]!.key }), "The answer.");
+  assert.match(prompts[1]!, /empty-output/);
+  const [first] = runtime.lastAgentRecord()?.attempts ?? [];
+  assert.equal(first?.rawOutput, "Looking.");
+  assert.equal(first?.classification?.class, "output");
+});
+
+test("a refused strip or lean start on opencode throws, and no fallback entry takes the call", async () => {
+  const [first, second] = testOpenCodeModels;
+  assert.ok(first && second && first.providerModel !== second.providerModel);
+  for (const [asked, refusal] of [
+    [{ lean: true }, new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1")],
+    [{ strip: ["skills"] }, new CapabilityStripUnsupportedError("opencode", "skills", "`opencode debug config` failed with exit code 1")]
+  ] as const) {
+    const models: string[] = [];
+    const runtime = new EnsembleRuntime({
+      defaultMaxAttempts: 2,
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
+        run: async ({ providerModel }) => {
+          models.push(providerModel);
+          throw refusal;
+        },
+        exportSession: async () => assert.fail("no worker ran"),
+        deleteSession: async () => null
+      } })])
+    });
+    await assert.rejects(runtime.agent("answer", {
+      engine: "opencode", model: first.key, fallback: [{ engine: "opencode", model: second.key }],
+      ...("lean" in asked ? { lean: true } : { strip: ["skills"] })
+    }), (error: unknown) => error === refusal);
+    assert.deepEqual(models, [first.providerModel]);
+  }
+});
+
+test("an opencode attempt cut short keeps the text of every step it had finished", async () => {
+  const { stream } = session({ text: "First. ", finish: "tool-calls" }, { text: "Second.", finish: "tool-calls" });
+  await assert.rejects(attempt({ stdout: stream, exitCode: null, signal: "SIGTERM", deadlineExpired: true }, null, 50), (error: unknown) =>
+    partialWorkerTextOf(error) === "First. Second." && failedTurnResultOf(error)?.text === "First. Second.");
+  const failed = await attempt({ stdout: stream, stderr: "disk full", exitCode: 1 }, null);
+  assert.equal(failed.text, "First. Second.");
+
+  const invocation: OpenCodeEngineInvocation = new OpenCodeEngineInvocation({
+    prompt: "answer", cwd: process.cwd(), providerModel: "gateway/proof", modelKey: "proof", options: {},
+    runner: {
+      run: async () => {
+        void invocation.close();
+        return { exitCode: null, signal: "SIGTERM", stdout: stream, stderr: "", durationMs: 1 };
+      },
+      exportSession: async () => assert.fail("a cancelled run must not export"),
+      deleteSession: async () => null
+    }
+  });
+  await assert.rejects(invocation.runAttempt({ attempt: 1 }), (error: unknown) =>
+    error instanceof EngineShutdownError && partialWorkerTextOf(error) === "First. Second.");
 });
 
 const retrying = { type: "retry", sessionID: "ses_a", attempt: 1, error: { type: "provider.rate-limit", message: "slow down", status: 429 } };
@@ -236,7 +367,7 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
     const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
     assert.deepEqual(killed.attemptFailure, {
-      kind: "opencode-worker-lost", message: "opencode run failed with exit code signal SIGKILL"
+      kind: "opencode-worker-lost", message: "opencode run was ended by signal SIGKILL"
     });
     const interrupted = await attempt({ stdout }, exported);
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");

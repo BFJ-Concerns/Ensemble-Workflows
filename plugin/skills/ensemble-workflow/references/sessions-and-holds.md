@@ -73,7 +73,11 @@ them.
 
 **On `claude`**, follow-up turns are delivered through `tmux` and fail
 without it. A follow-up that begins with `/name` runs as a command, as an
-opening prompt does.
+opening prompt does. A follow-up that fails as `claude-valve-error` was
+never submitted, and is sent again in the same session within the
+attempt bound. One cause is another terminal attaching to the worker's
+session: see *Another terminal on a worker's session* under `claude` in
+[engines.md](engines.md).
 
 **Keeping the check.** A session gives one worker a long memory, which is
 also one family's view carried forward. Have a worker of another family
@@ -139,8 +143,10 @@ node <launcher> holds --all
 With no option, `holds` lists the inherited scope's holds, or every scope's
 when none is set. `--all` lists every scope, the shared default included.
 Each entry shows the hold's id, state, scope, verdicts and content, with the
-raising run's workflow name and phase. A hold is `open`, or `bounced` when a
-rejected answer is waiting to be corrected.
+raising run's workflow name and phase, and on its `answer:` lines one ready
+`holds answer` command for each verdict. A hold is `open`, or `bounced` when
+a rejected answer is waiting to be corrected; its `rejected:` line then gives
+the reason and the time.
 
 ```sh
 node <launcher> holds answer <hold-id> --verdict approve --note 'Looks right; go ahead.'
@@ -170,9 +176,9 @@ new answer was accepted or rejected. A rejected answer is consumed, and the
 hold is then listed `bounced` with the reason. That rejection stays on the
 hold until a later one replaces it, so it is about the answer you wrote
 only if it was made after you put that answer in place. Note the time you
-rename a correction into place and compare it with
-`answer_rejection.rejected_at` in `holds --json`; the plain listing does
-not show that time.
+rename a correction into place and compare it with the time on the
+listing's `rejected:` line, which is `answer_rejection.rejected_at` in
+`holds --json`.
 
 An accepted answer removes the hold. A hold also goes when its `timeoutMs`
 runs out, when its run ends, and when the run that raised it is found dead

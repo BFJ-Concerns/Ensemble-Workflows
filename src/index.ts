@@ -175,6 +175,7 @@ export type {
   RuntimeEvent,
   RuntimeOptions,
   RuntimeTransport,
+  CodexThreadAgentSettings,
   SessionTurnOptions,
   ThreadStartOptions,
   TokenAccountingMode,
@@ -182,7 +183,8 @@ export type {
   TokenUsageEvent,
   TurnResult,
   TurnStartOptions,
-  WorkerSessionOptions
+  WorkerSessionOptions,
+  WorkerVariable
 } from "./types.js";
 export { WorkerSession } from "./runtime.js";
 export type {

@@ -9,6 +9,20 @@ export interface OpenCodeRunSelection {
   cwd: string;
 }
 
+/**
+ * How a stopped worker's turn is kept from running on. opencode's background
+ * service, when it starts, resumes every session whose turn neither finished
+ * nor was cancelled: it tells the model to continue and runs what it asks for.
+ */
+export interface OpenTurnHandling {
+  /** How long `opencode run`, told to end, has to cancel its turn on the server it started. */
+  readonly cancelMs: number;
+  /** The exit code of an `opencode run` that was told to end and has cancelled its turn. */
+  readonly cancelledExitCode: number;
+  /** The command that deletes a session, and with it a turn that could not be cancelled. */
+  deleteArguments(sessionId: string): string[];
+}
+
 /** How one major release of the opencode CLI is driven. */
 export interface OpenCodeRelease {
   /**
@@ -20,6 +34,8 @@ export interface OpenCodeRelease {
   runArguments(selection: OpenCodeRunSelection): string[];
   /** The command that prints a finished session as JSON. */
   exportArguments(sessionId: string): string[];
+  /** For a release that takes a turn left open up again; absent, a stopped turn stays stopped. */
+  readonly openTurns?: OpenTurnHandling;
   /** Arranges the worker's stripped or lean configuration. */
   prepareLaunch(request: OpenCodeLaunchRequest): Promise<OpenCodeLaunchConfig>;
 }
@@ -48,6 +64,15 @@ export const OPENCODE_2: OpenCodeRelease = {
     "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, "--title", "ensemble-worker"
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  openTurns: {
+    // Told to end, opencode 2.6.7 exits in under a second, a running shell
+    // command that ignores SIGTERM included. Its server must outlive the
+    // cancellation: one ended first leaves the turn open.
+    cancelMs: 5_000,
+    cancelledExitCode: 143,
+    // A command without --standalone would start the service that resumes the turn.
+    deleteArguments: (sessionId) => ["--standalone", "session", "delete", sessionId]
+  },
   prepareLaunch: prepareOpenCode2Launch
 };
 

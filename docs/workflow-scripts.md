@@ -1042,6 +1042,18 @@ stderr shows a line for each failed worker:
 [codex] agent 3 (scan) failed after 3 attempts — <cause>
 ```
 
+An attempt that failed and is tried again on the same target has a line of its
+own, whether or not a later attempt answers, since what it spent and any change
+it made stand:
+
+```text
+[codex] agent 3 (scan) attempt 1 failed and is being tried again — <kind>: <message>
+```
+
+A message too long for its line is cut in the middle, at ` […] `, so that its
+cause and its advice stay; while the run is recorded, the line then ends with
+the path of the agent record that holds the whole message.
+
 A script that wants a failed call to stop the run checks for `null`.
 
 Two kinds of failure still throw, so that a broken script or a stopped run

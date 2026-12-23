@@ -85,7 +85,7 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     // operator open the archive to learn what stderr already knew.
     const attempts = context.lastAgentRecord?.attempts ?? [];
     const repeatsAttempt = attempts.some(attempt => attempt.failure?.message === error.message);
-    const lines = [repeatsAttempt ? "Agent failed without producing a result" : bounded(error.message)];
+    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message)];
     for (const attempt of attempts) {
       if (attempt.failure !== null) {
         const diagnosis = attempt.rawOutput === null ? "" : bounded(attempt.rawOutput);
@@ -95,12 +95,12 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
         // name tells them nothing the message does not, so it stays in the
         // archive.
         const kind = INTERNAL_CLASS_NAME.test(attempt.failure.kind) ? "" : ` (${attempt.failure.kind})`;
-        lines.push(`attempt ${attempt.attempt}${kind}: ${bounded(attempt.failure.message)}${workerDiagnosis}`);
+        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message)}${workerDiagnosis}`);
       }
     }
     const record = context.lastAgentRecord;
     if (context.archiveDir !== null && record !== null) {
-      lines.push(`full attempt evidence: ${context.archiveDir}/agents/${String(record.id).padStart(6, "0")}/agent.json`);
+      lines.push(`full attempt evidence: ${agentRecordFile(context.archiveDir, record.id)}`);
     }
     return lines;
   }
@@ -257,6 +257,28 @@ function bounded(text: string, limit = 400): string {
  */
 export function boundedEvidence(text: string, limit = 400): string {
   return bounded(text, limit);
+}
+
+/** The most of a failure's opening, where it says what happened, and of its close, where it says what to do. */
+const FAILURE_HEAD = 400;
+const FAILURE_TAIL = 400;
+
+/**
+ * A failure's message on one line, as `boundedEvidence` but cut in the
+ * middle: a failure names its cause first and its remedy last, and what it
+ * quotes — a terminal's screen, a list — lies between. `whole` names where
+ * the uncut message is, and is given only when something was cut.
+ */
+export function boundedFailure(text: string, whole: string | null = null): string {
+  const flat = bounded(text, Infinity);
+  if (flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
+  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} […] ${flat.slice(-FAILURE_TAIL).trimStart()}` +
+    (whole === null ? "" : ` (whole message: ${whole})`);
+}
+
+/** Where a run's archive keeps a worker's record. */
+export function agentRecordFile(archiveDir: string, agentId: number): string {
+  return `${archiveDir}/agents/${String(agentId).padStart(6, "0")}/agent.json`;
 }
 
 function isInterrupt(error: unknown): error is Error & { signal: string } {

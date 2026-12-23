@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { presentOperationalError, presentTerminalError } from "../../src/operator-diagnosis.js";
+import { boundedFailure, presentOperationalError, presentTerminalError } from "../../src/operator-diagnosis.js";
 import {
   AppServerExitedError,
   BudgetExceededError,
@@ -27,6 +27,21 @@ function interruptError(signal: string): Error {
   (error as Error & { signal: string }).signal = signal;
   return error;
 }
+
+test("a failure too long for its line keeps its cause and its advice, loses what it quotes, and says where the whole is", () => {
+  const cause = "reply valve failed to inject the follow-up turn: prompt editor did not finish copying within 30000ms; pane showed: ";
+  const advice = "; an editor other than the one Ensemble set ends this way too when it stays open where Ensemble cannot see it: " +
+    "another terminal attaching to the session can cause that";
+  const line = boundedFailure(`${cause}${"~ \n".repeat(400)}${advice}`, "/runs/abc/agents/000002/agent.json");
+  assert.ok(line.startsWith(cause), line);
+  assert.ok(line.endsWith(`${advice} (whole message: /runs/abc/agents/000002/agent.json)`), line);
+  assert.match(line, / \[…\] /);
+  assert.ok(line.length < 900);
+
+  // Nothing is cut from one that fits, so nothing is pointed at.
+  const listed = `agy still lists /home/someone/.gemini/skills/tide-tables: ${"its exclusions do not reach skills there, ".repeat(12)}`.trim();
+  assert.equal(boundedFailure(listed, "/runs/abc/agents/000002/agent.json"), listed);
+});
 
 test("an interrupt the user requested renders as one line, not a stack into the signal handler", () => {
   const line = presentTerminalError(interruptError("SIGINT"), { ...noContext, archiveDir: "/data/runs/abc" });

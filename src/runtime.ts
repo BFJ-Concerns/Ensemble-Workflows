@@ -66,7 +66,7 @@ import {
   WorktreeCreationError
 } from "./errors.js";
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
-import { boundedEvidence, presentOperationalError } from "./operator-diagnosis.js";
+import { boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
@@ -1947,7 +1947,7 @@ export class EnsembleRuntime {
           const target = boundedEvidence(`${engine}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedEvidence((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -2152,6 +2152,23 @@ export class EnsembleRuntime {
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
+      receivedAt: Date.now()
+    });
+  }
+
+  /**
+   * An attempt that failed and is being tried again on the same target,
+   * announced as the next attempt starts. The answer that may follow hides
+   * what the failed attempt spent and any change it made. Its account is on
+   * the record by now, and persisted. A run that is ending tries nothing
+   * again.
+   */
+  #announceRetry(engine: EngineName, record: RuntimeAgentRecord): void {
+    const failed = record.attempts.at(-1);
+    if (this.#closed || failed?.failure == null) return;
+    this.#emitEvent({
+      method: `${engine}/attemptRetried`,
+      params: { agentId: record.id, label: record.label, phase: record.phase, attempt: failed.attempt, failure: failed.failure },
       receivedAt: Date.now()
     });
   }
@@ -2916,6 +2933,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -3004,6 +3022,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);

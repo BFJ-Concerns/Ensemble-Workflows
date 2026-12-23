@@ -9,7 +9,8 @@ Once a worker has spawned, its call does not throw on the worker's account. It
 resolves the answer, or `null` when the attempts are spent. This covers bad
 output on every attempt, an availability failure no fallback entry answered,
 a transport error, a deadline, and a schema Codex rejected. Stderr carries
-one line for each failed worker:
+one line for each attempt that failed and was tried again, and one for each
+failed worker:
 
 ```text
 [codex] agent 3 (scan) failed after 3 attempts — <cause>

@@ -11,7 +11,7 @@ import type { SentinelManifestAttestation, SentinelWorkerOutcomes } from "./comp
 import { assertValidFallbackOption, MAX_TIMER_DELAY_MS } from "./engine-option-validation.js";
 import { describeError, HoldTimeoutError, InvalidAgentSchemaError, PreSpawnAuthorError } from "./errors.js";
 import { answerHold, defaultHoldsDirectory, enumerateHolds, holdListingState, resolveHoldScope } from "./holds.js";
-import { boundedEvidence, presentOperationalError, presentTerminalError } from "./operator-diagnosis.js";
+import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError, presentTerminalError } from "./operator-diagnosis.js";
 import { createRuntime } from "./index.js";
 import { checkWorkflowScriptPath, readWorkflowMeta, runWorkflowScript, WorkflowTimeoutError } from "./script-runner.js";
 import { StatusFileWriter } from "./status-file.js";
@@ -33,7 +33,7 @@ import type { ResourceRequirement } from "./resource-preflight.js";
 import type { RunProgress } from "./progress.js";
 import type { CompletedAgentOutput, EnsembleRuntime, ShutdownTally, UnfinishedLeg } from "./runtime.js";
 import type { StrippableCapability } from "./capability-stripping.js";
-import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema } from "./types.js";
+import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
 import type { Readable, Writable } from "node:stream";
 
 type InterruptSignal = "SIGINT" | "SIGTERM";
@@ -512,6 +512,10 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       announceRunRecord(runRecordWriter, stderr);
     }
 
+    const wholeFailure = (event: RuntimeEvent): string | null => {
+      const archiveDir = runRecordWriter?.archiveDir ?? null;
+      return archiveDir === null || typeof event.params.agentId !== "number" ? null : agentRecordFile(archiveDir, event.params.agentId);
+    };
     runtime.onEvent((event) => {
       if (event.method === "hold/raised") {
         const holdId = String(event.params.holdId);
@@ -635,7 +639,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const attempts = typeof event.params.attempts === "number" ? event.params.attempts : 0;
         const failure = event.params.failure as { kind?: unknown; message?: unknown } | undefined;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
         // A diagnosed failure (a deadline and its lever, a dead server and
         // how it died) reads as the diagnosis seam presents it — cause
         // first, detail indented beneath, the seam's own sanitisation
@@ -657,6 +661,17 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}\n`);
         return;
       }
+      if (event.method.endsWith("/attemptRetried")) {
+        const engine = event.method.slice(0, -"/attemptRetried".length);
+        const agentId = typeof event.params.agentId === "number" ? event.params.agentId : "?";
+        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
+        const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
+        const failure = event.params.failure as { kind?: unknown; message?: unknown } | undefined;
+        const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        stderr.write(`[${engine}] agent ${agentId}${label} attempt ${attempt} failed and is being tried again — ${kind}: ${message}\n`);
+        return;
+      }
       if (event.method.endsWith("/chainAdvanced")) {
         const engine = event.method.slice(0, -"/chainAdvanced".length);
         const agentId = typeof event.params.agentId === "number" ? event.params.agentId : "?";
@@ -671,7 +686,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           // The app-server's stderr tail is context, not an attribution of
           // its exit to whichever warning happened to be printed last.
           const raw = typeof refusal.failure?.message === "string" ? refusal.failure.message : "";
-          const message = boundedEvidence(raw.replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), wholeFailure(event));
           return `${targetName(refusal.target)} (${rule}): ${kind}: ${message}`;
         });
         stderr.write(
@@ -686,7 +701,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure as { kind?: unknown; message?: unknown } | null | undefined;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
         const classification = event.params.classification as { class?: unknown; rule?: unknown } | undefined;
         const failureClass = classification?.class === "output" ? "output" : "unclassified";
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";

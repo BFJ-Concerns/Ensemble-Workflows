@@ -18475,18 +18475,18 @@ function diagnose(error, context) {
   if (error instanceof Error && error.name === "SingleAgentFailedError") {
     const attempts = context.lastAgentRecord?.attempts ?? [];
     const repeatsAttempt = attempts.some((attempt) => attempt.failure?.message === error.message);
-    const lines = [repeatsAttempt ? "Agent failed without producing a result" : bounded(error.message)];
+    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message)];
     for (const attempt of attempts) {
       if (attempt.failure !== null) {
         const diagnosis = attempt.rawOutput === null ? "" : bounded(attempt.rawOutput);
         const workerDiagnosis = diagnosis === "" ? "" : `; worker diagnosis: ${diagnosis}`;
         const kind = INTERNAL_CLASS_NAME.test(attempt.failure.kind) ? "" : ` (${attempt.failure.kind})`;
-        lines.push(`attempt ${attempt.attempt}${kind}: ${bounded(attempt.failure.message)}${workerDiagnosis}`);
+        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message)}${workerDiagnosis}`);
       }
     }
     const record = context.lastAgentRecord;
     if (context.archiveDir !== null && record !== null) {
-      lines.push(`full attempt evidence: ${context.archiveDir}/agents/${String(record.id).padStart(6, "0")}/agent.json`);
+      lines.push(`full attempt evidence: ${agentRecordFile(context.archiveDir, record.id)}`);
     }
     return lines;
   }
@@ -18576,6 +18576,16 @@ function bounded(text, limit = 400) {
 }
 function boundedEvidence(text, limit = 400) {
   return bounded(text, limit);
+}
+var FAILURE_HEAD = 400;
+var FAILURE_TAIL = 400;
+function boundedFailure(text, whole = null) {
+  const flat = bounded(text, Infinity);
+  if (flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
+  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} [\u2026] ${flat.slice(-FAILURE_TAIL).trimStart()}` + (whole === null ? "" : ` (whole message: ${whole})`);
+}
+function agentRecordFile(archiveDir, agentId) {
+  return `${archiveDir}/agents/${String(agentId).padStart(6, "0")}/agent.json`;
 }
 function isInterrupt(error) {
   return error instanceof Error && error.name === "WorkflowInterruptedError" && typeof error.signal === "string";
@@ -33394,7 +33404,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           const target = boundedEvidence(`${engine2}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedEvidence((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -33537,6 +33547,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
+      receivedAt: Date.now()
+    });
+  }
+  /**
+   * An attempt that failed and is being tried again on the same target,
+   * announced as the next attempt starts. The answer that may follow hides
+   * what the failed attempt spent and any change it made. Its account is on
+   * the record by now, and persisted. A run that is ending tries nothing
+   * again.
+   */
+  #announceRetry(engine, record) {
+    const failed = record.attempts.at(-1);
+    if (this.#closed || failed?.failure == null) return;
+    this.#emitEvent({
+      method: `${engine}/attemptRetried`,
+      params: { agentId: record.id, label: record.label, phase: record.phase, attempt: failed.attempt, failure: failed.failure },
       receivedAt: Date.now()
     });
   }
@@ -34168,6 +34194,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -34237,6 +34264,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -42385,6 +42413,10 @@ async function runEnsembleCli(argv, options = {}) {
       runtime.setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
     }
+    const wholeFailure = (event) => {
+      const archiveDir = runRecordWriter?.archiveDir ?? null;
+      return archiveDir === null || typeof event.params.agentId !== "number" ? null : agentRecordFile(archiveDir, event.params.agentId);
+    };
     runtime.onEvent((event) => {
       if (event.method === "hold/raised") {
         const holdId = String(event.params.holdId);
@@ -42507,7 +42539,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempts = typeof event.params.attempts === "number" ? event.params.attempts : 0;
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
         const diagnosis = typeof event.params.diagnosis === "string" ? event.params.diagnosis : null;
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
@@ -42517,6 +42549,18 @@ async function runEnsembleCli(argv, options = {}) {
         const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused2} refused target${refused2 === 1 ? "" : "s"}`;
         const outcome = targetsTried !== null && targetsTried > 1 ? `${chainCount} across ${targetsTried} chain targets \u2014 the last target's failure: ${account}` : `${count} \u2014 ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}
+`);
+        return;
+      }
+      if (event.method.endsWith("/attemptRetried")) {
+        const engine = event.method.slice(0, -"/attemptRetried".length);
+        const agentId = typeof event.params.agentId === "number" ? event.params.agentId : "?";
+        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
+        const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
+        const failure = event.params.failure;
+        const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        stderr.write(`[${engine}] agent ${agentId}${label} attempt ${attempt} failed and is being tried again \u2014 ${kind}: ${message}
 `);
         return;
       }
@@ -42532,7 +42576,7 @@ async function runEnsembleCli(argv, options = {}) {
           const kind = typeof refusal2.failure?.kind === "string" ? boundedEvidence(refusal2.failure.kind) : "unknown";
           const rule = typeof refusal2.classification?.rule === "string" ? boundedEvidence(refusal2.classification.rule) : "unmatched";
           const raw = typeof refusal2.failure?.message === "string" ? refusal2.failure.message : "";
-          const message = boundedEvidence(raw.replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), wholeFailure(event));
           return `${targetName(refusal2.target)} (${rule}): ${kind}: ${message}`;
         });
         stderr.write(
@@ -42548,7 +42592,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
         const classification = event.params.classification;
         const failureClass = classification?.class === "output" ? "output" : "unclassified";
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";

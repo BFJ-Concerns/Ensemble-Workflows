@@ -24462,6 +24462,10 @@ var LazyCodexAppServerTransport = class {
     const transport = await this.#transport();
     return transport.listSkills(cwd);
   }
+  async readThreadAgentSettings(threadId, cwd) {
+    const transport = await this.#transport();
+    return transport.readThreadAgentSettings(threadId, cwd);
+  }
   async runTurn(threadId, prompt, options) {
     const transport = await this.#transport();
     return transport.runTurn(threadId, prompt, options);
@@ -24519,6 +24523,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #pending = /* @__PURE__ */ new Map();
   #turns = /* @__PURE__ */ new Map();
   #transcripts = /* @__PURE__ */ new Map();
+  /** Each worker directory's skill names as last settled, or the first discovery still settling them. */
+  #settledSkills = /* @__PURE__ */ new Map();
   /**
    * Each open thread's served identity as its `thread/start` answer reported
    * it — the model and reasoning effort the thread runs at for its whole
@@ -24674,38 +24680,42 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     };
   }
   async listModels() {
+    return (await this.#requestEveryPage("model/list", { includeHidden: true })).map((entry) => {
+      const model = asJsonObject(entry);
+      const name = model?.model;
+      const efforts = model?.supportedReasoningEfforts;
+      if (typeof name !== "string" || name.length === 0 || !Array.isArray(efforts)) {
+        throw new AppServerRequestError("model/list", {
+          code: "invalid_response",
+          message: "a model entry omitted its name or its supported reasoning efforts"
+        });
+      }
+      return {
+        model: name,
+        isDefault: model?.isDefault === true,
+        supportedReasoningEfforts: efforts.map((effort) => asJsonObject(effort)?.reasoningEffort).filter((effort) => typeof effort === "string" && effort.length > 0)
+      };
+    });
+  }
+  /** Every entry of a listing the app-server serves in cursor-linked pages. */
+  async #requestEveryPage(method, params) {
     const listed = [];
     const cursors = /* @__PURE__ */ new Set();
     let cursor = null;
     do {
-      const result = asJsonObject(await this.#request("model/list", { includeHidden: true, ...cursor !== null ? { cursor } : {} }));
+      const result = asJsonObject(await this.#request(method, { ...params, ...cursor !== null ? { cursor } : {} }));
       const entries = result?.data;
       if (!Array.isArray(entries)) {
-        throw new AppServerRequestError("model/list", {
+        throw new AppServerRequestError(method, {
           code: "invalid_response",
-          message: "response omitted the model entries"
+          message: "response omitted the listed entries"
         });
       }
-      for (const entry of entries) {
-        const model = asJsonObject(entry);
-        const name = model?.model;
-        const efforts = model?.supportedReasoningEfforts;
-        if (typeof name !== "string" || name.length === 0 || !Array.isArray(efforts)) {
-          throw new AppServerRequestError("model/list", {
-            code: "invalid_response",
-            message: "a model entry omitted its name or its supported reasoning efforts"
-          });
-        }
-        listed.push({
-          model: name,
-          isDefault: model?.isDefault === true,
-          supportedReasoningEfforts: efforts.map((effort) => asJsonObject(effort)?.reasoningEffort).filter((effort) => typeof effort === "string" && effort.length > 0)
-        });
-      }
+      listed.push(...entries);
       const next = result?.nextCursor;
       cursor = typeof next === "string" && next.length > 0 ? next : null;
       if (cursor !== null && cursors.has(cursor)) {
-        throw new AppServerRequestError("model/list", {
+        throw new AppServerRequestError(method, {
           code: "invalid_response",
           message: `pagination repeated the cursor ${JSON.stringify(cursor)}`
         });
@@ -24716,13 +24726,57 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     } while (cursor !== null);
     return listed;
   }
+  async readThreadAgentSettings(threadId, cwd = this.cwd) {
+    const [features, configuration] = await Promise.all([
+      this.#requestEveryPage("experimentalFeature/list", { threadId }),
+      this.#request("config/read", { cwd })
+    ]);
+    const multiAgentV2 = features.map(asJsonObject).find((feature) => feature?.name === "multi_agent_v2")?.enabled;
+    const result = asJsonObject(configuration);
+    const config = asJsonObject(result?.config);
+    if (config === null) {
+      throw new AppServerRequestError("config/read", {
+        code: "invalid_response",
+        message: "response omitted the configuration"
+      });
+    }
+    const agentsEnabled = asJsonObject(config.agents)?.enabled;
+    const layer = asJsonObject(asJsonObject(asJsonObject(result?.origins)?.["agents.enabled"])?.name)?.type;
+    return {
+      multiAgentV2: typeof multiAgentV2 === "boolean" ? multiAgentV2 : null,
+      agentsEnabled: typeof agentsEnabled === "boolean" ? { value: agentsEnabled, layer: typeof layer === "string" ? layer : null } : null
+    };
+  }
+  /**
+   * The first call for a directory waits for Codex's own discovery to
+   * settle. A later one lists the skills once more, so one added during the
+   * run is in its answer, and waits only where that listing holds a new name.
+   */
   async listSkills(cwd = this.cwd) {
+    const settling = this.#settledSkills.get(cwd);
+    if (settling === void 0) {
+      const first = this.#settleSkills(cwd);
+      this.#settledSkills.set(cwd, first);
+      first.catch(() => this.#settledSkills.delete(cwd));
+      return first;
+    }
+    const names = await this.#settleSkills(cwd, await settling);
+    this.#settledSkills.set(cwd, Promise.resolve(names));
+    return names;
+  }
+  /**
+   * Samples the skill listing until it settles. `known` is a set that has
+   * already settled: its names stay in the answer whatever a sample omits,
+   * and a sample adding none settles at once.
+   */
+  async #settleSkills(cwd, known) {
     const startedAt = Date.now();
-    let previousNames;
-    let observedExpansion = false;
+    let previousNames = known;
+    let observedExpansion = known !== void 0;
     let unchangedSinceFirstSample = true;
     for (let attempt = 1; attempt <= MAX_SKILL_DISCOVERY_ATTEMPTS; attempt += 1) {
-      const names = await this.#listSkillsOnce(cwd);
+      const listed = await this.#listSkillsOnce(cwd);
+      const names = known === void 0 ? listed : [.../* @__PURE__ */ new Set([...known, ...listed])].sort();
       if (observedExpansion && previousNames !== void 0 && sameStrings(previousNames, names)) {
         return names;
       }
@@ -25759,6 +25813,66 @@ var ClaudeStripPreparer = class {
     }
   }
 };
+
+// src/codex-strip.ts
+async function codexStripOverlay(strip, transport, cwd) {
+  const strippedAgents = strip?.includes("agents") === true;
+  const strippedSkills = strip?.includes("skills") === true;
+  if (!strippedAgents && !strippedSkills) {
+    return void 0;
+  }
+  return {
+    // Codex ignores agents.enabled=false while its multi_agent_v2 feature is
+    // on, so the overlay also turns off a feature the operator may have set.
+    ...strippedAgents ? { agents: { enabled: false }, features: { multi_agent_v2: false } } : {},
+    ...strippedSkills ? {
+      skills: {
+        bundled: { enabled: false },
+        config: (await installedSkillNames(transport, cwd)).map((name) => ({ name, enabled: false }))
+      }
+    } : {}
+  };
+}
+async function installedSkillNames(transport, cwd) {
+  if (transport.listSkills === void 0) {
+    throw new CapabilityStripUnsupportedError(
+      "codex",
+      "skills",
+      "the transport cannot retrieve the app-server's stabilised skill discovery result"
+    );
+  }
+  return transport.listSkills(cwd);
+}
+var LAYERS_BELOW_THREAD_OVERLAY = /* @__PURE__ */ new Set([
+  "packagedDefaults",
+  "mdm",
+  "system",
+  "enterpriseManaged",
+  "user",
+  "project",
+  "sessionFlags"
+]);
+async function requireAgentToolsWithheld(strip, transport, threadId, cwd) {
+  if (strip?.includes("agents") !== true) {
+    return;
+  }
+  const retained = transport.readThreadAgentSettings === void 0 ? "the transport cannot read back a started thread's agent settings" : agentToolsRetainedBy(await transport.readThreadAgentSettings(threadId, cwd));
+  if (retained !== null) {
+    throw new CapabilityStripUnsupportedError("codex", "agents", retained);
+  }
+}
+function agentToolsRetainedBy({ multiAgentV2, agentsEnabled }) {
+  if (multiAgentV2 === null) {
+    return "Codex does not report whether the started thread has its multi_agent_v2 feature";
+  }
+  if (multiAgentV2) {
+    return "Codex reports its multi_agent_v2 feature still on for the started thread, which keeps the agent tools; a managed Codex configuration (requirements.toml or managed_config.toml) can hold it on";
+  }
+  if (agentsEnabled?.value === true && !LAYERS_BELOW_THREAD_OVERLAY.has(agentsEnabled.layer ?? "")) {
+    return `Codex's configuration sets agents.enabled to true in a layer that outranks the thread's own settings (${agentsEnabled.layer ?? "one Codex does not name"}), which keeps the agent tools`;
+  }
+  return null;
+}
 
 // src/acp-client.ts
 import { createInterface as createInterface2 } from "node:readline";
@@ -30655,49 +30769,6 @@ var EngineRegistry = class {
     }
   }
 };
-async function codexThreadConfig(strip, transport, cwd) {
-  const strippedAgents = strip?.includes("agents") === true;
-  const strippedSkills = strip?.includes("skills") === true;
-  if (!strippedAgents && !strippedSkills) {
-    return void 0;
-  }
-  return {
-    // Codex ignores agents.enabled=false while its multi_agent_v2 feature is
-    // on, so the overlay also turns off a feature the operator may have set.
-    ...strippedAgents ? { agents: { enabled: false }, features: { multi_agent_v2: false } } : {},
-    ...strippedSkills ? {
-      skills: {
-        bundled: { enabled: false },
-        config: (await discoveredCodexSkillNames(transport, cwd)).map((name) => ({ name, enabled: false }))
-      }
-    } : {}
-  };
-}
-var codexSkillDiscoveryCache = /* @__PURE__ */ new WeakMap();
-function discoveredCodexSkillNames(transport, cwd) {
-  const listSkills = transport.listSkills;
-  if (listSkills === void 0) {
-    throw new CapabilityStripUnsupportedError(
-      "codex",
-      "skills",
-      "the transport cannot retrieve the app-server's stabilised skill discovery result"
-    );
-  }
-  let byCwd = codexSkillDiscoveryCache.get(transport);
-  if (byCwd === void 0) {
-    byCwd = /* @__PURE__ */ new Map();
-    codexSkillDiscoveryCache.set(transport, byCwd);
-  }
-  const key = cwd ?? "";
-  const cached = byCwd.get(key);
-  if (cached !== void 0) {
-    return cached;
-  }
-  const discovery = listSkills.call(transport, cwd);
-  byCwd.set(key, discovery);
-  discovery.catch(() => byCwd.delete(key));
-  return discovery;
-}
 var CodexEngineAdapter = class {
   name = "codex";
   concurrency;
@@ -30713,26 +30784,32 @@ var CodexEngineAdapter = class {
    *   Codex then withholds the tool group holding `spawn_agent`
    *   (`multi_agent_v1`, or `collaboration` under the feature) and
    *   `list_agent_models`, which it registers only beside `spawn_agent`.
+   *   Managed configuration can outrank the overlay, so both settings are
+   *   read back from the started thread before it is given a turn.
    * - `skills`: there is no dedicated skill tool on these versions. Skills
    *   appear as an instruction listing; a `$name` mention invokes a skill
    *   by injecting its body. Disabling bundled skills and every discovered
    *   name removes both the listing and the invoked body, including a
    *   seeded body token. Shell reads are outside this capability boundary.
+   *   Codex reports no thread's own skills, so this overlay is set and not
+   *   read back. No configuration layer outranks its deny rules.
    *
    * Discovery still has no protocol-level completion signal. Fresh
    * `skills/list` calls must grow then repeat, or remain unchanged across
    * every sample (up to 10 at 1000 ms spacing). A shrink after growth is
-   * rejected. This timing heuristic can under-strip a future multi-stage
-   * discovery; the boundary test must keep running on Codex upgrades.
+   * rejected. Once a directory's set has settled, each later stripped thread
+   * there lists it again and denies what has been added. This timing
+   * heuristic can under-strip a future multi-stage discovery; the boundary
+   * test must keep running on Codex upgrades.
    */
   capabilities = {
     skills: {
       route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade)"
+      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
     },
     agents: {
       route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models"
+      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; both settings are read back from the started thread before its first turn"
     }
   };
   leanStart = {
@@ -31187,13 +31264,15 @@ async function createDefaultEngineRegistry(options) {
 }
 async function openCodexThread(transport, options, cwd) {
   try {
-    const threadConfig = await codexThreadConfig(options.strip, transport, cwd);
-    return await transport.openThread({
+    const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
+    const threadId = await transport.openThread({
       ...cwd !== void 0 ? { cwd } : {},
       ...options.model !== void 0 ? { model: options.model } : {},
       ...options.effort !== void 0 ? { effort: options.effort } : {},
       ...threadConfig !== void 0 ? { threadConfig } : {}
     });
+    await requireAgentToolsWithheld(options.strip, transport, threadId, cwd);
+    return threadId;
   } catch (error) {
     if (error instanceof AppServerStartupTimeoutError || error instanceof AppServerExitedError) {
       const refused2 = new CodexSubstrateRefusedError(cwd, error, presentOperationalError(error) ?? error.message);
@@ -33452,6 +33531,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       lean: record.lean !== null
     });
     const failedResult = failedTurnResultOf(error);
+    if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
+      record.strip = { ...record.strip, enforcement: {} };
+    }
     if (observed2.kind === "effort-rejected") {
       if (failedResult !== null) delete failedResult.resolvedEffort;
       record.resolvedEffort = null;

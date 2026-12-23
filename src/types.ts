@@ -594,6 +594,17 @@ export interface CodexModelListing {
   supportedReasoningEfforts: readonly string[];
 }
 
+export interface CodexThreadAgentSettings {
+  /** The thread's own `multi_agent_v2` feature, or null where Codex does not list that feature. */
+  multiAgentV2: boolean | null;
+  /**
+   * `agents.enabled` as Codex's configuration files set it for the thread's
+   * directory, without the thread's own overlay, and the type of the layer
+   * it comes from (null where Codex names none). Null where no file sets it.
+   */
+  agentsEnabled: { value: boolean; layer: string | null } | null;
+}
+
 export interface RuntimeTransport {
   listModels?(): Promise<readonly CodexModelListing[]>;
   readonly cwd: string;
@@ -603,8 +614,18 @@ export interface RuntimeTransport {
    * Intentional close is not a failure. Returns an unsubscribe function.
    */
   onTermination?(listener: (error: Error) => void): () => void;
-  /** The Codex app-server's stabilised skill discovery result for a worker cwd. */
+  /**
+   * The Codex app-server's stabilised skill discovery result for a worker
+   * cwd. Asked as each thread stripped of skills starts, so an answer must
+   * include a skill added since the last one.
+   */
   listSkills?(cwd?: string): Promise<readonly string[]>;
+  /**
+   * What the app-server reports of the settings that decide whether a
+   * started thread has agent tools. Asked of each thread stripped of agents
+   * before its first turn; a transport without it refuses that strip.
+   */
+  readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;
   runTurn(threadId: string, prompt: string, options: TurnStartOptions): Promise<TurnResult>;
   close(): Promise<void>;

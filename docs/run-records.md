@@ -965,6 +965,8 @@ The fields present throughout a record's lifetime are:
 - `strip`: requested capability names and how each was enforced. For an
   engine that prepares a live strip, `enforcement` is empty until preparation
   succeeds; a refused preparation claims no enforcement or live inventory.
+  `enforcement` is also empty where the engine refused the strip as the
+  worker started or while it ran.
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
   agy's `agents` detail names the built-in tools the worker kept, and its

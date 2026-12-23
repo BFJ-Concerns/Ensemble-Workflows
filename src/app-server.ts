@@ -30,6 +30,7 @@ import type {
   RuntimeEvent,
   RuntimeTransport,
   CodexModelListing,
+  CodexThreadAgentSettings,
   ThreadStartOptions,
   TokenUsageEvent,
   TurnResult,
@@ -227,6 +228,11 @@ export class LazyCodexAppServerTransport implements RuntimeTransport {
     return transport.listSkills(cwd);
   }
 
+  async readThreadAgentSettings(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings> {
+    const transport = await this.#transport();
+    return transport.readThreadAgentSettings(threadId, cwd);
+  }
+
   async runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
     const transport = await this.#transport();
     return transport.runTurn(threadId, prompt, options);
@@ -293,6 +299,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
   #pending = new Map<number, PendingRequest>();
   #turns = new Map<string, TurnState>();
   #transcripts = new Map<string, ThreadTranscript>();
+  /** Each worker directory's skill names as last settled, or the first discovery still settling them. */
+  readonly #settledSkills = new Map<string, Promise<readonly string[]>>();
   /**
    * Each open thread's served identity as its `thread/start` answer reported
    * it — the model and reasoning effort the thread runs at for its whole
@@ -470,42 +478,47 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   async listModels(): Promise<readonly CodexModelListing[]> {
-    const listed: CodexModelListing[] = [];
+    return (await this.#requestEveryPage("model/list", { includeHidden: true })).map((entry) => {
+      const model = asJsonObject(entry);
+      const name = model?.model;
+      const efforts = model?.supportedReasoningEfforts;
+      if (typeof name !== "string" || name.length === 0 || !Array.isArray(efforts)) {
+        throw new AppServerRequestError("model/list", {
+          code: "invalid_response",
+          message: "a model entry omitted its name or its supported reasoning efforts"
+        });
+      }
+      return {
+        model: name,
+        isDefault: model?.isDefault === true,
+        supportedReasoningEfforts: efforts
+          .map((effort) => asJsonObject(effort)?.reasoningEffort)
+          .filter((effort): effort is string => typeof effort === "string" && effort.length > 0)
+      };
+    });
+  }
+
+  /** Every entry of a listing the app-server serves in cursor-linked pages. */
+  async #requestEveryPage(method: string, params: JsonObject): Promise<unknown[]> {
+    const listed: unknown[] = [];
     const cursors = new Set<string>();
     let cursor: string | null = null;
     do {
-      const result = asJsonObject(await this.#request("model/list", { includeHidden: true, ...(cursor !== null ? { cursor } : {}) }));
+      const result = asJsonObject(await this.#request(method, { ...params, ...(cursor !== null ? { cursor } : {}) }));
       const entries = result?.data;
       if (!Array.isArray(entries)) {
-        throw new AppServerRequestError("model/list", {
+        throw new AppServerRequestError(method, {
           code: "invalid_response",
-          message: "response omitted the model entries"
+          message: "response omitted the listed entries"
         });
       }
-      for (const entry of entries) {
-        const model = asJsonObject(entry);
-        const name = model?.model;
-        const efforts = model?.supportedReasoningEfforts;
-        if (typeof name !== "string" || name.length === 0 || !Array.isArray(efforts)) {
-          throw new AppServerRequestError("model/list", {
-            code: "invalid_response",
-            message: "a model entry omitted its name or its supported reasoning efforts"
-          });
-        }
-        listed.push({
-          model: name,
-          isDefault: model?.isDefault === true,
-          supportedReasoningEfforts: efforts
-            .map((effort) => asJsonObject(effort)?.reasoningEffort)
-            .filter((effort): effort is string => typeof effort === "string" && effort.length > 0)
-        });
-      }
+      listed.push(...(entries as unknown[]));
       const next = result?.nextCursor;
       cursor = typeof next === "string" && next.length > 0 ? next : null;
       // A server that hands back a cursor it already answered would page
       // forever; the per-request timeout bounds each page, not the loop.
       if (cursor !== null && cursors.has(cursor)) {
-        throw new AppServerRequestError("model/list", {
+        throw new AppServerRequestError(method, {
           code: "invalid_response",
           message: `pagination repeated the cursor ${JSON.stringify(cursor)}`
         });
@@ -517,13 +530,60 @@ export class CodexAppServerTransport implements RuntimeTransport {
     return listed;
   }
 
+  async readThreadAgentSettings(threadId: string, cwd = this.cwd): Promise<CodexThreadAgentSettings> {
+    const [features, configuration] = await Promise.all([
+      this.#requestEveryPage("experimentalFeature/list", { threadId }),
+      this.#request("config/read", { cwd })
+    ]);
+    const multiAgentV2 = features.map(asJsonObject).find((feature) => feature?.name === "multi_agent_v2")?.enabled;
+    const result = asJsonObject(configuration);
+    const config = asJsonObject(result?.config);
+    if (config === null) {
+      throw new AppServerRequestError("config/read", {
+        code: "invalid_response",
+        message: "response omitted the configuration"
+      });
+    }
+    const agentsEnabled = asJsonObject(config.agents)?.enabled;
+    const layer = asJsonObject(asJsonObject(asJsonObject(result?.origins)?.["agents.enabled"])?.name)?.type;
+    return {
+      multiAgentV2: typeof multiAgentV2 === "boolean" ? multiAgentV2 : null,
+      agentsEnabled:
+        typeof agentsEnabled === "boolean" ? { value: agentsEnabled, layer: typeof layer === "string" ? layer : null } : null
+    };
+  }
+
+  /**
+   * The first call for a directory waits for Codex's own discovery to
+   * settle. A later one lists the skills once more, so one added during the
+   * run is in its answer, and waits only where that listing holds a new name.
+   */
   async listSkills(cwd = this.cwd): Promise<readonly string[]> {
+    const settling = this.#settledSkills.get(cwd);
+    if (settling === undefined) {
+      const first = this.#settleSkills(cwd);
+      this.#settledSkills.set(cwd, first);
+      first.catch(() => this.#settledSkills.delete(cwd));
+      return first;
+    }
+    const names = await this.#settleSkills(cwd, await settling);
+    this.#settledSkills.set(cwd, Promise.resolve(names));
+    return names;
+  }
+
+  /**
+   * Samples the skill listing until it settles. `known` is a set that has
+   * already settled: its names stay in the answer whatever a sample omits,
+   * and a sample adding none settles at once.
+   */
+  async #settleSkills(cwd: string, known?: readonly string[]): Promise<readonly string[]> {
     const startedAt = Date.now();
-    let previousNames: readonly string[] | undefined;
-    let observedExpansion = false;
+    let previousNames = known;
+    let observedExpansion = known !== undefined;
     let unchangedSinceFirstSample = true;
     for (let attempt = 1; attempt <= MAX_SKILL_DISCOVERY_ATTEMPTS; attempt += 1) {
-      const names = await this.#listSkillsOnce(cwd);
+      const listed = await this.#listSkillsOnce(cwd);
+      const names = known === undefined ? listed : [...new Set([...known, ...listed])].sort();
       if (observedExpansion && previousNames !== undefined && sameStrings(previousNames, names)) {
         return names;
       }

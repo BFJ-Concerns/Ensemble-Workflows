@@ -889,7 +889,15 @@ The fields present throughout a record's lifetime are:
   opencode reports no served identity, so its `resolved_model` is the
   configured `provider_model` the worker was launched with, and its
   `resolved_effort` is `null`: the model and variant in an opencode session's
-  export are the ones it was asked for. zcode reports the
+  export are the ones it was asked for. The route is recorded once opencode's
+  output names the worker's session, or once the attempt ends by itself, at
+  its own `timeoutMs` or at a bound on its output or retries. So
+  `resolved_model` is `null` where opencode had named no session when the run's
+  ending (an interrupt or the whole-run timeout) cut the attempt short or its
+  launcher was killed, though the worker may have started, and where the call
+  was refused before a worker was launched. It is `null` too where the run's
+  ending cut an opencode 2 attempt short and its session could not then be
+  deleted. zcode reports the
   provider and model each model request went to, recorded as
   `provider/model`, and the reasoning level a request reports as effective,
   which stands until a request of the same model reports another; it is
@@ -1062,8 +1070,9 @@ The fields present throughout a record's lifetime are:
     `null` where there is none: no text was received, no answer was accepted,
     or the engine did not report the model or the effort. Two differ, as on
     the agent record: a completed turn that wrote nothing has a `raw_output`
-    of `""`, and the `resolved_model` of an opencode attempt whose worker ran
-    is the route it was launched with.
+    of `""`, and the `resolved_model` of an opencode attempt is the route it
+    was launched with, or `null` in the cases given there, some of which had a
+    worker running.
   - `effort_resolution`: the target's harness resolution, with the same shape
     as the agent-level field; `null` for omitted effort or a raw opencode
     variant. An abandoned attempt retains the resolution persisted at start.
@@ -1431,7 +1440,7 @@ breakdown, which then has `unreadable`.
 fallback chain crossed engines books each attempt under the engine that ran
 it. The literal `"unresolved"` is used when no served model was ever learned,
 never the requested model; for opencode the served model is the configured
-`provider_model`, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
+`provider_model` once `resolved_model` records it, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
 model its own session ran on, so one attempt can book under several leaves. A run whose agents started no attempt has an empty roll-up.
 Figures are never summed across engines.
 

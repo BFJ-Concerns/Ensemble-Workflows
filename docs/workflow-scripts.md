@@ -605,7 +605,9 @@ The run record shows what each engine actually served: `resolved_model` and
 `resolved_effort` come from the engine's own report — Codex's answer when the
 thread starts, Claude Code's transcript — and are `null` when it reports none.
 opencode reports no served model or effort, so its `resolved_model` is the
-configured `provider_model` and its `resolved_effort` is `null`. agy reports the model and thought level its session is set
+configured `provider_model` and its `resolved_effort` is `null`. An attempt the
+run's ending cut short before opencode named its session has a `resolved_model`
+of `null` as well. agy reports the model and thought level its session is set
 to; a model with a single level offers no level setting, and its
 `resolved_effort` is that level where the model's name spells it
 (`gpt-oss-120b-medium`) and `null` otherwise. zcode names the provider and

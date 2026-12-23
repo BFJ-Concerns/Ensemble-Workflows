@@ -235,7 +235,7 @@ if (args.includes("export") ? ${messages === null} : ${undeletable}) {
           ...(messages === null ? [SUBAGENT_READ] : []),
           ...(deleted ? [`--standalone session delete ${SESSION}`] : [])
         ]);
-        assert.equal(result.attemptFailure?.kind, "opencode-run-error");
+        assert.equal(result.attemptFailure?.kind, printed === lostServer ? "opencode-worker-lost" : "opencode-run-error");
         const stops = unestablishedStopsOf(result.diagnostics);
         assert.equal(stops.length, undeletable ? 1 : 0);
         if (undeletable) {

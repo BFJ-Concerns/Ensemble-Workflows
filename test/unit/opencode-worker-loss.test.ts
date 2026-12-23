@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import { RunRecordWriter } from "../../src/run-record.js";
+import { EnsembleRuntime } from "../../src/runtime.js";
+import { testOpenCodeModelRegistry } from "../fixtures/opencode/models.js";
+
+import type { OpenCodeRunResult } from "../../src/opencode-engine.js";
+
+const SESSION = "ses_lost";
+const event = (type: string, rest: object) => ({ type, sessionID: SESSION, ...rest });
+const text = (words: string) => event("text", { part: { type: "text", text: words } });
+const step = (reason: string, words: string) => [
+  event("step_start", { part: { type: "step-start" } }), text(words), event("step_finish", { part: { type: "step-finish", reason } })
+];
+const fetchAdvice = "For more information, pass `verbose: true` in the second argument to fetch()";
+const reset = "ECONNRESET: The socket connection was closed unexpectedly.";
+/** What `opencode run` 2.6.7 prints when its private server is killed, and what it prints of a provider's own lost connection. */
+const serverGone = { type: "unknown", message: `Transport: ${reset} ${fetchAdvice}` };
+const providerGone = { type: "provider.transport", message: `${reset} ${fetchAdvice}` };
+const user = { type: "user", text: "work" };
+const assistant = (finish: string, words: string, rest: object = {}) =>
+  ({ type: "assistant", finish, content: [{ type: "text", text: words }], ...rest });
+const interrupted = assistant("error", "half an ans", { error: { type: "aborted", message: "Step interrupted" } });
+
+interface Ending {
+  how: string;
+  run: Partial<OpenCodeRunResult>;
+  events: object[];
+  /** The exported session's messages; absent, the export fails. */
+  messages?: object[];
+  kind: "opencode-worker-lost" | "opencode-run-error";
+  message: RegExp;
+  kept: string;
+  partial: boolean;
+}
+
+const killed = { exitCode: null, signal: "SIGKILL" } as const;
+const failed = { exitCode: 1, signal: null } as const;
+const endings: Ending[] = [
+  { how: "was killed between two steps, on opencode 1", run: killed, events: step("tool-calls", "I will look first."),
+    messages: [{ info: { role: "assistant", finish: "tool-calls" }, parts: [{ type: "text", text: "I will look first." }] }, { info: { role: "assistant" }, parts: [] }],
+    kind: "opencode-worker-lost", message: /its opencode process was ended by signal SIGKILL before its turn completed$/, kept: "I will look first.", partial: true },
+  { how: "was killed in the middle of a message, on opencode 2", run: killed, events: step("tool-calls", "").slice(0, 1), messages: [user, interrupted],
+    kind: "opencode-worker-lost", message: /ended by signal SIGKILL/, kept: "half an ans", partial: true },
+  { how: "answered SIGTERM by exiting", run: { exitCode: 143, signal: null }, events: [text("so far")],
+    kind: "opencode-worker-lost", message: /ended by signal SIGTERM/, kept: "so far", partial: true },
+  { how: "was killed after a tool of its own failed", run: killed,
+    events: [text("so far"), event("tool_use", { part: { type: "tool", tool: "bash", state: { status: "error", error: "no such file" } } })],
+    kind: "opencode-worker-lost", message: /ended by signal SIGKILL/, kept: "so far", partial: true },
+  { how: "was killed while opencode waited to try its provider again", run: killed,
+    events: [text("so far"), event("retry", { attempt: 2, error: { type: "provider.internal", message: "overloaded" } })],
+    kind: "opencode-worker-lost", message: /ended by signal SIGKILL .*trying again after: overloaded$/, kept: "so far", partial: true },
+  { how: "lost its server", run: failed, events: [...step("tool-calls", "I will look first."), event("error", { error: serverGone })],
+    messages: [user, assistant("tool-calls", "I will look first.")],
+    kind: "opencode-worker-lost", message: new RegExp(`private opencode server it ran on died before the run ended \\(${reset}\\)$`), kept: "I will look first.", partial: true },
+  { how: "lost its server, with no session to read", run: failed, events: [text("so far"), event("error", { error: serverGone })],
+    kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "so far", partial: true },
+  { how: "never had its server ready", run: failed,
+    events: [{ type: "error", sessionID: "", error: { type: "unknown", message: "Standalone server exited before reporting readiness" } }],
+    kind: "opencode-worker-lost", message: /private opencode server it was to run on ended as it started/, kept: "", partial: true },
+  { how: "lost its provider's connection", run: failed, events: [text("so far"), event("error", { error: providerGone })],
+    messages: [user, assistant("error", "so far", { error: providerGone }), { type: "idle", outcome: "failed", error: providerGone }],
+    kind: "opencode-run-error", message: /^opencode run failed: ECONNRESET/, kept: "so far", partial: true },
+  { how: "failed on an error its session records, worded as a lost server's", run: failed, events: [text("so far"), event("error", { error: serverGone })],
+    messages: [user, assistant("stop", "so far"), { type: "idle", outcome: "failed", error: serverGone }],
+    kind: "opencode-run-error", message: /^opencode run failed: Transport: /, kept: "so far", partial: true },
+  { how: "was killed once its turn was over", run: killed, events: step("stop", "the answer"),
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "the answer", partial: false }
+];
+
+for (const { how, run, events, messages, kind, message, kept, partial } of endings) {
+  test(`an opencode worker that ${how} is recorded as ${kind === "opencode-worker-lost" ? "lost, and the chain takes the call" : "a failed run"}`, async () => {
+    const store = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-lost-"));
+    const jsonl = (lines: object[]) => lines.map((line) => `${JSON.stringify(line)}\n`).join("");
+    const runs: OpenCodeRunResult[] = [
+      { stdout: jsonl(events), stderr: "", durationMs: 1, exitCode: null, signal: null, ...run },
+      { stdout: jsonl(step("stop", "from the fallback")), stderr: "", durationMs: 1, exitCode: 0, signal: null }
+    ];
+    const exports = [messages];
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({
+        cwd: store, modelRegistry: testOpenCodeModelRegistry,
+        runner: {
+          run: async () => runs.shift() ?? assert.fail("an unscripted run"),
+          exportSession: async () => {
+            const exported = exports.shift();
+            return exported === undefined
+              ? { status: "command-failed", exitCode: 1, signal: null, stderr: "no session" }
+              : { status: "ok", stdout: JSON.stringify({ info: { id: SESSION }, messages: exported }) };
+          },
+          subagentSessions: async () => ({ sessions: [] }),
+          deleteSession: async () => null
+        }
+      })]),
+      defaultMaxAttempts: 1
+    });
+    const writer = await RunRecordWriter.start({
+      storeDir: store, cwd: store, runUuid: "run-opencode-lost", workflowPath: path.join(store, "workflow.js"),
+      workflowSource: "export const meta = { name: 'opencode-lost' };\n", args: [], cliFlags: { jsonArgs: false }
+    });
+    runtime.setRunRecorder(writer);
+    try {
+      const lost = kind === "opencode-worker-lost";
+      assert.equal(await runtime.agent("work", {
+        engine: "opencode", model: "glm-5.2", fallback: [{ engine: "opencode", model: "glm-5.2" }]
+      }), lost ? "from the fallback" : null);
+      const agent = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000001/agent.json"), "utf8")) as {
+        attempts: Array<{ raw_output: string | null; failure: { kind: string; message: string } | null; classification: unknown }>;
+        transcripts: Array<{ attempt: number; partial: boolean }>;
+      };
+      const [attempt] = agent.attempts;
+      assert.equal(attempt?.failure?.kind, kind);
+      assert.match(attempt.failure.message, message);
+      if (lost) assert.doesNotMatch(attempt.failure.message, /verbose/);
+      assert.deepEqual(attempt.classification, lost
+        ? { class: "availability", rule: "opencode.worker-lost" } : { class: "unclassified", rule: "opencode.run-error" });
+      assert.equal(attempt.raw_output ?? "", kept);
+      assert.deepEqual(agent.transcripts.map((transcript) => transcript.partial), lost ? [partial, false] : [partial]);
+    } finally {
+      await runtime.close();
+      await rm(store, { recursive: true, force: true });
+    }
+  });
+}
+
+test("an opencode turn stopped at its deadline or for streaming only whitespace leaves a partial transcript", async () => {
+  for (const bound of [{ deadlineExpired: true }, { whitespaceLimitReached: true }, { brokenRetryPromise: "went silent" }]) {
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({
+        modelRegistry: testOpenCodeModelRegistry,
+        runner: {
+          run: async () => ({ stdout: `${JSON.stringify(text("so far"))}\n`, stderr: "", durationMs: 1, exitCode: null, signal: "SIGTERM", ...bound }),
+          exportSession: async () => assert.fail("a stopped run is not exported"),
+          subagentSessions: async () => ({ sessions: [] }),
+          deleteSession: async () => null
+        }
+      })]),
+      defaultMaxAttempts: 1
+    });
+    try {
+      assert.equal(await runtime.agent("work", { engine: "opencode", model: "glm-5.2", timeoutMs: 1_000 }), null);
+      const attempt = runtime.lastAgentRecord()?.attempts[0];
+      assert.notEqual(attempt?.failure?.kind, "opencode-worker-lost", "Ensemble stopped it");
+      assert.equal(attempt?.transcripts[0]?.partial, true, JSON.stringify(bound));
+    } finally {
+      await runtime.close();
+    }
+  }
+});

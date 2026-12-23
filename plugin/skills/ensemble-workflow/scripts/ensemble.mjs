@@ -423,11 +423,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants6);
+          this.rhs = optimizeExpr(this.rhs, names, constants7);
         return this;
       }
       get names() {
@@ -444,10 +444,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants6);
+        this.rhs = optimizeExpr(this.rhs, names, constants7);
         return this;
       }
       get names() {
@@ -508,8 +508,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants6) {
-        this.code = optimizeExpr(this.code, names, constants6);
+      optimizeNames(names, constants7) {
+        this.code = optimizeExpr(this.code, names, constants7);
         return this;
       }
       get names() {
@@ -538,12 +538,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         const { nodes } = this;
         let i2 = nodes.length;
         while (i2--) {
           const n = nodes[i2];
-          if (n.optimizeNames(names, constants6))
+          if (n.optimizeNames(names, constants7))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i2, 1);
@@ -596,12 +596,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         var _a;
-        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants6);
-        if (!(super.optimizeNames(names, constants6) || this.else))
+        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants7);
+        if (!(super.optimizeNames(names, constants7) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants6);
+        this.condition = optimizeExpr(this.condition, names, constants7);
         return this;
       }
       get names() {
@@ -624,10 +624,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants6) {
-        if (!super.optimizeNames(names, constants6))
+      optimizeNames(names, constants7) {
+        if (!super.optimizeNames(names, constants7))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants6);
+        this.iteration = optimizeExpr(this.iteration, names, constants7);
         return this;
       }
       get names() {
@@ -663,10 +663,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants6) {
-        if (!super.optimizeNames(names, constants6))
+      optimizeNames(names, constants7) {
+        if (!super.optimizeNames(names, constants7))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants6);
+        this.iterable = optimizeExpr(this.iterable, names, constants7);
         return this;
       }
       get names() {
@@ -708,11 +708,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         var _a, _b;
-        super.optimizeNames(names, constants6);
-        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants6);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants6);
+        super.optimizeNames(names, constants7);
+        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants7);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants7);
         return this;
       }
       get names() {
@@ -1013,7 +1013,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants6) {
+    function optimizeExpr(expr, names, constants7) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -1028,14 +1028,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants6[n.str];
+        const c = constants7[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants6[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants7[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -28499,6 +28499,7 @@ var AgyEngineAdapter = class {
 
 // src/opencode-engine.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
+import { constants as constants4 } from "node:os";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -29686,7 +29687,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29714,7 +29715,7 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false),
         ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
           diagnostics: {
             opencode: {
@@ -29774,10 +29775,13 @@ var OpenCodeEngineInvocation = class {
     const exportedText = exported.map(({ text }) => text).join("");
     let written;
     let answer;
+    let messages;
     if (exportedText.trim().length > 0) {
-      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
+      messages = exported.filter(({ fields }) => fields.summary !== true);
+      answer = answerText(messages);
       written = exportedText;
     } else {
+      messages = streamedMessages(parsedRun.events);
       answer = streamedAnswer(parsedRun.events);
       written = streamedText || answer;
       if (exportData !== null) {
@@ -29789,16 +29793,17 @@ var OpenCodeEngineInvocation = class {
     const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
+    const turnCompleted = reportedFailure === null && (run.exitCode === 0 || turnFinished(messages));
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted);
     if (run.exitCode !== 0 || reportedFailure !== null) {
+      const loss = turnCompleted ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
-          message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`)
+          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -29872,7 +29877,7 @@ var OpenCodeEngineInvocation = class {
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
-  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2) {
+  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnCompleted) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
@@ -29882,6 +29887,7 @@ var OpenCodeEngineInvocation = class {
         format: "jsonl",
         source: OPENCODE_TRANSCRIPT.source,
         content: transcriptContent(events),
+        ...turnCompleted ? {} : { partial: true },
         ...parsedRun.sessionId !== null ? { sessionId: parsedRun.sessionId } : {}
       }]
     };
@@ -30163,6 +30169,33 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     totalTokens
   };
 }
+function turnFinished(messages) {
+  const finish = messages.at(-1)?.finish;
+  return typeof finish === "string" && finish !== "tool-calls" && finish !== "error";
+}
+function endingSignal({ exitCode, signal }) {
+  if (signal !== null || exitCode === null) return signal;
+  return Object.entries(constants4.signals).find(([, number]) => exitCode === 128 + number)?.[0] ?? null;
+}
+var SERVER_LOST = /^Transport: /;
+var SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
+function workerLoss(run, events, exportData, reportedFailure) {
+  const printed = lastPrintedError(events);
+  if (printed?.type === "unknown" && !turnFailureRecorded(events, exportData)) {
+    const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+    if (SERVER_LOST.test(printed.message)) {
+      return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
+    }
+    if (SERVER_NEVER_READY.test(printed.message)) {
+      return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
+    }
+  }
+  const signal = endingSignal(run);
+  if (signal === null || reportedFailure !== null) return null;
+  const retried = outstandingRetryError(events);
+  const stderr = run.stderr.trim();
+  return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
 function openCodeFailureMessage(run, events) {
   const reported = streamedFailure(events) ?? outstandingRetryError(events);
   if (reported !== null) {
@@ -30189,11 +30222,14 @@ function streamedFailure(events) {
 function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
 }
+function lastPrintedError(events) {
+  return errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+}
 function modelUnavailable(stdout) {
   return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
 }
 function turnFailureRecorded(events, exportData) {
-  const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  const printed = lastPrintedError(events);
   if (printed === null || !Array.isArray(exportData?.messages)) return false;
   return exportData.messages.some((message) => {
     if (!isRecord(message) || message.type !== "idle") return false;
@@ -30215,7 +30251,7 @@ function reportedRunFailure(run, events, exportData, text) {
   if (assistantError !== null && !isTraceOfDeath(assistantError)) {
     return assistantError;
   }
-  if (text.trim().length > 0) {
+  if (text.trim().length > 0 || endingSignal(run) !== null) {
     return null;
   }
   const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");
@@ -30991,6 +31027,7 @@ var ZCodeStream = class {
         format: "jsonl",
         source: ZCODE_TRANSCRIPT.source,
         content,
+        ...result?.outcome === "finished" ? {} : { partial: true },
         ...this.#sessionId !== null ? { sessionId: this.#sessionId } : {}
       }],
       diagnostics: (run) => ({
@@ -35009,7 +35046,7 @@ function describeWorkerFailure(error) {
 // src/script-runner.ts
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
-import { constants as constants5 } from "node:fs";
+import { constants as constants6 } from "node:fs";
 import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import path26 from "node:path";
@@ -40709,7 +40746,7 @@ function parseExpressionAt2(input, pos, options) {
 var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
-import { constants as constants4 } from "node:fs";
+import { constants as constants5 } from "node:fs";
 import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import path25 from "node:path";
@@ -40736,7 +40773,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   }
   const scriptPath = path25.resolve(options.cwd, nameOrRef.scriptPath);
   try {
-    await access3(scriptPath, constants4.R_OK);
+    await access3(scriptPath, constants5.R_OK);
   } catch (error) {
     throw new WorkflowResolutionError(`workflow({ scriptPath }) could not read ${scriptPath}`, { cause: error });
   }
@@ -41425,7 +41462,7 @@ async function readWorkflowScript(scriptPath) {
 }
 async function checkWorkflowScriptPath(scriptPath) {
   try {
-    await access4(scriptPath, constants5.R_OK);
+    await access4(scriptPath, constants6.R_OK);
     if ((await stat8(scriptPath)).isDirectory()) {
       throw Object.assign(new Error("script path is a directory"), { code: "EISDIR" });
     }

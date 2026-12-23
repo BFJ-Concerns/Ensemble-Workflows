@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { constants } from "node:os";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
@@ -576,7 +577,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           threadId: sessionId,
           ...(advice === undefined ? {} : { advice })
         });
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -607,7 +608,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage, false),
         ...(retried === null && stoppedUsage.diagnostic === undefined ? {} : {
           diagnostics: {
             opencode: {
@@ -675,11 +676,14 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     // All the worker wrote, which the attempt keeps where it ends without an answer.
     let written: string;
     let answer: string;
+    let messages: AnswerCandidate[];
     if (exportedText.trim().length > 0) {
       // The summary opencode 1 writes when it compacts a session is its own message.
-      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
+      messages = exported.filter(({ fields }) => fields.summary !== true);
+      answer = answerText(messages);
       written = exportedText;
     } else {
+      messages = streamedMessages(parsedRun.events);
       answer = streamedAnswer(parsedRun.events);
       written = streamedText || answer;
       if (exportData !== null) {
@@ -693,11 +697,12 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
     const subagentDiagnostic = subagents.diagnostic === undefined ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage);
 
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
+    const turnCompleted = reportedFailure === null && (run.exitCode === 0 || turnFinished(messages));
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, turnCompleted);
     if (run.exitCode !== 0 || reportedFailure !== null) {
+      const loss = turnCompleted ? null : workerLoss(run, parsedRun.events, exportData, reportedFailure);
       // An operational failure consumes a bounded retry attempt, the
       // contract the usage brief documents for every engine — so it returns
       // as a failed result the shared loop governs (imitating the Claude
@@ -712,11 +717,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
-          message: reportedFailure === null
+          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          message: loss ?? (reportedFailure === null
             ? openCodeFailureMessage(run, parsedRun.events)
             : `opencode run failed: ${reportedFailure.message}` +
-              (run.passedOverConfigurations === undefined ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`)
+              (run.passedOverConfigurations === undefined ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -810,7 +815,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     parsedRun: ParsedRunEvents,
     exportEvent: { type: string; data: OpenCodeExport } | null,
     sessionId: string,
-    usage: OpenCodeUsage
+    usage: OpenCodeUsage,
+    turnCompleted: boolean
   ): { tokenUsageEvents: TokenUsageEvent[]; transcripts: EngineTranscriptArtifact[] } {
     const usageEvent = usage.breakdown === null
       ? null
@@ -823,6 +829,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         format: "jsonl",
         source: OPENCODE_TRANSCRIPT.source,
         content: transcriptContent(events),
+        ...(turnCompleted ? {} : { partial: true }),
         ...(parsedRun.sessionId !== null ? { sessionId: parsedRun.sessionId } : {})
       }]
     };
@@ -1196,6 +1203,54 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
   };
 }
 
+/** Whether the model ended the last of a worker's messages itself, with no tool call to answer. */
+function turnFinished(messages: AnswerCandidate[]): boolean {
+  const finish = messages.at(-1)?.finish;
+  return typeof finish === "string" && finish !== "tool-calls" && finish !== "error";
+}
+
+/**
+ * The signal that ended the worker's process. opencode answers one it handles,
+ * such as SIGTERM, by exiting with the code a shell gives for it.
+ */
+function endingSignal({ exitCode, signal }: OpenCodeRunResult): string | null {
+  if (signal !== null || exitCode === null) return signal;
+  return Object.entries(constants.signals).find(([, number]) => exitCode === 128 + number)?.[0] ?? null;
+}
+
+/**
+ * How `opencode run` prints the loss of the private server it started: the
+ * failed request of its own client. A provider's transport error reaches it as
+ * the turn's failure, with a type of its own (`provider.transport`) and
+ * without this opening (read on 2.6.7).
+ */
+const SERVER_LOST = /^Transport: /;
+const SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
+
+/** What ended a worker's process or its private server before the turn was over, or null where neither died. */
+function workerLoss(
+  run: OpenCodeRunResult, events: unknown[], exportData: OpenCodeExport | null, reportedFailure: OpenCodeReportedFailure | null
+): string | null {
+  const printed = lastPrintedError(events);
+  if (printed?.type === "unknown" && !turnFailureRecorded(events, exportData)) {
+    // Bun ends a lost connection's account with advice on an option of its own `fetch()`.
+    const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+    if (SERVER_LOST.test(printed.message)) {
+      return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
+    }
+    if (SERVER_NEVER_READY.test(printed.message)) {
+      return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
+    }
+  }
+  const signal = endingSignal(run);
+  if (signal === null || reportedFailure !== null) return null;
+  const retried = outstandingRetryError(events);
+  const stderr = run.stderr.trim();
+  return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` +
+    (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) +
+    (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
+
 function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[]): string {
   // A run cut off between tries reported no failure of its own: the error
   // it was retrying on is what held it up.
@@ -1240,6 +1295,10 @@ function lastRetriedError(events: unknown[]): OpenCodeReportedFailure | null {
   return errorFromEvent(events.findLast(isRetryEvent));
 }
 
+function lastPrintedError(events: unknown[]): OpenCodeReportedFailure | null {
+  return errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+}
+
 /** Whether a run failed because opencode 2 knows no such model, as where the file that defines it was passed over. */
 function modelUnavailable(stdout: string): boolean {
   return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
@@ -1253,7 +1312,7 @@ function modelUnavailable(stdout: string): boolean {
  * turn was over and only a subagent's was still open.
  */
 function turnFailureRecorded(events: unknown[], exportData: OpenCodeExport | null): boolean {
-  const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  const printed = lastPrintedError(events);
   if (printed === null || !Array.isArray(exportData?.messages)) return false;
   return exportData.messages.some((message) => {
     if (!isRecord(message) || message.type !== "idle") return false;
@@ -1283,8 +1342,9 @@ function reportedRunFailure(
     return assistantError;
   }
   // Tool errors can be recovered within a turn. Only attribute an empty
-  // answer to a failed tool when it is the last tool the worker reported.
-  if (text.trim().length > 0) {
+  // answer to a failed tool when it is the last tool the worker reported,
+  // and never where the process was killed: the worker might have recovered.
+  if (text.trim().length > 0 || endingSignal(run) !== null) {
     return null;
   }
   const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");

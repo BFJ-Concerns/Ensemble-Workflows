@@ -991,6 +991,7 @@ class ZCodeStream {
         format: "jsonl" as const,
         source: ZCODE_TRANSCRIPT.source,
         content,
+        ...(result?.outcome === "finished" ? {} : { partial: true }),
         ...(this.#sessionId !== null ? { sessionId: this.#sessionId } : {})
       }],
       diagnostics: (run: StreamedCommandResult): JsonObject => ({

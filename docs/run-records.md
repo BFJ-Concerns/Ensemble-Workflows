@@ -1207,15 +1207,16 @@ archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
 notification still links its captured request with `partial: true`. Claude
 transcripts are copied from the background session's JSONL before the session
-is removed. opencode
-transcripts keep the `opencode run --format json` event stream plus the
-session export when available. agy transcripts (`transcript.agy.jsonl`) hold,
-for each attempt, each message sent, every `session/update` the turn produced
-and each `session/prompt` reply, one JSON value per line; a turn that did not
-end on its own reply is marked `partial: true`. zcode transcripts keep the
-run's `--output-format stream-json` event lines, its closing `result` line
-included; a held session's transcripts are per turn, each naming the zcode
-session id it resumed.
+is removed. opencode transcripts keep the `opencode run --format json` event
+stream plus the session export when available, and are marked `partial: true`
+where the turn failed, was lost, was stopped or timed out. agy transcripts
+(`transcript.agy.jsonl`) hold, for each attempt, each message sent, every
+`session/update` the turn produced and each `session/prompt` reply, one JSON
+value per line; a turn that did not end on its own reply is marked
+`partial: true`. zcode transcripts keep the run's `--output-format stream-json` event
+lines, its closing `result` line included, and are marked `partial: true`
+unless that line says the turn finished; a held session's transcripts are per
+turn, each naming the zcode session id it resumed.
 
 #### Failure classification rules
 
@@ -1266,12 +1267,12 @@ on the same target.
 | `claude.command-not-skill` | `unclassified` | The task opened with a `/<name>` Claude Code took as a command, and no skill by that name ran; *settles* |
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
-| `opencode.worker-lost` | `availability` | The process died by signal before reporting an answer or a failure |
+| `opencode.worker-lost` | `availability` | A signal ended the worker's process before its turn completed or reported a failure, or its private opencode 2 server died or never became ready (kind `opencode-worker-lost`). The message says which, and the attempt keeps the text the worker had written |
 | `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |
-| `opencode.run-error` | `unclassified` | `opencode run` exited in error |
+| `opencode.run-error` | `unclassified` | `opencode run` exited in error, a provider's lost connection (`provider.transport`) included |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |
 | `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries |

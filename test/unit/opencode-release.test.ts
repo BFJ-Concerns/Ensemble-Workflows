@@ -371,7 +371,7 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
     const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
     assert.deepEqual(killed.attemptFailure, {
-      kind: "opencode-worker-lost", message: "opencode run was ended by signal SIGKILL"
+      kind: "opencode-worker-lost", message: "the worker was lost: its opencode process was ended by signal SIGKILL before its turn completed"
     });
     const interrupted = await attempt({ stdout }, exported);
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");

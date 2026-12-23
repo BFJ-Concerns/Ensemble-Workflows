@@ -1523,8 +1523,10 @@ engine's own diagnostic:
   that died or never started; a Claude API refusal carrying a 429, 503, or 529, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
-  before answering (`claude.worker-lost`). A held worker's loss after it has
-  shown life is `session-lost`, listed below. On any engine, availability
+  before answering (`claude.worker-lost`), or an opencode worker whose process
+  was ended by a signal before its turn completed, or whose private opencode 2
+  server died under it, whatever text it had written (`opencode.worker-lost`).
+  A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).

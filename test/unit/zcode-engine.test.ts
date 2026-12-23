@@ -1044,6 +1044,7 @@ test("a zcode turn that streams only whitespace, or passes its deadline, spends 
       const failed = records.at(-1)!.attempts[0]!;
       assert.equal(failed.failure?.kind, ending === "whitespace" ? "WhitespaceStreamError" : "TurnTimeoutError", ending);
       assert.equal(failed.rawOutput, "   ", ending);
+      assert.deepEqual(records.at(-1)!.attempts.map(({ transcripts }) => transcripts[0]?.partial === true), [true, false], ending);
       assert.equal(records.at(-1)!.attempts.length, 2);
     } finally {
       await runtime.close();
@@ -1060,6 +1061,7 @@ test("a killed zcode attempt keeps the text it had streamed", async () => {
     const attempt = records.at(-1)!.attempts[0]!;
     assert.equal(attempt.failure?.kind, "zcode-worker-lost");
     assert.equal(attempt.rawOutput, "par");
+    assert.equal(attempt.transcripts[0]?.partial, true);
   } finally {
     await runtime.close();
   }

@@ -908,10 +908,12 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   over a configuration file it cannot parse, and any provider in it.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
-  deadline. Of what the command wrote on standard error it shows only an
-  opening known to hold nothing from your configuration, such as the file
-  that is not valid JSON; opencode can print a configuration whole, keys
-  included, so the rest is withheld and the refusal says so.
+  deadline. Where the command's standard error begins with an opening known to
+  hold nothing from your configuration, such as the file that is not valid
+  JSON, the refusal shows that opening and does not mention any text after it.
+  Any other text there is withheld whole, since opencode can print a
+  configuration, keys included. The refusal then says so, and names the
+  directory to run the command in where that would meet the same configuration.
   A lean worker reaches its provider with the credential an ordinary worker
   would use: a key in your opencode configuration, one kept by
   `opencode auth login`, or one the provider finds in your environment or home

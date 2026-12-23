@@ -989,7 +989,8 @@ The fields present throughout a record's lifetime are:
   means no output was produced; `""` means the worker answered with empty
   text. Attempt records use the same convention. An opencode attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration.
+  there can carry the worker's narration. One whose answer failed its schema
+  holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.
 - `usage`: `{ summary }` holding a usage summary (see below), or
   `{ unavailable }` with a reason: `"record-unsettled"` (the writer never settled the record — it is
@@ -1068,9 +1069,11 @@ The fields present throughout a record's lifetime are:
     `diagnostics.opencode`: `session_export`, whose `status` is `available`,
     `no-session-id`, `command-failed` (with the `exit_code`, `signal` and
     `stderr` of the command that failed, which can be the version check
-    before the export; the first two are `null` where opencode could not be
-    started), `parse-failed` or `unusable` (each with an `error`), and on
-    a failure the provider's `http_status` and opencode 2's `error_type` (such
+    before the export; where that check failed or opencode could not be
+    started, `stderr` is Ensemble's own sentence about the command, and the
+    first two are `null` where opencode could not be started),
+    `parse-failed` or `unusable` (each with an `error`), and on a failure
+    the provider's `http_status` and opencode 2's `error_type` (such
     as `provider.quota`) where the error carried them. An attempt stopped by
     its deadline, for streaming only whitespace or by cancellation supplies
     none of these. One stopped for a broken

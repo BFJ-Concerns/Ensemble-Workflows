@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import { OpenCodeCliRunner, type OpenCodeRunner, type OpenCodeRunResult } from "../../src/opencode-engine.js";
+import { OPENCODE_1, OPENCODE_2 } from "../../src/opencode-release.js";
+import { openCode1SubagentSessions, openCode2SubagentSessions, type SubagentSessions } from "../../src/opencode-subagent-sessions.js";
+import { EnsembleRuntime } from "../../src/runtime.js";
+import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/opencode/models.js";
+
+import type { AgentOptions } from "../../src/types.js";
+
+const ids = (read: SubagentSessions) => "failure" in read ? read.failure : read.sessions.map(({ id }) => id);
+const stdout = (value: unknown) => ({ stdout: JSON.stringify(value) });
+
+test("opencode 1's subagents are read level by level, each session once", async () => {
+  const children: Record<string, string[]> = { ses_a: ["ses_b", "ses_c"], ses_b: ["ses_d"], ses_d: ["ses_a", "ses_c"] };
+  const asked: string[] = [];
+  const read = await openCode1SubagentSessions("ses_a", async (request) => {
+    asked.push(request);
+    return stdout((children[request.split("/")[2]!] ?? []).map((id) => ({ id })));
+  });
+  assert.deepEqual(ids(read), ["ses_b", "ses_c", "ses_d"]);
+  assert.deepEqual(asked, ["a", "b", "c", "d"].map((name) => `/session/ses_${name}/children`));
+
+  assert.deepEqual(await openCode1SubagentSessions("ses_a", async () => ({ failure: "no answer" })), { failure: "no answer" });
+  assert.match(String(ids(await openCode1SubagentSessions("ses_a", async () => ({ stdout: "<html>" })))), /not a JSON list/);
+});
+
+test("opencode 2's session list is read back to the worker's start, and only its own descendants are kept", async () => {
+  const session = (id: string, parentID: string | undefined, created: number, updated: number) => ({ id, parentID, time: { created, updated } });
+  const others = (count: number, updated: number) => Array.from({ length: count }, (_, index) => session(`ses_other_${updated}_${index}`, undefined, 1, updated));
+  const pages = [
+    // A subagent can be updated after the worker, and a grandchild listed before its parent.
+    [session("ses_grandchild", "ses_child", 120, 210), session("ses_a", undefined, 100, 200), ...others(998, 190)],
+    // The first is listed again, having moved between the two requests.
+    [session("ses_a", undefined, 100, 200), session("ses_child", "ses_a", 110, 180), session("ses_stranger", "ses_other_190_0", 110, 170), ...others(997, 90)],
+    assert.fail
+  ];
+  const asked: URLSearchParams[] = [];
+  const read = await openCode2SubagentSessions("ses_a", async (request) => {
+    const [endpoint, query] = request.split("?");
+    assert.equal(endpoint, "/api/session");
+    asked.push(new URLSearchParams(query));
+    return stdout({ data: pages[asked.length - 1], cursor: { next: `page-${asked.length + 1}` } });
+  });
+  assert.deepEqual(ids(read), ["ses_grandchild", "ses_child"]);
+  assert.deepEqual(asked.map((query) => query.get("cursor")), [null, "page-2"]);
+
+  assert.match(String(ids(await openCode2SubagentSessions("ses_a", async () => stdout({ data: [] })))), /does not list the worker's session ses_a/);
+  assert.match(String(ids(await openCode2SubagentSessions("ses_a", async () => stdout({ error: "moved" })))), /no list of sessions/);
+});
+
+test("a runner asks an opencode 1 server or an opencode 2 command for a worker's subagents", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-subagents-"));
+  const bin = path.join(directory, "opencode");
+  try {
+    await writeFile(bin, `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createServer } from "node:http";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(path.join(directory, "log"))}, args.join(" ") + "\\n");
+if (args[0] === "--standalone") console.log(JSON.stringify({ data: [{ id: "ses_a" }, { id: "ses_b", parentID: "ses_a" }] }));
+else createServer((request, response) => {
+  const children = request.url === "/session/ses_a/children" ? [{ id: "ses_b" }] : [];
+  response.writeHead(request.headers.authorization ? 200 : 401).end(JSON.stringify(children));
+}).listen(0, "127.0.0.1", function () { console.log("opencode server listening on http://127.0.0.1:" + this.address().port); });
+`, { mode: 0o700 });
+    for (const release of [OPENCODE_1, OPENCODE_2]) {
+      assert.deepEqual(ids(await new OpenCodeCliRunner(bin, { release }).subagentSessions("ses_a", directory)), ["ses_b"]);
+    }
+    assert.deepEqual((await readFile(path.join(directory, "log"), "utf8")).trim().split("\n"), [
+      "serve --hostname 127.0.0.1 --port 0 --mdns=false", "--standalone api get /api/session?limit=1000&order=desc"
+    ]);
+    const missing = await new OpenCodeCliRunner(path.join(directory, "absent"), { release: OPENCODE_2 }).subagentSessions("ses_a", directory);
+    assert.ok("failure" in missing, "an opencode that no longer starts costs the reading alone");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const tokens = (input: number, output: number, read = 0) => ({ input, output, reasoning: 0, cache: { read, write: 0 } });
+const line = (type: string, part: object) => `${JSON.stringify({ type, sessionID: "ses_a", part: { type: type.replace("_", "-"), ...part } })}\n`;
+const answered = line("text", { text: "answer" }) + line("step_finish", { reason: "stop", tokens: tokens(10, 5), cost: 0.5 });
+
+/** One opencode call against a scripted worker, with what its runner was asked after the run. */
+async function call(worker: {
+  tool?: string; exported?: boolean; run?: Partial<OpenCodeRunResult>; subagents?: SubagentSessions; options?: Partial<AgentOptions>;
+}) {
+  const asked: string[] = [];
+  const runner: OpenCodeRunner = {
+    run: async () => ({ exitCode: 0, signal: null, stdout: answered, stderr: "", durationMs: 1, ...worker.run }),
+    exportSession: async () => {
+      asked.push("export");
+      if (worker.exported === false) return { status: "command-failed", exitCode: 1, signal: null, stderr: "no export" };
+      return {
+        status: "ok",
+        ...stdout({
+          info: { tokens: tokens(10, 5), cost: 0.5 },
+          messages: [{ info: { role: "assistant", finish: "stop" }, parts: [
+            ...(worker.tool === undefined ? [] : [{ type: "tool", tool: worker.tool }]), { type: "text", text: "answer" }
+          ] }]
+        })
+      };
+    },
+    subagentSessions: async (sessionId) => {
+      asked.push(`subagents of ${sessionId}`);
+      return worker.subagents ?? { sessions: [
+        { id: "ses_b", tokens: tokens(100, 20, 300), cost: 0.25 }, { id: "ses_c", tokens: tokens(1, 1), cost: 0.25 }
+      ] };
+    },
+    deleteSession: async (sessionId) => {
+      asked.push(`delete ${sessionId}`);
+      return null;
+    }
+  };
+  const runtime: EnsembleRuntime = new EnsembleRuntime({
+    engines: new EngineRegistry([new OpenCodeEngineAdapter({
+      runner, modelRegistry: testOpenCodeModelRegistry, onEvent: (event) => runtime.handleEngineEvent("opencode", event)
+    })]),
+    defaultMaxAttempts: 1, budgetCeilings: { opencode: 400 }
+  });
+  const agent = () => runtime.agent("work", { engine: "opencode", model: testOpenCodeModels[0]!.key, ...worker.options });
+  try {
+    await agent();
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    const opencode = attempt?.diagnostics?.opencode as { subagent_sessions?: unknown } | undefined;
+    return {
+      asked, spent: runtime.budget.spent("opencode"), usage: attempt?.tokenUsageEvents.at(-1),
+      diagnostic: opencode?.subagent_sessions,
+      next: await agent().then(() => "admitted", (error: Error) => error.name)
+    };
+  } finally {
+    await runtime.close();
+  }
+}
+
+test("an opencode worker's usage, and the budget that reads it, take in its subagents'", async () => {
+  for (const tool of ["task", "subagent", "execute"]) {
+    const { spent, usage, diagnostic, next } = await call({ tool });
+    assert.equal(spent, 15 + 420 + 2, tool);
+    assert.deepEqual(usage?.last, {
+      inputTokens: 111, cachedInputTokens: 300, cacheCreationInputTokens: 0, outputTokens: 26, reasoningOutputTokens: 0, totalTokens: 437
+    });
+    assert.equal((usage?.raw as { cost?: unknown }).cost, 1);
+    assert.deepEqual(diagnostic, { status: "counted", sessions: 2 });
+    assert.equal(next, "BudgetExceededError");
+  }
+});
+
+test("opencode is asked for subagents only where a worker could have had one", async () => {
+  for (const [worker, asks] of [
+    [{}, false], [{ tool: "bash" }, false], [{ exported: false }, true],
+    [{ exported: false, options: { strip: ["agents"] } }, false]
+  ] as const) {
+    const { asked, spent } = await call(worker as Parameters<typeof call>[0]);
+    assert.equal(asked.some((request) => request.startsWith("subagents")), asks, JSON.stringify(worker));
+    assert.equal(spent, asks ? 437 : 15);
+  }
+});
+
+test("a stopped opencode worker's subagents are counted before its session is deleted", async () => {
+  const { asked, spent, diagnostic } = await call({
+    run: { deadlineExpired: true, exitCode: null, signal: "SIGKILL", turnLeftOpen: true }, options: { timeoutMs: 500 }
+  });
+  assert.deepEqual(asked.slice(0, 2), ["subagents of ses_a", "delete ses_a"]);
+  assert.equal(spent, 437);
+  assert.deepEqual(diagnostic, { status: "counted", sessions: 2 });
+});
+
+test("subagents opencode cannot report leave the worker's answer and own usage, and are disclosed", async () => {
+  const { usage, diagnostic } = await call({ tool: "task", subagents: { failure: "no answer" } });
+  assert.equal(usage?.last.totalTokens, 15);
+  assert.deepEqual(diagnostic, { status: "unavailable", error: "no answer" });
+});

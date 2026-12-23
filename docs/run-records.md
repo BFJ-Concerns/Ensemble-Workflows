@@ -1071,9 +1071,14 @@ The fields present throughout a record's lifetime are:
     before the export; the first two are `null` where opencode could not be
     started), `parse-failed` or `unusable` (each with an `error`), and on
     a failure the provider's `http_status` and opencode 2's `error_type` (such
-    as `provider.quota`) where the error carried them. An attempt stopped by
-    its deadline, for streaming only whitespace or by cancellation supplies
-    none of these. One stopped for a broken
+    as `provider.quota`) where the error carried them. `subagent_sessions`
+    says whether the attempt's usage takes in the sessions of the worker's
+    subagents: `{ status: "counted", sessions }`, with how many there were, or
+    `{ status: "unavailable", error }` where opencode could not be asked and
+    the usage is the worker's own alone. It is absent where no subagent was
+    found. An attempt stopped by its deadline or for streaming only whitespace
+    supplies `subagent_sessions` alone, and a cancelled one none of these: its
+    subagents are not counted. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
     `session_export`; its `http_status` and `error_type` are those of the
     error opencode was retrying on.
@@ -1361,7 +1366,10 @@ no export is available does it sum the streamed `step_finish` events'
 own input, so input, cached input, output and reasoning are each summed over
 every step. A step carrying only `total` contributes that figure as
 unclassified spend. opencode keeps a subagent's calls on the subagent's own
-session, and they are not in the attempt's usage. In an opencode breakdown, `cacheCreationInputTokens` is the write
+session. When the attempt ends, the adapter adds each such session's
+`tokens` and `cost`, those of a subagent's own subagents included, so they
+are in the attempt's last usage event and book under the worker's served
+model, whichever model the subagent ran on. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
 unclassified spend. The opencode adapter fills an omitted native reasoning
 count with `0`.

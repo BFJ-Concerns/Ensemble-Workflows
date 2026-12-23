@@ -50,6 +50,7 @@ import {
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { Scheduler } from "./scheduler.js";
+import { addUsage } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
@@ -922,20 +923,6 @@ function breakdownOf(usage: AcpUsage): TokenUsageBreakdown {
     outputTokens: output,
     ...(thought !== null ? { reasoningOutputTokens: thought } : {}),
     totalTokens: usage.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
-  };
-}
-
-function addUsage(total: TokenUsageBreakdown | null, last: TokenUsageBreakdown): TokenUsageBreakdown {
-  if (total === null) return last;
-  const optional = (key: "cacheCreationInputTokens" | "reasoningOutputTokens"): Partial<TokenUsageBreakdown> =>
-    total[key] === undefined && last[key] === undefined ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
-  return {
-    inputTokens: total.inputTokens + last.inputTokens,
-    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
-    outputTokens: total.outputTokens + last.outputTokens,
-    totalTokens: total.totalTokens + last.totalTokens,
-    ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
   };
 }
 

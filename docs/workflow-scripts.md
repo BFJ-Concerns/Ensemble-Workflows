@@ -481,7 +481,14 @@ ceiling, counts every token class an engine reports, cached input included:
 - **opencode** counts input, cache reads and writes, output and reasoning,
   summed over the worker's steps, each of which is a call to the provider
   charged for its own input, plus any total a step reports without a
-  breakdown. The calls of a worker's own subagents are not counted.
+  breakdown. The calls of a worker's own subagents, and of theirs, are added
+  when its attempt ends, one stopped at its deadline included; until then a
+  worker that delegates has spent more than `spent()` shows. Where opencode
+  cannot be asked for them, the attempt's
+  [`subagent_sessions`](run-records.md#agent-records) says
+  so. An independent session a worker opens on opencode 2, one that is no
+  subagent of its own, is not counted. To keep subagents out of a budget
+  altogether, [strip `agents`](#permissions-and-strip).
 - **agy** uses the `totalTokens` reported in each turn's
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
@@ -934,6 +941,8 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   opening known to hold nothing from your configuration, such as the file
   that is not valid JSON; opencode can print a configuration whole, keys
   included, so the rest is withheld and the refusal says so.
+  The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
+  worker's would, so `git`, `gh` and the like find your settings and sign-ins.
   A lean worker reaches its provider with the credential an ordinary worker
   would use: a key in your opencode configuration, one kept by
   `opencode auth login`, or one the provider finds in your environment or home

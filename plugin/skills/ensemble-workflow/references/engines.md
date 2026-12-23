@@ -344,8 +344,8 @@ Each attempt is one run of the opencode CLI.
   provider, charged for its own input, and spend counts the input of
   every step. A worker that makes many tool calls spends far more than
   its prompt and its answer hold. The calls of a worker's own subagents
-  are not counted, so a worker that delegates costs more than its record
-  and the run's budget show.
+  are added when the worker ends, so until then a worker that delegates
+  has cost more than the run's budget shows.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`

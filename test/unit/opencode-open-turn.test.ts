@@ -81,7 +81,7 @@ for (const [ending, output] of [
       }
       await settled;
       assert.equal(await turn(), "cancelled");
-      assert.deepEqual(await commands(), [], "a cancelled turn's session stays in the operator's list");
+      assert.deepEqual((await commands()).filter((command) => command.includes("delete")), [], "a cancelled turn's session stays in the operator's list");
     }, { output });
   });
 }
@@ -136,6 +136,7 @@ test("a lean opencode worker's deadline says to drop lean beside the deadline, a
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10, lean },
       runner: {
         run: async () => ({ exitCode: 143, signal: null, stdout: "", stderr: "", durationMs: 1, deadlineExpired: true }),
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("a stopped run is not exported"),
         deleteSession: async () => assert.fail("its turn was cancelled")
       }
@@ -155,6 +156,7 @@ test("an open turn whose session was never named is disclosed with how to find i
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10 },
       runner: {
         run: async () => ({ exitCode: null, signal, stdout: "", stderr: "", durationMs: 1, deadlineExpired, turnLeftOpen: true }),
+        subagentSessions: async () => ({ sessions: [] }),
         exportSession: async () => assert.fail("there is no session to export"),
         deleteSession: async () => assert.fail("there is no session to delete")
       }
@@ -180,11 +182,12 @@ for (const lost of [false, true]) {
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10 },
       runner: {
         run: async () => run,
+        subagentSessions: async (id) => { asked.push(`subagents ${id}`); return { sessions: [] }; },
         exportSession: async (id) => { asked.push(`export ${id}`); return { status: "command-failed", exitCode: 1, signal: null, stderr: "" }; },
         deleteSession: async (id) => { asked.push(`delete ${id}`); return "the store is locked"; }
       }
     }).runAttempt({ attempt: 1 }).catch((error: unknown) => failedTurnResultOf(error));
-    assert.deepEqual(asked, lost ? [`export ${SESSION}`, `delete ${SESSION}`] : [`delete ${SESSION}`]);
+    assert.deepEqual(asked, [...(lost ? [`export ${SESSION}`] : []), `subagents ${SESSION}`, `delete ${SESSION}`]);
     assert.equal(result?.text, "half");
     const [stop, ...others] = unestablishedStopsOf(result?.diagnostics);
     assert.equal(others.length, 0);
@@ -193,6 +196,8 @@ for (const lost of [false, true]) {
   });
 }
 
+/** How opencode 2 is asked for a worker's subagents where no export shows whether it started any. */
+const SUBAGENT_READ = "--standalone api get /api/session?limit=1000&order=desc";
 const lostServer = { type: "unknown", message: "Transport: ECONNRESET: The socket connection was closed unexpectedly." };
 const refused = { type: "provider.auth", message: "refused", status: 401 };
 const idle = (error?: object) => ({ type: "idle", outcome: error === undefined ? "succeeded" : "failed", ...(error === undefined ? {} : { error }) });
@@ -227,6 +232,7 @@ if (args.includes("export") ? ${messages === null} : ${undeletable}) {
         const result = await invocationOf(new OpenCodeCliRunner(bin, { release: OPENCODE_2 }), directory).runAttempt({ attempt: 1 });
         assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
           `--standalone session export ${SESSION}`,
+          ...(messages === null ? [SUBAGENT_READ] : []),
           ...(deleted ? [`--standalone session delete ${SESSION}`] : [])
         ]);
         assert.equal(result.attemptFailure?.kind, "opencode-run-error");
@@ -251,6 +257,7 @@ test("a run that failed before it had a session leaves nothing to delete or disc
         exitCode: 1, signal: null, stderr: "", durationMs: 1, turnMayBeOpen: true,
         stdout: `${JSON.stringify({ type: "error", sessionID: "", error: lostServer })}\n`
       }),
+      subagentSessions: async () => assert.fail("there is no session to read subagents of"),
       exportSession: async () => assert.fail("there is no session to export"),
       deleteSession: async () => assert.fail("there is no session to delete")
     }
@@ -295,7 +302,7 @@ ${undeletable ? "echo 'the store is locked' >&2; exit 1" : "exit 0"}
         await closing;
         assert.equal(settled instanceof EngineShutdownError, cancelled);
         assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
-          ...(cancelled ? [] : [`--standalone session export ${SESSION}`]),
+          ...(cancelled ? [] : [`--standalone session export ${SESSION}`, SUBAGENT_READ]),
           `--standalone session delete ${SESSION}`
         ]);
         const { diagnostics } = settled instanceof Error ? failedTurnResultOf(settled) ?? {} : settled as EngineAttemptResult;

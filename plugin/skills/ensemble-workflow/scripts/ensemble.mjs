@@ -3275,8 +3275,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path28) {
-      let input = path28;
+    function removeDotSegments(path29) {
+      let input = path29;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3350,11 +3350,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path28) {
-      if (path28 === "" || path28[0] === "/") {
-        return removeDotSegments(path28);
+    function removeDotSegmentsRelative(path29) {
+      if (path29 === "" || path29[0] === "/") {
+        return removeDotSegments(path29);
       }
-      const segments = path28.split("/");
+      const segments = path29.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3717,8 +3717,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path28 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path28 && path28 !== "/" ? path28 : void 0;
+        const path29 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path29 && path29 !== "/" ? path29 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14174,13 +14174,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path27 from "node:path";
+import path28 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path26 from "node:path";
+import path27 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -16771,6 +16771,18 @@ function transcriptContent(events) {
 }
 
 // src/usage-summary.ts
+function addUsage(total, last) {
+  if (total === null) return last;
+  const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
+  return {
+    inputTokens: total.inputTokens + last.inputTokens,
+    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
+    outputTokens: total.outputTokens + last.outputTokens,
+    totalTokens: total.totalTokens + last.totalTokens,
+    ...optional("cacheCreationInputTokens"),
+    ...optional("reasoningOutputTokens")
+  };
+}
 function subtractUsage(total, previous) {
   const before = previous ?? {
     cachedInputTokens: 0,
@@ -20682,8 +20694,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path28) {
-    this.#archiveDir = path28;
+  setArchiveDir(path29) {
+    this.#archiveDir = path29;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -20693,16 +20705,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path28) {
+  noteAgentTranscript(id, path29) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path28;
+    record.transcript = path29;
     this.#touch();
   }
-  noteAgentWorktree(id, path28) {
+  noteAgentWorktree(id, path29) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path28;
+    record.worktree = path29;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -21278,14 +21290,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path28) {
+async function readTranscriptFile(path29) {
   let text;
   try {
-    text = await readFile8(path28, "utf8");
+    text = await readFile8(path29, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path28}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path29}`, { cause: error });
   }
-  return { path: path28, text, entries: parseTranscriptText(text) };
+  return { path: path29, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -24231,13 +24243,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path28 = await this.#controlPlane.transcriptPath(handle);
-    if (path28 === null) {
+    const path29 = await this.#controlPlane.transcriptPath(handle);
+    if (path29 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path28);
+    const transcript = await readTranscriptFile(path29);
     try {
-      observers?.onTranscriptPath?.(path28);
+      observers?.onTranscriptPath?.(path29);
     } catch {
     }
     return transcript;
@@ -28005,18 +28017,6 @@ function breakdownOf(usage2) {
     totalTokens: usage2.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
   };
 }
-function addUsage(total, last) {
-  if (total === null) return last;
-  const optional = (key) => total[key] === void 0 && last[key] === void 0 ? {} : { [key]: (total[key] ?? 0) + (last[key] ?? 0) };
-  return {
-    inputTokens: total.inputTokens + last.inputTokens,
-    cachedInputTokens: total.cachedInputTokens + last.cachedInputTokens,
-    outputTokens: total.outputTokens + last.outputTokens,
-    totalTokens: total.totalTokens + last.totalTokens,
-    ...optional("cacheCreationInputTokens"),
-    ...optional("reasoningOutputTokens")
-  };
-}
 var AgyAccount = class {
   #total = null;
   #turns = 0;
@@ -28837,6 +28837,8 @@ function resolvedConfigText(config) {
 }
 
 // src/opencode-launch-config.ts
+import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
+import path24 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
@@ -28904,6 +28906,7 @@ async function prepareOpenCode1Launch(options) {
       $schema: "https://opencode.ai/config.json",
       provider: operator.provider
     });
+    await restoreCommandConfigHome(directory, env.XDG_CONFIG_HOME);
     const isolated = {
       ...env,
       XDG_CONFIG_HOME: directory,
@@ -28927,6 +28930,20 @@ async function prepareOpenCode1Launch(options) {
   } catch (error) {
     await close();
     throw error;
+  }
+}
+async function restoreCommandConfigHome(directory, configHome) {
+  const tools = path24.join(directory, "tools");
+  await mkdir8(tools, { mode: 448 });
+  await writeFile10(path24.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+`, { mode: 384 });
+  for (const configured of [directory, path24.join(directory, "opencode")]) {
+    await mkdir8(path24.join(configured, "node_modules"), { recursive: true, mode: 448 });
+    await writeFile10(
+      path24.join(configured, "package-lock.json"),
+      JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
+      { mode: 384 }
+    );
   }
 }
 var CREDENTIAL_MASK = "***";
@@ -29150,6 +29167,58 @@ function verifyStrips2(agents, strip) {
   }
 }
 
+// src/opencode-subagent-sessions.ts
+async function openCode1SubagentSessions(sessionId, get) {
+  const sessions = /* @__PURE__ */ new Map();
+  const parents = [sessionId];
+  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
+    const request = `/session/${encodeURIComponent(parent)}/children`;
+    const answer = await get(request);
+    if ("failure" in answer) return answer;
+    const children = parseList(answer.stdout);
+    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
+    for (const child of children.filter(isObject3)) {
+      if (typeof child.id !== "string" || child.id === sessionId || sessions.has(child.id)) continue;
+      sessions.set(child.id, child);
+      parents.push(child.id);
+    }
+  }
+  return { sessions: [...sessions.values()] };
+}
+var SESSIONS_PER_PAGE = 1e3;
+async function openCode2SubagentSessions(sessionId, get) {
+  const sessions = [];
+  let query = { order: "desc" };
+  while (true) {
+    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
+    if ("failure" in answer) return answer;
+    const page = parseObject(answer.stdout);
+    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
+    const listed = page.data.filter(isObject3);
+    sessions.push(...listed);
+    const worker = sessions.find(({ id }) => id === sessionId);
+    const started = timeOf(worker, "created");
+    const oldest = timeOf(listed.at(-1), "updated");
+    if (started !== null && oldest !== null && oldest < started) break;
+    const next = isObject3(page.cursor) ? page.cursor.next : void 0;
+    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
+      break;
+    }
+    query = { cursor: next };
+  }
+  const family = /* @__PURE__ */ new Set([sessionId]);
+  for (const parent of family) {
+    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
+  }
+  family.delete(sessionId);
+  return { sessions: [...new Map(sessions.map((session) => [session.id, session])).values()].filter(({ id }) => family.has(id)) };
+}
+function timeOf(session, moment) {
+  const time = isObject3(session?.time) ? session.time[moment] : void 0;
+  return typeof time === "number" ? time : null;
+}
+
 // src/opencode-release.ts
 var OPENCODE_1 = {
   runArguments: ({ providerModel, variant, cwd }) => [
@@ -29166,6 +29235,7 @@ var OPENCODE_1 = {
     ...variant === void 0 ? [] : ["--variant", variant]
   ],
   exportArguments: (sessionId) => ["export", sessionId],
+  subagentSessions: openCode1SubagentSessions,
   prepareLaunch: prepareOpenCode1Launch
 };
 var OPENCODE_2 = {
@@ -29184,6 +29254,8 @@ var OPENCODE_2 = {
     "ensemble-worker"
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  apiArguments: (request) => ["--standalone", "api", "get", request],
+  subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell
     // command that ignores SIGTERM included. Its server must outlive the
@@ -29243,7 +29315,7 @@ var OpenCodeCliRunner = class {
         cwd,
         // Run by hand, only a command under the worker's own environment meets the same configuration.
         run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0),
-        serve: (request, asked) => this.#served(request, cwd, options, asked)
+        serve: (request, asked) => this.#withServer(cwd, options, asked, (get) => get(request))
       });
       try {
         const result = await runStreamedCommand({
@@ -29317,6 +29389,20 @@ var OpenCodeCliRunner = class {
     }
     return { status: "ok", stdout: result.stdout };
   }
+  async subagentSessions(sessionId, cwd, signal, onCommandStop) {
+    const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };
+    try {
+      const release = await this.#installedRelease(cwd, supervision);
+      const { apiArguments } = release;
+      if (apiArguments !== void 0) {
+        return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0));
+      }
+      const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
+      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+    } catch (error) {
+      return { failure: error instanceof Error ? error.message : String(error) };
+    }
+  }
   async deleteSession(sessionId, cwd, onCommandStop) {
     try {
       const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
@@ -29377,17 +29463,18 @@ var OpenCodeCliRunner = class {
     return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
   /**
-   * One answer from an opencode 1 server, started for it and ended after it.
-   * The server listens on this machine alone, behind a password made for it
-   * that only its environment and the request carry.
+   * What `converse` learns from an opencode 1 server, started for it and ended
+   * after it, or how the server failed. The server listens on this machine
+   * alone, behind a password made for it that only its environment and the
+   * requests carry.
    */
-  async #served(request, cwd, supervision, env) {
+  async #withServer(cwd, supervision, env, converse) {
     const username = "ensemble";
     const password = randomBytes2(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     let printed = "";
-    let answer;
+    let learnt;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
     const result = await runStreamedCommand({
       label: "opencode serve",
@@ -29404,14 +29491,14 @@ var OpenCodeCliRunner = class {
       onData: (chunk) => {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
-        if (url === void 0 || answer !== void 0) return;
-        answer = fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` })).finally(() => finished.abort());
+        if (url === void 0 || learnt !== void 0) return;
+        learnt = converse((request) => fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
     });
-    if (answer === void 0 || result.deadlineExpired === true) {
+    if (learnt === void 0 || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
-    return answer;
+    return learnt;
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -29523,6 +29610,8 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    const stoppedUsage = stopped ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop) : { usage: streamUsage };
+    reportUsage(sessionId, stoppedUsage.usage);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
@@ -29543,7 +29632,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29552,7 +29641,8 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...evidence
+        ...evidence,
+        ...stoppedUsage.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } }
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -29570,12 +29660,20 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage),
-        ...retried === null ? {} : { diagnostics: { opencode: conditionDiagnostics(retried) } }
+        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
+        ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
+          diagnostics: {
+            opencode: {
+              ...stoppedUsage.diagnostic === void 0 ? {} : { subagent_sessions: stoppedUsage.diagnostic },
+              ...retried === null ? {} : conditionDiagnostics(retried)
+            }
+          }
+        }
       };
     }
     let exportData = null;
     let exportDiagnostic;
+    let subagents = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
@@ -29597,6 +29695,9 @@ var OpenCodeEngineInvocation = class {
           } else {
             exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
           }
+        }
+        if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
+          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
         }
       } catch (error) {
         if (error instanceof Error) {
@@ -29631,7 +29732,8 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
+    const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+    const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
@@ -29654,6 +29756,7 @@ var OpenCodeEngineInvocation = class {
         diagnostics: {
           opencode: {
             session_export: exportDiagnostic,
+            ...subagentDiagnostic,
             ...reportedFailure === null ? {} : conditionDiagnostics(reportedFailure)
           }
         }
@@ -29672,9 +29775,23 @@ var OpenCodeEngineInvocation = class {
       transcripts,
       diagnostics: {
         opencode: {
-          session_export: exportDiagnostic
+          session_export: exportDiagnostic,
+          ...subagentDiagnostic
         }
       }
+    };
+  }
+  /**
+   * A worker's usage with its subagents' added. opencode runs each subagent in
+   * a session of its own, whose calls the worker's stream and export leave out.
+   */
+  async #withSubagents(usage2, sessionId, onCommandStop) {
+    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage: usage2 };
+    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+    if ("failure" in read) return { usage: usage2, diagnostic: { status: "unavailable", error: read.failure } };
+    return {
+      usage: read.sessions.map(({ tokens, cost }) => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost })).reduce(addOpenCodeUsage, usage2),
+      ...read.sessions.length === 0 ? {} : { diagnostic: { status: "counted", sessions: read.sessions.length } }
     };
   }
   /**
@@ -29914,6 +30031,20 @@ function usageFromStream(events) {
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
+}
+function addOpenCodeUsage(left, right) {
+  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
+  return {
+    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
+    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
+  };
+}
+var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
+function startedSubagent(events, exportData) {
+  return [
+    ...events.map((event) => object(object(event).part)),
+    ...assistantMessages(exportData).flatMap(({ parts }) => parts)
+  ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
 function openCodeTokenSnapshot(tokens) {
   if (!isRecord(tokens)) {
@@ -31013,14 +31144,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path28) => {
+  const visit = (value, path29) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path28]);
+      const seenRefs = /* @__PURE__ */ new Set([path29]);
       let current2 = object2;
-      let currentPath = path28;
+      let currentPath = path29;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -31032,7 +31163,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path28}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -31057,14 +31188,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path28) => {
+  const walk = (value, path29) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path28, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path29, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path28);
+    active.set(value, path29);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path28}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -33466,21 +33597,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path28 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path28 != null) this.progress.noteAgentTranscript(agentId, path28);
+            const path29 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path29 != null) this.progress.noteAgentTranscript(agentId, path29);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path28) => {
-            if (path28 === transcriptPath || !active) return;
-            transcriptPath = path28;
+          onTranscriptPath: (path29) => {
+            if (path29 === transcriptPath || !active) return;
+            transcriptPath = path29;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path28);
+              this.progress.noteAgentTranscript(agentId, path29);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path28);
-                this.progress.noteAgentTranscript(agentId, path28);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path29);
+                this.progress.noteAgentTranscript(agentId, path29);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -34821,7 +34952,7 @@ import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
 import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path25 from "node:path";
+import path26 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -40521,7 +40652,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 import { constants as constants4 } from "node:fs";
 import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path24 from "node:path";
+import path25 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -40530,10 +40661,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path24.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path25.join(homedir6(), ".local", "share");
   return {
-    project: path24.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path24.join(dataHome2, "ensemble", "workflows")
+    project: path25.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path25.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -40543,7 +40674,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path24.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path25.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants4.R_OK);
   } catch (error) {
@@ -40616,7 +40747,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path24.join(dir, entry.name);
+    const scriptPath = path25.join(dir, entry.name);
     try {
       const source = await readFile12(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -40681,14 +40812,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path28, ancestors, honourToJson) {
+function findUnserialisable(value, path29, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path28} is a function`;
+      return `${path29} is a function`;
     case "symbol":
-      return `${path28} is a symbol`;
+      return `${path29} is a symbol`;
     case "bigint":
-      return `${path28} is a BigInt`;
+      return `${path29} is a BigInt`;
     case "object":
       break;
     default:
@@ -40699,16 +40830,16 @@ function findUnserialisable(value, path28, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path28, ancestors, false);
+    return findUnserialisable(toJson.call(value), path29, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path28} closes a cycle`;
+    return `${path29} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path28}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path29}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -40716,7 +40847,7 @@ function findUnserialisable(value, path28, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path28}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path29}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -40771,8 +40902,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path25.resolve(options.filename);
-  const cwd = options.cwd ?? path25.dirname(resolvedFilename);
+  const resolvedFilename = path26.resolve(options.filename);
+  const cwd = options.cwd ?? path26.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -41984,9 +42115,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path26.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path27.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path26.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path27.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -41994,9 +42125,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path26.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path27.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path26.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path27.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -42083,7 +42214,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path26.resolve(cwd, statusDir),
+        dir: path27.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -42519,7 +42650,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path26.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path27.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat9(requestedCwd)).isDirectory();
@@ -42531,7 +42662,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path26.join(cwd, "<ensemble-agent>"),
+      workflowPath: path27.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -42543,7 +42674,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path26.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path27.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -42559,7 +42690,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path26.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path27.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -42833,7 +42964,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path26.resolve(cwd, "run"));
+      await stat9(path27.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -42928,7 +43059,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path26.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed.values.schema.startsWith("@") ? path27.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -43217,7 +43348,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path26.resolve(cwd, filename);
+    const filePath = path27.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile14(filePath, "utf8");
@@ -43479,7 +43610,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path26.resolve(scriptPath);
+  const absolutePath = path27.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -43611,7 +43742,7 @@ function isError(error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path27.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path28.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

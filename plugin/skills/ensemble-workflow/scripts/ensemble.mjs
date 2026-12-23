@@ -40422,6 +40422,7 @@ async function runEnsembleCli(argv, options = {}) {
 `);
       }
     } finally {
+      await statusWriter?.ready();
       const settled = finalRecord ?? { status: "failed", exitCode: 1 };
       teardownError ??= judgeLateEnding();
       const terminal = teardownError === null ? settled : { status: "failed", exitCode: 1 };

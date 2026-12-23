@@ -56,13 +56,19 @@ overrides and machine settings are described in [Configuration](configuration.md
 Each run has its own file, so concurrent runs sharing a status directory are each
 visible for their whole lifetime: a later run never overwrites an earlier
 run's view, and a run that ends removes only its own file. A run's lifetime
-ends at its completion sentinel. When a run ends, the launcher stops its
-workers, prints the result, seals the archive and writes the sentinel, and
-only then removes the status file, whose last snapshot shows the finished
-run. A supervisor watching the run therefore finds the status file, the
-sentinel, or both, and never neither. Where the sentinel write fails, or no
-sentinel is written for the run, the file is removed after that attempt; a
-failed write of either file is reported on stderr and never fails the run.
+ends at its completion sentinel. When a script returns, the launcher prints
+the result and then stops any workers still running; on every other ending it
+stops the workers first and then prints the partial-result envelope. It then
+publishes the finished snapshot, seals the archive and writes the sentinel,
+and only then removes the status file. The finished snapshot is on disk
+before the sentinel is written, so a supervisor woken by the sentinel never
+reads `running` from a status file whose writes succeed. A supervisor
+watching the run therefore finds the status file, the sentinel, or both, and
+never neither. Where the sentinel write fails, or no sentinel is written for
+the run, the file is removed after that attempt. A failed write of either
+file never fails the run and is reported on stderr, with one exception: once
+the first snapshot has been published, a status write that fails with
+`ENOENT`, as when the status directory has been removed, is not reported.
 A file left by a
 killed run stays until the next run publishing to the same status directory
 starts; its startup sweep removes any file whose writer is provably dead (below).

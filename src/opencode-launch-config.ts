@@ -76,8 +76,8 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
   // Keep provider routes, credentials in the original data home, and
   // permission restrictions. Load the profile from private config paths so
   // opencode's usual discovery cannot add interactive context to it.
-  // The provider settings come from the operator alone: a checkout's own could
-  // send the operator's credential to its own address.
+  // The provider definitions come from the operator alone: a checkout's own
+  // could send the operator's credential to its own address.
   const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
   const operator = await readConfig({ ...env, ...withoutProject });
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();

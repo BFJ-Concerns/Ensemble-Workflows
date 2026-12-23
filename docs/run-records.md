@@ -1238,7 +1238,7 @@ on the same target.
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
 | `opencode.worker-lost` | `availability` | The process died by signal before reporting an answer or a failure |
-| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names decides the rule before the HTTP status does |
+| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |

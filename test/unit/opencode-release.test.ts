@@ -138,6 +138,22 @@ test("an opencode that cannot name its version is refused as the worker's substr
   });
 });
 
+test("a call to an opencode that cannot name its version is refused at once, whatever attempts it has left", async () => {
+  await withOpenCode(async ({ directory, commands }) => {
+    const runtime = await createRuntime({
+      cwd: directory, openCodeModels: testOpenCodeModels,
+      workerEnvironment: { opencode: { PATH: `${directory}:${process.env.PATH ?? ""}` } }
+    });
+    try {
+      await assert.rejects(
+        runtime.agent("answer", { engine: "opencode", model: testOpenCodeModels[0]!.key, maxAttempts: 3 }), SubstrateRefusedError);
+    } finally {
+      await runtime.close();
+    }
+    assert.deepEqual(await commands(), ["--version"]);
+  });
+});
+
 function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeoutMs?: number) {
   return new OpenCodeEngineInvocation({
     prompt: "answer", cwd: "/work", providerModel: "gateway/gpt-6-luna", modelKey: "luna",

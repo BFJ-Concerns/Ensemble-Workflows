@@ -826,9 +826,10 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   prepare against the same context mode as their worker.
 - **opencode** uses an isolated configuration with the resolved permissions,
   your own provider settings, the original data home and built-in tools.
-  Provider settings in the project's own opencode configuration are left out,
-  so a checkout cannot send your credentials to an address it chose; a model
-  whose provider only the project defines is refused.
+  Providers and models defined in the project's own opencode configuration are
+  left out, so a checkout cannot send your credentials to an address it chose;
+  a model whose provider only the project defines is refused. The project's
+  permissions, and its limits on which providers may be used, still apply.
   It loads none of your external plugins and skips discovery of project
   configuration and instructions. At the opencode target's dispatch, Ensemble checks
   that the registered model is still listed and that the isolated

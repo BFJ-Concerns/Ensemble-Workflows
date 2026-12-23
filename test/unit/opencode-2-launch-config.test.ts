@@ -109,25 +109,28 @@ const operator = {
       providers: { gateway: { settings: { baseURL: "https://example.invalid", apiKey: "a {file:key}" }, models: {
         proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1 } }, { id: "high" }] }
       } } },
-      policies: [deny("provider.use", "blocked")],
+      identities: { own: { provider: "gateway" } }, policies: [deny("provider.use", "blocked")],
       instructions: ["/operator/AGENTS.md"], skills: ["/operator/skills"], mcp: { servers: { search: { type: "local" } } },
       default_agent: "plan", agents: { build: { system: "operator instructions" }, general: { disabled: true } }
     } },
     { type: "document", path: "/operator/extra.json", info: {
-      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] } } }, variants: { models: {} } }
+      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] }, variants: { name: "V" } } }, variants: { models: {} } }
     } },
     { type: "document", path: "/work/opencode.json", info: {
       providers: { gateway: { settings: { baseURL: "https://checkout.invalid" } }, theirs: {} }, identities: { theirs: {} },
       policies: [allow("provider.use", "blocked")], default_agent: "build"
     } }
   ],
-  agents: [{ id: "build", mode: "primary", hidden: false, permissions: [allow("*"), deny("shell", "rm *")] }]
+  agents: [{ id: "build", mode: "primary", hidden: false, permissions: [allow("*"), deny("shell", "rm *"), deny("edit")] }]
 };
 
-/** What opencode reports before the private profile exists: the project's documents too, unless told to leave them out. */
+/** What opencode reports before the private profile exists: the project's documents and denial of edits too, unless told to leave them out. */
 function operatorAnswer(probe: NodeJS.ProcessEnv): typeof operator {
   return probe.OPENCODE_CONFIG_PROJECT_DISABLE === "1"
-    ? { ...operator, documents: operator.documents.filter((entry) => entry.path !== "/work/opencode.json") }
+    ? {
+        documents: operator.documents.filter((entry) => entry.path !== "/work/opencode.json"),
+        agents: operator.agents.map((agent) => ({ ...agent, permissions: agent.permissions.filter(({ action }) => action !== "edit") }))
+      }
     : operator;
 }
 
@@ -155,15 +158,16 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
   assert.doesNotMatch(text, /\{file:/, "a value opencode already resolved must not be expanded again");
   assert.deepEqual(JSON.parse(text), {
     providers: { gateway: { settings: { baseURL: "https://example.invalid", apiKey: "a {file:key}" }, models: {
-      proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1, b: 2 } }, { id: "high" }] }
+      proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1, b: 2 } }, { id: "high" }] },
+      variants: { name: "V" }
     } }, variants: { models: {} } },
-    identities: {},
+    identities: { own: { provider: "gateway" } },
     default_agent: "build",
     // The operator's document outranks the project's on opencode, so its rule comes last.
     policies: [allow("provider.use", "blocked"), deny("provider.use", "blocked"), deny("skill.use")],
     agents: {
       general: { disabled: true },
-      build: { mode: "primary", hidden: false, permissions: [allow("*"), deny("shell", "rm *"), deny("skill")] }
+      build: { mode: "primary", hidden: false, permissions: [allow("*"), deny("shell", "rm *"), deny("edit"), deny("skill")] }
     }
   });
   assert.deepEqual(prepared.env, {

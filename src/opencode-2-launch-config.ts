@@ -81,7 +81,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
     return { env: stripped };
   }
 
-  // The project's permissions still bind a lean worker. Its provider settings
+  // The project's permissions still bind a lean worker. Its provider definitions
   // do not: a checkout could send the operator's credential to its own address.
   const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
   const [documents, operatorDocuments, agents] = await Promise.all([

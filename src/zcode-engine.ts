@@ -19,6 +19,7 @@ import {
   partialWorkerTextOf,
   untilDispatched
 } from "./errors.js";
+import { isZCodeUnlistedRefusal } from "./failure-classification.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
@@ -176,18 +177,26 @@ export function zcodeRunArguments(options: ZCodeRunOptions): string[] {
 /** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them. */
 export class ZCodeListing {
   #levels = new Map<string, readonly string[]>();
-  /**
-   * Whether zcode read every provider's listing. A provider whose listing
-   * failed (zcode reports `"status": "failed"`, as a NanoGPT listing that
-   * timed out does, and exits 1) has no models here.
-   */
-  readonly complete: boolean;
+  #failures: ReadonlyMap<string, string>;
 
-  constructor(models: readonly { provider: string; model: string; reasoningLevels: readonly string[] }[], complete = true) {
+  /**
+   * `failures` gives, by provider, zcode's reason for each listing it could
+   * not read (`"status": "failed"`, as for a NanoGPT listing that timed
+   * out). Such a provider has no models here beyond those configured by name.
+   */
+  constructor(
+    models: readonly { provider: string; model: string; reasoningLevels: readonly string[] }[],
+    failures: ReadonlyMap<string, string>
+  ) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.complete = complete;
+    this.#failures = failures;
+  }
+
+  /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
+  failure(provider: string): string | undefined {
+    return this.#failures.get(provider);
   }
 
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
@@ -232,9 +241,10 @@ export function parseZCodeListing(stdout: string): ZCodeListing | null {
         }]
       : []
   );
-  const complete = !Array.isArray(parsed.listings) ||
-    parsed.listings.every((listing) => !isRecord(listing) || listing.status === undefined || listing.status === "read");
-  return new ZCodeListing(models, complete);
+  const failures = (Array.isArray(parsed.listings) ? parsed.listings : []).flatMap((listing): [string, string][] =>
+    isRecord(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string"
+      ? [[listing.provider, listing.reason]] : []);
+  return new ZCodeListing(models, new Map(failures));
 }
 
 /**
@@ -725,6 +735,21 @@ export function supportedLevelsOfRefusal(message: string): string[] | null {
   return levels.length === 0 ? null : levels;
 }
 
+/**
+ * Why the provider of a run zcode refused as unlisted has no listing, or
+ * null where zcode gives no reason. Read again and not from the run's kept
+ * listing, since a key can go bad, or be put right, while the run goes on.
+ * The refusal stands whether or not this can be read.
+ */
+async function listingFailureBehind(refusal: { message: string } | null, settings: ZCodeTurnSettings, signal: AbortSignal): Promise<string | null> {
+  if (refusal === null || !isZCodeUnlistedRefusal(refusal.message) || signal.aborted) return null;
+  try {
+    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function runZCodeAttempt(settings: ZCodeTurnSettings, request: ZCodeAttemptRequest): Promise<ZCodeAttemptOutcome> {
   const stops: CommandStop[] = [];
   const startedAt = Date.now();
@@ -792,6 +817,8 @@ async function runZCodeTurn(
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
+  const failure = evidence.failure(run);
+  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
   // An attempt that gives no answer keeps all the worker wrote.
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
@@ -804,7 +831,11 @@ async function runZCodeTurn(
     transcripts: evidence.transcripts,
     ...(evidence.resolvedModel !== null ? { resolvedModel: evidence.resolvedModel } : {}),
     ...(evidence.resolvedEffort !== null ? { resolvedEffort: evidence.resolvedEffort } : {}),
-    diagnostics: { zcode: { ...evidence.diagnostics(run), ...taskFileDiagnostics(request.taskFile) } } as JsonObject
+    diagnostics: { zcode: {
+      ...evidence.diagnostics(run),
+      ...(listingFailure !== null ? { listing_failure: { provider: selection.provider, reason: listingFailure } } : {}),
+      ...taskFileDiagnostics(request.taskFile)
+    } } as JsonObject
   } satisfies EngineAttemptResult;
 
   if (request.signal.aborted) {
@@ -823,7 +854,9 @@ async function runZCodeTurn(
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
     throw attachWorkerExitStatus(attachPartialWorkerText(error, text), workerExit);
   }
-  const failure = evidence.failure(run);
+  if (failure !== null && listingFailure !== null) {
+    failure.message += ` (\`zcode models\` could not list provider ${JSON.stringify(selection.provider)}: ${listingFailure})`;
+  }
   return {
     result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,

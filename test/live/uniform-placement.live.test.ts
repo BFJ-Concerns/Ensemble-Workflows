@@ -86,8 +86,8 @@ test(
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-uniform-worktree-"));
     const repo = path.join(directory, "repo");
     const script = path.join(directory, "workflow.js");
-    await initialiseRepo(repo);
-    const tokens = new Map(engines.map((engine) => [engine.name, `UNIFORM_WORKTREE_${engine.name}_${randomUUID()}`]));
+    const marker = `UNIFORM_WORKTREE_${randomUUID()}`;
+    await initialiseRepo(repo, marker);
 
     let testFailed = false;
     try {
@@ -99,8 +99,8 @@ test(
               (engine) => `
                 await agent(
                   ${JSON.stringify(
-                    `Create placement-${engine.name}.txt containing exactly ${tokens.get(engine.name)} followed by a newline. ` +
-                      `Run git add placement-${engine.name}.txt and git commit -m "record ${engine.name} placement". ` +
+                    `Run these commands in your current working directory: cp marker.txt placement-${engine.name}.txt, ` +
+                      `then git add placement-${engine.name}.txt, then git commit -m "record ${engine.name} placement". ` +
                       "Then reply with the single word done."
                   )},
                   { engine: "${engine.name}", ${engine.scriptOptions} isolation: "worktree", label: "worktree-${engine.name}", maxAttempts: 1 }
@@ -125,20 +125,18 @@ test(
       const checks: Array<[string, () => void]> = [];
       for (const engine of engines) {
         const worktree = placed.find((entry) => entry.engine === engine.name)?.worktree ?? null;
-        // The claim is that the branch carries the marker the worker was
-        // asked to commit. Whether the worker ended the file with a newline is
-        // its own formatting choice, so trailing whitespace is ignored.
+        // The claim is that the branch carries the worker's own commit: a file
+        // the first commit has not got, under a name no other leg uses. The
+        // worker has cp write it, so its contents do not turn on how well a
+        // model copies text.
         const committed =
           worktree === null
             ? null
-            : await liveGit(repo, ["show", `${worktree.branch}:placement-${engine.name}.txt`]).then(
-                (content) => content.trimEnd(),
-                () => null
-              );
+            : await liveGit(repo, ["show", `${worktree.branch}:placement-${engine.name}.txt`]).catch(() => null);
         checks.push(
           [`${engine.name}'s worktree is recorded changed`, () => assert.equal(worktree?.changed, true)],
           [`${engine.name}'s changed worktree is kept`, () => assert.equal(worktree?.removed, false)],
-          [`${engine.name}'s branch carries its commit`, () => assert.equal(committed, tokens.get(engine.name))]
+          [`${engine.name}'s branch carries its commit`, () => assert.equal(committed, marker)]
         );
       }
       assertEach(checks);
@@ -151,10 +149,11 @@ test(
   }
 );
 
-async function initialiseRepo(repo: string): Promise<void> {
+async function initialiseRepo(repo: string, marker: string): Promise<void> {
   await mkdir(repo, { recursive: true });
   await initialiseLiveRepository(repo);
   await writeFile(path.join(repo, "README.md"), "uniform placement fixture\n");
-  await liveGit(repo, ["add", "README.md"]);
+  await writeFile(path.join(repo, "marker.txt"), marker);
+  await liveGit(repo, ["add", "README.md", "marker.txt"]);
   await liveGit(repo, ["commit", "-m", "initial"]);
 }

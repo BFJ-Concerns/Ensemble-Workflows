@@ -1140,9 +1140,11 @@ The fields present throughout a record's lifetime are:
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
     `code`, `type`, `message` and attribution `reason` and `source`, or
     `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
-    where there was any, and `task_file` (its `path` and the task's
-    `bytes`) where the task was too long to send whole and went to the
-    worker as a file.
+    where there was any, `listing_failure` (the `provider` and zcode's
+    `reason`, such as `HTTP 401`) where zcode called the run's provider or
+    model unknown and could not list that provider's models, and `task_file`
+    (its `path` and the task's `bytes`) where the task was too long to send
+    whole and went to the worker as a file.
     An agy attempt that sent its message supplies `diagnostics.agy`: the
     `session_id`, the turn's `stop_reason` (`null` without a prompt
     reply), the JSON-RPC `error` (`code` and `message`) where agy answered
@@ -1219,7 +1221,9 @@ The fields present throughout a record's lifetime are:
   `<engine>.authentication-failure`; Codex `modelNotFound`, Claude's
   `unknown provider for model` and zcode's `Unknown model` or `Unknown
   provider` diagnostics use kind `model-not-found` and rule
-  `<engine>.model-not-found`. Both keep the engine's
+  `<engine>.model-not-found`. zcode also calls a provider unknown where it could
+  not list it, so one whose listing was refused with an HTTP 401 is a
+  credential failure. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`, which for a
   refused credential names any
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
@@ -1367,21 +1371,21 @@ on the same target.
 | `zcode.overloaded` | `availability` | The turn failed with the provider overloaded (reason `provider_overloaded`) |
 | `zcode.provider-internal-error` | `availability` | The turn failed on a provider server error (reason `server_error`) |
 | `zcode.provider-unreachable` | `availability` | The turn failed on a network error (reason `network_error`) |
-| `zcode.authentication-failure` | `availability` | The provider refused its credentials, or none were configured (reason `auth_failed`, or code `model_request_auth_missing`); kind `authentication-failure`, its message naming the step that mends it |
+| `zcode.authentication-failure` | `availability` | The provider refused its credentials, or none were configured (reason `auth_failed`, or code `model_request_auth_missing`), or zcode called the provider or model unknown and `zcode models` shows that provider's listing refused with an HTTP 401; kind `authentication-failure`, its message naming the step that mends it |
 | `zcode.provider-not-configured` | `availability` | The provider has no usable configuration in ZCode |
 | `zcode.quota` | `availability` | The provider reported its quota exhausted (code `insufficient_quota`) |
-| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model |
+| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model. Where `zcode models` gives a reason for having no listing of the provider, such as `HTTP 502`, the message ends with it; an `HTTP 401` is `zcode.authentication-failure` |
 | `zcode.no-model-request` | `unclassified` | The run finished without asking a model for anything, as when a `UserPromptSubmit` hook blocks the prompt (kind `zcode-no-model-request`, its message giving the hook's reason) |
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent |
-| `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
+| `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in. Where its log shows that the provider was out of reach, or answered with an error, when agy tried to renew the one it has, the rule is `agy.provider-unreachable`, before the prompt and at it |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.rate-limit` | `availability` | agy ended the turn in its own notice, and its log gives the provider's status as 429, past agy's own retries (kind `agy-rate-limited`). A notice that says a quota is used up is `agy.quota-reached` |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
 | `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx or 408, or of a provider that timed out, past its own retries (kind `agy-provider-error`). Ensemble reads the status, and the name of the error, from the log agy's server keeps, since the notice can leave them out, as it does for a model gateway's JSON error, and otherwise from the notice. Only where neither gives a status do the notice's words count: agy's own for a timeout, or the standard words of a 5xx (such as `Internal server error` or `Bad Gateway`). One whose error has a name that puts the fault on the request, such as `INVALID_ARGUMENT`, or `invalid_request_error` in a response agy passes on whole, is `agy.turn-error`; its words are not read for that. One whose words refuse a credential is `agy.authentication-failure` |
-| `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where the call names a model or an effort, which is *pre-spawn* |
+| `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on, or could not renew an expired sign-in because the provider was out of reach or answered with an error, as its log shows. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where agy opened no session for want of the renewed sign-in or the call names a model or an effort, which is *pre-spawn* |
 | `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in. The failure's message ends with the status and name agy's log gives the provider's error, where the notice leaves them out, as it does under every rule read from a notice. A logged 401, or a logged 400, 403, 407 or 422 whose words or name refuse the credential itself, is `agy.authentication-failure`; words that only speak of a credential are not read as a refusal under any logged status |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |

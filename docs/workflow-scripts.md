@@ -489,7 +489,8 @@ ceiling, counts every token class an engine reports, cached input included:
   summed over the worker's steps, each of which is a call to the provider
   charged for its own input, plus any total a step reports without a
   breakdown. The calls of a worker's own subagents, and of theirs, are added
-  when its attempt ends, one stopped at its deadline included; until then a
+  when its attempt ends, one stopped at its deadline or by the run's ending
+  included; until then a
   worker that delegates has spent more than `spent()` shows. Where some of
   them could not be read, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says

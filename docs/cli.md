@@ -256,11 +256,17 @@ Logs and diagnostics go to stderr. These lines are written there:
   when recording is enabled.
 - `[<engine>] agent <id> (<label>) failed after N attempts — <cause>` — a
   workflow worker that failed, with its cause. A single `ensemble agent` run
-  reports its failure in its own final diagnostic instead. When a fallback chain was used, the line
-  reads `failed after N answered attempts, R refused targets across M chain
-  targets — the last target's failure: <cause>`. A refusal that advances the
-  chain, or that leaves the call with no worker ever started, consumes no
-  answered attempt.
+  reports its failure in its own final diagnostic instead, and has this line
+  only where its chain's last target refused before a worker started. When a fallback chain was used, the line
+  reads `failed after N attempts (<count> <ending>, …) across M chain
+  targets — the first target's failure, on <engine>/<model>: <cause>; the last
+  target's failure: <cause>`. Each attempt is counted by how it ended:
+  `answered` where a model gave an answer the call could not use, `ended with
+  no answer`, `lost` where the worker or its engine's process was gone before
+  it answered, `refused` where the engine or its provider would not run it,
+  `timed out`, or `failed` for anything else. N counts every attempt in the
+  run record, the refusals that `maxAttempts` leaves out included. A last
+  target that failed before its first attempt is in M and not in N.
 - `[<engine>] agent <id> (<label>) answered by fallback entry <n> …` — a
   fallback entry answered. Each refused target is named with its engine,
   model, classification rule and diagnostic; quoted engine stderr is labelled
@@ -290,7 +296,7 @@ Logs and diagnostics go to stderr. These lines are written there:
   — a session's engine found its worker gone for good, reported when the
   engine observes it; `during turn <n>` replaces the idle clause when a turn
   was running. See [lost workers](workflow-scripts.md#multi-turn-sessions).
-- `[single-family] all <n> workers resolved onto one model family: <family>`
+- `[single-family] all <n> workers resolved onto one model family at dispatch: <family>`
   (`1 worker resolved …` for a run of one) — at the run's end, every worker
   resolved onto one
   [model family](workflow-scripts.md#model-families), each judged on the

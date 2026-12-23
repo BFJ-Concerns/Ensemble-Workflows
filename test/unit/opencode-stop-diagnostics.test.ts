@@ -35,7 +35,8 @@ for (const ending of ["complete", "failure", "deadline", "run-throw", "export-fa
         if (ending === "export-throw") throw thrown;
         if (ending === "export-failure") return { status: "command-failed", exitCode: 8, signal: null, stderr: "export failed" };
         return { status: "ok", stdout: JSON.stringify({ messages: [{ info: { role: "assistant" }, parts: [{ type: "text", text: "answer" }] }] }) };
-      }
+      },
+      deleteSession: async () => null
     };
     const invocation = new OpenCodeEngineInvocation({
       prompt: "fixture", cwd: process.cwd(), providerModel: "fixture/model", modelKey: "fixture",
@@ -78,7 +79,8 @@ test("opencode cancellation during export preserves earlier command stops on the
       await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
       onCommandStop?.(exportStop);
       return { status: "command-failed", exitCode: null, signal: "SIGTERM", stderr: "cancelled" };
-    }
+    },
+    deleteSession: async () => null
   };
   const invocation = new OpenCodeEngineInvocation({ prompt: "fixture", cwd: process.cwd(), providerModel: "fixture/model", modelKey: "fixture", options: {}, runner });
   const attempt = invocation.runAttempt({ attempt: 1 });

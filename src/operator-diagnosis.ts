@@ -192,7 +192,8 @@ function diagnose(error: unknown, context: TerminalPresentationContext): string[
     const lines =
       deadline.kind === "turn"
         ? [
-            `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms — the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`
+            `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms — the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`,
+            ...(deadline.advice === undefined ? [] : [stripControl(deadline.advice)])
           ]
         : [
             `Codex app-server did not answer ${bounded(deadline.method)} within the transport's ${deadline.timeoutMs}ms request deadline — the server stopped responding; this is not the agent's timeoutMs and raising it will not help`,

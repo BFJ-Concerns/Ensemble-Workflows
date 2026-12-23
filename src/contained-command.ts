@@ -163,6 +163,14 @@ export interface ContainOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   stdio: readonly [ContainedStream, ContainedStream, ContainedStream];
+  /**
+   * For a command that winds up its own work when it is told to end, and
+   * needs the processes it started to do it: a stop sends SIGTERM to the
+   * command's own process alone and waits this long for it to exit, before
+   * it stops everything within reach. Omitted, a stop reaches all of it at
+   * once.
+   */
+  windUpMs?: number;
 }
 
 export interface CommandContainmentOptions {
@@ -248,6 +256,7 @@ export class CommandContainment {
       gated.child,
       held.reach,
       held.stopper,
+      options.windUpMs,
       () => (this.#runEnding ? "run-ending" : "attempt"),
       (stopped) => this.#owned.delete(stopped)
     );
@@ -379,6 +388,7 @@ class Contained implements ContainedCommand {
   readonly reach: ContainmentReach;
   #name: string;
   #stopper: Stopper;
+  #windUpMs: number | undefined;
   #occasionNow: () => StopOccasion;
   #release: (command: Contained) => void;
   /** The first stop: its occasion, whether it found the command still running, and what it observed. */
@@ -394,6 +404,7 @@ class Contained implements ContainedCommand {
     child: ChildProcess,
     reach: ContainmentReach,
     stopper: Stopper,
+    windUpMs: number | undefined,
     occasionNow: () => StopOccasion,
     release: (command: Contained) => void
   ) {
@@ -401,6 +412,7 @@ class Contained implements ContainedCommand {
     this.child = child;
     this.reach = reach;
     this.#stopper = stopper;
+    this.#windUpMs = windUpMs;
     this.#occasionNow = occasionNow;
     this.#release = release;
   }
@@ -419,10 +431,15 @@ class Contained implements ContainedCommand {
   }
 
   async #stopFirst(bounds: StopBounds): Promise<CommandStop> {
+    const cutShort = this.child.exitCode === null && this.child.signalCode === null;
+    const windUpMs = cutShort ? this.#windUpMs : undefined;
     const first = {
       occasion: this.#occasionNow(),
-      cutShort: this.child.exitCode === null && this.child.signalCode === null,
-      observing: observed(() => this.#stopper.stop(bounds))
+      cutShort,
+      observing: observed(async () => {
+        if (windUpMs !== undefined) await windUp(this.child, windUpMs);
+        return this.#stopper.stop(bounds);
+      })
     };
     this.#first = first;
     const outcome = await first.observing;
@@ -482,6 +499,17 @@ class Contained implements ContainedCommand {
     }
     return null;
   }
+}
+
+/** Tell a running command's own process to end, and wait for its exit or the bound. */
+async function windUp(child: ChildProcess, boundMs: number): Promise<void> {
+  let bound: NodeJS.Timeout | undefined;
+  await new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    bound = setTimeout(resolve, boundMs);
+    child.kill("SIGTERM");
+  });
+  clearTimeout(bound);
 }
 
 /**

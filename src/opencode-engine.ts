@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
+import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
   EngineShutdownError,
   SubstrateRefusedError,
@@ -37,6 +38,8 @@ import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, Token
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
   exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult>;
+  /** Deletes a session from opencode's own store. Resolves to what prevented it, or null once it is gone. */
+  deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null>;
 }
 
 export type OpenCodeSessionExportResult =
@@ -68,7 +71,10 @@ export interface OpenCodeRunOptions {
 }
 
 /** What one opencode command left: its exit, its output, and whether a harness bound stopped it. */
-export type OpenCodeRunResult = StreamedCommandResult;
+export interface OpenCodeRunResult extends StreamedCommandResult {
+  /** The run ended without finishing or cancelling its turn, and this release will resume the turn (`OpenTurnHandling`). */
+  turnLeftOpen?: boolean;
+}
 
 export interface OpenCodeEngineInvocationOptions {
   prompt: string;
@@ -181,7 +187,8 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env)
+        run: (command, env) => this.#command(command, cwd, options, env),
+        serve: (request, env) => this.#served(request, cwd, options, env)
       });
       try {
         const result = await runStreamedCommand({
@@ -190,6 +197,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
           stdin: options.prompt,
           cwd, env: launch.env,
           commands: this.#commands, timeoutMs: options.timeoutMs, killGraceMs: this.#killGraceMs,
+          windUpMs: release.openTurns?.cancelMs,
           signal, onFirstData: options.onFirstData, onData: options.onData,
           onCommandStop: options.onCommandStop, watchLine: watchOpenCodeLine,
           retryPromises: {
@@ -198,8 +206,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
             readLine: openCodeRetrySign
           }
         });
-        if (result.exitCode !== 0) this.#forgetRelease();
-        return result;
+        const stopped = signal?.aborted === true || wasStopped(result);
+        if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
+        const { openTurns } = release;
+        const turnLeftOpen = openTurns !== undefined && (result.exitCode === null ||
+          (stopped && result.exitCode !== 0 && result.exitCode !== openTurns.cancelledExitCode));
+        return turnLeftOpen ? { ...result, turnLeftOpen } : result;
       } finally {
         await launch.close?.();
       }
@@ -242,6 +254,19 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     return { status: "ok", stdout: result.stdout };
   }
 
+  async deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null> {
+    try {
+      const supervision = onCommandStop === undefined ? {} : { onCommandStop };
+      const { openTurns } = await this.#installedRelease(cwd, supervision);
+      if (openTurns === undefined) return null;
+      // It holds up a stop, so it is given less time than a worker's other commands.
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 10_000);
+      return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
   /**
    * The installed release. An opencode that cannot name its version is
    * refused as the worker's substrate, before the worker exists. Callers take
@@ -273,13 +298,43 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   /** One short opencode command, whose output is read whole. */
   #command(
     args: string[], cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
-    label = `opencode ${args.find((argument) => argument !== "--standalone")}`
-  ): Promise<OpenCodeRunResult> {
+    label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = 30_000
+  ): Promise<StreamedCommandResult> {
     return runStreamedCommand({
       label, file: this.#bin, args, cwd, env,
-      commands: this.#commands, timeoutMs: 30_000, killGraceMs: this.#killGraceMs,
+      commands: this.#commands, timeoutMs, killGraceMs: this.#killGraceMs,
       signal: supervision.signal, onCommandStop: supervision.onCommandStop
     });
+  }
+
+  /**
+   * One answer from an opencode 1 server, started for it and ended after it.
+   * The server listens on this machine alone, behind a password made for it
+   * that only its environment and the request carry.
+   */
+  async #served(request: string, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv): Promise<string | null> {
+    const username = "ensemble";
+    const password = randomBytes(32).toString("base64url");
+    const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+    const finished = new AbortController();
+    let printed = "";
+    let answer: Promise<string | null> | undefined;
+    await runStreamedCommand({
+      label: "opencode serve", file: this.#bin, args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"], cwd,
+      env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+      commands: this.#commands, timeoutMs: 30_000, killGraceMs: this.#killGraceMs,
+      signal: supervision.signal, finished: finished.signal, onCommandStop: supervision.onCommandStop,
+      onData: (chunk) => {
+        printed += chunk;
+        const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
+        if (url === undefined || answer !== undefined) return;
+        answer = fetch(new URL(request, url), { headers })
+          .then((response) => response.ok ? response.text() : null, () => null)
+          .catch(() => null)
+          .finally(() => finished.abort());
+      }
+    });
+    return await answer ?? null;
   }
 }
 
@@ -399,6 +454,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== undefined
       ? parsedRun.events.map(runTextPart).join("")
       : fallbackText(parsedRun.events);
+    const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       // A cancelled worker is a shutdown, not an opencode failure — and a
       // cancelled invocation must not fork a fresh export subprocess just
@@ -413,11 +470,15 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // A stopped run has no export. Keep the spend and transcript already
       // observed in the stream on the attempt's failure.
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
+      // opencode retries some refusals of a missing credential until the deadline.
+      const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : undefined;
       const error = timeoutMs === undefined ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}`, {
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` +
+          (advice === undefined ? "" : ` (${advice})`), {
           kind: "turn",
           timeoutMs,
-          threadId: sessionId
+          threadId: sessionId,
+          ...(advice === undefined ? {} : { advice })
         });
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
       attachFailedTurnResult(error, {
@@ -457,6 +518,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     let exportDiagnostic: OpenCodeExportDiagnostic;
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       let exportResult: OpenCodeSessionExportResult;
       try {
@@ -466,6 +528,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           attachPartialWorkerText(error, fallback);
         }
         throw error;
+      } finally {
+        // A worker killed from outside: what it left is read before it goes.
+        if (!stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
       }
       if (exportResult.status === "command-failed") {
         exportDiagnostic = {
@@ -566,6 +631,33 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     };
   }
 
+  /**
+   * Deletes the session of a turn opencode would otherwise resume later,
+   * outside any run. One that stays is disclosed with the attempt's stops,
+   * with the command that clears it. So is one whose worker never named its
+   * session, unless SIGTERM ended the worker's process: opencode handles that
+   * signal from before it opens a session.
+   */
+  async #deleteOpenTurn(run: OpenCodeRunResult, sessionId: string | null, onCommandStop: (stop: CommandStop) => void): Promise<void> {
+    if (run.turnLeftOpen !== true) return;
+    let owner: string;
+    let reason: string;
+    if (sessionId === null) {
+      if (run.signal === "SIGTERM") return;
+      owner = "opencode session of unknown id";
+      reason = "its turn was cut off before opencode named the session. If it is there, opencode's background service will resume it " +
+        `when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, ` +
+        "and clear it with `opencode --standalone session delete <id>`";
+    } else {
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      if (prevented === null) return;
+      owner = `opencode session ${sessionId}`;
+      reason = `its turn was cut off and it could not be deleted: ${prevented}. opencode's background service will resume it ` +
+        `when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
+    }
+    onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
+  }
+
   #attemptEvidence(
     parsedRun: ParsedRunEvents,
     exportEvent: { type: string; data: OpenCodeExport } | null,
@@ -662,6 +754,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       ...(previousFailure !== undefined ? { previousFailure } : {})
     });
   }
+}
+
+/** Whether one of the run's own bounds stopped the command. */
+function wasStopped(run: StreamedCommandResult): boolean {
+  return run.deadlineExpired === true || run.whitespaceLimitReached === true || run.brokenRetryPromise !== undefined;
 }
 
 function stoppedBeforeLaunch(): OpenCodeRunResult {

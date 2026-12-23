@@ -76,6 +76,38 @@ test("a contained command runs in its own scope from its first instruction, and 
   }
 });
 
+for (const grouping of ["worker", "run"] as const) {
+  test(`a command given time to wind up is told to end before what it started, and within a bound, under ${grouping} grouping`, async () => {
+    const scopes = new SystemdWorkerScopes({ slice: await ownSlice(), label: `test-wind-up-${process.pid}-${grouping}` });
+    const commands = new CommandContainment(scopes, { grouping });
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-contained-wind-up-"));
+    // The helper dies at once of any SIGTERM. The command, told to end, needs it a little longer.
+    const start = async (name: string, onTerm: string) => {
+      const file = path.join(dir, name);
+      const command = await commands.contain(name, "bash", ["-c",
+        `setsid sleep infinity & helper=$!; trap '${onTerm}' TERM; echo ready > ${file}; while :; do sleep 0.05; done`
+      ], { stdio: ["ignore", "ignore", "ignore"], windUpMs: name === "orderly" ? 10_000 : 100 });
+      await waitFor(async () => (await readFile(file, "utf8").catch(() => "")) === "ready\n", `${name} to start`);
+      return { command, file };
+    };
+    try {
+      const orderly = await start("orderly", `sleep 0.2; kill -0 $helper && echo wound-up > ${path.join(dir, "orderly")}; exit 7`);
+      const stubborn = await start("stubborn", ":");
+      const stops = await Promise.all([orderly, stubborn].map(({ command }) => command.stop({ stopGraceMs: 100, confirmMs: 3_000 })));
+      assert.deepEqual(stops, Array(2).fill({ outcome: { kind: "stopped" }, attemptAccount: null }));
+      assert.equal(await readFile(orderly.file, "utf8"), "wound-up\n", "its helper outlived the command's own ending");
+      assert.equal(orderly.command.child.exitCode, 7);
+      await waitFor(async () => stubborn.command.child.signalCode !== null, "the stubborn command's exit");
+      assert.equal(stubborn.command.child.signalCode, "SIGKILL");
+      await commands.close();
+    } finally {
+      await commands.close().catch(() => undefined);
+      await scopes.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("under run grouping a command joins the run's scope in a subgroup of its own, and stopping it ends its whole tree and nothing else in the scope", async () => {
   const scopes = new SystemdWorkerScopes({ slice: await ownSlice(), label: `test-${process.pid}-shared` });
   const commands = new CommandContainment(scopes, { grouping: "run" });

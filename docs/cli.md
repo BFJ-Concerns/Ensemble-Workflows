@@ -388,7 +388,10 @@ code. Other stdout errors remain failures.
   scopes close, the archive is sealed, and the completion sentinel is written.
   A second signal during that shutdown is absorbed;
   SIGKILL remains the way to end the process sooner, at the cost of the
-  sentinel. A signal that arrives after the script has returned changes
+  sentinel, and of an opencode 2 worker's session that opencode may later
+  resume (see
+  [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
+  A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.
 - **`process.exit` in a script.** The script runs in the launcher's own
   process, so a `process.exit` call — direct, or from a timer or callback — is

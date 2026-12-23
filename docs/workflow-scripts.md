@@ -873,9 +873,29 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
-  opencode 1.19.6 masks an API key kept in its configuration when it reports
-  that configuration, so a lean worker there is refused by a provider whose
-  key is kept that way.
+  A lean worker reaches its provider with the credential an ordinary worker
+  would use: a key in your opencode configuration, one kept by
+  `opencode auth login`, or one the provider finds in your environment or home
+  directory, such as an AWS profile or Google application credentials. A
+  credential that only the project's opencode configuration or an external
+  plugin supplies does not reach it. Any answer that reads as that, a
+  403 or a 400 that speaks of a key as well as a 401, is then recorded
+  as `authentication-failure` with advice to drop `lean`. Every other failed
+  lean run, one stopped at its deadline included, keeps its kind and ends with
+  the same advice, since a provider can word a missing credential in any way
+  and opencode retries some refusals until the deadline. A failed tool, a
+  refused variant, a [whitespace stream](#whitespace-streams), and an answer
+  that is empty or fails its schema carry none.
+  opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
+  yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
+  behind a password made for that one read, and ends straight after. A lean
+  start is refused if that read fails, or if a key in it is still masked.
+  On both releases the provider settings, keys included, reach the worker's
+  private profile through a file that has no name on disk: only your user can
+  read it, while Ensemble has it open, and it is gone once Ensemble ends,
+  even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start is
+  refused where your opencode configuration has provider settings (on
+  opencode 2, `identities` too), and works where it has none.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.
@@ -1165,7 +1185,9 @@ is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
 `authentication-failure`, the engine's diagnostic and a sign-in step
 (`codex login`, `claude auth login`, `opencode auth login`, or configuring
-the provider's credentials in ZCode). Their credential failures follow the
+the provider's credentials in ZCode). For a lean opencode worker the step is
+to drop `lean`, since signing in may not supply what the lean start withheld.
+Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401 identifies an authentication
@@ -1192,6 +1214,8 @@ start another session or become reparented. Stop uses SIGTERM, a two-second
 grace, then SIGKILL with three seconds to confirm the containment is empty. Output
 pipes drain for at most one further second after the stop attempt; a descendant
 holding a pipe cannot indefinitely delay the run's teardown report.
+An opencode 2 worker is first given time to cancel its turn (see
+[Stopped opencode 2 workers](#stopped-opencode-2-workers)).
 
 Without a reachable user manager, or when scope placement is refused, the
 command runs in its own process group. An unreadable process-membership list
@@ -1300,6 +1324,37 @@ When a single `ensemble agent` run times out, the error says which deadline
 expired, because the remedies differ: the call's own `timeoutMs` (raise it or
 narrow the work), or the Codex transport's request deadline (where raising
 `timeoutMs` will not help).
+
+### Stopped opencode 2 workers
+
+opencode 2 keeps a mark on a session whose turn was cut off, and its
+background service resumes every marked session when it next starts: it tells
+the model to carry on, and the model can run commands again. A worker Ensemble
+stops must not come back that way. So a stop first sends SIGTERM to
+`opencode run` alone and gives it up to five seconds to cancel its turn and
+its subagents' turns, which clears the mark; the stop described under
+[Retries](#retries) then ends whatever is left. The cancelled session stays
+in opencode's own list.
+
+If opencode does not cancel in that time, or its process was killed from
+outside, Ensemble deletes the session from opencode's store, subagents'
+sessions included. The attempt keeps the text, stream and any export it had
+already read. If the deletion fails, `diagnostics.unestablishedStops` and
+stderr name the session and the command that clears it.
+
+Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
+power cut. A worker whose own processes survive runs on to the end of its
+turn. One that dies with Ensemble, or whose scope is later ended by force,
+leaves a marked session for the background service to resume. To clear it,
+before opencode next starts its service, run these in the worker's directory:
+
+```sh
+opencode --standalone session list          # Ensemble's are titled ensemble-worker
+opencode --standalone session delete <id>
+```
+
+Keep `--standalone`: without it, the command itself starts the background
+service. opencode 1 has no such service and resumes nothing.
 
 ### Whitespace streams
 

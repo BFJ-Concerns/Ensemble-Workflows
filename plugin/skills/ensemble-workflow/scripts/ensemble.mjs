@@ -14178,7 +14178,7 @@ import path26 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile13, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
 import path25 from "node:path";
 import { parseArgs } from "node:util";
@@ -18403,7 +18403,8 @@ function diagnose(error, context) {
   if (error instanceof TurnTimeoutError) {
     const deadline = error.deadline;
     const lines = deadline.kind === "turn" ? [
-      `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms \u2014 the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`
+      `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms \u2014 the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`,
+      ...deadline.advice === void 0 ? [] : [stripControl(deadline.advice)]
     ] : [
       `Codex app-server did not answer ${bounded(deadline.method)} within the transport's ${deadline.timeoutMs}ms request deadline \u2014 the server stopped responding; this is not the agent's timeoutMs and raising it will not help`,
       "Check that the codex binary is healthy and the machine is not saturated, then re-run."
@@ -19553,6 +19554,7 @@ var CommandContainment = class {
       gated.child,
       held.reach,
       held.stopper,
+      options.windUpMs,
       () => this.#runEnding ? "run-ending" : "attempt",
       (stopped) => this.#owned.delete(stopped)
     );
@@ -19652,6 +19654,7 @@ var Contained = class {
   reach;
   #name;
   #stopper;
+  #windUpMs;
   #occasionNow;
   #release;
   /** The first stop: its occasion, whether it found the command still running, and what it observed. */
@@ -19661,11 +19664,12 @@ var Contained = class {
    * `occasionNow` reads the run's state as a stop begins. `release` tells
    * the run its close no longer answers for the command.
    */
-  constructor(name, child, reach, stopper, occasionNow, release) {
+  constructor(name, child, reach, stopper, windUpMs, occasionNow, release) {
     this.#name = name;
     this.child = child;
     this.reach = reach;
     this.#stopper = stopper;
+    this.#windUpMs = windUpMs;
     this.#occasionNow = occasionNow;
     this.#release = release;
   }
@@ -19681,10 +19685,15 @@ var Contained = class {
     return this.#stop;
   }
   async #stopFirst(bounds) {
+    const cutShort = this.child.exitCode === null && this.child.signalCode === null;
+    const windUpMs = cutShort ? this.#windUpMs : void 0;
     const first = {
       occasion: this.#occasionNow(),
-      cutShort: this.child.exitCode === null && this.child.signalCode === null,
-      observing: observed(() => this.#stopper.stop(bounds))
+      cutShort,
+      observing: observed(async () => {
+        if (windUpMs !== void 0) await windUp(this.child, windUpMs);
+        return this.#stopper.stop(bounds);
+      })
     };
     this.#first = first;
     const outcome = await first.observing;
@@ -19739,6 +19748,15 @@ var Contained = class {
     return null;
   }
 };
+async function windUp(child, boundMs) {
+  let bound;
+  await new Promise((resolve) => {
+    child.once("exit", () => resolve());
+    bound = setTimeout(resolve, boundMs);
+    child.kill("SIGTERM");
+  });
+  clearTimeout(bound);
+}
 var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 async function spawnGated(file, args, options) {
   const executable = await resolveExecutable(file, args, options);
@@ -19886,18 +19904,28 @@ function settlesWithoutRetry(failure) {
   return SETTLING_FAILURE_KINDS.has(failure.kind);
 }
 function diagnoseAttemptFailure(evidence) {
+  const { failure } = evidence;
+  const diagnosed = diagnosedCause(evidence);
+  if (diagnosed !== failure || isOpenCodeToolFailure(evidence) || !(isLeanOpenCodeCondition(evidence) || evidence.lean === true && failure.kind === "opencode-worker-lost")) return diagnosed;
+  return { kind: failure.kind, message: `${failure.message} (${LEAN_OPENCODE_ADVICE})` };
+}
+var LEAN_OPENCODE_ADVICE = "The worker was lean. If its provider needs a credential that only the project's opencode configuration or an external plugin supplies, drop `lean` from the call.";
+function diagnosedCause(evidence) {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
   if (failure.kind === SESSION_LOST_KIND) {
     return failure;
   }
-  if (engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message)) {
+  if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(evidence);
+  }
+  if (isLeanCredentialRefusal(evidence)) {
+    return authenticationFailure(evidence);
   }
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
@@ -19909,7 +19937,7 @@ function diagnoseAttemptFailure(evidence) {
   }
   const authentication = status != null ? status === 401 : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(evidence);
   }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
@@ -19922,7 +19950,13 @@ function diagnoseAttemptFailure(evidence) {
   }
   return failure;
 }
-function authenticationFailure(engine, diagnostic) {
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean }) {
+  if (engine === "opencode" && lean === true) {
+    return {
+      kind: "authentication-failure",
+      message: `opencode authentication failed for a lean worker, which is given no credential that the project's opencode configuration or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
+    };
+  }
   const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
@@ -20143,6 +20177,21 @@ function openCodeProviderRule(evidence) {
   return void 0;
 }
 var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
+var CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\bauth\b|\baccess denied\b|\bforbidden\b/i;
+function isLeanOpenCodeCondition({ engine, lean, failure }) {
+  return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
+}
+function isOpenCodeToolFailure({ engine, failure }) {
+  return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
+}
+function isLeanCredentialRefusal(evidence) {
+  if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
+  const status = openCodeHttpStatus(evidence);
+  if (status === 401 || status === 403 || status === 407) return true;
+  const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });
+  if (condition === "opencode.usage-limit" || condition === "opencode.rate-limit") return false;
+  return objectField(evidence.diagnostics?.opencode, "error_type") === "provider.auth" || CREDENTIAL_WORDS.test(evidence.failure.message);
+}
 function openCodeHttpStatus(evidence) {
   if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return void 0;
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
@@ -27738,13 +27787,41 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, rm as rm8, stat as stat7, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path22 from "node:path";
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject3(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject3(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -27778,11 +27855,16 @@ async function sweepAbandonedOpenCodeProfiles() {
     }
   }
 }
-async function createOpenCodeLeanProfile() {
+async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
   const directory = await mkdtemp6(path22.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
   const configFile = path22.join(directory, "opencode.json");
-  const close = () => rm8(directory, { recursive: true, force: true });
+  let unnamed;
+  const close = async () => {
+    await unnamed?.close();
+    unnamed = void 0;
+    await rm8(directory, { recursive: true, force: true });
+  };
   try {
     await writeFile9(path22.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
@@ -27792,38 +27874,31 @@ async function createOpenCodeLeanProfile() {
   return {
     directory,
     configFile,
-    write: (config) => writeFile9(configFile, resolvedConfigText(config), { mode: 384 }),
+    write: async (settings, credentials) => {
+      await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
+      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+    },
     close
   };
 }
-function resolvedConfigText(config) {
-  return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
-}
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
+async function writeUnnamed(file, text, procRoot) {
+  const handle = await open(file, "wx+", 384);
   try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
+    await rm8(file);
+    await handle.writeFile(text);
+    await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
+    if (await readFile11(file, "utf8").catch(() => null) !== text) {
+      throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
   }
 }
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
+function resolvedConfigText(config) {
+  return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
 }
 
 // src/opencode-launch-config.ts
@@ -27867,16 +27942,21 @@ async function prepareOpenCode1Launch(options) {
     return { env: stripped };
   }
   const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
-  const operator = await readConfig({ ...env, ...withoutProject });
+  const operator = parseObject(await options.serve("/config", { ...env, ...withoutProject }) ?? "") ?? refuse("opencode serve did not return readable configuration");
+  if (holdsMask(operator.provider)) {
+    refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
+  }
   const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
       $schema: "https://opencode.ai/config.json",
-      provider: operator.provider,
       enabled_providers: original.enabled_providers,
       disabled_providers: original.disabled_providers,
       default_agent: original.default_agent,
       ...withStrippedPermissions(original, strip, true)
+    }, {
+      $schema: "https://opencode.ai/config.json",
+      provider: operator.provider
     });
     const isolated = {
       ...env,
@@ -27906,6 +27986,10 @@ async function prepareOpenCode1Launch(options) {
     await close();
     throw error;
   }
+}
+var CREDENTIAL_MASK = "***";
+function holdsMask(value) {
+  return value === CREDENTIAL_MASK || typeof value === "object" && value !== null && Object.values(value).some(holdsMask);
 }
 function withStrippedPermissions(config, strip, lean = false) {
   const permission = (value) => {
@@ -28030,8 +28114,6 @@ async function prepareOpenCode2Launch(options) {
   const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
-      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))),
       default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
       // Within a document the last matching policy decides, and between
       // documents the earliest one does.
@@ -28043,6 +28125,9 @@ async function prepareOpenCode2Launch(options) {
         ...disabledAgents(configs, agents),
         ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) => [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
       }
+    }, {
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities)))
     });
     const isolated = {
       ...env,
@@ -28160,6 +28245,15 @@ var OPENCODE_2 = {
     "ensemble-worker"
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  openTurns: {
+    // Told to end, opencode 2.6.7 exits in under a second, a running shell
+    // command that ignores SIGTERM included. Its server must outlive the
+    // cancellation: one ended first leaves the turn open.
+    cancelMs: 5e3,
+    cancelledExitCode: 143,
+    // A command without --standalone would start the service that resumes the turn.
+    deleteArguments: (sessionId) => ["--standalone", "session", "delete", sessionId]
+  },
   prepareLaunch: prepareOpenCode2Launch
 };
 function openCodeReleaseOf(versionOutput) {
@@ -28191,7 +28285,8 @@ async function runStreamedCommand(options) {
       command = await containment.contain(options.label, options.file, options.args, {
         cwd: options.cwd,
         env: options.env,
-        stdio: [options.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"]
+        stdio: [options.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"],
+        ...options.windUpMs === void 0 ? {} : { windUpMs: options.windUpMs }
       });
     } catch (error) {
       throw unstartable(options.label, error);
@@ -28218,7 +28313,7 @@ function unstartable(label, error) {
   return new SubstrateRefusedError(`${label} could not be started (${code}): ${error.message}`, { cause: error });
 }
 function collectProcess(command, startedAt, options) {
-  const { timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
+  const { finished, timeoutMs, killGraceMs, watchLine, retryPromises, abortSignal, onFirstData, onData, onCommandStop } = options;
   return new Promise((resolve, reject) => {
     const child = command.child;
     const stdout = [];
@@ -28249,6 +28344,7 @@ function collectProcess(command, startedAt, options) {
       settled = true;
       clearTimeout(drainTimer);
       abortSignal?.removeEventListener("abort", terminate);
+      finished?.removeEventListener("abort", finish);
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.unref();
@@ -28285,6 +28381,9 @@ function collectProcess(command, startedAt, options) {
     };
     const terminate = () => {
       if (!settled) stop();
+    };
+    const finish = () => {
+      if (!exited) child.kill("SIGTERM");
     };
     const timeout = timeoutMs === void 0 || exited ? void 0 : setTimeout(() => {
       if (!settled && !exited) {
@@ -28342,6 +28441,7 @@ function collectProcess(command, startedAt, options) {
       settle();
     });
     abortSignal?.addEventListener("abort", terminate, { once: true });
+    finished?.addEventListener("abort", finish, { once: true });
     if (exited) stop();
     if (abortSignal?.aborted) terminate();
   });
@@ -28386,7 +28486,8 @@ var OpenCodeCliRunner = class {
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env)
+        run: (command, env) => this.#command(command, cwd, options, env),
+        serve: (request, env) => this.#served(request, cwd, options, env)
       });
       try {
         const result = await runStreamedCommand({
@@ -28400,6 +28501,7 @@ var OpenCodeCliRunner = class {
           commands: this.#commands,
           timeoutMs: options.timeoutMs,
           killGraceMs: this.#killGraceMs,
+          windUpMs: release.openTurns?.cancelMs,
           signal,
           onFirstData: options.onFirstData,
           onData: options.onData,
@@ -28411,8 +28513,11 @@ var OpenCodeCliRunner = class {
             readLine: openCodeRetrySign
           }
         });
-        if (result.exitCode !== 0) this.#forgetRelease();
-        return result;
+        const stopped = signal?.aborted === true || wasStopped(result);
+        if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
+        const { openTurns } = release;
+        const turnLeftOpen = openTurns !== void 0 && (result.exitCode === null || stopped && result.exitCode !== 0 && result.exitCode !== openTurns.cancelledExitCode);
+        return turnLeftOpen ? { ...result, turnLeftOpen } : result;
       } finally {
         await launch.close?.();
       }
@@ -28450,6 +28555,17 @@ var OpenCodeCliRunner = class {
     }
     return { status: "ok", stdout: result.stdout };
   }
+  async deleteSession(sessionId, cwd, onCommandStop) {
+    try {
+      const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
+      const { openTurns } = await this.#installedRelease(cwd, supervision);
+      if (openTurns === void 0) return null;
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
+      return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
   /**
    * The installed release. An opencode that cannot name its version is
    * refused as the worker's substrate, before the worker exists. Callers take
@@ -28475,7 +28591,7 @@ var OpenCodeCliRunner = class {
     return this.#release = release;
   }
   /** One short opencode command, whose output is read whole. */
-  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`) {
+  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = 3e4) {
     return runStreamedCommand({
       label,
       file: this.#bin,
@@ -28483,11 +28599,44 @@ var OpenCodeCliRunner = class {
       cwd,
       env,
       commands: this.#commands,
-      timeoutMs: 3e4,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: supervision.signal,
       onCommandStop: supervision.onCommandStop
     });
+  }
+  /**
+   * One answer from an opencode 1 server, started for it and ended after it.
+   * The server listens on this machine alone, behind a password made for it
+   * that only its environment and the request carry.
+   */
+  async #served(request, cwd, supervision, env) {
+    const username = "ensemble";
+    const password = randomBytes2(32).toString("base64url");
+    const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+    const finished = new AbortController();
+    let printed = "";
+    let answer;
+    await runStreamedCommand({
+      label: "opencode serve",
+      file: this.#bin,
+      args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
+      cwd,
+      env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+      commands: this.#commands,
+      timeoutMs: 3e4,
+      killGraceMs: this.#killGraceMs,
+      signal: supervision.signal,
+      finished: finished.signal,
+      onCommandStop: supervision.onCommandStop,
+      onData: (chunk) => {
+        printed += chunk;
+        const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
+        if (url === void 0 || answer !== void 0) return;
+        answer = fetch(new URL(request, url), { headers }).then((response) => response.ok ? response.text() : null, () => null).catch(() => null).finally(() => finished.abort());
+      }
+    });
+    return await answer ?? null;
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -28598,6 +28747,8 @@ var OpenCodeEngineInvocation = class {
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
     const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
         attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
@@ -28607,12 +28758,14 @@ var OpenCodeEngineInvocation = class {
     const timeoutMs = run.deadlineExpired ? this.#options.timeoutMs : void 0;
     if (run.whitespaceLimitReached || timeoutMs !== void 0) {
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
+      const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : void 0;
       const error = timeoutMs === void 0 ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}`,
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` + (advice === void 0 ? "" : ` (${advice})`),
         {
           kind: "turn",
           timeoutMs,
-          threadId: sessionId
+          threadId: sessionId,
+          ...advice === void 0 ? {} : { advice }
         }
       );
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
@@ -28650,6 +28803,7 @@ var OpenCodeEngineInvocation = class {
     let exportDiagnostic;
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       let exportResult;
       try {
@@ -28659,6 +28813,8 @@ var OpenCodeEngineInvocation = class {
           attachPartialWorkerText(error, fallback);
         }
         throw error;
+      } finally {
+        if (!stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
       }
       if (exportResult.status === "command-failed") {
         exportDiagnostic = {
@@ -28737,6 +28893,29 @@ var OpenCodeEngineInvocation = class {
         }
       }
     };
+  }
+  /**
+   * Deletes the session of a turn opencode would otherwise resume later,
+   * outside any run. One that stays is disclosed with the attempt's stops,
+   * with the command that clears it. So is one whose worker never named its
+   * session, unless SIGTERM ended the worker's process: opencode handles that
+   * signal from before it opens a session.
+   */
+  async #deleteOpenTurn(run, sessionId, onCommandStop) {
+    if (run.turnLeftOpen !== true) return;
+    let owner;
+    let reason;
+    if (sessionId === null) {
+      if (run.signal === "SIGTERM") return;
+      owner = "opencode session of unknown id";
+      reason = `its turn was cut off before opencode named the session. If it is there, opencode's background service will resume it when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, and clear it with \`opencode --standalone session delete <id>\``;
+    } else {
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      if (prevented === null) return;
+      owner = `opencode session ${sessionId}`;
+      reason = `its turn was cut off and it could not be deleted: ${prevented}. opencode's background service will resume it when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
+    }
+    onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
   #attemptEvidence(parsedRun, exportEvent, sessionId, usage2) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
@@ -28818,6 +28997,9 @@ var OpenCodeEngineInvocation = class {
     });
   }
 };
+function wasStopped(run) {
+  return run.deadlineExpired === true || run.whitespaceLimitReached === true || run.brokenRetryPromise !== void 0;
+}
 function stoppedBeforeLaunch() {
   return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 0 };
 }
@@ -33153,7 +33335,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
-      diagnostics: result.diagnostics
+      diagnostics: result.diagnostics,
+      lean: record.lean !== null
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -33198,7 +33381,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: attempts.target.engine,
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
-      diagnostics: failedTurnResultOf(error)?.diagnostics
+      diagnostics: failedTurnResultOf(error)?.diagnostics,
+      lean: record.lean !== null
     });
     const failedResult = failedTurnResultOf(error);
     if (observed2.kind === "effort-rejected") {
@@ -33861,7 +34045,7 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
-import { access as access4, readFile as readFile12, stat as stat8 } from "node:fs/promises";
+import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import path24 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
@@ -39561,7 +39745,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants4 } from "node:fs";
-import { access as access3, readdir as readdir10, readFile as readFile11 } from "node:fs/promises";
+import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import path23 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
@@ -39660,7 +39844,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     }
     const scriptPath = path23.join(dir, entry.name);
     try {
-      const source = await readFile11(scriptPath, "utf8");
+      const source = await readFile12(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
       if (meta === null) {
         notes.push({ scriptPath, message: "meta.name must be a string" });
@@ -40269,7 +40453,7 @@ function acornSyntaxErrorPosition(wrappedSource) {
 }
 async function readWorkflowScript(scriptPath) {
   try {
-    return await readFile12(scriptPath, "utf8");
+    return await readFile13(scriptPath, "utf8");
   } catch (error) {
     throw workflowScriptReadError(scriptPath, error);
   }
@@ -42258,7 +42442,7 @@ async function parseJsonValue(value, cwd, flagName) {
     const filePath = path25.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
-      source = await readFile13(filePath, "utf8");
+      source = await readFile14(filePath, "utf8");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);

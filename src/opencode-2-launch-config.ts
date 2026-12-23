@@ -92,8 +92,6 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
   const { directory, write, close } = await createOpenCodeLeanProfile();
   try {
     await write({
-      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))) as JsonObject,
       default_agent: configs.findLast((config) => config.default_agent !== undefined)?.default_agent,
       // Within a document the last matching policy decides, and between
       // documents the earliest one does.
@@ -106,6 +104,9 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
         ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) =>
           [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
       }
+    }, {
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities))) as JsonObject
     });
     // The worker's home, and the credentials in it, stay the operator's.
     const isolated = {

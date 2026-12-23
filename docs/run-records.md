@@ -1197,6 +1197,7 @@ The fields present throughout a record's lifetime are:
   422 is one where the provider's words or error code say that the credential
   itself is refused, as in `Invalid API key`. A credential that lacks a
   permission, and a refusal that quotes such words from the prompt, are not.
+  Codex hands on a 400's body without its status, and it is read the same way.
   Both hold when the
   retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407

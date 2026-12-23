@@ -342,6 +342,22 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
 });
 
+test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {
+  const diagnosed = (error: Record<string, string>) => {
+    const body = JSON.stringify({ error });
+    return diagnoseAttemptFailure(evidence({
+      engine: "codex", failure: { kind: "AppServerRequestError", message: `turn notification failed (other): other: ${body}` },
+      appServerDiagnostic: { code: "other", httpStatusCode: null, payload: JSON.stringify({ error: { message: body, codexErrorInfo: "other" } }) }
+    })).kind;
+  };
+  for (const error of [{ message: "Invalid API key: x" }, { message: "Invalid token" }, { message: "denied", code: "invalid_api_key" }]) {
+    assert.equal(diagnosed(error), "authentication-failure", JSON.stringify(error));
+  }
+  for (const message of ['Prompt refused: "invalid_api_key"', "Invalid token in JSON", "Your API key is missing the required permissions for this model"]) {
+    assert.equal(diagnosed({ message, type: "invalid_request_error" }), "AppServerRequestError", message);
+  }
+});
+
 test("Codex's refusal for a provider key variable that is not set is a missing sign-in that names the variable", () => {
   const refusal = (said: string, httpStatusCode: number | null = null) => evidence({
     engine: "codex",

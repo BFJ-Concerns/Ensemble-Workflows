@@ -133,7 +133,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
       refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
     return authenticationFailure(evidence);
@@ -188,6 +188,16 @@ const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 
  * that holds nothing. It comes from Codex itself, before any request.
  */
 const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
+
+/**
+ * Codex hands on the body of a provider's 400 as the turn's error, without
+ * its status. Read as a 400, the body is held to the provider's own words,
+ * and a prompt it quotes is not taken for them.
+ */
+function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefined {
+  return evidence.engine === "codex" && evidence.appServerDiagnostic?.code === "other" &&
+    codexTurnErrorOf(evidence).some((said) => /^\s*\{/.test(said)) ? 400 : undefined;
+}
 
 /** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
 function codexTurnErrorOf({ appServerDiagnostic }: AttemptFailureEvidence): string[] {

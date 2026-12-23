@@ -20666,7 +20666,7 @@ function diagnosedCause(evidence) {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
     return authenticationFailure(evidence);
   }
@@ -20700,6 +20700,9 @@ function diagnosedCause(evidence) {
 }
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
+function codexBadRequestStatus(evidence) {
+  return evidence.engine === "codex" && evidence.appServerDiagnostic?.code === "other" && codexTurnErrorOf(evidence).some((said) => /^\s*\{/.test(said)) ? 400 : void 0;
+}
 function codexTurnErrorOf({ appServerDiagnostic }) {
   if (appServerDiagnostic?.payload == null) return [];
   try {

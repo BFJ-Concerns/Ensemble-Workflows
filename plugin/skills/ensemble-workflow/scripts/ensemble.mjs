@@ -26113,8 +26113,7 @@ var AgyTurnGate = class {
   #sockets = /* @__PURE__ */ new Set();
   #listening = null;
   async admit(judge) {
-    this.#listening ??= this.#listen();
-    const { port } = (await this.#listening).address();
+    const { port } = (await (this.#listening ??= this.#listen())).address();
     const pass = randomUUID6();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
@@ -26134,6 +26133,9 @@ var AgyTurnGate = class {
     await new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
+    }).catch((error) => {
+      this.#listening = null;
+      throw error;
     });
     server.unref();
     return server;
@@ -26378,12 +26380,12 @@ var AgyStripPreparer = class {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const before = excluded.size;
-    for (const name of [...surface.skillDirectories.map((directory) => path19.basename(directory)), ...shipped]) excluded.add(name);
-    if (excluded.size === before) return;
+    const found = [...surface.skillDirectories.map((directory) => path19.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    if (found.length === 0) return;
     const manifest = path19.join(customisation.directory, ".agents", "skills.json");
-    writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded].sort() }));
+    writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
+    for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path19.join(tmpdir(), "ensemble-agy-strip-"));

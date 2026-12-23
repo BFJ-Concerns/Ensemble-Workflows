@@ -79,8 +79,7 @@ export class AgyTurnGate {
   #listening: Promise<net.Server> | null = null;
 
   async admit(judge: AgyTurnJudge): Promise<AgyGatePass> {
-    this.#listening ??= this.#listen();
-    const { port } = (await this.#listening).address() as net.AddressInfo;
+    const { port } = (await (this.#listening ??= this.#listen())).address() as net.AddressInfo;
     const pass = randomUUID();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => { this.#judges.delete(pass); } };
@@ -100,6 +99,10 @@ export class AgyTurnGate {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
+    }).catch((error: unknown) => {
+      // The next pass tries again.
+      this.#listening = null;
+      throw error;
     });
     // The run's own work decides how long the process lives.
     server.unref();

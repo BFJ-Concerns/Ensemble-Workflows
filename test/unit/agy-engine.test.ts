@@ -21,7 +21,7 @@ import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
-import type { AgyStripWatcher } from "../../src/agy-strip-preparation.js";
+import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-preparation.js";
 import type { PreparedStrip } from "../../src/capability-stripping.js";
 import type { TokenUsageEvent } from "../../src/types.js";
 
@@ -35,10 +35,12 @@ interface AgentScript {
   counter?: string;
   record?: { bound: number | number[]; modelMessage?: string };
   skills?: string[];
+  signedInSkills?: string[];
   skillsFrom?: string;
   unhideable?: string[];
   unhideableFrom?: string;
   agentsFail?: true | "signed-in";
+  stillOffers?: string[];
   hooks?: "never" | "unheeded" | "signed-out";
   addsFirst?: string;
   afterReply?: Record<string, unknown>[];
@@ -619,6 +621,26 @@ test("an agy that does not stop a turn at the hook a skills strip needs is refus
   assert.match(signedOut.message, /called its model without running the hook/);
 });
 
+test("a skill agy ships and offers only a signed-in session is hidden from the worker", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { signedInSkills: ["/builtin/skills/shipped"], turns: [[LIST]] });
+  await mkdir(path.join(dir, ".gemini", "antigravity-cli", "builtin", "skills", "shipped"), { recursive: true });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir });
+  const result = await adapter.createInvocation("go", { cwd: dir, strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+  assert.equal(result.text.trim(), NOTHING_LISTED);
+});
+
+test("a strip whose exclusions could not be written once is prepared again when they can be", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { adapter, dir } = await scriptedAdapter(t, { skillsFrom });
+  const { customisation } = await adapter.prepareStrip(["skills"], { cwd: dir }) as PreparedAgyStrip;
+  await mkdir(path.join(skillsFrom, "late"));
+  const inTheWay = path.join(customisation.directory, ".agents", "skills.json.next");
+  await mkdir(inTheWay);
+  await assert.rejects(adapter.prepareStrip(["skills"], { cwd: dir }), AgySubstrateRefusedError);
+  await rm(inTheWay, { recursive: true });
+  await adapter.prepareStrip(["skills"], { cwd: dir });
+});
+
 test("a held agy worker is stripped when it opens", async (t) => {
   const { runtime, launches } = await launchedRuntime(t, { turns: [[say("one")], [say("two")]] });
   const session = runtime.createWorkerSession({ engine: "agy", strip: ["agents"] });
@@ -633,7 +655,8 @@ test("a held agy worker is stripped when it opens", async (t) => {
 test("agy starts no worker for a strip it does not deliver", async (t) => {
   const cases: [AgentScript, "skills" | "agents", RegExp][] = [
     [{ unhideable: ["/home/.gemini/antigravity-cli/skills/pinned"] }, "skills", /still lists \/home\/\.gemini\/antigravity-cli\/skills\/pinned/],
-    [{ agentsFail: true }, "agents", /did not show the strip loaded/]
+    [{ agentsFail: true }, "agents", /did not show the strip loaded/],
+    [{ stillOffers: ["invoke_subagent"] }, "agents", /still offers invoke_subagent/]
   ];
   await Promise.all(cases.map(async ([script, capability, reason]) => {
     const { runtime, launches } = await launchedRuntime(t, script);

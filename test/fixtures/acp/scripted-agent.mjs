@@ -8,8 +8,8 @@
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
-//     skills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
-//     agentsFail?: true | "signed-in", hooks?: "never" | "unheeded" | "signed-out",
+//     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
+//     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
@@ -29,10 +29,12 @@
 // with `--add-dir` lists its commands just after it opens, a loaded agent's
 // or added directory's skills among them. A named agent that cannot load is
 // silently the default one: `agentsFail` makes every one fail, or only those
-// of a session without a stand-in gateway. Started with AGY_LLM_GATEWAY_URL,
+// of a session without a stand-in gateway; `stillOffers` are tools a loaded
+// one has beyond those it names. Started with AGY_LLM_GATEWAY_URL,
 // a prompt posts a title request and then one carrying its tools and the
 // skills it lists, and the refusal ends the turn in a notice. `skills` are
-// the skill directories the session finds, and `skillsFrom` a directory whose
+// the skill directories the session finds, `signedInSkills` those that only
+// one without a stand-in gateway finds, and `skillsFrom` a directory whose
 // entries are more, as are those of `.agents/skills` in every further
 // `--add-dir`; a skills.json that excludes their names hides them.
 // `unhideable` ones, and the entries of `unhideableFrom`, are listed regardless.
@@ -98,6 +100,7 @@ const furtherDirectories = process.argv.filter((_, index) => process.argv[index 
 function loadSurface(agent, directory, workspaces = furtherDirectories) {
   const loaded = { commands: ["goal", "swarm"], tools: DEFAULT_TOOLS, skills: [
     ...(script.skills ?? []),
+    ...(gateway === undefined ? script.signedInSkills ?? [] : []),
     ...entriesOf(script.skillsFrom),
     ...workspaces.flatMap((workspace) => entriesOf(path.join(workspace, ".agents", "skills")))
   ] };
@@ -112,7 +115,7 @@ function loadSurface(agent, directory, workspaces = furtherDirectories) {
     if (agent !== undefined && !fails) {
       const definition = readFileSync(path.join(root, "agents", `${agent}.md`), "utf8");
       const field = (name) => JSON.parse(new RegExp(`^${name}: (.*)$`, "m").exec(definition)[1]);
-      loaded.tools = field("tools");
+      loaded.tools = [...field("tools"), ...(script.stillOffers ?? [])];
       loaded.commands = ["schedule", ...field("skills").map((skill) => path.basename(skill))];
     }
   }

@@ -373,14 +373,14 @@ export class AgyStripPreparer {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const before = excluded.size;
-    for (const name of [...surface.skillDirectories.map((directory) => path.basename(directory)), ...shipped]) excluded.add(name);
-    if (excluded.size === before) return;
+    const found = [...surface.skillDirectories.map((directory) => path.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    if (found.length === 0) return;
     // Whole or not at all, and in one step with reading the set: a worker
     // may be reading the file, and another call may be adding to it.
     const manifest = path.join(customisation.directory, ".agents", "skills.json");
-    writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded].sort() }));
+    writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
+    for (const name of found) excluded.add(name);
   }
 
   async #write(withoutAgents: boolean, withoutSkills: boolean): Promise<AgyCustomisation> {

@@ -1445,7 +1445,10 @@ signed in to, and the `agy` binary is found on the worker environment's
   would be: a line opening with `⚠`, such as `⚠ Individual quota reached. …
   Resets in 3h12m5s.` or `⚠ You have exhausted your quota on this model.`
   The attempt fails with the notice in its message, on text and schema
-  calls alike, and the notice is never the call's answer.
+  calls alike, and the notice is never the call's answer. A worker that
+  writes a line of the same form has answered: after a worker's message agy
+  reports the model's usage or records the message as the model's, and it
+  does neither for a notice of its own.
   - A quota or prepaid balance used up (`agy-quota-reached`,
     `agy.quota-reached`) is availability, so the call moves to its next
     chain entry. With none left it retries within the attempt bound and

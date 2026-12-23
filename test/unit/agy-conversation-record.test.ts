@@ -31,18 +31,19 @@ test("a cut is agy's mark after the last section it closed, and a mark the promp
   assert.equal(cutOfUserInput("<USER_REQUEST>\nshort\n</USER_REQUEST>"), null);
 });
 
-test("a read judges only the user inputs past the steps already judged, and leaves a line still being written", async (t) => {
+test("a read judges only the steps already judged, and leaves a line still being written", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-record-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const record = path.join(dir, "transcript_full.jsonl");
 
-  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null }, "an absent record shows nothing");
+  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null, modelMessage: null }, "an absent record shows nothing");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE).slice(0, 40));
   const first = await readAgyConversationRecord(record, 0);
   assert.equal(first.steps, 2, "the unfinished line is left for the next read");
   assert.deepEqual(first.cut, { keptBytes: Buffer.byteLength(CUT.slice(0, CUT.indexOf("\n<truncated")), "utf8"), cutBytes: 18_445, record });
+  assert.equal(first.modelMessage, "ok");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE) + "not json\n");
-  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null });
+  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, modelMessage: null }, "an earlier turn's message is not this one's");
 });

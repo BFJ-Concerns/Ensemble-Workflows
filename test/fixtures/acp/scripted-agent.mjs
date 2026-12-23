@@ -7,7 +7,7 @@
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
-//     record?: { bound: number | number[] },
+//     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], unhideable?: path[], agentsFail?: true | "signed-in",
 //     launches?: path }
 // With signInAfterFirstRefusal, the first session/new across processes
@@ -171,7 +171,7 @@ function recordUserInput(sessionId, prompt, bound) {
   const at = new Date().toISOString();
   appendFileSync(record, [
     { step_index: steps, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at, content },
-    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: "Planned." }
+    { step_index: steps + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: at, content: script.record.modelMessage ?? "Planned." }
   ].map((step) => `${JSON.stringify(step)}\n`).join(""));
 }
 

@@ -31,7 +31,7 @@ interface AgentScript {
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
-  record?: { bound: number | number[] };
+  record?: { bound: number | number[]; modelMessage?: string };
   skills?: string[];
   unhideable?: string[];
   agentsFail?: true | "signed-in";
@@ -378,7 +378,7 @@ test("agy's other notices fail the turn under rules of their own, and a worker's
     counter: await turnCounter(t),
     turns: [
       [notice("Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): busy)"), UNMETERED],
-      [notice("INVALID_ARGUMENT (code 400): bad request"), UNMETERED],
+      [notice("INVALID_ARGUMENT (code 400): the quota project is unavailable"), UNMETERED],
       [say("⚠ The quota table is empty.")],
       [say("Checked."), say("\n⚠ The quota table is empty.\n"), say("Nothing else.")]
     ]
@@ -389,6 +389,19 @@ test("agy's other notices fail the turn under rules of their own, and a worker's
   }
   assert.equal(await runtime.agent("go", { engine: "agy" }), "⚠ The quota table is empty.");
   assert.equal(await runtime.agent("go", { engine: "agy" }), "Checked.\n⚠ The quota table is empty.\nNothing else.");
+});
+
+test("a worker's message in the form of agy's notice is its answer where agy reports or records the model's words", async (t) => {
+  const usage = { update: { sessionUpdate: "usage_update", used: 109, size: 1000 } };
+  const text = "The quota table is empty.";
+  await Promise.all(([
+    [{ turns: [[notice(text), usage]] }, `⚠ ${text}`],
+    [{ turns: [[notice(text), UNMETERED]], record: { bound: 192_000, modelMessage: `\n⚠ ${text}\n` } }, `⚠ ${text}`],
+    [{ turns: [[notice("You have exhausted your quota on this model."), UNMETERED]], record: { bound: 192_000 } }, null]
+  ] as [AgentScript, string | null][]).map(async ([script, answer]) => {
+    const { runtime } = await scriptedRuntime(t, script, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), answer);
+  }));
 });
 
 test("a held agy turn that met a notice is sent again whole", async (t) => {

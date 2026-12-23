@@ -26046,11 +26046,12 @@ async function readAgyConversationRecord(record, judged) {
   try {
     text = await readFile10(record, "utf8");
   } catch {
-    return { steps: judged, cut: null };
+    return { steps: judged, cut: null, modelMessage: null };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
+  let modelMessage = null;
   for (const line of lines.slice(judged)) {
     let step;
     try {
@@ -26060,14 +26061,13 @@ async function readAgyConversationRecord(record, judged) {
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
-    if (type !== "USER_INPUT" || typeof content !== "string") continue;
+    if (typeof content !== "string") continue;
+    if (type === "PLANNER_RESPONSE") modelMessage = content;
+    if (type !== "USER_INPUT" || cut !== null) continue;
     const found = cutOfUserInput(content);
-    if (found !== null) {
-      cut = { ...found, record };
-      break;
-    }
+    if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut };
+  return { steps: Math.max(judged, lines.length), cut, modelMessage };
 }
 
 // src/agy-strip-preparation.ts
@@ -26512,13 +26512,13 @@ var AgyWorker = class _AgyWorker {
   async judgeUnjudged() {
     if (!this.#unjudged) return null;
     this.#unjudged = false;
-    return this.recordedCut();
+    return (await this.judgeTurn()).cut;
   }
-  /** The cut agy's record shows in the message of the turn that just replied, or null where it shows none. */
-  async recordedCut() {
+  /** What agy's record shows of the turn that just replied. */
+  async judgeTurn() {
     const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     this.#judgedSteps = reading.steps;
-    return reading.cut;
+    return reading;
   }
   /** Notes a turn that ended without a reply to judge. */
   leaveUnjudged() {
@@ -26739,7 +26739,10 @@ async function runTurn(worker, sent, timeoutMs, context) {
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
       clearTimeout(settleFollowUp);
       whitespace.observeActivity();
-    } else if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
+    } else if (update.kind === "usage_update") {
+      turn.notice = null;
+    }
+    if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
       clearTimeout(settleFollowUp);
       settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
     }
@@ -26788,8 +26791,13 @@ async function runTurn(worker, sent, timeoutMs, context) {
     worker.listen(null);
     turn.endedAt = Date.now();
   }
-  if (turn.ending.kind === "replied") turn.promptCut = await worker.recordedCut();
-  else worker.leaveUnjudged();
+  if (turn.ending.kind === "replied") {
+    const { cut, modelMessage } = await worker.judgeTurn();
+    turn.promptCut = cut;
+    if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
+  } else {
+    worker.leaveUnjudged();
+  }
   return turn;
 }
 function safely(observe2) {
@@ -26931,10 +26939,12 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     }
   }
 }
+var QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
+var PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
 function noticeFailure(notice) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
-  if (/\bquota\b|\bprepaid balance\b|\bRESOURCE_EXHAUSTED\b/i.test(notice)) return { kind: "agy-quota-reached", message };
-  if (/\bhigh traffic\b|\bUNAVAILABLE\b/i.test(notice)) return { kind: "agy-overloaded", message };
+  if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
+  if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
   return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {

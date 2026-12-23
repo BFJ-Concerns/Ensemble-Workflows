@@ -21,7 +21,8 @@ import {
   AGY_USER_REQUEST_BYTES,
   agyConversationRecordPath,
   readAgyConversationRecord,
-  type AgyRecordedCut
+  type AgyRecordedCut,
+  type AgyRecordReading
 } from "./agy-conversation-record.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
@@ -118,7 +119,8 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  * - **agy's own notice is never the answer.** Where a model request fails,
  *   a reached quota among the causes, agy ends the turn as it ends any
  *   other and sends a notice in place of the reply. The turn fails with the
- *   notice as its message (`noticeFailure`).
+ *   notice as its message (`noticeFailure`). A worker that writes a line of
+ *   the same form has answered (`AGY_NOTICE`).
  * - **A strip is loaded from a private directory** prepared and confirmed
  *   before the worker starts (`agy-strip-preparation.ts`), and a worker that
  *   does not show it loaded is stopped before its first prompt.
@@ -141,7 +143,10 @@ const STRIP_LOAD_MS = 10_000;
 
 /**
  * The form of agy's own notice, which it sends whole as one message chunk:
- * a line opening with the sign, set off by a newline on each side.
+ * a line opening with the sign, set off by a newline on each side. A worker
+ * can write the same, so the form alone does not show whose words they are:
+ * after a worker's message agy reports the model's usage, and records the
+ * message as the model's. It does neither for a notice of its own.
  */
 const AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
 
@@ -354,14 +359,14 @@ class AgyWorker {
   async judgeUnjudged(): Promise<AgyRecordedCut | null> {
     if (!this.#unjudged) return null;
     this.#unjudged = false;
-    return this.recordedCut();
+    return (await this.judgeTurn()).cut;
   }
 
-  /** The cut agy's record shows in the message of the turn that just replied, or null where it shows none. */
-  async recordedCut(): Promise<AgyRecordedCut | null> {
+  /** What agy's record shows of the turn that just replied. */
+  async judgeTurn(): Promise<AgyRecordReading> {
     const reading = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     this.#judgedSteps = reading.steps;
-    return reading.cut;
+    return reading;
   }
 
   /** Notes a turn that ended without a reply to judge. */
@@ -620,7 +625,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.allText += text;
       turn.finalText += text;
       whitespace.observeText(text);
-      // A chunk that continues a message is the worker's own words, whatever they look like.
+      // A chunk that continues a message is the worker's own words.
       const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
       messageId = update.body.messageId;
       turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
@@ -645,7 +650,11 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
       clearTimeout(settleFollowUp);
       whitespace.observeActivity();
-    } else if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
+    } else if (update.kind === "usage_update") {
+      // The model spoke last, so its words are not a notice.
+      turn.notice = null;
+    }
+    if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
       // The automatic response has no RPC reply. After its text and usage
       // update, leave room for a tool announcement from the same model step.
       clearTimeout(settleFollowUp);
@@ -697,8 +706,13 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     turn.endedAt = Date.now();
   }
   // Only a reply can pass for an answer, so only a replied turn is judged.
-  if (turn.ending.kind === "replied") turn.promptCut = await worker.recordedCut();
-  else worker.leaveUnjudged();
+  if (turn.ending.kind === "replied") {
+    const { cut, modelMessage } = await worker.judgeTurn();
+    turn.promptCut = cut;
+    if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
+  } else {
+    worker.leaveUnjudged();
+  }
   return turn;
 }
 
@@ -864,16 +878,16 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   }
 }
 
-/**
- * What a turn that ended in agy's own notice failed with. The notices agy
- * 1.6.2 gives for a used-up allowance name a quota, a prepaid balance or
- * the provider's `RESOURCE_EXHAUSTED`; for an overloaded provider, high
- * traffic or `UNAVAILABLE`.
- */
+/** agy 1.6.2's wordings for a used-up allowance, and the provider's status where agy passes that on. */
+const QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
+/** Its wording for an overloaded provider, and that provider's status. */
+const PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
+
+/** What a turn that ended in agy's own notice failed with. */
 function noticeFailure(notice: string): EngineAttemptFailure {
   const message = `agy reported a failure in place of an answer: ${notice}`;
-  if (/\bquota\b|\bprepaid balance\b|\bRESOURCE_EXHAUSTED\b/i.test(notice)) return { kind: "agy-quota-reached", message };
-  if (/\bhigh traffic\b|\bUNAVAILABLE\b/i.test(notice)) return { kind: "agy-overloaded", message };
+  if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
+  if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
   return { kind: "agy-turn-error", message };
 }
 

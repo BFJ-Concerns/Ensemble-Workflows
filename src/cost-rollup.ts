@@ -1,3 +1,4 @@
+import * as errors from "./errors.js";
 import { addUsageSummary, summariseUsage, type UsageSummary } from "./usage-summary.js";
 import type { EngineName, TokenUsageEvent } from "./types.js";
 
@@ -39,6 +40,12 @@ export interface CostRollupLeaf {
   complete: boolean;
   /** One entry per attempt whose spend the figures omit, in agent then attempt order; empty when `complete`. */
   unobserved: UnobservedSpend[];
+  /**
+   * The attempts whose subagents' spend is in these figures although the
+   * engine did not name the model that spent it, so the figures may hold
+   * another model's spend. Absent where there are none.
+   */
+  unnamed_subagent_models?: { agent: number; attempt: number }[];
 }
 
 /** Provider-reported spend, summed across the leaf's own usage events. */
@@ -52,8 +59,8 @@ export interface ReportedCost {
 /**
  * An attempt that ran a worker whose spend the leaf's figures do not fully
  * contain. `measured` says how much of it they do contain: `"partial"` when
- * the attempt reported some usage before it ended (the figures include
- * that, a lower bound for the attempt), `"none"` when it reported nothing.
+ * the figures include usage the attempt reported (a lower bound for the
+ * attempt), `"none"` when they include nothing of it.
  */
 export interface UnobservedSpend {
   /** The agent record's `id`. */
@@ -73,7 +80,8 @@ export interface UnobservedSpend {
 /**
  * Why an attempt's spend is not fully observed. The words are the agent
  * record's own `usage.unavailable` vocabulary, so one cause reads the same
- * on the agent and on the roll-up:
+ * on the agent and on the roll-up, with two of the roll-up's own,
+ * `subagents-unread` and `usage-unreadable`:
  *
  * - `record-unsettled`: no outcome was observed. In a live manifest the
  *   attempt is still running; in an abandoned run the writer died with it
@@ -88,6 +96,12 @@ export interface UnobservedSpend {
  * - `whitespace-stream-stopped`: the whitespace bound ended the attempt
  *   before final usage was observed.
  * - `worker-lost`: the native worker disappeared before reporting final usage.
+ * - `subagents-unread`: the attempt settled and its worker's own usage was
+ *   reported, but the spend of a subagent, or whether it had any, could not
+ *   be read.
+ * - `usage-unreadable`: the attempt settled and its engine reported usage, but
+ *   the spend of a model call or turn was missing from it or could not be
+ *   read whole, so only the rest is counted.
  * - `engine-reported-no-usage`: the attempt settled on its engine's own
  *   account and that account carried no usage.
  */
@@ -97,13 +111,14 @@ export type UnobservedSpendReason =
   | "worker-timed-out"
   | "worker-lost"
   | "whitespace-stream-stopped"
+  | "subagents-unread"
+  | "usage-unreadable"
   | "engine-reported-no-usage";
 
 /**
- * Why a leaf has no token figures: one word from the agent record's
- * `usage.unavailable` vocabulary, never a word of the roll-up's own. The
+ * Why a leaf has no token figures. The
  * unobserved reasons apply when an attempt booked under the leaf ran
- * without reporting usage; `substrate-never-started` applies when every
+ * without reporting usage there; `substrate-never-started` applies when every
  * attempt booked there was refused before a worker existed. The agent
  * record's `no-attempt-ran` never appears, because an agent that ran no
  * attempt books no leaf.
@@ -113,8 +128,8 @@ export type TokenAbsenceReason = UnobservedSpendReason | "substrate-never-starte
 /**
  * Which reason a leaf with no figures publishes when its attempts ended in
  * different ways, most uncertain first. The leaf states the least it
- * knows. An unsettled attempt, a cut-short turn or a lost worker can have
- * unobserved spend, so those reasons outrank an engine's own account of no
+ * knows. An unsettled attempt, a cut-short turn, a lost worker or an unread
+ * subagent can have unobserved spend, so those reasons outrank an engine's own account of no
  * usage. The leaf reads
  * `engine-reported-no-usage` only when every attempt with spend to account
  * for settled on its engine's account without usage. The order otherwise
@@ -127,6 +142,8 @@ const TOKEN_ABSENCE_PRECEDENCE: readonly UnobservedSpendReason[] = [
   "worker-timed-out",
   "worker-lost",
   "whitespace-stream-stopped",
+  "subagents-unread",
+  "usage-unreadable",
   "engine-reported-no-usage"
 ];
 
@@ -149,8 +166,8 @@ export function leafTokenAbsence(unobserved: readonly UnobservedSpend[]): TokenA
  * How one attempt ended, as far as its spend is concerned:
  *
  * - `settled`: the engine's own account settled it, complete or failed.
- * - `refused`: refused before any worker existed — nothing ran, so there
- *   is no spend to observe.
+ * - `refused`: refused before any worker existed, or before a held one was
+ *   sent the turn — nothing ran, so there is no spend to observe.
  * - `interrupted`: the run's ending cut it short.
  * - `timed-out`: a run or worker deadline cut it short.
  * - `lost`: the worker disappeared before answering.
@@ -160,17 +177,33 @@ export function leafTokenAbsence(unobserved: readonly UnobservedSpend[]): TokenA
 export type AttemptEnding = "settled" | "refused" | "interrupted" | "timed-out" | "lost" | "whitespace-stream-stopped" | "unsettled";
 
 /**
- * Whether a recorded failure kind means a substrate refused the attempt
- * before any worker process existed, so it spent nothing. A refusal is
- * recorded under the name of its error class, and every such class extends
- * `SubstrateRefusedError` and is named for it: `SubstrateRefusedError`
- * itself, an engine's own `<Engine>SubstrateRefusedError`,
- * `ResourcePreflightRefusedError`. `ClaudeDispatchError` is the one
- * refusal named otherwise, and is named here.
+ * The name of every error class in `errors.ts` that belongs to the family
+ * raised before a worker spawns (`PreSpawnAuthorError`): a rejected option,
+ * a lean start or a strip the engine cannot arrange, a substrate that
+ * refused the dispatch.
  */
-export function isRefusedBeforeWorkerKind(kind: string | undefined): boolean {
-  return kind !== undefined && (kind.endsWith("RefusedError") || kind === "ClaudeDispatchError");
-}/**
+const PRE_WORKER_ERROR_NAMES: ReadonlySet<string> = new Set(Object.values(errors).flatMap((value) =>
+  typeof value === "function" && (value === errors.PreSpawnAuthorError || value.prototype instanceof errors.PreSpawnAuthorError)
+    ? [value.name] : []));
+
+/** The failure an engine returns, rather than throws, for a message it would not send. */
+const UNSENT_MESSAGE_KIND = "agy-message-too-long";
+
+/**
+ * Whether an attempt with this failure ended before anything was sent to a
+ * model, so it spent nothing. Its engine's word that it did (`dispatched`
+ * false) covers a failure of any kind, such as a full disk while the worker
+ * was prepared. A refusal is otherwise known by the name of its error class;
+ * a class declared outside `errors.ts` by that name's ending, as
+ * `ResourcePreflightRefusedError` is. An attempt the run's ending cut short
+ * is that, and no refusal, however early it came.
+ */
+export function isRefusedBeforeDispatch(kind: string | undefined, dispatched: boolean): boolean {
+  if (kind === undefined || isRunEndingFailureKind(kind)) return false;
+  return !dispatched || PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError") || kind === UNSENT_MESSAGE_KIND;
+}
+
+/**
  * The recorded failure kinds that mean a deadline the runtime enforced
  * ended the worker's turn: a thrown turn or request deadline
  * (`TurnTimeoutError`), Codex's first-output deadline
@@ -277,7 +310,14 @@ export interface RollupAttemptView {
   settled: boolean;
   /** The settled attempt's `failure.kind`, or null. */
   failureKind: string | null;
+  /** False where the attempt is recorded as having sent nothing to a model. */
+  dispatched: boolean;
   tokenUsageEvents: readonly TokenUsageEvent[];
+  /**
+   * The served model of each subagent whose spend was not read, null where
+   * it is not known (`unreadSubagentModels`).
+   */
+  unreadSubagents: readonly (string | null)[];
 }
 
 /**
@@ -298,7 +338,7 @@ export function attemptEnding(attempt: RollupAttemptView): AttemptEnding {
   if (kind === null) {
     return "settled";
   }
-  if (isRefusedBeforeWorkerKind(kind)) {
+  if (isRefusedBeforeDispatch(kind, attempt.dispatched)) {
     return "refused";
   }
   if (isRunEndingFailureKind(kind)) {
@@ -340,8 +380,10 @@ const UNOBSERVED_REASON: Record<Exclude<AttemptEnding, "settled" | "refused">, U
 /**
  * Builds the roll-up from every agent the run recorded. Spend is booked
  * under the engine and served model of each attempt — never the requested
- * pin. Leaves exist for attempts, never for agents: every listed attempt,
- * refused ones included, books under exactly one leaf, and an attempt the
+ * pin — and a subagent's under the model its own session ran on, or its
+ * worker's where the engine named none. Leaves exist for attempts, never for
+ * agents: every listed attempt, refused ones included, books under its own
+ * model's leaf and those of its subagents' models, and an attempt the
  * record may not list (`mayHaveUnlistedAttempt`) books under its engine's
  * `"unresolved"` model. An agent that lists no attempt and may not have run
  * one books nothing, so a run that dispatched no worker has an empty
@@ -354,7 +396,7 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
     const key = `${engine}\u0000${model}`;
     let bucket = buckets.get(key);
     if (bucket === undefined) {
-      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [] };
+      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [], unnamedSubagentModels: [] };
       buckets.set(key, bucket);
     }
     return bucket;
@@ -375,24 +417,42 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
       // including stale identity retained in an archived attempt.
       const model = attempt.engine === "codex" && attempt.failureKind === "model-not-found"
         ? null : attempt.resolvedModel ?? borrowed;
-      const bucket = bucketFor(attempt.engine, model ?? "unresolved");
-      const summary = summariseUsage(attempt.engine, attempt.tokenUsageEvents);
-      if (summary !== null) {
-        bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
-        for (const event of attempt.tokenUsageEvents) {
-          addProviderCost(bucket.cost, event);
-        }
+      const workerBucket = bucketFor(attempt.engine, model ?? "unresolved");
+      const subagentBucket = (named: string | null): Bucket => named === null ? workerBucket : bucketFor(attempt.engine, named);
+      const measured = new Set<Bucket>();
+      let workerReported = false;
+      let workerUsageUnreadable = false;
+      let unnamedSubagentModel = false;
+      for (const event of attempt.tokenUsageEvents) {
+        const bucket = event.subagent === undefined ? workerBucket : subagentBucket(event.subagent.model);
+        workerUsageUnreadable ||= event.subagent === undefined && event.last.unreadable !== undefined;
+        if (!bookUsage(bucket, event)) continue;
+        measured.add(bucket);
+        workerReported ||= event.subagent === undefined;
+        unnamedSubagentModel ||= event.subagent?.model === null;
+      }
+      if (unnamedSubagentModel) {
+        workerBucket.unnamedSubagentModels.push({ agent: agent.id, attempt: attempt.attempt });
       }
       const ending = attemptEnding(attempt);
-      if (ending === "refused" || (ending === "settled" && summary !== null)) {
+      if (ending === "refused") {
         continue;
       }
-      bucket.unobserved.push({
-        agent: agent.id,
-        attempt: attempt.attempt,
-        reason: ending === "settled" ? "engine-reported-no-usage" : UNOBSERVED_REASON[ending],
-        measured: summary === null ? "none" : "partial"
-      });
+      const gaps = new Map<Bucket, UnobservedSpendReason>();
+      const unread = attempt.unreadSubagents.map(subagentBucket);
+      if (ending === "settled") {
+        if (workerUsageUnreadable) gaps.set(workerBucket, "usage-unreadable");
+        for (const bucket of unread) gaps.set(bucket, "subagents-unread");
+        if (!workerReported) gaps.set(workerBucket, "engine-reported-no-usage");
+      } else {
+        // A subagent may have been cut off in the middle of a call too.
+        for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
+      }
+      for (const [bucket, reason] of gaps) {
+        bucket.unobserved.push({
+          agent: agent.id, attempt: attempt.attempt, reason, measured: measured.has(bucket) ? "partial" : "none"
+        });
+      }
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");
@@ -407,7 +467,8 @@ export function buildCostRollup(agents: readonly RollupAgentView[]): CostRollup 
       tokens: bucket.tokens ?? { unavailable: leafTokenAbsence(bucket.unobserved) },
       cost: publishedCost(bucket.cost),
       complete: bucket.unobserved.length === 0,
-      unobserved: bucket.unobserved
+      unobserved: bucket.unobserved,
+      ...(bucket.unnamedSubagentModels.length === 0 ? {} : { unnamed_subagent_models: bucket.unnamedSubagentModels })
     };
   }
   return rollup;
@@ -419,6 +480,16 @@ interface Bucket {
   tokens: UsageSummary | null;
   cost: CostAccumulator;
   unobserved: UnobservedSpend[];
+  unnamedSubagentModels: { agent: number; attempt: number }[];
+}
+
+/** Adds an event's figures to a leaf; false where nothing in it could be read. */
+function bookUsage(bucket: Bucket, event: TokenUsageEvent): boolean {
+  const summary = summariseUsage(bucket.engine, [event]);
+  if (summary === null) return false;
+  bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
+  addProviderCost(bucket.cost, event);
+  return true;
 }
 
 /**

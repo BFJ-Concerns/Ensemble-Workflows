@@ -9,7 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 
 import { claudeConfigDirectory, claudeValveDirectory, temporaryDirectory } from "./engine-resources.js";
 import { launchEnvironment, SANDBOXED_WORKSPACE_VARIABLE } from "./engine-environment.js";
-import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, SubstrateRefusedError } from "./errors.js";
+import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, markUndispatched, SubstrateRefusedError, untilDispatched } from "./errors.js";
 import { HOLD_SCOPE_ENV, resolveHoldScope } from "./holds.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
@@ -84,6 +84,13 @@ const UNSEEN_EDITOR_ACCOUNT = "an editor other than the one Ensemble set ends th
  * has come and gone (or never started), or there was none to open.
  */
 type PromptEditorMiss = { kind: "open"; command: string } | { kind: "ended" } | { kind: "none" };
+
+/** A process that holds a session's prompt open; `onTerminal` where it reads the session's own terminal. */
+interface PromptEditor {
+  pid: number;
+  command: string;
+  onTerminal: boolean;
+}
 
 /** The owner evidence written beside `settings.json`, judged by the next launcher's sweep. */
 const OWNER_FILENAME = "owner.json";
@@ -203,7 +210,8 @@ export type ClaudeToolSurfaceProbe = (request: ClaudeToolSurfaceProbeRequest) =>
  *   is as it was, and the same message may be sent again. The reason names
  *   the step that failed and what it said, so the turn's failure record
  *   carries the cause. `otherEditor` marks the one where Claude Code never
- *   opened the valve's copy helper as its prompt editor.
+ *   opened the valve's copy helper as its prompt editor, or somebody already
+ *   had the prompt open in an editor.
  * - `submitted: true` — the submit keystroke was accepted. A failure the
  *   valve cannot place before that keystroke is reported this way too: a
  *   wrong "not submitted" invites a second copy of a message the session
@@ -674,14 +682,14 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     const settled = Promise.withResolvers<void>();
     this.#inFlight.add(settled.promise);
     try {
-      return await this.#dispatch(options, signal);
+      return await untilDispatched((dispatched) => this.#dispatch(options, signal, dispatched));
     } finally {
       this.#inFlight.delete(settled.promise);
       settled.resolve();
     }
   }
 
-  async #dispatch(options: ClaudeDispatchOptions, signal: AbortSignal): Promise<ClaudeSessionHandle> {
+  async #dispatch(options: ClaudeDispatchOptions, signal: AbortSignal, dispatched: () => void): Promise<ClaudeSessionHandle> {
     const { workerEnv } = this.#readEnvironment();
     const args = ["--bg", "--name", options.name, "--dangerously-skip-permissions"];
     if (options.model !== undefined) {
@@ -741,6 +749,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       // duplicated dispatch-file payload and cold-spawn argument limit.
       // The launch command shares the dispatch's signal, so cancelling ends
       // the command itself within the command bounds.
+      dispatched();
       const launched = this.#launch(this.#claudeBin, args, { input: "", cwd: options.cwd, signal });
       launch = launched;
       void launched.then((result) => (dispatch.result = result));
@@ -884,6 +893,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
             registered.launchFailure = { message: error.message, diagnostics };
             return acceptHandle(registered);
           }
+          // The session was started empty and is gone, and never held the prompt.
+          if (!openingStarted && !(error instanceof ClaudeRegistrationTimeoutError)) markUndispatched(error);
         }
         attachFailedTurnResult(error, {
           text: "", deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],
@@ -1146,6 +1157,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         fs.copyFileSync(${JSON.stringify(payload)}, process.argv.at(-1));
         fs.writeFileSync(${JSON.stringify(copied)}, "complete", { mode: 0o600 });
       `, { mode: 0o700 });
+      const drafting = await this.#editorOnTerminal(handle, editor, signal);
+      if (drafting !== null) return { submitted: false, otherEditor: true, reason: openEditorAccount(drafting) };
       for (let attachment = 1; ; attachment += 1) {
         // Separate command arguments make tmux exec Claude directly. A single
         // command string runs through the login shell, which may reset the editor.
@@ -1159,6 +1172,10 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         await delay(this.#valveAttachSettleMs, signal);
         const copyDeadline = Date.now() + this.#valveDeliveryTimeoutMs;
         if (attachment === 1) {
+          const windowed = (await this.#otherPromptEditors(handle, editor))[0];
+          if (windowed !== undefined && await this.#promptLent(server, valve, signal)) {
+            return { submitted: false, otherEditor: true, reason: openEditorAccount(windowed.command) };
+          }
           // Native input dialogs consume Ctrl+G instead of opening the editor.
           // Decline the request for human input, then wait for the daemon to
           // acknowledge that the dialog has closed before addressing the prompt.
@@ -1189,8 +1206,9 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
             : message;
           await writeFile(payload, sent, { mode: 0o600 });
         }
-        // An editor already open on the prompt is somebody's draft: it is
-        // neither evidence about this Ctrl+G nor the valve's to close.
+        // An editor that names a prompt file while the session's prompt is
+        // free is somebody's draft: it is neither evidence about this
+        // Ctrl+G nor the valve's to close.
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         // A notice drawn before the first Ctrl+G is not about this delivery.
         if (attachment === 1) await record();
@@ -1277,7 +1295,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
    * editor and to nothing else it starts. A wrapper need not pass the file
    * on, and an editor that leaves the terminal alone still names the file.
    */
-  async #otherPromptEditors(handle: ClaudeSessionHandle, helper: string): Promise<Array<{ pid: number; command: string }>> {
+  async #otherPromptEditors(handle: ClaudeSessionHandle, helper: string): Promise<PromptEditor[]> {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === undefined ? null : await this.#terminalOf(session);
     const commandOf = async (pid: number): Promise<string> =>
@@ -1291,13 +1309,38 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         if (pid !== session && await this.#terminalOf(pid) === terminal) onTerminal.add(pid);
       }
     }
-    const editors: Array<{ pid: number; command: string }> = [];
+    const editors: PromptEditor[] = [];
     for (const pid of new Set([...await this.#findTaggedProcesses(handle.name), ...onTerminal])) {
       const command = await commandOf(pid);
       if (command === "" || command === own || command.includes(helper)) continue;
-      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command });
+      if (onTerminal.has(pid) || PROMPT_EDITOR_FILE.test(command)) editors.push({ pid, command, onTerminal: onTerminal.has(pid) });
     }
     return editors;
+  }
+
+  /**
+   * The command of an editor that holds the session's terminal, or null. It
+   * takes every key typed at the session, so no message can reach the
+   * prompt while it is open. Two looks must find the same process, since an
+   * editor on its way out is no obstacle.
+   */
+  async #editorOnTerminal(handle: ClaudeSessionHandle, helper: string, signal?: AbortSignal): Promise<string | null> {
+    const look = async (): Promise<PromptEditor[]> => (await this.#otherPromptEditors(handle, helper)).filter(({ onTerminal }) => onTerminal);
+    const first = await look();
+    if (first.length === 0) return null;
+    await delay(PROMPT_EDITOR_CHECK_MS, signal);
+    const pids = new Set(first.map(({ pid }) => pid));
+    const holding = (await look()).filter(({ pid }) => pids.has(pid));
+    return (holding.find(({ command }) => PROMPT_EDITOR_FILE.test(command)) ?? holding[0])?.command ?? null;
+  }
+
+  /** Whether the attached session shows that it is waiting for an editor with a window of its own to close. */
+  async #promptLent(server: string[], valve: string, signal?: AbortSignal): Promise<boolean> {
+    const timeout = AbortSignal.timeout(VALVE_PANE_CAPTURE_TIMEOUT_MS);
+    const capture = await this.#run(
+      this.#tmuxBin, [...server, "capture-pane", "-p", "-t", valve], signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+    );
+    return capture.ok && capture.stdout.search(PROMPT_EDITOR_OPEN) !== -1;
   }
 
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
@@ -1861,6 +1904,12 @@ async function promptEditorNotice(screen: string, signal?: AbortSignal): Promise
     await delay(PROMPT_EDITOR_CHECK_MS, signal);
     signal?.throwIfAborted();
   }
+}
+
+/** Why a message was not typed at a session whose prompt somebody is already editing. */
+function openEditorAccount(command: string): string {
+  return `an editor is already open on the session's prompt (${boundedEvidence(command, 200)}); Ensemble left it open and typed nothing. ` +
+    "Closing it lets the message through";
 }
 
 /** Why a prompt never reached the copy helper; `notice` is what Claude Code said of an editor that ended, if anything. */

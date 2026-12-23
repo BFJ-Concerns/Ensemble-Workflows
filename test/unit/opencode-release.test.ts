@@ -233,7 +233,7 @@ test("an opencode worker's answer is the text of the message that ended its turn
       const result = await attempt({ stdout: stream }, exported);
       if (expected === null) {
         assert.equal(result.attemptFailure?.kind, "empty-output", name);
-        assert.equal(result.text, messages.map((message) => "text" in message ? message.text : "").join(""), `${name}: the record keeps what was written`);
+        assert.equal(result.text, messages.map((message) => "text" in message ? message.text : "").filter(Boolean).join("\n"), `${name}: the record keeps what was written`);
       } else {
         assert.equal(result.attemptFailure, undefined, name);
         assert.equal(result.text, expected, name);
@@ -299,11 +299,11 @@ test("a refused strip or lean start on opencode throws, and no fallback entry ta
 });
 
 test("an opencode attempt cut short keeps the text of every step it had finished", async () => {
-  const { stream } = session({ text: "First. ", finish: "tool-calls" }, { text: "Second.", finish: "tool-calls" });
+  const { stream } = session({ text: "First.", finish: "tool-calls" }, { text: "Second.", finish: "tool-calls" });
   await assert.rejects(attempt({ stdout: stream, exitCode: null, signal: "SIGTERM", deadlineExpired: true }, null, 50), (error: unknown) =>
-    partialWorkerTextOf(error) === "First. Second." && failedTurnResultOf(error)?.text === "First. Second.");
+    partialWorkerTextOf(error) === "First.\nSecond." && failedTurnResultOf(error)?.text === "First.\nSecond.");
   const failed = await attempt({ stdout: stream, stderr: "disk full", exitCode: 1 }, null);
-  assert.equal(failed.text, "First. Second.");
+  assert.equal(failed.text, "First.\nSecond.");
 
   const invocation: OpenCodeEngineInvocation = new OpenCodeEngineInvocation({
     prompt: "answer", cwd: process.cwd(), providerModel: "gateway/proof", modelKey: "proof", options: {},
@@ -318,7 +318,7 @@ test("an opencode attempt cut short keeps the text of every step it had finished
     }
   });
   await assert.rejects(invocation.runAttempt({ attempt: 1 }), (error: unknown) =>
-    error instanceof EngineShutdownError && partialWorkerTextOf(error) === "First. Second.");
+    error instanceof EngineShutdownError && partialWorkerTextOf(error) === "First.\nSecond.");
 });
 
 const retrying = { type: "retry", sessionID: "ses_a", attempt: 1, error: { type: "provider.rate-limit", message: "slow down", status: 429 } };

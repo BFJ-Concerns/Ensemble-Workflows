@@ -45,12 +45,13 @@ import {
   attachFailedTurnResult,
   attachPartialWorkerText,
   attachWorkerExitStatus,
+  untilDispatched,
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { Scheduler } from "./scheduler.js";
-import { addUsage } from "./usage-summary.js";
+import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
@@ -87,6 +88,7 @@ import type {
   PreviousAttemptFailure,
   StripPreparationContext
 } from "./engines.js";
+import { MessageTexts } from "./message-texts.js";
 import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 /**
@@ -616,12 +618,12 @@ interface AgyTurn {
   replies: AcpPromptResult[];
   /** An RPC error received after cancellation, kept alongside the stop reason. */
   cancellationError?: AcpRequestError;
-  /** The message text after the turn's last tool call. */
+  /** The last message since the turn's latest tool call: the answer, where the turn ends in one. */
   finalText: string;
   /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
   notice: string | null;
-  /** Every message chunk of the turn, in order. */
-  allText: string;
+  /** Every message of the turn. */
+  written: MessageTexts;
   startedAt: number;
   firstDeltaAt: number | null;
   endedAt: number;
@@ -703,7 +705,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -746,8 +748,14 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     // With no command left to cancel, nothing would show that the cancel took.
     if (commands.size === 0) waiting.end();
   };
+  /** Sets aside what the worker has said so far, which something after it showed to be no answer. */
+  const supersede = (): void => {
+    turn.finalText = "";
+    turn.written.end();
+  };
   let seen = false;
   let messageId: unknown;
+  let noticeMessageId: unknown;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -759,13 +767,20 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (text !== null) {
       waiting?.disarm("settle");
       turn.firstDeltaAt ??= update.receivedAt;
-      turn.allText += text;
-      turn.finalText += text;
+      turn.written.add(update.body.messageId, text);
+      // A message with nothing in it leaves the one before it as the last.
+      const { latest } = turn.written;
+      if (latest.trim().length > 0 || turn.finalText.trim().length === 0) turn.finalText = latest;
       whitespace.observeText(text);
       // A chunk that continues a message is the worker's own words.
       const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      // Blank text after a notice, unless it names the notice's own message, says nothing of whose words the notice is.
+      const continuesNotice = messageId !== undefined && messageId === noticeMessageId;
+      if (continuesNotice || text.trim().length > 0) {
+        turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+        noticeMessageId = turn.notice === null ? undefined : messageId;
+      }
       // agy sends no usage after a notice that ends the automatic follow-up.
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {
@@ -786,7 +801,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       // prompt reply. A failed update for the last outstanding command is
       // evidence of cancellation; an unrelated tool failure is not.
       if (stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) waiting?.end();
-      turn.finalText = "";
+      supersede();
       // A command that ends after a notice is no word from the model.
       if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
@@ -830,7 +845,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
       if (stopping === null && reply.stopReason === "end_turn" && (commands.size > 0 || guard?.checking === true)) {
         left = turn.notice;
-        turn.finalText = "";
+        supersede();
         turn.notice = null;
         wait = new FollowUpWait();
         resetSilence(wait);
@@ -853,7 +868,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
       turn.shown ||= guard.showedMessage;
-      turn.finalText = "";
+      supersede();
       // Whitespace the stopped turn showed says nothing of the message that takes it up.
       whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
@@ -910,19 +925,24 @@ function safely(observe: () => void): void {
 }
 
 /** Turns a reply's counts into the shared breakdown: agy's input excludes the cached share, and its output includes the thought tokens. */
-function breakdownOf(usage: AcpUsage): TokenUsageBreakdown {
-  const cachedRead = usage.cachedReadTokens ?? 0;
-  const cachedWrite = usage.cachedWriteTokens;
-  const input = usage.inputTokens ?? 0;
-  const output = usage.outputTokens ?? 0;
-  const thought = usage.thoughtTokens;
+function breakdownOf(usage: Partial<AcpUsage>): TokenUsageBreakdown {
+  const counts = new TokenCountReader();
+  const cachedRead = counts.optional(usage.cachedReadTokens) ?? 0;
+  const cachedWrite = counts.optional(usage.cachedWriteTokens);
+  const reportedTotal = counts.optional(usage.totalTokens);
+  // The total covers a share the reply leaves out.
+  const share = (value: unknown): number => (reportedTotal === undefined ? counts.required(value) : counts.optional(value)) ?? 0;
+  const input = share(usage.inputTokens);
+  const output = share(usage.outputTokens);
+  const thought = counts.optional(usage.thoughtTokens);
   return {
     inputTokens: input,
     cachedInputTokens: cachedRead + (cachedWrite ?? 0),
-    ...(cachedWrite !== null ? { cacheCreationInputTokens: cachedWrite } : {}),
+    ...(cachedWrite !== undefined ? { cacheCreationInputTokens: cachedWrite } : {}),
     outputTokens: output,
-    ...(thought !== null ? { reasoningOutputTokens: thought } : {}),
-    totalTokens: usage.totalTokens ?? input + cachedRead + (cachedWrite ?? 0) + output
+    ...(thought !== undefined ? { reasoningOutputTokens: thought } : {}),
+    totalTokens: reportedTotal ?? input + cachedRead + (cachedWrite ?? 0) + output,
+    ...counts.mark
   };
 }
 
@@ -940,17 +960,25 @@ class AgyAccount {
     this.#onEvent = onEvent;
   }
 
-  /** Records a reply's usage, reports it, and returns its event; null where the reply carried none. */
-  usage(worker: AgyWorker, reply: AcpPromptResult, context: EngineAttemptContext): TokenUsageEvent | null {
-    if (reply.usage === null) return null;
-    const last = breakdownOf(reply.usage);
-    if (last.totalTokens === 0) return null;
+  /**
+   * Records the usage of a turn's replies, reports it, and returns its
+   * events: none where no reply carried any. Where another reply did, one
+   * that carried none is spend agy did not tell.
+   */
+  usage(worker: AgyWorker, replies: readonly AcpPromptResult[], context: EngineAttemptContext): TokenUsageEvent[] {
+    if (replies.every((reply) => reply.usage === null)) return [];
+    return replies.map(({ usage }) => this.#reply(worker, usage ?? {}, context)).filter((event) => event !== null);
+  }
+
+  #reply(worker: AgyWorker, usage: Partial<AcpUsage>, context: EngineAttemptContext): TokenUsageEvent | null {
+    const last = breakdownOf(usage);
+    if (last.totalTokens === 0 && last.unreadable === undefined) return null;
     this.#total = addUsage(this.#total, last);
     this.#turns += 1;
     const threadId = worker.session.id;
     const turnId = `${threadId}:agy-${this.#turns}`;
     const raw: JsonObject = {
-      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...reply.usage }
+      threadId, turnId, model: worker.model, tokenUsage: { last: { ...last }, total: { ...this.#total } }, usage: { ...usage }
     };
     const event: TokenUsageEvent = { threadId, turnId, last, total: this.#total, raw };
     safely(() => context.onUsage?.(event));
@@ -969,13 +997,13 @@ function turnCompleted({ ending, notice }: AgyTurn): boolean {
 }
 
 /**
- * What a turn showed, as an attempt result with no failure yet: its text,
+ * What a turn showed, as an attempt result with no failure yet: all its text,
  * its usage (accounted and reported here), its transcript and agy's own
  * diagnostics.
  */
 function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptContext): EngineAttemptResult {
   const ending = turn.ending;
-  const usageEvents = turn.replies.map((reply) => worker.account.usage(worker, reply, context)).filter((event) => event !== null);
+  const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
   const transcript: EngineTranscriptArtifact = {
     filename: "transcript.agy.jsonl",
@@ -989,12 +1017,11 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
   const { guard } = worker;
   const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
-    // What an unchecked worker said is no answer, so all of it is kept.
-    text: stripHeld ? turn.finalText : turn.allText,
+    text: turn.written.all,
     ...(guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {}),
     ...(model !== null ? { resolvedModel: model } : {}),
     ...(worker.effort !== null ? { resolvedEffort: worker.effort } : {}),
-    deltaText: turn.allText,
+    deltaText: turn.written.all,
     durationMs: turn.endedAt - turn.startedAt,
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
@@ -1017,17 +1044,16 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
 
 /**
  * Settles a turn's evidence as the attempt's outcome: the answer, or a
- * returned failure the runtime's retry rule governs. A deadline and the
- * whitespace bound throw, carrying the evidence, as they do on every engine.
- * A turn that gave no answer of its own fails for its own reason, whatever
- * its strip shows.
+ * returned failure the runtime's retry rule governs, which keeps all the
+ * worker wrote. A deadline and the whitespace bound throw, carrying the
+ * evidence, as they do on every engine. A turn that gave no answer of its own
+ * fails for its own reason, whatever its strip shows.
  */
 function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: string, timeoutMs: number | undefined): EngineAttemptResult {
   const ending = turn.ending;
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.text = turn.allText;
         evidence.attemptFailure = noticeFailure(turn.notice);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
@@ -1035,16 +1061,17 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else {
+        evidence.text = turn.finalText;
       }
       return evidence;
     case "deadline": {
       const error = new TurnTimeoutError(`agy turn timed out after ${timeoutMs}ms`, { kind: "turn", timeoutMs: timeoutMs ?? 0, threadId: sessionId });
-      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.written.all);
     }
     case "whitespace":
-      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.text = turn.allText;
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
@@ -1103,7 +1130,7 @@ function promptCutMessage(cut: AgyRecordedCut): string {
  * attempt keeps them.
  */
 function shutdownWithEvidence(turn: AgyTurn, evidence: EngineAttemptResult): EngineShutdownError {
-  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
+  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.written.all);
 }
 
 /** The stop reasons agy gives a turn that had begun. `cancelled` can precede that. */
@@ -1155,12 +1182,12 @@ export class AgyEngineInvocation implements EngineInvocation {
   }
 
   runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    const settlement = this.#runAttempt(context);
+    const settlement = untilDispatched((dispatched) => this.#runAttempt(context, dispatched));
     this.#settlement = settlement;
     return settlement;
   }
 
-  async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+  async #runAttempt(context: EngineAttemptContext, dispatched: () => void): Promise<EngineAttemptResult> {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
     const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
@@ -1177,6 +1204,7 @@ export class AgyEngineInvocation implements EngineInvocation {
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+      dispatched();
       const turn = await runTurn(worker, sent, options.timeoutMs, context);
       // The containment says whose stop this is: one the run's ending
       // made carries no account for the attempt.
@@ -1267,7 +1295,7 @@ class AgyWorkerSession implements EngineWorkerSession {
     /** Whether agy's record is still to show that a message of this turn's, which the model was shown, arrived. */
     let unproven = false;
     return {
-      runAttempt: async (context) => {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
@@ -1297,6 +1325,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         // A message whose turn ended before its check let it through was never
         // shown to the model, though the session holds it: a retry sends it
@@ -1337,7 +1366,7 @@ class AgyWorkerSession implements EngineWorkerSession {
           }
         }
         return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
-      }
+      })
     };
   }
 

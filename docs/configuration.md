@@ -168,7 +168,7 @@ missing, unreadable, empty, not a regular file or holds a NUL byte refuses the
 dispatch before the engine starts. The error names the entry and the file, and
 never the contents. The refusal advances the call's fallback chain, as for any
 engine that cannot be reached. A later turn of a held session has no chain, so
-there the refusal is thrown from `send()`. A run that never uses that engine
+there the refusal spends the turn's attempts and `send()` resolves `null`. A run that never uses that engine
 does not need the file.
 
 To move a key that is written inline without printing it, put your own engine
@@ -339,6 +339,13 @@ an attempt makes before the run ends discloses unconfirmed reach on the attempt
 record and stderr, without changing the attempt's or run's outcome. A command
 the run's own ending cuts short there produces a teardown failure because
 descendants that left the group cannot be confirmed stopped.
+
+The `git worktree add` that makes an isolated worktree takes a scope of its own
+under either setting, apart from the workers' scopes. It is stopped only when
+the worktree is given up; what a hook started for a worktree that was made
+keeps running. Without a scope, Ensemble ends the processes it can trace to
+that git and reports the worktree as not certainly gone, since one it could
+not trace may still write it back.
 
 Stopping a scope ends every process in it, including one a worker started in
 a session of its own or one reparented away from the worker. Each scope gets

@@ -37,13 +37,13 @@ export class AgentPlacementManager {
     assertDirectory(requestedCwd, () => statSync(requestedCwd));
   }
 
-  async open(options: Pick<Partial<AgentOptions>, "cwd" | "isolation">): Promise<AgentPlacement> {
+  async open(options: Pick<Partial<AgentOptions>, "cwd" | "isolation">, signal?: AbortSignal): Promise<AgentPlacement> {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     if (options.isolation !== "worktree") {
       return { cwd: requestedCwd };
     }
 
-    const worktree = await this.#worktreeManager.create(requestedCwd);
+    const worktree = await this.#worktreeManager.create(requestedCwd, signal === undefined ? {} : { signal });
     return { cwd: worktree.path, worktree };
   }
 

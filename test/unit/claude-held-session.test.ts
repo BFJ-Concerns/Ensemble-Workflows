@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
+import { wasUndispatched } from "../../src/errors.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { waitForCondition } from "../wait-for-condition.js";
@@ -113,6 +114,21 @@ test("held Claude roster loss excludes failed queries, parking gaps and intentio
     for (let i = 0; i < 3; i++) await f.plane.poll(next);
     assert.equal(losses.length, 1, "intentional close was reported lost");
   } finally { await f.plane.stop(handle); await f.dispose(); }
+});
+
+test("a held Claude worker removed before its prompt was submitted is a failure that spent nothing", async () => {
+  const before = process.env.TMUX_TMPDIR;
+  process.env.TMUX_TMPDIR = path.join(tmpdir(), "ensemble-no-such-directory");
+  const f = await fixture().finally(() => {
+    if (before === undefined) delete process.env.TMUX_TMPDIR;
+    else process.env.TMUX_TMPDIR = before;
+  });
+  try {
+    const failure = await f.plane.dispatch({ prompt: "first", name: "held", cwd: f.dir, keepAlive: true }).then(() => null, (error: unknown) => error);
+    assert.match(String(failure), /ENOENT/);
+    assert.equal(f.plane.steers, 0);
+    assert.equal(wasUndispatched(failure), true);
+  } finally { await f.dispose(); }
 });
 
 test("held Claude keeps its attachment, repairs a dead client between turns and removes it on close", async () => {

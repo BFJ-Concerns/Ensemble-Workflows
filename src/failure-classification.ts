@@ -52,10 +52,11 @@ const SESSION_LOST_KIND = "session-lost";
 /**
  * The kinds a harness's own observation gives, with no provider diagnostic
  * behind them to re-read. They keep their kind whatever their message says,
- * since it can quote a path that reads like a refused credential.
+ * since it can quote a path or a hook's reason that reads like a refused
+ * credential.
  */
 const HARNESS_OBSERVED_KINDS: ReadonlySet<string> = new Set([
-  SESSION_LOST_KIND, "agy-strip-refused", "agy-strip-unread", "agy-strip-unchecked"
+  SESSION_LOST_KIND, "agy-strip-refused", "agy-strip-unread", "agy-strip-unchecked", "zcode-no-model-request"
 ]);
 
 /**
@@ -333,6 +334,7 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // substrate died before it answered.
   ["zcode-worker-lost", { class: "availability", rule: "zcode.worker-dead" }],
   ["zcode-run-error", { class: "unclassified", rule: "zcode.run-error" }],
+  ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 

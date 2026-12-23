@@ -1,4 +1,5 @@
 import { BudgetExceededError } from "./errors.js";
+import { isTokenCount, TokenCountReader, unreadableMark } from "./usage-summary.js";
 
 import type {
   Budget,
@@ -6,6 +7,7 @@ import type {
   EngineName,
   JsonObject,
   TokenAccountingMode,
+  TokenUsageBreakdown,
   TokenUsageEvent
 } from "./types.js";
 
@@ -57,58 +59,35 @@ export class TokenBudget implements Budget {
 export function tokenUsageEventFromParams(params: JsonObject): TokenUsageEvent | null {
   const threadId = params.threadId;
   const turnId = params.turnId;
-  const tokenUsage = params.tokenUsage;
 
-  if (typeof threadId !== "string" || typeof turnId !== "string" || !isJsonObject(tokenUsage)) {
+  if (typeof threadId !== "string" || typeof turnId !== "string") {
     return null;
   }
 
-  const last = breakdownFromUnknown(tokenUsage.last);
-  const total = breakdownFromUnknown(tokenUsage.total);
-  if (last === null || total === null) {
-    return null;
-  }
-
-  return { threadId, turnId, last, total, raw: params };
+  const tokenUsage = isJsonObject(params.tokenUsage) ? params.tokenUsage : {};
+  return { threadId, turnId, last: breakdownFromUnknown(tokenUsage.last), total: breakdownFromUnknown(tokenUsage.total), raw: params };
 }
 
-function breakdownFromUnknown(value: unknown): TokenUsageEvent["last"] | null {
-  if (!isJsonObject(value)) {
-    return null;
-  }
-
-  const cachedInputTokens = numericField(value, "cachedInputTokens");
-  const inputTokens = numericField(value, "inputTokens");
-  const outputTokens = numericField(value, "outputTokens");
-  const reasoningOutputTokens = optionalNumericField(value, "reasoningOutputTokens");
-  const totalTokens = numericField(value, "totalTokens");
-
-  if (
-    cachedInputTokens === null ||
-    inputTokens === null ||
-    outputTokens === null ||
-    reasoningOutputTokens === null ||
-    totalTokens === null
-  ) {
-    return null;
-  }
-
+/** A breakdown whose missing or unreadable counts are left at 0, and marked. */
+function breakdownFromUnknown(value: unknown): TokenUsageBreakdown {
+  const source = isJsonObject(value) ? value : {};
+  const counts = new TokenCountReader();
+  const cachedInputTokens = counts.required(source.cachedInputTokens) ?? 0;
+  const inputTokens = counts.required(source.inputTokens) ?? 0;
+  const outputTokens = counts.required(source.outputTokens) ?? 0;
+  const reasoningOutputTokens = counts.optional(source.reasoningOutputTokens);
+  // Codex's input holds its cached share, and its output its reasoning.
+  const totalTokens = counts.required(source.totalTokens) ?? inputTokens + outputTokens;
+  // An adapter's own event says how many of the accounts it sums could not be read.
+  const unreadable = Math.max(counts.mark.unreadable ?? 0, isTokenCount(source.unreadable) ? source.unreadable : 0);
   return {
     cachedInputTokens,
     inputTokens,
     outputTokens,
     ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
-    totalTokens
+    totalTokens,
+    ...unreadableMark(unreadable)
   };
-}
-
-function numericField(source: JsonObject, key: string): number | null {
-  const value = source[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function optionalNumericField(source: JsonObject, key: string): number | null | undefined {
-  return source[key] === undefined ? undefined : numericField(source, key);
 }
 
 function isJsonObject(value: unknown): value is JsonObject {

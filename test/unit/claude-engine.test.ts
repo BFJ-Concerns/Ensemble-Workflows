@@ -1965,7 +1965,7 @@ test("a vanished one-shot Claude worker is archived as lost with its partial ans
 });
 
 for (const [activity, row] of [
-  ["text", assistantLine({ text: "partial answer", stop: null })],
+  ["text", [assistantLine({ id: "msg_a", text: "partial", stop: null }), assistantLine({ id: "msg_a", text: " answer", stop: null })].join("\n")],
   ["tool use", JSON.stringify({
     type: "assistant", message: { content: [{ type: "tool_use", id: "tool-1", name: "Read", input: {} }], stop_reason: "tool_use" }
   })],
@@ -2006,6 +2006,7 @@ for (const [activity, row] of [
         const attempt = runtime.lastAgentRecord()?.attempts[0];
         assert.equal(attempt?.failure?.kind, "WhitespaceStreamError");
         assert.deepEqual(attempt?.classification, { class: "output", rule: "output" });
+        if (activity === "text") assert.equal(attempt?.rawOutput, " \npartial answer\n\t\n", "each message starts on its own line");
       } finally {
         t.mock.timers.reset();
         await runtime.close();
@@ -3296,6 +3297,26 @@ test("Claude reports its transcript for every held-session turn and correction",
   });
 });
 
+
+test("a held Claude turn's unreadable usage marks that turn alone", async () => {
+  await withControlPlane([
+    { assistant: { text: "first", id: "a", input: -1, output: 2 } },
+    { assistant: { text: "second", id: "b", input: 10, output: 2 } },
+    { assistant: { text: "third", id: "c", input: 10, output: -2 } }
+  ], async (controlPlane) => {
+    const session = new ClaudeEngineAdapter({ controlPlane, config: fastConfig }).createSession({});
+    try {
+      const told: unknown[] = [];
+      for (const prompt of ["one", "two", "three"]) {
+        const { tokenUsageEvents } = await session.beginTurn(prompt, {}).runAttempt({ attempt: 1 });
+        told.push(tokenUsageEvents.map(({ last }) => [last.totalTokens, last.unreadable]));
+      }
+      assert.deepEqual(told, [[[2, 1]], [[12, undefined]], [[10, 1]]]);
+    } finally {
+      await session.close();
+    }
+  });
+});
 
 test("Claude observes changed assistant output, served identity and usage without counting unchanged polls", async () => {
   await withControlPlane([{ busyPolls: 2, assistant: {

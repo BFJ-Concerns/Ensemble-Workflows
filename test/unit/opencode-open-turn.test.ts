@@ -196,7 +196,7 @@ for (const lost of [false, true]) {
   });
 }
 
-/** How opencode 2 is asked for a worker's subagents where no export shows whether it started any. */
+/** How opencode 2 is asked for a worker's subagents where no usable export shows whether it started any. */
 const SUBAGENT_READ = "--standalone api get /api/session?limit=1000&order=desc";
 const lostServer = { type: "unknown", message: "Transport: ECONNRESET: The socket connection was closed unexpectedly." };
 const refused = { type: "provider.auth", message: "refused", status: 401 };
@@ -232,7 +232,7 @@ if (args.includes("export") ? ${messages === null} : ${undeletable}) {
         const result = await invocationOf(new OpenCodeCliRunner(bin, { release: OPENCODE_2 }), directory).runAttempt({ attempt: 1 });
         assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
           `--standalone session export ${SESSION}`,
-          ...(messages === null ? [SUBAGENT_READ] : []),
+          SUBAGENT_READ,
           ...(deleted ? [`--standalone session delete ${SESSION}`] : [])
         ]);
         assert.equal(result.attemptFailure?.kind, printed === lostServer ? "opencode-worker-lost" : "opencode-run-error");

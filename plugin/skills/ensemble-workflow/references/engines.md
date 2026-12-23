@@ -137,7 +137,10 @@ Workers are Claude Code background sessions.
   turn since: the retry then takes that turn's answer or failure and
   sends nothing. Without the session or `tmux` a one-shot call dispatches its task afresh, and a held session, which is
   never restarted, fails the turn.
-  The message gives one of three accounts. For an editor that was still
+  The message gives one of four accounts. For an editor already open on the
+  prompt before the delivery, which the runtime leaves open, it names the
+  editor's command and says that closing it lets the message through. For
+  one that opened during the delivery and was still
   open, it names the command Claude Code ran. For one that had already
   exited or could not be started, it says that Claude Code came back from
   its prompt editor without the one Ensemble set having run, and quotes the
@@ -377,7 +380,7 @@ Each attempt is one run of the opencode CLI.
   provider, charged for its own input, and spend counts the input of
   every step. A worker that makes many tool calls spends far more than
   its prompt and its answer hold. The calls of a worker's own subagents
-  are added when the worker ends, so until then a worker that delegates
+  are added when each attempt ends, so until then a worker that delegates
   has cost more than the run's budget shows.
 - **Concurrency:** 2 at once unless raised.
 
@@ -414,7 +417,8 @@ Each worker is one session of Google's Antigravity CLI.
   overloaded provider does the same as `agy-overloaded`. Any other such
   notice fails as `agy-turn-error` and is retried on `agy`, unless its words
   show a failure known on every engine, such as a refused sign-in.
-- **The answer** is the message text after the turn's last tool call. When
+- **The answer** is the last message with any text in it that the worker
+  writes after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the
   answer.
@@ -466,6 +470,33 @@ Each turn is one headless run of the ZCode CLI.
   instruction far into a long one having been seen. Where most of a long
   task is material already on disk, give its path and let the worker read
   what it needs.
+- **A prompt a hook blocked:** a run that finishes without asking a model
+  for anything gives no answer, and the attempt fails as
+  `zcode-no-model-request`. The usual cause is a `UserPromptSubmit` hook in
+  ZCode's configuration blocking the prompt: the failure's message then
+  says so and gives the hook's reason. Where no hook reported a block, the
+  message says that no model was asked and quotes what ZCode said. Those
+  words are never returned as the answer and never kept in `raw_output`.
+  The failure is unclassified, so it is retried on `zcode` within the
+  attempt bound and no fallback entry takes the call.
+
+  Go by the kind and not by the reason's words. A hook says what its
+  author wrote, and a reason such as `API key is missing` reads like a
+  refused sign-in without being one: no provider was asked, so there are
+  no credentials to mend.
+
+  The hook is part of the user's ZCode configuration, and someone put it
+  there to stop such a prompt. Where the reason asks for something that is
+  the script's to do, such as taking a credential out of the task, do it
+  and run the call again. Otherwise give the user the message and leave
+  the hook as it is: do not reword the task to get it past the hook, and
+  do not change ZCode's configuration. The reason also shows whether the
+  hook objects to the task or to running it on ZCode. An objection to the
+  task holds on every engine, so do not move the task to another engine to
+  escape it. One that concerns ZCode alone leaves the task free to run
+  elsewhere, as [rerouting.md](rerouting.md) describes. Where the message
+  names no hook, what ZCode said is the only account of why no model was
+  asked: give the user that.
 - **No `lean`.**
 
 ## When an engine cannot be reached
@@ -485,7 +516,8 @@ Each turn is one headless run of the ZCode CLI.
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.
 The two refused `opencode` starts throw there as well, whatever fallback
-chain the call has. The other rows are availability failures. A fallback
+chain the call has, unless an earlier entry of that chain had a worker: the
+call then resolves `null`. The other rows are availability failures. A fallback
 chain with an entry remaining moves past one, and with none the call fails
 or throws as [failures.md](failures.md) describes. When the user cannot
 repair an engine now and the run should proceed on another, move the

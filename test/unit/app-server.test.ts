@@ -865,7 +865,7 @@ for (const activity of ["foreign", "text", "tool", "reasoning"] as const) {
       t.mock.timers.tick(1);
       await assert.rejects(turn, (error: unknown) => {
         assert.ok(error instanceof WhitespaceStreamError);
-        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \tpartial answer\n" : " \t\n");
+        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \t\npartial answer\n" : " \t\n");
         return true;
       });
     } finally {
@@ -983,6 +983,30 @@ test("itemText reaches the terminal rejection when no deltas were streamed", asy
     );
   } finally {
     await transport.close();
+  }
+});
+
+test("a Codex turn that fails part-way through a message keeps it and the messages before it", async () => {
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer("message-cut-by-error")));
+  try {
+    const threadId = await transport.openThread({});
+    await assert.rejects(transport.runTurn(threadId, "go", {}), (error: unknown) => partialWorkerTextOf(error) === "Looking.\nThe answer");
+  } finally {
+    await transport.close();
+  }
+});
+
+test("a Codex turn that completes with its last message only streamed answers with that message", async () => {
+  for (const mode of ["messages-never-completed", "last-message-never-completed"] as const) {
+    const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer(mode)));
+    try {
+      const threadId = await transport.openThread({});
+      const result = await transport.runTurn(threadId, "go", {});
+      assert.equal(result.text, "The answer", mode);
+      assert.equal(result.deltaText, "Looki\nThe answer\nStale", "the streamed text keeps every frame on the thread");
+    } finally {
+      await transport.close();
+    }
   }
 });
 
@@ -2285,6 +2309,9 @@ async function fakeCodexFailingTurnServer(
     | "terminated-garbage-line"
     | "delta-no-turn-start-ack"
     | "item-then-error"
+    | "message-cut-by-error"
+    | "messages-never-completed"
+    | "last-message-never-completed"
     | "promise-then-silence"
     | "promise-then-delta-recovery"
     | "promise-then-server-request-recovery"
@@ -2387,6 +2414,26 @@ reader.on("line", (line) => {
       // only the transport's request deadline can end this call.
       return;
     }
+    if (mode === "message-cut-by-error" || mode === "messages-never-completed" || mode === "last-message-never-completed") {
+      // One write, so the client reads the response and every frame together.
+      const frames = [
+        { id: message.id, result: { turn: { id: "turn-1" } } },
+        { method: "turn/started", params: { threadId } },
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-1", delta: "Looki" } },
+        ...(mode === "messages-never-completed"
+          ? []
+          : [{ method: "item/completed", params: { threadId, item: { id: "message-1", itemType: "agentMessage", text: "Looking." } } }]),
+        { method: "item/agentMessage/delta", params: { threadId, itemId: "message-2", delta: "The answer" } },
+        // An earlier turn's late frames are no part of this one's text.
+        { method: "item/agentMessage/delta", params: { threadId, turnId: "turn-0", itemId: "message-0", delta: "Stale" } },
+        { method: "item/completed", params: { threadId, turnId: "turn-0", item: { id: "message-0", itemType: "agentMessage", text: "Stale text." } } },
+        mode === "message-cut-by-error"
+          ? { method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } }
+          : { method: "turn/completed", params: { threadId } }
+      ];
+      process.stdout.write(frames.map((frame) => JSON.stringify(frame) + "\\n").join(""));
+      return;
+    }
     if (mode === "item-then-error") {
       send({ id: message.id, result: {} });
       send({ method: "turn/started", params: { threadId } });
@@ -2453,18 +2500,18 @@ reader.on("line", (line) => {
         return;
       }
       send({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: " \\t" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-1", delta: " \\t" } });
       if (mode !== "whitespace-stream") {
         send({ method: "test/clock", params: { threadId } });
         if (mode === "whitespace-with-text") {
-          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "partial answer" } });
+          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-2", delta: "partial answer" } });
         } else if (mode === "whitespace-with-tool") {
           send({ method: "item/mcpToolCall/progress", params: { threadId, turnId: "turn-1", itemId: "tool-1", message: "working" } });
         } else {
           send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-1", delta: "current turn" } });
         }
       }
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "\\n" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: mode === "whitespace-with-text" ? "message-2" : "message-1", delta: "\\n" } });
       send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-0", delta: "old turn" } });
       send({ method: "test/streamed", params: { threadId } });
       return;

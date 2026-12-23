@@ -2,6 +2,7 @@ import type { EffortBounds } from "./effort-resolution.js";
 import type { EngineAttemptResult } from "./engines.js";
 import type { OpenCodeModelRegistry } from "./opencode-model-registry.js";
 import type { EngineTranscriptArtifact } from "./types.js";
+import type { IsolatedWorktree } from "./worktree-isolation.js";
 
 export class EnsembleError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -17,7 +18,9 @@ export class EnsembleError extends Error {
  * `parallel()`/`pipeline()` and fails the run: a fan-out of
  * identically-invalid calls would otherwise return an array of nulls that
  * `.filter(Boolean)` turns into a silent empty success with no worker ever
- * run. The membership is a criterion — any rejection raised before a worker
+ * run. Met after an earlier attempt of the same call had a worker, a member
+ * is that attempt's failure instead, and the call resolves as a value. The
+ * membership is a criterion — any rejection raised before a worker
  * spawns — not a closed list: a new pre-spawn rejection joins by extending
  * this class, and the combinators and the CLI's clean-line rendering pick it
  * up with no further change.
@@ -68,11 +71,16 @@ export class TallyRejectedError extends PreSpawnAuthorError {}
  * or refuses before the worker exists is a rejection raised before a worker
  * spawns — though the remedy is the launch environment's rather than the
  * script's. The runtime records the refused dispatch with its availability
- * class, spends no attempt on it, advances the call's fallback chain where
- * an entry remains, and otherwise lets it propagate — through the
- * combinators, out of the run — so a run can never lose a whole engine
- * family to identical refusals and still end `complete`. Members name the
- * substrate that refused.
+ * class and advances the call's fallback chain where an entry remains. With
+ * none, the call's earlier attempts decide. A call that has had no worker
+ * spends no attempt, and the refusal propagates — through the combinators,
+ * out of the run — so a fan-out whose every call meets the same refusal
+ * cannot end `complete` with an array of nulls and no worker ever run. A
+ * call, or a held session, that has had a worker is owed a value: the
+ * refusal spends an attempt, kept on the agent's record, and is retried
+ * within the bound. Where no later attempt answers, the call resolves
+ * `null`, and the failure notice on stderr and the sentinel's count of
+ * failed workers show it. Members name the substrate that refused.
  */
 export class SubstrateRefusedError extends PreSpawnAuthorError {}
 
@@ -293,6 +301,34 @@ export function payloadBesideMessage(diagnostic: AppServerDiagnostic): string {
     return diagnostic.payload;
   }
   return rendered === "(the diagnostic above)" ? "" : JSON.stringify(rendered);
+}
+
+/** Errors thrown by an attempt that had sent nothing to a model (`untilDispatched`). */
+const undispatched = new WeakSet<Error>();
+
+/**
+ * Runs an attempt, or the part of one that prepares and starts its worker,
+ * and marks whatever it throws before it calls `dispatched` as a failure that
+ * can have spent nothing: no worker existed yet, or a held one was not sent
+ * the turn. The mark says nothing of how the call goes on; a failure to
+ * prepare a worker is retried like any other.
+ */
+export async function untilDispatched<T>(run: (dispatched: () => void) => Promise<T>): Promise<T> {
+  let reached = false;
+  try {
+    return await run(() => { reached = true; });
+  } catch (error) {
+    if (!reached) markUndispatched(error);
+    throw error;
+  }
+}
+
+export function markUndispatched(error: unknown): void {
+  if (error instanceof Error) undispatched.add(error);
+}
+
+export function wasUndispatched(error: unknown): boolean {
+  return error instanceof Error && undispatched.has(error);
 }
 
 /**
@@ -802,6 +838,35 @@ export class WorktreeGitUnavailableError extends AgentOptionRejectedError {
 export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
   constructor(cwd: string, options?: ErrorOptions) {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
+  }
+}
+
+/**
+ * A worktree that could not be made, or whose making the run's end stopped.
+ * What git had made of it was taken away again, and `left` is null where that
+ * is certain. Otherwise `left` identifies the worktree, `remains` says what is
+ * still in the repository and why, and `unseen` why something may still be
+ * running that writes the worktree back; either is null where it does not
+ * apply.
+ */
+export class WorktreeCreationError extends EnsembleError {
+  readonly left: IsolatedWorktree | null;
+  readonly remains: string | null;
+  readonly unseen: string | null;
+
+  constructor(
+    account: string,
+    leftover: { worktree: IsolatedWorktree; remains: string | null; unseen: string | null } | null,
+    options?: ErrorOptions
+  ) {
+    super([
+      account,
+      ...(leftover?.remains == null ? [] : [`left behind: ${leftover.remains}`]),
+      ...(leftover?.unseen == null ? [] : [leftover.unseen])
+    ].join("; "), options);
+    this.left = leftover?.worktree ?? null;
+    this.remains = leftover?.remains ?? null;
+    this.unseen = leftover?.unseen ?? null;
   }
 }
 

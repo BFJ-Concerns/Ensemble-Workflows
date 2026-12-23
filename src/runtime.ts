@@ -62,10 +62,12 @@ import {
   TallyRejectedError,
   TurnTimeoutError,
   UnknownEngineError,
-  workerExitStatusOf
+  wasUndispatched,
+  workerExitStatusOf,
+  WorktreeCreationError
 } from "./errors.js";
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
-import { boundedEvidence, presentOperationalError } from "./operator-diagnosis.js";
+import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
@@ -218,6 +220,18 @@ interface AttemptLedger {
   readonly maxAttempts: number;
   dispatched: number;
   answered: number;
+  readonly worker: WorkerEvidence;
+}
+
+/**
+ * Whether a worker has existed for a call: for one `agent()` call, across
+ * its attempts and chain; for a held session, across its turns. It decides
+ * what a refusal met before an attempt's prompt becomes. With no worker yet
+ * the refusal throws and fails the run. After one it is that attempt's
+ * failure, because the call is then owed a value.
+ */
+interface WorkerEvidence {
+  spawned: boolean;
 }
 
 /** The chain position a target's attempt loop writes its records against. */
@@ -340,11 +354,12 @@ export interface ShutdownTally {
 export type RunCloseOccasion = "run-ended" | "body-returned";
 
 /** How far a leg had got when the run's close settled it. */
-type CloseStage = "in-flight" | "queued" | "dispatching";
+type CloseStage = "in-flight" | "placing" | "queued" | "dispatching";
 
 /** The cause message's account of the leg, by how far it got, when the run itself ended. */
 const RUN_ENDED_LEG: Record<CloseStage, string> = {
   "in-flight": "while this worker's turn was in flight",
+  placing: "while this worker's worktree was being made, so its turn never started",
   queued: "before this worker's queued turn was dispatched",
   dispatching: "before this worker's dispatch record landed, so no outcome was observed"
 };
@@ -352,6 +367,7 @@ const RUN_ENDED_LEG: Record<CloseStage, string> = {
 /** The same account when the body returned without awaiting the leg. */
 const BODY_RETURNED_LEG: Record<CloseStage, string> = {
   "in-flight": "its turn was cut short in flight",
+  placing: "its worktree was still being made, so its turn never started",
   queued: "its queued turn was never dispatched",
   dispatching: "its dispatch record was still landing, so no outcome was observed"
 };
@@ -410,6 +426,7 @@ function identifiedFailure(options: { identity?: boolean; label?: string; phase?
 /** A worker session's runtime-internal state, owned by EnsembleRuntime. */
 interface WorkerSessionState {
   records: RuntimeAgentRecord[];
+  worker: WorkerEvidence;
   effortResolution: EffortResolution | null;
   id: number;
   options: LiteralWorkerSessionOptions;
@@ -584,6 +601,8 @@ export class EnsembleRuntime {
   #eventListeners = new Set<RuntimeEventListener>();
   #completed: CompletedAgentOutput[] = [];
   #runRecorder: RunRecordWriter | null = null;
+  /** The agents whose record, as last written, reached the archive. */
+  readonly #writtenAgentRecords = new Set<number>();
   #executingAgentRecords = new Map<EngineName, Set<RuntimeAgentRecord>>();
   // Every dispatched record remains here until its own agent() call settles.
   // close() uses this to terminalise work a run ended before
@@ -619,6 +638,8 @@ export class EnsembleRuntime {
   /** The first close() call's run, latched so later calls join it. */
   #closeRun: Promise<void> | null = null;
   #closed = false;
+  /** Aborts as the run closes, for work of the harness's own that no engine's teardown reaches. */
+  readonly #runEnded = new AbortController();
   #workerSessions = new Set<WorkerSession>();
   #sessionCounter = 0;
   /** Injectable clock (tests): drives the staleness mark's idle reading. */
@@ -1367,6 +1388,7 @@ export class EnsembleRuntime {
       lastTurnEndedAt: null,
       inFlight: false,
       records: [],
+      worker: { spawned: false },
       effortResolution: null,
       pendingTurn: null,
       closed: false,
@@ -1494,6 +1516,7 @@ export class EnsembleRuntime {
             targets,
             { label: options.label ?? null, phase },
             options.maxAttempts,
+            state.worker,
             agentId,
             agentRecord,
             queuedAt,
@@ -1556,40 +1579,33 @@ export class EnsembleRuntime {
     }
     // Placement is the session's, opened once at its first turn and closed
     // with the session — a worktree session works one tree for its life.
-    state.placement ??= await this.#placement.open({
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.isolation !== undefined ? { isolation: options.isolation } : {})
-    });
+    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
     if (state.closed || this.#closed) {
       // close() ran while placement was opening: it saw nothing to
-      // finalise, so the placement just created is this path's to close —
+      // finalise, so the placement just created is this path's to close,
+      // and to report if anything of it is kept —
       // and no engine session may be created for a session already closed
       // (an explicit close must never spawn the worker it promised to
       // stop).
-      const placement = state.placement;
-      state.placement = null;
-      await this.#placement.close(placement).catch(() => undefined);
+      await this.#closeSessionPlacement(state);
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
     agentRecord.resolvedCwd = state.placement.cwd;
     this.progress.noteAgentWorktree(agentId, state.placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    let preparedStrip: PreparedStrip | undefined;
-    const preparationStartedAt = Date.now();
-    try {
+    const attempts = { target, ledger, chainRemains };
+    const { cwd } = state.placement;
+    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
       if (state.engineSession === null) {
         state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, options);
       }
       target.effortResolution = state.effortResolution;
-      preparedStrip = state.engineSession === null
-        ? await this.#prepareStripFor(agentRecord, targetEngine, options, state.placement.cwd)
+      return state.engineSession === null
+        ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd)
         : undefined;
-    } catch (error) {
-      if (error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord, agentId, error, preparationStartedAt, { target, ledger, chainRemains }
-      )) return { status: "refused" };
-      throw error;
-    }
+    });
+    if ("outcome" in preparation) return preparation.outcome;
+    const preparedStrip = preparation.prepared;
     if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -1643,7 +1659,6 @@ export class EnsembleRuntime {
       ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
       ...(options.model !== undefined ? { model: options.model } : {})
     };
-    const attempts = { target, ledger, chainRemains };
     let outcome: AgentExecutionOutcome;
     try {
       if (turn.schema !== undefined) {
@@ -1741,6 +1756,11 @@ export class EnsembleRuntime {
     // change-detecting a worktree a worker is still writing to would
     // misreport it.
     await state.pendingTurn?.catch(() => undefined);
+    await this.#closeSessionPlacement(state);
+  }
+
+  /** Finalise the worktree a session holds, if any, and publish what became of it on every turn's record. */
+  async #closeSessionPlacement(state: WorkerSessionState): Promise<void> {
     const placement = state.placement;
     state.placement = null;
     if (placement !== null) {
@@ -1786,6 +1806,7 @@ export class EnsembleRuntime {
       chainTargets(engine.name, options, chain, agentRecord.namedTarget?.name ?? null, remap),
       { label: options.label ?? null, phase: agentRecord.phase },
       options.maxAttempts,
+      { spawned: false },
       agentId,
       agentRecord,
       queuedAt,
@@ -1814,6 +1835,7 @@ export class EnsembleRuntime {
     targets: ChainTarget[],
     identity: { label: string | null; phase: string | null },
     maxAttempts: number | undefined,
+    worker: WorkerEvidence,
     agentId: number,
     agentRecord: RuntimeAgentRecord,
     initialQueuedAt: number,
@@ -1828,14 +1850,15 @@ export class EnsembleRuntime {
     const ledger: AttemptLedger = {
       maxAttempts: maxAttempts ?? this.#defaultMaxAttempts,
       dispatched: 0,
-      answered: 0
+      answered: 0,
+      worker
     };
     const position = { next: 0 };
     let admittedEngine = engine;
     let readmitting = false;
     for (;;) {
       const outcome = await this.#admitChainStep(admittedEngine, readmitting, agentId, agentRecord, queuedAt, () =>
-        this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, async () => {
+        this.#executeAgent(admittedEngine.name, identity, agentId, agentRecord, queuedAt, worker, async () => {
           // Same-engine steps stay inside this admitted task; the loop
           // hands back a ChainAdvance the moment the next target's engine
           // differs, so the slot is released first.
@@ -1941,7 +1964,7 @@ export class EnsembleRuntime {
           const target = boundedEvidence(`${engine}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedEvidence((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"), this.agentRecordFile(agentId));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -1972,6 +1995,7 @@ export class EnsembleRuntime {
     agentId: number,
     agentRecord: RuntimeAgentRecord,
     queuedAt: number,
+    worker: WorkerEvidence,
     run: () => Promise<AgentExecutionResult | ChainAdvance>
   ): Promise<unknown> {
     const executionStartedAt = Date.now();
@@ -2030,24 +2054,24 @@ export class EnsembleRuntime {
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
       // The spawn boundary. Three throws cross it unchanged: a member
-      // of the pre-spawn author family, judged at its raise site (an
-      // unenforceable strip discovered as the thread is configured) and
+      // of the pre-spawn author family met before the call had a worker
+      // (an unenforceable strip discovered as the thread is configured),
       // required to fail loudly wherever it surfaces; a throw that
-      // reached here with no attempt on the record, raised before any
-      // worker existed (an engine refusing the dispatch itself, a
-      // placement that never opened); and the run's own ending, which is
+      // reached here with no attempt on the record and no earlier worker
+      // (an engine refusing the dispatch itself, a placement that never
+      // opened); and the run's own ending, which is
       // not the worker's failure — a leg the shutdown tore down rethrows
       // so the combinators' collapse and a bare await both see the run
       // stop, and the cut-short accounting keeps its evidence. Everything
-      // else is a worker that was dispatched and failed on its own
+      // else is a call whose worker was dispatched and failed on its own
       // account, which the record now states in full — so the call
       // resolves it as a value.
-      if (this.#crossesSpawnBoundary(error) || agentRecord.attempts.length === 0) {
+      if (this.#crossesSpawnBoundary(error, worker) || (agentRecord.attempts.length === 0 && !worker.spawned)) {
         // A chain whose last target refused before any worker existed
         // leaves as that refusal, thrown and whole; the notice still
         // tells the operator the chain behind it was spent.
         if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
-          this.#announceFailure(engineName, identity, agentId, agentRecord, error);
+          this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         // The run's own ending leaves marked, so the combinators rethrow
         // it rather than collapse it to a value or an identity envelope.
@@ -2070,19 +2094,22 @@ export class EnsembleRuntime {
   }
 
   /**
-   * The two throws the attempt loops never retry and `#executeAgent` never
-   * resolves as a value, judged from the error alone: a member of the
-   * pre-spawn author family (raised before any worker existed — a rejected
-   * option, a strip found unenforceable as the thread is configured, a
-   * substrate that refused the dispatch), and the run's own settlement (the
-   * run ending is not the worker failing). Every other thrown failure is a
-   * dispatched worker's, consumes an attempt, and retries within the bound
-   * like an empty answer does — one rule on every engine. The third
-   * boundary throw, a rejection that reached `#executeAgent` with no attempt
-   * on the record, is the record's to judge, not the error's.
+   * The throws the attempt loops never retry and `#executeAgent` never
+   * resolves as a value: the run's own settlement (the run ending is not
+   * the worker failing); a member of the pre-spawn author family met before
+   * the call had a worker (a rejected option, a strip found unenforceable
+   * as the thread is configured, a substrate that refused the dispatch);
+   * and a session its own script closed under a turn that had yet to start,
+   * which is the script's call ordering whenever it is met. Every other
+   * thrown failure, a refusal met once a worker has existed included,
+   * consumes an attempt and retries within the bound like an empty answer
+   * does — one rule on every engine. One more boundary throw, a rejection
+   * that reached `#executeAgent` with no attempt on the record, is judged
+   * there.
    */
-  #crossesSpawnBoundary(error: unknown): boolean {
-    return error instanceof PreSpawnAuthorError || this.#runSettlementCause(error) !== null;
+  #crossesSpawnBoundary(error: unknown, worker: WorkerEvidence): boolean {
+    return this.#runSettlementCause(error) !== null || error instanceof SessionClosedError ||
+      (error instanceof PreSpawnAuthorError && !worker.spawned);
   }
 
   /** The last settled agent record, or null before any settlement. */
@@ -2118,20 +2145,23 @@ export class EnsembleRuntime {
    * targets the call reached — the call's own target and one more per
    * advance, read from the attempts' own decisions — so an exhausted chain
    * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared.
+   * failure of its own. Null where no chain was declared. `unanswered`
+   * marks a call leaving as the refusal of its last target, which spent no
+   * attempt.
    */
   #announceFailure(
     engine: EngineName,
     identity: { label: string | null; phase: string | null },
     agentId: number,
     agentRecord: RuntimeAgentRecord,
-    thrown?: unknown
+    thrown?: unknown,
+    unanswered = false
   ): void {
     const failure = settledFailureAccount(agentRecord);
-    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown);
-    // Advancing spends no answered attempt. A terminal substrate refusal
-    // also has no answer, even when no later chain entry exists.
-    const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
+    // Advancing spends no attempt, and nor does the refusal a call with no
+    // worker leaves as.
+    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -2146,6 +2176,23 @@ export class EnsembleRuntime {
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
+      receivedAt: Date.now()
+    });
+  }
+
+  /**
+   * An attempt that failed and is being tried again on the same target,
+   * announced as the next attempt starts. The answer that may follow hides
+   * what the failed attempt spent and any change it made. Its account is on
+   * the record by now, and persisted. A run that is ending tries nothing
+   * again.
+   */
+  #announceRetry(engine: EngineName, record: RuntimeAgentRecord): void {
+    const failed = record.attempts.at(-1);
+    if (this.#closed || failed?.failure == null) return;
+    this.#emitEvent({
+      method: `${engine}/attemptRetried`,
+      params: { agentId: record.id, label: record.label, phase: record.phase, attempt: failed.attempt, failure: failed.failure },
       receivedAt: Date.now()
     });
   }
@@ -2227,9 +2274,17 @@ export class EnsembleRuntime {
       this.progress.settleAgent(record.id, disposition,
         record.terminationCause ?? attemptedFailureAccount(record));
     }
+    this.#writtenAgentRecords.delete(record.id);
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
+      this.#writtenAgentRecords.add(record.id);
     });
+  }
+
+  /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
+  agentRecordFile(agentId: number): string | null {
+    const archiveDir = this.#runRecorder?.archiveDir;
+    return archiveDir === undefined || !this.#writtenAgentRecords.has(agentId) ? null : agentRecordFile(archiveDir, agentId);
   }
 
   /** Archive writes share one best-effort error-reporting contract. */
@@ -2463,6 +2518,7 @@ export class EnsembleRuntime {
     this.#shutdownAgentStatus = status;
     this.#closeOccasion = occasion;
     this.#closed = true;
+    this.#runEnded.abort();
     // Said before anything below cancels a worker, so every stop the
     // teardown causes is known as the run's and none is taken for an
     // attempt's own (`StopOccasion`).
@@ -2627,6 +2683,12 @@ export class EnsembleRuntime {
     ) {
       return this.#closeCause(dispatch);
     }
+    // Ctrl-C reaches git in the terminal's foreground group as well as the
+    // launcher, so a checkout it stopped fails like any other. What git says
+    // of that is the interrupt's symptom.
+    if (this.#closed && error instanceof WorktreeCreationError) {
+      return this.#closeCause("placing");
+    }
     return null;
   }
 
@@ -2711,7 +2773,10 @@ export class EnsembleRuntime {
     ledger: AttemptLedger,
     chainRemains: boolean
   ): Promise<AgentExecutionOutcome> {
-    const placement = await this.#placement.open(options);
+    const attempts = { target, ledger, chainRemains };
+    const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentId, agentRecord));
+    if ("outcome" in placed) return placed.outcome;
+    const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -2719,19 +2784,22 @@ export class EnsembleRuntime {
     this.#recordLeanRouteFor(agentRecord, engine, options.lean);
     let invocation: EngineInvocation | undefined;
     let completion: AgentExecutionCompletion | undefined;
-    const attempts = { target, ledger, chainRemains };
-    const preparationStartedAt = Date.now();
     try {
-      const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
-      target.effortResolution = effortResolution;
-      const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
-      if (this.#closed) throw new EngineShutdownError(engine.name);
-      invocation = engine.createInvocation(prompt, {
-        ...this.#engineTurnOptions(options, placement.cwd),
-        ...(effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution }),
-        ...(preparedStrip !== undefined ? { preparedStrip } : {})
+      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
+        const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
+        target.effortResolution = effortResolution;
+        const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
+        if (this.#closed) throw new EngineShutdownError(engine.name);
+        return engine.createInvocation(prompt, {
+          ...this.#engineTurnOptions(options, placement.cwd),
+          ...(effortResolution === null ? {} : { effort: effortResolution.dispatched, effortResolution }),
+          ...(preparedStrip !== undefined ? { preparedStrip } : {})
+        });
       });
-      if (options.schema !== undefined) {
+      if ("outcome" in preparation) {
+        completion = { ok: true, execution: preparation.outcome };
+      } else if (options.schema !== undefined) {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runSchemaAgent(
@@ -2744,17 +2812,14 @@ export class EnsembleRuntime {
           )
         };
       } else {
+        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runTextAgent(engine.name, invocation, options, agentId, agentRecord, attempts)
         };
       }
     } catch (error) {
-      completion = invocation === undefined && error instanceof SubstrateRefusedError && this.#recordPreparationFailure(
-        agentRecord, agentId, error, preparationStartedAt, attempts
-      )
-        ? { ok: true, execution: { status: "refused" } }
-        : { ok: false, error };
+      completion = { ok: false, error };
     } finally {
       try {
         try {
@@ -2809,6 +2874,32 @@ export class EnsembleRuntime {
       };
     }
     return completion.execution;
+  }
+
+  /**
+   * Open a call's or session's placement. A worktree that could not be made
+   * and could not all be taken away again, or may be written back, is
+   * published as one left behind.
+   */
+  async #openPlacement(options: Partial<AgentOptions>, agentId: number, agentRecord: RuntimeAgentRecord): Promise<AgentPlacement> {
+    try {
+      return await this.#placement.open({
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.isolation !== undefined ? { isolation: options.isolation } : {})
+      }, this.#runEnded.signal);
+    } catch (error) {
+      if (error instanceof WorktreeCreationError && error.left !== null) {
+        agentRecord.resolvedCwd = error.left.path;
+        const worktree = unknownWorktreeRecord(error.left);
+        this.#publishWorktree(agentRecord, worktree);
+        this.#emitEvent({
+          method: "worktree/leftBehind",
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
+          receivedAt: Date.now()
+        });
+      }
+      throw error;
+    }
   }
 
   async #publishSessionWorktree(state: WorkerSessionState, worktree: IsolatedWorktreeRecord): Promise<void> {
@@ -2878,6 +2969,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined || lastThrown !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -2889,6 +2981,7 @@ export class EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...(previousFailure !== undefined ? { previousFailure } : {})
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -2923,7 +3016,7 @@ export class EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
@@ -2935,8 +3028,10 @@ export class EnsembleRuntime {
         // error, a thread the app-server declared failed — is one more
         // spent attempt under the one retry rule: the next attempt carries
         // it as the worker's previous failure, and the last one carries it
-        // out as the exhausted outcome's cause.
-        previousFailure = thrown.failure;
+        // out as the exhausted outcome's cause. A refusal reached no worker,
+        // so it is nothing one could correct: the next attempt still carries
+        // the last failure a worker made.
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -2966,6 +3061,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined || lastThrown !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -2977,6 +3073,7 @@ export class EnsembleRuntime {
           onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait),
           ...(previousFailure !== undefined ? { previousFailure } : {})
         }, agentId, startedAt, agentRecord.resolvedCwd);
+        attempts.ledger.worker.spawned = true;
         this.#recordResolvedUnpinnedModel(engine, options, agentId, agentRecord, result);
         recordTurnMetadata(agentRecord, result);
         const operationalFailure = this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts);
@@ -3035,7 +3132,7 @@ export class EnsembleRuntime {
         if (thrown.refused) {
           return { status: "refused" };
         }
-        if (this.#crossesSpawnBoundary(error)) {
+        if (thrown.leaves) {
           throw error;
         }
         if (thrown.settles) {
@@ -3047,8 +3144,10 @@ export class EnsembleRuntime {
         // error, a thread the app-server declared failed — is one more
         // spent attempt under the one retry rule: the next attempt carries
         // it as the worker's previous failure, and the last one carries it
-        // out as the exhausted outcome's cause.
-        previousFailure = thrown.failure;
+        // out as the exhausted outcome's cause. A refusal reached no worker,
+        // so it is nothing one could correct: the next attempt still carries
+        // the last failure a worker made.
+        if (!(error instanceof PreSpawnAuthorError)) previousFailure = thrown.failure;
         lastThrown = error;
       } finally {
         await this.#recordAttemptBeforeRetry(agentRecord, attempt, attempts.ledger);
@@ -3153,14 +3252,16 @@ export class EnsembleRuntime {
         chainDecisionAfter(attempts, classification, !refused && !settles && boundRemains(attempts.ledger))
       )
     );
-    return { failure, refused, settles };
+    const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
+    return { failure: carriedToRetry(failure, timeLimit), refused, settles };
   }
 
   /**
    * A thrown failure (the Codex transport's shape, and any engine's
    * unexpected rejection): recorded with the terminalisation invariant's
    * evidence and its class. A run-settlement cause is never a refusal —
-   * the run is ending, not the target.
+   * the run is ending, not the target. `leaves` says the loop rethrows it
+   * (`#crossesSpawnBoundary`).
    */
   #recordThrownFailure(
     record: RuntimeAgentRecord,
@@ -3168,7 +3269,7 @@ export class EnsembleRuntime {
     error: unknown,
     startedAt: number,
     attempts: TargetAttempts
-  ): { refused: boolean; failure: PreviousAttemptFailure; settles: boolean } {
+  ): { refused: boolean; leaves: boolean; failure: PreviousAttemptFailure; settles: boolean } {
     const observed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: failureFromError(error),
@@ -3202,11 +3303,14 @@ export class EnsembleRuntime {
     const appServerDiagnostic = appServerDiagnosticOf(error);
     const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused = settlement === null && classification.class === "availability" && attempts.chainRemains;
-    // A substrate that refused before the worker existed produced no
+    if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
+    const leaves = !refused && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
+    // A substrate that refused a call with no worker yet produced no
     // answer whether or not a chain entry remains: the dispatch is
     // numbered and recorded with its class, but the bound is not spent on
-    // it — the call advances the chain or throws, never retries.
-    if (!refused && !(error instanceof SubstrateRefusedError)) {
+    // it — the call advances the chain or throws, never retries. Once a
+    // worker has existed, the refusal spends an attempt like any failure.
+    if (!refused && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
     }
     const partialTranscript = partialTranscriptOf(error);
@@ -3221,16 +3325,15 @@ export class EnsembleRuntime {
         : null);
     // The loop's own next step, read from the same facts it acts on: a
     // boundary throw leaves, a failure no retry can change settles, anything
-    // else retries while the bound lasts. A run ending decides nothing.
-    const settles = settlesWithoutRetry(failure);
-    const retries =
-      !refused &&
-      !this.#crossesSpawnBoundary(error) &&
-      !settles &&
-      boundRemains(attempts.ledger);
+    // else retries while the bound lasts. A run ending decides nothing. An
+    // author error other than a substrate's refusal is about what the call
+    // asked for, which a retry would only ask again.
+    const settles = settlesWithoutRetry(failure) ||
+      (error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError));
+    const retries = !refused && !leaves && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
-      attemptRecord(
+      { ...attemptRecord(
         attempt,
         attempts.target,
         "failed",
@@ -3244,22 +3347,44 @@ export class EnsembleRuntime {
         settlement === null ? null : observed,
         classification,
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
-      )
+      ), ...(wasUndispatched(error) ? { dispatched: false as const } : {}) }
     );
-    return { refused, failure: observed, settles };
+    const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
+    return { refused, leaves, failure: carriedToRetry(observed, timeLimit), settles };
   }
 
-  /** A probe substrate refused before a requested worker could be constructed. */
-  #recordPreparationFailure(
+  /**
+   * What a target needs before its attempts can run: a placement, a resolved
+   * effort, a verified strip. A refusal here is an attempt of its own on two
+   * accounts. A substrate's is recorded with its class, so the chain can
+   * take the call. And once the call has had a worker, any refusal is
+   * recorded and settled or retried as a failed attempt is, since the call
+   * is then owed a value. Everything else is thrown whole.
+   */
+  async #prepareTarget<T>(
     record: RuntimeAgentRecord,
     agentId: number,
-    error: SubstrateRefusedError,
-    startedAt: number,
-    attempts: TargetAttempts
-  ): boolean {
-    const attempt = ++attempts.ledger.dispatched;
-    this.progress.noteAttempt(agentId, attempt);
-    return this.#recordThrownFailure(record, attempt, error, startedAt, attempts).refused;
+    attempts: TargetAttempts,
+    prepare: () => Promise<T>
+  ): Promise<{ prepared: T } | { outcome: AgentExecutionOutcome }> {
+    const { ledger } = attempts;
+    for (;;) {
+      const startedAt = Date.now();
+      try {
+        return { prepared: await prepare() };
+      } catch (error) {
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) ||
+          !(ledger.worker.spawned || error instanceof SubstrateRefusedError)) throw error;
+        const attempt = ++ledger.dispatched;
+        this.progress.noteAttempt(agentId, attempt);
+        const thrown = this.#recordThrownFailure(record, attempt, error, startedAt, attempts);
+        if (thrown.refused) return { outcome: { status: "refused" } };
+        if (thrown.leaves) throw error;
+        if (thrown.settles || !boundRemains(ledger)) return { outcome: { status: "failed", value: null, cause: error } };
+        await this.#recordAttemptBeforeRetry(record, attempt, ledger);
+        this.#announceRetry(attempts.target.engine, record);
+      }
+    }
   }
 
   /**
@@ -3620,6 +3745,11 @@ function requireTransport(transport: RuntimeTransport | undefined): RuntimeTrans
     throw new Error("EnsembleRuntime requires either engines or a Codex transport");
   }
   return transport;
+}
+
+/** A failure as the next attempt is given it, with the time limit that ended the attempt where one did. */
+function carriedToRetry(failure: { kind: string; message: string }, turnLimitMs: number | null): PreviousAttemptFailure {
+  return { kind: failure.kind, message: failure.message, ...(turnLimitMs === null ? {} : { turnLimitMs }) };
 }
 
 /** Whether the shared bound leaves the loop another attempt (one bound across the whole chain). */

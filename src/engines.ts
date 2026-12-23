@@ -24,6 +24,7 @@ import {
   firstDeltaMsOf,
   partialTranscriptOf,
   partialWorkerTextOf,
+  untilDispatched,
   workerExitStatusOf
 } from "./errors.js";
 import { AgyEngineAdapter } from "./agy-engine.js";
@@ -33,7 +34,7 @@ import { presentOperationalError } from "./operator-diagnosis.js";
 import { createOpenCodeModelRegistry, defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { Scheduler } from "./scheduler.js";
 import { normaliseForCodexOutputSchema } from "./schema.js";
-import { previousFailureNotice } from "./worker-instructions.js";
+import { inSessionCorrection, previousFailureNotice } from "./worker-instructions.js";
 import {
   defaultClaudeConcurrency,
   defaultCodexConcurrency,
@@ -151,6 +152,7 @@ export interface EngineAttemptFailure {
     | "agy-strip-unread"
     | "agy-strip-unchecked"
     | "zcode-run-error"
+    | "zcode-no-model-request"
     | "zcode-worker-lost";
   message: string;
 }
@@ -165,6 +167,12 @@ export interface EngineAttemptFailure {
 export interface PreviousAttemptFailure {
   kind: string;
   message: string;
+  /**
+   * The call's own time limit, where that is what ended the attempt. Absent
+   * for every other deadline, such as a request Codex left unanswered. The
+   * next attempt runs under the same limit.
+   */
+  turnLimitMs?: number;
 }
 
 export interface EngineAttemptContext extends LiveTranscriptObserver, TurnProgressObserver {
@@ -633,7 +641,7 @@ class CodexWorkerSession implements EngineWorkerSession {
     // not open, or Codex refused the turn — and the failure alone would then
     // reach a worker never told its task.
     const message = promptRecorded && context.previousFailure !== undefined
-      ? previousFailureNotice(context.previousFailure)
+      ? inSessionCorrection(context.previousFailure)
       : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
@@ -1170,7 +1178,16 @@ export async function createDefaultEngineRegistry(
  * that answer is what the record's `resolved_model` / `resolved_effort`
  * carry (`ThreadStartOptions.effort`). Neither is re-sent on the turn.
  */
-async function openCodexThread(
+function openCodexThread(
+  transport: RuntimeTransport,
+  options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
+  cwd: string | undefined
+): Promise<string> {
+  // No turn is sent here, so whatever fails, nothing was spent.
+  return untilDispatched(() => startCodexThread(transport, options, cwd));
+}
+
+async function startCodexThread(
   transport: RuntimeTransport,
   options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
   cwd: string | undefined

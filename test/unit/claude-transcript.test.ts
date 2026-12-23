@@ -19,6 +19,7 @@ import {
   usageSince
 } from "../../src/claude-transcript.js";
 import { ClaudeTranscriptError } from "../../src/errors.js";
+import { subtractUsage } from "../../src/usage-summary.js";
 
 // A realistic assistant entry: standard Anthropic message shape, as Claude Code
 // persists it. `content` is an array of typed blocks; `usage` mirrors the API.
@@ -152,13 +153,38 @@ test("submissionReceipt judges the first submission after the mark by equality, 
   assert.deepEqual(read([]), { state: "missing" });
   // Rows no submission wrote are passed over, on the way to one or to none.
   assert.deepEqual(read([toolResult, assistant([textBlock("working")])]), { state: "missing" });
-  assert.deepEqual(read([toolResult, submitted("now fix the tests")]), { state: "verified" });
+  assert.deepEqual(read([toolResult, submitted("now fix the tests")]), { state: "verified", at: mark + 1 });
   // Equality and nothing looser: one trimmed character is a different text,
   // and the first submission decides even when an exact copy follows it.
   assert.deepEqual(read([submitted("now fix the tests "), submitted("now fix the tests")]), {
     state: "differing",
     received: "now fix the tests "
   });
+});
+
+test("submissionReceipt follows a message Claude Code queued until the model has it", () => {
+  // Rows as Claude Code 2.1.357 writes them for a message sent to a busy session.
+  const operation = (fields: object): string => JSON.stringify({ type: "queue-operation", ...fields });
+  const attached = (prompt: string, commandMode = "prompt"): string => JSON.stringify({
+    type: "attachment", attachment: { type: "queued_command", prompt, commandMode, delivery_id: "d1" }
+  });
+  const submitted = (content: string): string => JSON.stringify({ type: "user", message: { role: "user", content } });
+  const message = "look again";
+  const enqueued = operation({ operation: "enqueue", content: message });
+  const absorbed = operation({ operation: "remove", reason: "absorbed_mid_turn", content: message });
+  const read = (rows: string[], ahead?: string[]) => submissionReceipt(parseTranscriptText(rows.join("\n")), 0, message, ahead);
+
+  assert.deepEqual(read([enqueued, assistant([textBlock("earlier work")])]), { state: "queued" });
+  assert.deepEqual(read([enqueued, absorbed]), { state: "queued" }, "the row that delivers it is still to come");
+  assert.deepEqual(read([enqueued, absorbed, attached(message)]), { state: "verified", at: 2 });
+  assert.deepEqual(read([enqueued, operation({ operation: "dequeue" }), submitted(message)]), { state: "verified", at: 2 });
+  // A task notification reaches the model by the same row and is nobody's message.
+  assert.deepEqual(read([attached(message, "task-notification")]), { state: "missing" });
+  assert.deepEqual(read([enqueued, operation({ operation: "remove", content: message })]), { state: "missing" });
+  // Claude Code has the queued message as sent, so another one taken in first is not a garbled copy of it.
+  assert.deepEqual(read([enqueued, attached("an older message")]), { state: "queued" });
+  assert.deepEqual(read([attached("an older message")]), { state: "differing", received: "an older message" });
+  assert.deepEqual(read([attached("an older message")], ["an older message"]), { state: "missing" });
 });
 
 test("submissionReceipt verifies an expanded command whatever whitespace separated its name from its arguments", () => {
@@ -206,6 +232,36 @@ test("usageSince counts every figure once per API call and sums across the turn'
   assert.equal(usage.cacheCreationInputTokens, 3);
   assert.equal("reasoningOutputTokens" in usage, false);
   assert.equal(usage.totalTokens, 320 + 15 + 40);
+});
+
+test("usageSince leaves out a count that is no count of tokens and marks the usage partial", () => {
+  const entries = parseTranscriptText([
+    assistant([textBlock("a")], { id: "msg_a", usage: { input_tokens: 10, output_tokens: 4 } }),
+    assistant([textBlock("b")], { id: "msg_b", usage: { input_tokens: -12, output_tokens: 2 } })
+  ].join("\n"));
+  const usage = usageSince(entries);
+  assert.deepEqual([usage.inputTokens, usage.totalTokens, usage.unreadable], [10, 16, 1]);
+});
+
+test("usageSince counts a call whose usage is missing or malformed as unreadable, unless another of its rows tells it", () => {
+  const good = { input_tokens: 10, output_tokens: 2 };
+  const row = (id: string, usage?: unknown, model?: string) => assistant([textBlock("a")], {
+    id, ...(usage === undefined ? {} : { usage: usage as Record<string, number> }), ...(model === undefined ? {} : { model })
+  });
+  const read = (...rows: string[]) => usageSince(parseTranscriptText(rows.join("\n")));
+  for (const bad of [undefined, null, "12", {}, { output_tokens: 0 }, { ...good, input_tokens: "10", output_tokens: 0 }]) {
+    const { totalTokens, unreadable } = read(row("a", good), row("b", bad));
+    assert.deepEqual([totalTokens, unreadable], [12, 1], JSON.stringify(bad));
+    assert.equal(read(row("a", bad), row("a", good)).unreadable, undefined, "a later row of the call tells it");
+    assert.equal(read(row("a", good), row("a", bad)).unreadable, undefined);
+  }
+  assert.equal(read(row("a", { ...good, cache_read_input_tokens: null })).unreadable, undefined);
+  assert.equal(read(row("a", good), row("b", undefined, "<synthetic>")).unreadable, undefined, "no call was made");
+  // A later turn is marked for its own calls alone.
+  const first = read(row("a", { ...good, input_tokens: -1 }));
+  const later = subtractUsage(read(row("a", { ...good, input_tokens: -1 }), row("b", good)), first);
+  assert.deepEqual([later.totalTokens, later.unreadable], [12, undefined]);
+  assert.equal(subtractUsage(read(row("a", { ...good, input_tokens: -1 }), row("b", good), row("c", {})), first).unreadable, 1);
 });
 
 test("usageSince counts one API call written across several transcript rows once", () => {
@@ -646,14 +702,16 @@ test("turnComplete honours fromIndex: an old end_turn before the mark does not c
   assert.equal(turnComplete(entries, 0), false);
 });
 
-test("usageSince returns all-zero when no assistant usage is present", () => {
+test("usageSince counts no tokens where no usage is present, and says how many calls told none", () => {
   const entries = parseTranscriptText(assistant([textBlock("no usage field")]));
   assert.deepEqual(usageSince(entries), {
     cachedInputTokens: 0,
     inputTokens: 0,
     outputTokens: 0,
-    totalTokens: 0
+    totalTokens: 0,
+    unreadable: 1
   });
+  assert.deepEqual(usageSince([]), { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 });
 
 test("readTranscript parses a real on-disk file and errors clearly when missing", async () => {

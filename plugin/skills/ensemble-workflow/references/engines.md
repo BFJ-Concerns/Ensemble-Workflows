@@ -391,9 +391,10 @@ Each worker is one session of Google's Antigravity CLI.
   subagents included, which adds about a second. A skill added during the
   run is hidden, or the call is refused if `agy` cannot hide it. The call is
   also refused, and the answer dropped, where `agy`'s own record cannot be
-  read or shows a turn that ran without the check. After such a turn a held
-  session is refused every later message, so open a new one. An `agents`
-  strip also takes away the skills `agy` itself ships.
+  read or shows a turn that ran without the check. After a turn that ran
+  without the check a held session is refused every later message, so open a
+  new one. A record that cannot be read refuses that answer alone. An
+  `agents` strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …
   Resets in 3h12m5s.` The runtime fails the attempt for availability as

@@ -990,12 +990,14 @@ The fields present throughout a record's lifetime are:
   nothing but one JSON scalar, the shape a fenced or prose-wrapped `null`,
   `false`, `0`, or `""` takes), or `null` until a valid value is selected.
 - `decode_failure`: `{ byte_length, line_prefix }` or `null`.
-- `raw_output`: final raw model text, or the latest raw failed output. `null`
+- `raw_output`: final raw model text, or the latest raw failed output, in which
+  text kept from several messages has a line break between them. `null`
   means no output was produced; `""` means the worker answered with empty
   text. Attempt records use the same convention. An opencode attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration. One whose answer failed its schema
-  holds that answer alone.
+  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
+  failed or was cut short holds all of it too. One whose answer failed its
+  schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.
 - `usage`: `{ summary }` holding a usage summary (see below), or
   `{ unavailable }` with a reason: `"record-unsettled"` (the writer never settled the record — it is
@@ -1295,6 +1297,7 @@ on the same target.
 | `zcode.provider-not-configured` | `availability` | The provider has no usable configuration in ZCode |
 | `zcode.quota` | `availability` | The provider reported its quota exhausted (code `insufficient_quota`) |
 | `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model |
+| `zcode.no-model-request` | `unclassified` | The run finished without asking a model for anything, as when a `UserPromptSubmit` hook blocks the prompt (kind `zcode-no-model-request`, its message giving the hook's reason) |
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |

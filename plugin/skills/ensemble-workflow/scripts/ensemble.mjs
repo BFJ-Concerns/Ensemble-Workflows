@@ -20013,7 +20013,8 @@ var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
   SESSION_LOST_KIND,
   "agy-strip-refused",
   "agy-strip-unread",
-  "agy-strip-unchecked"
+  "agy-strip-unchecked",
+  "zcode-no-model-request"
 ]);
 var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
   // Codex refused the authored schema before generation, and a retry sends the same schema.
@@ -20194,6 +20195,7 @@ var ZCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // substrate died before it answered.
   ["zcode-worker-lost", { class: "availability", rule: "zcode.worker-dead" }],
   ["zcode-run-error", { class: "unclassified", rule: "zcode.run-error" }],
+  ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 function classifyZCodeFailure(kind, diagnostics) {
@@ -21319,13 +21321,14 @@ function* streamOutputSince(entries, fromIndex) {
       yield null;
     }
     if (entry.type !== "assistant" || entry.message?.model === SYNTHETIC_MODEL_PLACEHOLDER) continue;
+    const message = entry.message?.id ?? entry;
     if (typeof content === "string") {
-      yield content;
+      yield { message, text: content };
     } else if (Array.isArray(content)) {
       for (const block of content) {
         const part = asRecord(block);
         if (part?.type === "text" && typeof part.text === "string") {
-          yield part.text;
+          yield { message, text: part.text };
         } else if (part?.type === "thinking" || part?.type === "redacted_thinking" || part?.type === "tool_use" || part?.type === "server_tool_use") {
           yield null;
         }
@@ -23375,6 +23378,50 @@ function delay(ms, signal) {
   });
 }
 
+// src/message-texts.ts
+function joinMessageTexts(texts) {
+  let joined = "";
+  for (const text of texts) {
+    const apart = joined.length === 0 || text.length === 0 || joined.endsWith("\n") || text.startsWith("\n");
+    joined += apart ? text : `
+${text}`;
+  }
+  return joined;
+}
+var MessageTexts = class {
+  #messages = [];
+  #ended = false;
+  /**
+   * Adds text to the message its `id` names. Text without an id continues
+   * the message before it, unless that message had ended.
+   */
+  add(id, text) {
+    const last = this.#messages.at(-1);
+    if (last !== void 0 && (id === void 0 ? !this.#ended : last.id === id)) last.text += text;
+    else this.#messages.push({ id, text });
+    this.#ended = false;
+  }
+  /** Gives a finished message's whole text, in place of what was streamed of it. */
+  complete(id, text) {
+    const streamed = id === void 0 ? this.#ended ? void 0 : this.#messages.at(-1) : this.#messages.findLast((message) => message.id === id);
+    if (streamed === void 0) this.#messages.push({ id, text });
+    else streamed.text = text;
+    this.#ended = true;
+  }
+  /** Says that something other than text followed, so that text without an id after it opens a message. */
+  end() {
+    this.#ended = true;
+  }
+  /** The latest message's text so far. */
+  get latest() {
+    return this.#messages.at(-1)?.text ?? "";
+  }
+  /** Every message's text, in order. */
+  get all() {
+    return joinMessageTexts(this.#messages.map(({ text }) => text));
+  }
+};
+
 // src/claude-engine.ts
 function stripSettingsFor(options) {
   const strip = options.strip ?? [];
@@ -23999,7 +24046,7 @@ var ClaudeEngineInvocation = class {
     const firstLifeDeadline = startedAt + this.#firstLifeTimeoutMs;
     const whitespace = new WhitespaceStream(startedAt);
     let observedEntries = fromIndex;
-    let observedText = "";
+    const observedText = new MessageTexts();
     let sawLife = fromIndex > 0;
     let absences = 0;
     let settledPolls = 0;
@@ -24060,8 +24107,8 @@ var ClaudeEngineInvocation = class {
           if (output === null) {
             whitespace.observeActivity();
           } else {
-            whitespace.observeText(output);
-            observedText += output;
+            whitespace.observeText(output.text);
+            observedText.add(output.message, output.text);
           }
         }
         observedEntries = transcript.entries.length;
@@ -24094,7 +24141,7 @@ var ClaudeEngineInvocation = class {
       const whitespaceDeadline = whitespace.expiresAt();
       if (Date.now() >= whitespaceDeadline && whitespaceDeadline < deadline) {
         const error = this.#multiTurn ? new ClaudeHeldWhitespaceStreamError() : new WhitespaceStreamError();
-        throw attachPartialWorkerText(error, observedText);
+        throw attachPartialWorkerText(error, observedText.all);
       }
       if (!sawLife && opening !== void 0 && openingCommandName !== null) {
         const replaced = await this.#commandInReplacingSession(handle, status, openingCommandName);
@@ -25178,11 +25225,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         params,
         recordedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      const result = asJsonObject(await this.#request("turn/start", params));
-      const startedTurn = asJsonObject(result?.turn);
-      if (typeof startedTurn?.id === "string") {
-        state.turnId = startedTurn.id;
-      }
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (result) => {
+        const startedTurn = asJsonObject(asJsonObject(result)?.turn);
+        if (typeof startedTurn?.id === "string") {
+          state.turnId = startedTurn.id;
+        }
+      });
       return await state.promise;
     } catch (error) {
       if (this.#turns.get(threadId) === state) {
@@ -25242,7 +25290,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     this.#sendNotification("initialized", {});
   }
-  #request(method, params, timeoutMs = this.#requestTimeoutMs) {
+  /** Sends a request. `onResult` sees the result before any later frame is handled. */
+  #request(method, params, timeoutMs = this.#requestTimeoutMs, onResult) {
     const id = this.#nextId + 1;
     this.#nextId = id;
     const payload = JSON.stringify({ id, method, params });
@@ -25257,7 +25306,11 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           })
         );
       }, timeoutMs);
-      this.#pending.set(id, { method, resolve, reject, timeout });
+      const settle = (result) => {
+        onResult?.(result);
+        resolve(result);
+      };
+      this.#pending.set(id, { method, resolve: settle, reject, timeout });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error) => {
         this.#pending.delete(id);
@@ -25453,8 +25506,11 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         turn.firstDeltaAt = now;
       }
       if (typeof params.delta === "string") {
-        turn.deltaText += params.delta;
-        if (speaksForTurn) turn.whitespace.observeText(params.delta);
+        turn.deltaTexts.add(params.itemId, params.delta);
+        if (speaksForTurn) {
+          turn.written.add(params.itemId, params.delta);
+          turn.whitespace.observeText(params.delta);
+        }
       }
       return;
     }
@@ -25463,7 +25519,10 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
-        if (speaksForTurn) turn.whitespace.observeText(item.text);
+        if (speaksForTurn) {
+          turn.written.complete(item.id, item.text);
+          turn.whitespace.observeText(item.text);
+        }
       }
       if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
         try {
@@ -25714,7 +25773,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }).catch(() => {
       });
     }
-    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaText.length > 0 ? turn.deltaText : turn.itemText ?? turn.deltaText));
+    turn.reject(attachPartialWorkerText(error, turn.written.all));
   }
   #completeTurn(threadId, turn) {
     this.#turns.delete(threadId);
@@ -25724,13 +25783,13 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.deltaText;
+    const text = turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result = {
       text,
       ...transcript?.resolvedModel !== null && transcript?.resolvedModel !== void 0 ? { resolvedModel: transcript.resolvedModel } : {},
       ...transcript?.resolvedEffort !== null && transcript?.resolvedEffort !== void 0 ? { resolvedEffort: transcript.resolvedEffort } : {},
-      deltaText: turn.deltaText,
+      deltaText: turn.deltaTexts.all,
       durationMs: turn.completedAt === null ? null : turn.completedAt - turn.startedAt,
       firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
       items: Object.fromEntries(turn.items),
@@ -25797,7 +25856,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
-      deltaText: "",
+      deltaTexts: new MessageTexts(),
+      written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,
@@ -27814,7 +27874,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     replies: [],
     finalText: "",
     notice: null,
-    allText: "",
+    written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
     endedAt: startedAt,
@@ -27851,8 +27911,13 @@ async function runTurn(worker, sent, timeoutMs, context) {
     stop({ kind: "notice", notice });
     if (commands.size === 0) waiting.end();
   };
+  const supersede = () => {
+    turn.finalText = "";
+    turn.written.end();
+  };
   let seen = false;
   let messageId;
+  let noticeMessageId;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -27864,12 +27929,17 @@ async function runTurn(worker, sent, timeoutMs, context) {
     if (text !== null) {
       waiting?.disarm("settle");
       turn.firstDeltaAt ??= update.receivedAt;
-      turn.allText += text;
-      turn.finalText += text;
+      turn.written.add(update.body.messageId, text);
+      const { latest } = turn.written;
+      if (latest.trim().length > 0 || turn.finalText.trim().length === 0) turn.finalText = latest;
       whitespace.observeText(text);
       const opensMessage = update.body.messageId === void 0 || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      const continuesNotice = messageId !== void 0 && messageId === noticeMessageId;
+      if (continuesNotice || text.trim().length > 0) {
+        turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+        noticeMessageId = turn.notice === null ? void 0 : messageId;
+      }
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {
         const last = commands.size === 0;
@@ -27884,7 +27954,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
       const backgroundCommand = typeof toolCallId === "string" && commands.has(toolCallId);
       trackCommand(commands, update.body);
       if (stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) waiting?.end();
-      turn.finalText = "";
+      supersede();
       if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
@@ -27926,7 +27996,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
       turn.transcript.push(JSON.stringify({ type: "reply", at: (/* @__PURE__ */ new Date()).toISOString(), reply: reply2.reply }));
       if (stopping === null && reply2.stopReason === "end_turn" && (commands.size > 0 || guard?.checking === true)) {
         left = turn.notice;
-        turn.finalText = "";
+        supersede();
         turn.notice = null;
         wait = new FollowUpWait();
         resetSilence(wait);
@@ -27948,7 +28018,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
       turn.shown ||= guard.showedMessage;
-      turn.finalText = "";
+      supersede();
       whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
     }
@@ -28063,12 +28133,11 @@ function turnEvidence(worker, turn, context) {
   const { guard } = worker;
   const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
-    // What an unchecked worker said is no answer, so all of it is kept.
-    text: stripHeld ? turn.finalText : turn.allText,
+    text: turn.written.all,
     ...guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {},
     ...model !== null ? { resolvedModel: model } : {},
     ...worker.effort !== null ? { resolvedEffort: worker.effort } : {},
-    deltaText: turn.allText,
+    deltaText: turn.written.all,
     durationMs: turn.endedAt - turn.startedAt,
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
@@ -28091,7 +28160,6 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.text = turn.allText;
         evidence.attemptFailure = noticeFailure(turn.notice);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
@@ -28099,16 +28167,17 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else {
+        evidence.text = turn.finalText;
       }
       return evidence;
     case "deadline": {
       const error = new TurnTimeoutError(`agy turn timed out after ${timeoutMs}ms`, { kind: "turn", timeoutMs: timeoutMs ?? 0, threadId: sessionId });
-      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.written.all);
     }
     case "whitespace":
-      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.text = turn.allText;
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
@@ -28148,7 +28217,7 @@ function promptCutMessage(cut) {
   return `agy showed the worker the first ${cut.keptBytes} bytes of this turn's message, its own wrapper included, and cut the last ${cut.cutBytes} without an error (its record ${cut.record} marks the step <truncated ${cut.cutBytes} bytes>), so the worker's reply was set aside; shorten the prompt, or dispatch it on an engine that takes longer prompts`;
 }
 function shutdownWithEvidence(turn, evidence) {
-  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
+  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.written.all);
 }
 var WORKED_STOP_REASONS = /* @__PURE__ */ new Set(["end_turn", "max_tokens", "max_turn_requests"]);
 function repliesShowMessageHeld(turn) {
@@ -29608,7 +29677,7 @@ var OpenCodeEngineInvocation = class {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const streamedText = parsedRun.events.map(runTextPart).join("");
+    const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     const stoppedUsage = stopped ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop) : { usage: streamUsage };
     reportUsage(sessionId, stoppedUsage.usage);
@@ -29717,7 +29786,7 @@ var OpenCodeEngineInvocation = class {
       );
     }
     const exported = assistantMessages(exportData);
-    const exportedText = exported.map(({ text }) => text).join("");
+    const exportedText = joinMessageTexts(exported.map(({ text }) => text));
     let written;
     let answer;
     if (exportedText.trim().length > 0) {
@@ -29970,6 +30039,15 @@ function answerText(messages) {
 function runTextPart(event) {
   if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
+}
+function streamedMessageText(events) {
+  const messages = new MessageTexts();
+  for (const event of events) {
+    const text = runTextPart(event);
+    if (text !== null) messages.add(void 0, text);
+    else if (isRecord(event) && (event.type === "step_start" || event.type === "step_finish")) messages.end();
+  }
+  return messages.all;
 }
 function streamedMessages(events) {
   const messages = [];
@@ -30749,7 +30827,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
-  const text = evidence.response ?? evidence.streamedText;
+  const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,
     deltaText: evidence.streamedText,
@@ -30777,7 +30855,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   }
   const failure = evidence.failure(run);
   return {
-    result: failure === null ? base : { ...base, attemptFailure: failure, workerExit },
+    result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,
     sessionMissing: failure?.kind === "zcode-run-error" && /^zcode run failed: Session not found\b/.test(failure.message)
   };
@@ -30808,8 +30886,11 @@ var ZCodeStream = class {
   #events = [];
   #result = null;
   #sessionId = null;
-  #messageText = /* @__PURE__ */ new Map();
-  #lastTextMessage = null;
+  #messages = new MessageTexts();
+  /** Whether the run asked a model for anything. */
+  #modelAsked = false;
+  /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
+  #blockReason = null;
   #firstTextAt = null;
   #requests = /* @__PURE__ */ new Set();
   #requestTotal = null;
@@ -30860,14 +30941,15 @@ var ZCodeStream = class {
     const payload = isRecord2(event.payload) ? event.payload : null;
     if (payload === null) return;
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
-      const message = typeof payload.assistantMessageId === "string" ? payload.assistantMessageId : "";
-      this.#messageText.set(message, (this.#messageText.get(message) ?? "") + payload.delta);
-      this.#lastTextMessage = message;
+      this.#messages.add(payload.assistantMessageId, payload.delta);
+      this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord2(payload.error)) {
       this.#turnError = payload.error;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
+    } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
+      this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
   }
   /**
@@ -30879,6 +30961,7 @@ var ZCodeStream = class {
    */
   #request(payload) {
     this.#onPromptDelivered?.();
+    this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
     const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;
@@ -30918,12 +31001,14 @@ var ZCodeStream = class {
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
-    const streamedText = this.#lastTextMessage === null ? "" : this.#messageText.get(this.#lastTextMessage) ?? "";
     const turnError = this.#turnError;
     const content = transcriptContent(this.#allEvents());
     return {
-      response,
-      streamedText,
+      /** The last message's text, as zcode's closing result gives it. */
+      answer: response ?? this.#messages.latest,
+      /** zcode's closing response where a model can have written it, else empty. */
+      modelResponse: this.#modelAsked ? response ?? "" : "",
+      streamedText: this.#messages.all,
       firstTextAt: this.#firstTextAt,
       sessionId: this.#sessionId,
       resolvedModel: this.#resolvedModel,
@@ -30955,7 +31040,9 @@ var ZCodeStream = class {
        * Why the run failed; null for a run that finished. zcode closes every
        * run it handles, a refused or failed one included, with its `result`
        * line, so a process that ended without one died under the worker:
-       * killed, or crashed past zcode's own handling.
+       * killed, or crashed past zcode's own handling. A run that finished
+       * without asking a model for anything answered nothing: its response is
+       * a prompt hook's reason for blocking the prompt, or zcode's own words.
        */
       failure: (run) => {
         const stderr = run.stderr.trim().replace(/^Error: /, "").split("\n")[0] ?? "";
@@ -30967,7 +31054,13 @@ var ZCodeStream = class {
           };
         }
         const outcome = result.outcome;
-        if (outcome === "finished" && run.exitCode === 0) return null;
+        if (outcome === "finished" && run.exitCode === 0) {
+          if (this.#modelAsked) return null;
+          return {
+            kind: "zcode-no-model-request",
+            message: this.#blockReason !== null ? `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${this.#blockReason}` : `zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: ${response || "nothing"}`
+          };
+        }
         const runError = (message) => ({ kind: "zcode-run-error", message: `zcode run failed: ${message}` });
         if (outcome === "cancelled") return runError("the run was cancelled");
         if (typeof result.error === "string") return runError(result.error);

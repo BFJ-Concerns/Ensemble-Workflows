@@ -1,3 +1,4 @@
+import * as errors from "./errors.js";
 import { addUsageSummary, summariseUsage, type UsageSummary } from "./usage-summary.js";
 import type { EngineName, TokenUsageEvent } from "./types.js";
 
@@ -160,17 +161,26 @@ export function leafTokenAbsence(unobserved: readonly UnobservedSpend[]): TokenA
 export type AttemptEnding = "settled" | "refused" | "interrupted" | "timed-out" | "lost" | "whitespace-stream-stopped" | "unsettled";
 
 /**
- * Whether a recorded failure kind means a substrate refused the attempt
- * before any worker process existed, so it spent nothing. A refusal is
- * recorded under the name of its error class, and every such class extends
- * `SubstrateRefusedError` and is named for it: `SubstrateRefusedError`
- * itself, an engine's own `<Engine>SubstrateRefusedError`,
- * `ResourcePreflightRefusedError`. `ClaudeDispatchError` is the one
- * refusal named otherwise, and is named here.
+ * The name of every error class in `errors.ts` that belongs to the family
+ * raised before a worker spawns (`PreSpawnAuthorError`): a rejected option,
+ * a lean start or a strip the engine cannot arrange, a substrate that
+ * refused the dispatch.
+ */
+const PRE_WORKER_ERROR_NAMES: ReadonlySet<string> = new Set(Object.values(errors).flatMap((value) =>
+  typeof value === "function" && (value === errors.PreSpawnAuthorError || value.prototype instanceof errors.PreSpawnAuthorError)
+    ? [value.name] : []));
+
+/**
+ * Whether a recorded failure kind means the attempt was refused before any
+ * worker existed, so it spent nothing. A thrown refusal is recorded under
+ * the name of its error class. A refusal class declared outside `errors.ts`
+ * is known by its name's ending, as `ResourcePreflightRefusedError` is.
  */
 export function isRefusedBeforeWorkerKind(kind: string | undefined): boolean {
-  return kind !== undefined && (kind.endsWith("RefusedError") || kind === "ClaudeDispatchError");
-}/**
+  return kind !== undefined && (PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError"));
+}
+
+/**
  * The recorded failure kinds that mean a deadline the runtime enforced
  * ended the worker's turn: a thrown turn or request deadline
  * (`TurnTimeoutError`), Codex's first-output deadline

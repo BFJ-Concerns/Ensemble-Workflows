@@ -29,6 +29,10 @@ var __commonJS = (cb, mod) => function __require() {
     throw mod = 0, e;
   }
 };
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
     for (let key of __getOwnPropNames(from))
@@ -14205,6 +14209,98 @@ function builtInServedLevels(identity) {
 }
 
 // src/errors.ts
+var errors_exports = {};
+__export(errors_exports, {
+  AcpExitedError: () => AcpExitedError,
+  AcpProtocolError: () => AcpProtocolError,
+  AcpRequestError: () => AcpRequestError,
+  AcpRequestTimeoutError: () => AcpRequestTimeoutError,
+  AgentCwdRejectedError: () => AgentCwdRejectedError,
+  AgentOptionRejectedError: () => AgentOptionRejectedError,
+  AgentPromptRejectedError: () => AgentPromptRejectedError,
+  AgySubstrateRefusedError: () => AgySubstrateRefusedError,
+  AppServerBackpressureError: () => AppServerBackpressureError,
+  AppServerExitedError: () => AppServerExitedError,
+  AppServerFirstOutputTimeoutError: () => AppServerFirstOutputTimeoutError,
+  AppServerOverloadedError: () => AppServerOverloadedError,
+  AppServerRequestError: () => AppServerRequestError,
+  AppServerRetryPromiseBrokenError: () => AppServerRetryPromiseBrokenError,
+  AppServerStartupTimeoutError: () => AppServerStartupTimeoutError,
+  AppServerSystemError: () => AppServerSystemError,
+  BudgetExceededError: () => BudgetExceededError,
+  CODEX_SCHEMA_REJECTION_REMEDY: () => CODEX_SCHEMA_REJECTION_REMEDY,
+  CapabilityStripUnsupportedError: () => CapabilityStripUnsupportedError,
+  ClaudeBlockedError: () => ClaudeBlockedError,
+  ClaudeCollectionError: () => ClaudeCollectionError,
+  ClaudeCommandNotSkillError: () => ClaudeCommandNotSkillError,
+  ClaudeDeliveryError: () => ClaudeDeliveryError,
+  ClaudeDispatchError: () => ClaudeDispatchError,
+  ClaudeFirstLifeTimeoutError: () => ClaudeFirstLifeTimeoutError,
+  ClaudeHeldWhitespaceStreamError: () => ClaudeHeldWhitespaceStreamError,
+  ClaudePollTimeoutError: () => ClaudePollTimeoutError,
+  ClaudePromptEditorError: () => ClaudePromptEditorError,
+  ClaudeRegistrationTimeoutError: () => ClaudeRegistrationTimeoutError,
+  ClaudeTranscriptError: () => ClaudeTranscriptError,
+  ClaudeValveError: () => ClaudeValveError,
+  ClaudeWorkerDiagnosticError: () => ClaudeWorkerDiagnosticError,
+  ClaudeWorkerError: () => ClaudeWorkerError,
+  ClaudeWorkerLostError: () => ClaudeWorkerLostError,
+  CodexSchemaSubsetUnsupportedError: () => CodexSchemaSubsetUnsupportedError,
+  CodexSubstrateRefusedError: () => CodexSubstrateRefusedError,
+  CyclicAgentSchemaError: () => CyclicAgentSchemaError,
+  EffortBoundsUnservedError: () => EffortBoundsUnservedError,
+  EngineNotImplementedError: () => EngineNotImplementedError,
+  EngineShutdownError: () => EngineShutdownError,
+  EnsembleError: () => EnsembleError,
+  FallbackTargetRejectedError: () => FallbackTargetRejectedError,
+  HoldRejectedError: () => HoldRejectedError,
+  HoldTimeoutError: () => HoldTimeoutError,
+  InvalidAgentOptionValueError: () => InvalidAgentOptionValueError,
+  InvalidAgentOptionsError: () => InvalidAgentOptionsError,
+  InvalidAgentSchemaError: () => InvalidAgentSchemaError,
+  LeanStartUnsupportedError: () => LeanStartUnsupportedError,
+  MissingEngineError: () => MissingEngineError,
+  MultiTurnUnsupportedError: () => MultiTurnUnsupportedError,
+  NamedTargetRejectedError: () => NamedTargetRejectedError,
+  OpenCodeModelNotRegisteredError: () => OpenCodeModelNotRegisteredError,
+  OpenCodeModelRequiredError: () => OpenCodeModelRequiredError,
+  PreSpawnAuthorError: () => PreSpawnAuthorError,
+  RemovedAgentOptionError: () => RemovedAgentOptionError,
+  RunRecordStartError: () => RunRecordStartError,
+  SessionBusyError: () => SessionBusyError,
+  SessionClosedError: () => SessionClosedError,
+  StopUnconfirmedError: () => StopUnconfirmedError,
+  SubstrateRefusedError: () => SubstrateRefusedError,
+  TallyRejectedError: () => TallyRejectedError,
+  TurnTimeoutError: () => TurnTimeoutError,
+  UnknownEngineError: () => UnknownEngineError,
+  UnreadableAgentOptionError: () => UnreadableAgentOptionError,
+  UnrecognisedAgentOptionError: () => UnrecognisedAgentOptionError,
+  WhitespaceStreamError: () => WhitespaceStreamError,
+  WorkflowScriptReadError: () => WorkflowScriptReadError,
+  WorktreeGitUnavailableError: () => WorktreeGitUnavailableError,
+  WorktreePlacementRejectedError: () => WorktreePlacementRejectedError,
+  ZCodeModelRequiredError: () => ZCodeModelRequiredError,
+  ZCodeSubstrateRefusedError: () => ZCodeSubstrateRefusedError,
+  agentIdentityOf: () => agentIdentityOf,
+  appServerDiagnosticOf: () => appServerDiagnosticOf,
+  attachAgentIdentity: () => attachAgentIdentity,
+  attachAppServerDiagnostic: () => attachAppServerDiagnostic,
+  attachFailedTurnResult: () => attachFailedTurnResult,
+  attachFirstDeltaMs: () => attachFirstDeltaMs,
+  attachPartialTranscript: () => attachPartialTranscript,
+  attachPartialWorkerText: () => attachPartialWorkerText,
+  attachWorkerExitStatus: () => attachWorkerExitStatus,
+  describeError: () => describeError,
+  failedTurnResultOf: () => failedTurnResultOf,
+  firstDeltaMsOf: () => firstDeltaMsOf,
+  isRunEnding: () => isRunEnding,
+  markRunEnding: () => markRunEnding,
+  partialTranscriptOf: () => partialTranscriptOf,
+  partialWorkerTextOf: () => partialWorkerTextOf,
+  payloadBesideMessage: () => payloadBesideMessage,
+  workerExitStatusOf: () => workerExitStatusOf
+});
 var EnsembleError = class extends Error {
   constructor(message, options) {
     super(message, options);
@@ -14486,6 +14582,8 @@ var UnknownEngineError = class extends AgentOptionRejectedError {
   constructor(engine) {
     super(`Unknown agent engine ${JSON.stringify(engine)}; expected 'codex', 'claude', 'opencode', 'agy', or 'zcode'`);
   }
+};
+var EngineNotImplementedError = class extends EnsembleError {
 };
 var EngineShutdownError = class extends EnsembleError {
   constructor(engine) {
@@ -16887,8 +16985,9 @@ var TOKEN_ABSENCE_PRECEDENCE = [
 function leafTokenAbsence(unobserved) {
   return TOKEN_ABSENCE_PRECEDENCE.find((reason) => unobserved.some((entry) => entry.reason === reason)) ?? "substrate-never-started";
 }
+var PRE_WORKER_ERROR_NAMES = new Set(Object.values(errors_exports).flatMap((value) => typeof value === "function" && (value === PreSpawnAuthorError || value.prototype instanceof PreSpawnAuthorError) ? [value.name] : []));
 function isRefusedBeforeWorkerKind(kind) {
-  return kind !== void 0 && (kind.endsWith("RefusedError") || kind === "ClaudeDispatchError");
+  return kind !== void 0 && (PRE_WORKER_ERROR_NAMES.has(kind) || kind.endsWith("RefusedError"));
 }
 var DEADLINE_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "TurnTimeoutError",

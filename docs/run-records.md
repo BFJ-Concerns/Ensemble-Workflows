@@ -997,7 +997,8 @@ The fields present throughout a record's lifetime are:
   `in-progress`, or was abandoned after its run was killed — so the attempt
   in flight and its spend are unobserved), `"no-attempt-ran"`,
   `"substrate-never-started"` (every attempt was refused before a worker
-  existed, including a resource-preflight refusal), `"worker-interrupted"` or
+  existed, whatever refused it: a resource preflight, an engine that would
+  not start, a lean start or a strip that could not be arranged), `"worker-interrupted"` or
   `"worker-timed-out"` (the run cut the
   worker short before usage was reported), `"worker-lost"` (the worker was
   gone before final usage), `"whitespace-stream-stopped"` (the whitespace

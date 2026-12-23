@@ -16,10 +16,10 @@ const usage: TokenUsageEvent = {
   raw: {}
 };
 
-/** The name of every error class a substrate refusal is raised as, read from the modules that declare them. */
+/** The name of every error class raised before a worker spawns, read from the modules that declare them. */
 const refusalClassNames = [...new Set([...Object.values(errors), ...Object.values(resourcePreflight)]
-  .filter((value): value is typeof errors.SubstrateRefusedError =>
-    typeof value === "function" && (value === errors.SubstrateRefusedError || value.prototype instanceof errors.SubstrateRefusedError))
+  .filter((value): value is typeof errors.PreSpawnAuthorError =>
+    typeof value === "function" && (value === errors.PreSpawnAuthorError || value.prototype instanceof errors.PreSpawnAuthorError))
   .map((refusal) => refusal.name))];
 
 function attempt(number: number, overrides: Partial<RollupAttemptView> = {}): RollupAttemptView {
@@ -308,12 +308,14 @@ test("a Claude worker that never registered or came to life was not cut short by
   }
 });
 
-test("every error class a substrate refusal is recorded under reads as refused before a worker existed", () => {
-  assert.ok(refusalClassNames.length >= 6, refusalClassNames.join(", "));
+test("every error class raised before a worker spawns reads as refused before a worker existed", () => {
+  for (const name of ["ClaudeDispatchError", "ResourcePreflightRefusedError", "LeanStartUnsupportedError", "CapabilityStripUnsupportedError"]) {
+    assert.ok(refusalClassNames.includes(name), name);
+  }
   for (const name of refusalClassNames) {
     assert.equal(attemptEnding(attempt(1, { failureKind: name })), "refused", name);
   }
-  assert.equal(attemptEnding(attempt(1, { failureKind: "AgentPromptRejectedError" })), "settled");
+  assert.equal(attemptEnding(attempt(1, { failureKind: "CodexSchemaSubsetUnsupportedError" })), "settled");
 });
 
 test("every engine's lost worker reads as lost", () => {

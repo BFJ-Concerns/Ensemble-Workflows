@@ -422,6 +422,39 @@ for (const [name, received] of [
   });
 }
 
+test("a retry keeps its own answer when work an earlier turn's task led to ends after it", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    if (index === 0) return session.write(...startsTask("build1"), says("I'll wait for the build"));
+    if (index === 1) {
+      return session.write(user(message), says("the second answer"), wakes("build1"), ...startsTask("deploy"), says("the build passed, deploying"));
+    }
+    await session.write(user(message), says("the second answer, again"));
+    session.later(() => session.write(wakes("deploy"), says("deployed")));
+  }, SHORT_TURN_MS * 3, async (session) => {
+    assert.equal(failed(await session.beginTurn("build it", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+    const turn = session.beginTurn("second", {});
+    assert.equal(failed(await turn.runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+    const result = await turn.runAttempt({ attempt: 2, previousFailure: TIMED_OUT });
+    assert.equal(result.attemptFailure, undefined);
+    assert.equal(result.text, "the second answer, again");
+    assert.equal(result.backgroundWaits?.[0]?.taskId, "deploy");
+  });
+});
+
+test("stopping a task nobody saw start, while the worker answers an earlier turn's, leaves the later turn its own answer", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    if (index === 0) return session.write(...startsTask("build1"), says("I'll wait for the build"));
+    await session.write(user(message), says("the second answer"));
+    session.later(() => session.write(wakes("build1"), ...stopsTask("unseen"), says("the build passed")));
+  }, SHORT_TURN_MS * 3, async (session) => {
+    assert.equal(failed(await session.beginTurn("build it", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+    const result = await session.beginTurn("second", {}).runAttempt({ attempt: 1 });
+    assert.equal(result.text, "the second answer");
+  });
+});
+
 test("an earlier turn's task that ends while the worker is on a later turn leaves that turn's reply its answer", async () => {
   await withSession(async (session, message, index) => {
     session.status = IDLE;

@@ -728,37 +728,39 @@ function stoppedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, Too
  * turn started is still running. The worker replies to the turn's message,
  * and when the task ends Claude Code opens a native turn of its own for the
  * notification, in which the worker writes about that task. Such a native
- * turn is the earlier turn's: one opened, once this turn has a finished
- * reply at or after `answerFrom`, by a notification naming only tasks from
- * before `turnFrom` or from another such native turn. It lasts until a
- * submitted message, or the ending of a task this turn started (its
- * notification, or the result of the worker's own `TaskStop`), reaches the
- * model. A message in `nudges` only resumes the work it finds blocked, so it
- * ends no such native turn. A notification the model takes in while still
- * working on this turn opens nothing, and the reply that follows is this
- * turn's.
+ * turn is the earlier turn's: one opened, once the turn's latest message has
+ * a finished reply, by a notification naming only tasks from before
+ * `turnFrom` or from another such native turn. It lasts until a submitted
+ * message, the notification of any other task, or the result of a `TaskStop`
+ * on a task this turn started reaches the model. A message in `nudges` only
+ * resumes the work it finds blocked, so it ends no such native turn. A
+ * notification the model takes in while still working on this turn opens
+ * nothing, and the reply that follows is this turn's.
+ *
+ * Ownership is read from `turnFrom` on whichever attempt is asking, so a
+ * retry knows the tasks that began in such a native turn before it.
  */
-export function repliesToTurn(
-  entries: TranscriptEntry[], turnFrom: number, answerFrom: number, nudges: ReadonlySet<string>
-): TranscriptEntry[] {
+export function repliesToTurn(entries: TranscriptEntry[], turnFrom: number, nudges: ReadonlySet<string>): TranscriptEntry[] {
   const toolCalls = new Map<string, ToolCall>();
   const earlierTasks = new Set<string>();
+  const ownTasks = new Set<string>();
   let replied = false;
   let elsewhere = false;
   return entries.map((entry, index) => {
     if (entry.type === "assistant") {
       for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
       if (elsewhere) return {};
-      if (index >= answerFrom) replied = turnComplete([entry]);
+      if (index >= turnFrom) replied = turnComplete([entry]);
       return entry;
     }
-    if (index < turnFrom || elsewhere) {
-      for (const task of startedTasks(entry, toolCalls)) earlierTasks.add(task.id);
-    }
+    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
+    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
     const notifications = deliveredNotifications(entry);
     const submitted = submittedUserText(entry);
-    const reported = [...notifications.map(({ id }) => id), ...stoppedTasks(entry, toolCalls)];
-    if ((submitted !== null && !nudges.has(submitted)) || reported.some((id) => !earlierTasks.has(id))) {
+    if (submitted !== null && !nudges.has(submitted)) {
+      replied = false;
+      elsewhere = false;
+    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
       elsewhere = false;
     } else if (notifications.length > 0 && entry.type === "user" && replied) {
       elsewhere = true;

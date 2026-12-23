@@ -794,8 +794,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   }
 
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
-  #ownReplies(entries: TranscriptEntry[], answerFrom: number): TranscriptEntry[] {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom, this.#nudgeTexts);
+  #ownReplies(entries: TranscriptEntry[]): TranscriptEntry[] {
+    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
   }
 
   /**
@@ -805,7 +805,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    */
   #answered(entries: TranscriptEntry[], fromIndex: number): boolean {
     const answerFrom = this.#answerFrom(fromIndex);
-    const replies = this.#ownReplies(entries, answerFrom);
+    const replies = this.#ownReplies(entries);
     return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) ||
       (turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom)));
   }
@@ -1385,7 +1385,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     }
     const answerFrom = this.#answerFrom(fromIndex);
     if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) ||
-        endsInSyntheticReply(this.#ownReplies(entries, answerFrom), answerFrom)) return null;
+        endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
     this.#noteWaits(outstandingBackgroundTasks(entries));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
@@ -1400,7 +1400,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #buildResult(handle: ClaudeSessionHandle, transcript: Pick<TranscriptFile, "entries" | "text">, collectionMark: number): TurnResult {
     const entries = transcript.entries;
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(entries, fromIndex);
+    const replies = this.#ownReplies(entries);
     const text = finalAssistantText(replies, fromIndex) ?? "";
     if (endsInSyntheticReply(replies, fromIndex)) {
       // Claude Code answered in place of a model (an unknown model id, a
@@ -1491,7 +1491,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
-    const replies = this.#ownReplies(transcript.entries, fromIndex);
+    const replies = this.#ownReplies(transcript.entries);
     return {
       handle,
       transcript,
@@ -1514,7 +1514,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
   #attachWorkerText(error: Error, evidence: FailureEvidence, collectionMark: number): void {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(evidence.transcript.entries, fromIndex);
+    const replies = this.#ownReplies(evidence.transcript.entries);
     if (endsInSyntheticReply(replies, fromIndex)) {
       // Claude Code composed the last reply itself, so the text on the
       // transcript is its diagnostic and not the worker's. It reaches the

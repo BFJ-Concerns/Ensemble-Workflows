@@ -22035,25 +22035,27 @@ function stoppedTasks(entry, toolCalls) {
     return stopped === void 0 ? [] : [stopped];
   });
 }
-function repliesToTurn(entries, turnFrom, answerFrom, nudges) {
+function repliesToTurn(entries, turnFrom, nudges) {
   const toolCalls = /* @__PURE__ */ new Map();
   const earlierTasks = /* @__PURE__ */ new Set();
+  const ownTasks = /* @__PURE__ */ new Set();
   let replied = false;
   let elsewhere = false;
   return entries.map((entry, index) => {
     if (entry.type === "assistant") {
       for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
       if (elsewhere) return {};
-      if (index >= answerFrom) replied = turnComplete([entry]);
+      if (index >= turnFrom) replied = turnComplete([entry]);
       return entry;
     }
-    if (index < turnFrom || elsewhere) {
-      for (const task of startedTasks(entry, toolCalls)) earlierTasks.add(task.id);
-    }
+    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
+    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
     const notifications = deliveredNotifications(entry);
     const submitted = submittedUserText(entry);
-    const reported = [...notifications.map(({ id }) => id), ...stoppedTasks(entry, toolCalls)];
-    if (submitted !== null && !nudges.has(submitted) || reported.some((id) => !earlierTasks.has(id))) {
+    if (submitted !== null && !nudges.has(submitted)) {
+      replied = false;
+      elsewhere = false;
+    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
       elsewhere = false;
     } else if (notifications.length > 0 && entry.type === "user" && replied) {
       elsewhere = true;
@@ -24493,8 +24495,8 @@ var ClaudeEngineInvocation = class {
     return Math.max(fromIndex, this.#answerMark);
   }
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
-  #ownReplies(entries, answerFrom) {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom, this.#nudgeTexts);
+  #ownReplies(entries) {
+    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
   }
   /**
    * Whether the transcript holds a settled answer, with no message still
@@ -24503,7 +24505,7 @@ var ClaudeEngineInvocation = class {
    */
   #answered(entries, fromIndex) {
     const answerFrom = this.#answerFrom(fromIndex);
-    const replies = this.#ownReplies(entries, answerFrom);
+    const replies = this.#ownReplies(entries);
     return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom));
   }
   /**
@@ -24984,7 +24986,7 @@ var ClaudeEngineInvocation = class {
       this.#queued = [];
     }
     const answerFrom = this.#answerFrom(fromIndex);
-    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(this.#ownReplies(entries, answerFrom), answerFrom)) return null;
+    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
     this.#noteWaits(outstandingBackgroundTasks(entries));
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
@@ -24995,7 +24997,7 @@ var ClaudeEngineInvocation = class {
   #buildResult(handle, transcript, collectionMark) {
     const entries = transcript.entries;
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(entries, fromIndex);
+    const replies = this.#ownReplies(entries);
     const text = finalAssistantText(replies, fromIndex) ?? "";
     if (endsInSyntheticReply(replies, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
@@ -25072,7 +25074,7 @@ var ClaudeEngineInvocation = class {
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
-    const replies = this.#ownReplies(transcript.entries, fromIndex);
+    const replies = this.#ownReplies(transcript.entries);
     return {
       handle,
       transcript,
@@ -25093,7 +25095,7 @@ var ClaudeEngineInvocation = class {
   }
   #attachWorkerText(error, evidence, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(evidence.transcript.entries, fromIndex);
+    const replies = this.#ownReplies(evidence.transcript.entries);
     if (endsInSyntheticReply(replies, fromIndex)) {
       return;
     }

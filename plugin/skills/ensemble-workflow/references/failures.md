@@ -99,7 +99,8 @@ These settle a call at once, with no retry:
 - A Claude prompt opened with a `/name` command that runs no skill
   (`claude-command-not-skill`).
 - Claude Code took characters that do not show, such as a zero-width space,
-  out of a Claude prompt (`claude-prompt-altered`).
+  out of a Claude prompt (`claude-prompt-altered`). In a session only that
+  turn fails, and the same worker takes the next message.
 
 ## Retries
 

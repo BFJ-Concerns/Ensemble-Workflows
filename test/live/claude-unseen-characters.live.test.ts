@@ -15,11 +15,19 @@ import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.j
 import { EnsembleRuntime } from "../../src/runtime.js";
 
 const SLOW = "Take your time";
+/** Asks for a reply that is as slow, and of which nothing but thinking is written until its end. */
+const PONDER = "Think it over";
+const WORD = "brindlewock";
+const ASK_WORD = "What was the word?";
 const SLOW_REPLY_MS = 60_000;
 /** Well under the sixty seconds a worker that never starts is given. */
 const AT_ONCE_MS = 45_000;
 
-/** A provider that answers "heron" at once, or over a minute to a request whose latest message asks for it. */
+/**
+ * A provider that answers "heron" at once, or over a minute to a request
+ * whose latest message asks for it. Asked for the word, it answers with the
+ * word where the conversation it was sent holds one.
+ */
 function startScriptedProvider(): Promise<{ origin: string; close: () => Promise<void> }> {
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -27,22 +35,32 @@ function startScriptedProvider(): Promise<{ origin: string; close: () => Promise
     if (request.url?.includes("count_tokens")) return void response.end(JSON.stringify({ input_tokens: 10 }));
     if (!request.url?.includes("/messages")) return void response.writeHead(404).end();
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { stream?: boolean; messages: Array<{ role: string }> };
-    const slow = JSON.stringify(body.messages.findLast(({ role }) => role === "user")).includes(SLOW);
+    const latest = JSON.stringify(body.messages.findLast(({ role }) => role === "user"));
+    const ponders = latest.includes(PONDER);
+    const slow = ponders || latest.includes(SLOW);
+    const answer = !latest.includes(ASK_WORD) ? "heron" : JSON.stringify(body.messages).includes(WORD) ? WORD : "no word";
     const message = {
       id: `msg_${Math.random().toString(36).slice(2)}`, type: "message", role: "assistant", model: "claude-haiku-5-5",
-      content: [{ type: "text", text: "heron" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 }
+      content: [{ type: "text", text: answer }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 }
     };
     if (body.stream !== true) return void response.setHeader("Content-Type", "application/json").end(JSON.stringify(message));
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     const event = (type: string, fields: object) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
     event("message_start", { message: { ...message, content: [], stop_reason: null } });
-    event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+    const text = ponders ? 1 : 0;
+    if (ponders) event("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } });
+    else event("content_block_start", { index: text, content_block: { type: "text", text: "" } });
     for (const until = Date.now() + SLOW_REPLY_MS; slow && Date.now() < until && !response.destroyed;) {
-      event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "still going " } });
+      event("content_block_delta", { index: 0, delta: ponders ? { type: "thinking_delta", thinking: "hm " } : { type: "text_delta", text: "still going " } });
       await delay(500);
     }
-    event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "heron" } });
-    event("content_block_stop", { index: 0 });
+    if (ponders) {
+      event("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "fixture" } });
+      event("content_block_stop", { index: 0 });
+      event("content_block_start", { index: text, content_block: { type: "text", text: "" } });
+    }
+    event("content_block_delta", { index: text, delta: { type: "text_delta", text: answer } });
+    event("content_block_stop", { index: text });
     event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
     event("message_stop", {});
     response.end();
@@ -83,6 +101,20 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
     const options = { engine: "claude", model: "claude-haiku-5-5", effort: "low", cwd: dir, timeoutMs: 120_000 } as const;
     const recordOf = (label: string) => records.findLast(record => record.label === label);
 
+    /** Send a session a message Claude Code cleans, and return how long its one attempt took to fail. */
+    const failsAtOnce = async (
+      session: ReturnType<EnsembleRuntime["createWorkerSession"]>, label: string, message: string, account: RegExp
+    ): Promise<number> => {
+      const started = Date.now();
+      assert.equal(await session.send(message), null);
+      const elapsed = Date.now() - started;
+      const attempts = records.findLast(record => record.label?.startsWith(label))?.attempts;
+      assert.deepEqual(attempts?.map(attempt => attempt.failure?.kind), ["claude-prompt-altered"], JSON.stringify(attempts?.map(attempt => attempt.failure)));
+      assert.match(attempts?.[0]?.failure?.message ?? "", account);
+      assert.ok(elapsed < AT_ONCE_MS, `the turn took ${elapsed}ms to fail`);
+      return elapsed;
+    };
+
     // A failed subtest rejects nothing here, so each notes its own failure.
     const checks: Array<Promise<void>> = [];
     const check = (name: string, body: () => Promise<void>): void => void checks.push(t.test(name, async () => {
@@ -122,29 +154,33 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
       assert.ok(parseTranscriptText(transcript).some(entry => submittedUserText(entry)?.includes(prompt)), "the prompt did not arrive whole");
     });
 
-    for (const { label, text, name } of [
-      { label: "session, zero-width space", text: "zero\u200bwidth", name: /^the follow-up turn holds U\+200B/ },
-      { label: "session, CRLF before a zero-width space", text: "above\r\nzero\u200bwidth", name: /^the follow-up turn holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt/ },
-      { label: "session, direction mark", text: "right\u202eleft", name: /^the follow-up turn holds U\+202E/ }
+    const passage = "Parcels are weighed twice.\nThe second weigh\u200bing is the one that counts.\n\nWhich one counts?";
+    for (const { label, message, name } of [
+      { label: "session, zero-width space", message: `${SLOW}.\nzero\u200bwidth`, name: /^the follow-up turn holds U\+200B/ },
+      { label: "session, CRLF before a zero-width space", message: `${SLOW}.\nabove\r\nzero\u200bwidth`, name: /^the follow-up turn holds U\+200B \(zero-width space\) at line 3, column 5 of the prompt/ },
+      { label: "session, direction mark", message: `${SLOW}.\nright\u202eleft`, name: /^the follow-up turn holds U\+202E/ },
+      { label: "session, a passage the worker is still thinking over", message: `${PONDER}:\n\n${passage}`, name: /^the follow-up turn holds U\+200B \(zero-width space\) at line 4, column 17 of the prompt/ }
     ]) {
       check(`${label}: the turn fails at once and the session goes on`, async () => {
         const session = ensemble.createWorkerSession({ ...options, label });
         try {
-          assert.equal(await session.send("Answer heron."), "heron");
-          const started = Date.now();
-          assert.equal(await session.send(`${SLOW}.\n${text}`), null);
-          const elapsed = Date.now() - started;
-          const failed = records.findLast(record => record.label?.startsWith(label) && record.attempts.some(attempt => attempt.failure !== null));
-          assert.equal(failed?.attempts.length, 1);
-          assert.equal(failed?.attempts[0]?.failure?.kind, "claude-prompt-altered", JSON.stringify(failed?.attempts[0]?.failure));
-          assert.match(failed?.attempts[0]?.failure?.message ?? "", name);
-          assert.ok(elapsed < AT_ONCE_MS, `the turn took ${elapsed}ms to fail`);
-          const next = "Answer heron again.";
-          assert.equal(await session.send(next), "heron", JSON.stringify(records.at(-1)?.attempts));
+          assert.equal(await session.send(`Remember ${WORD}. Answer heron.`), "heron");
+          const elapsed = await failsAtOnce(session, label, message, name);
+          assert.equal(await session.send(ASK_WORD), WORD, JSON.stringify(records.findLast(record => record.label?.startsWith(label))?.attempts));
           console.log(JSON.stringify({ cli, label, elapsed }));
         } finally { await session.close(); }
       });
     }
+
+    check("session, a cleaned first message: the turn fails at once and the session goes on", async () => {
+      const label = "session, opening";
+      const session = ensemble.createWorkerSession({ ...options, label });
+      try {
+        const elapsed = await failsAtOnce(session, label, `${PONDER}:\n\n${passage}`, /^the opening prompt holds U\+200B \(zero-width space\) at line 4, column 17 of the prompt/);
+        assert.equal(await session.send("Answer heron."), "heron", JSON.stringify(records.findLast(record => record.label?.startsWith(label))?.attempts));
+        console.log(JSON.stringify({ cli, label, elapsed }));
+      } finally { await session.close(); }
+    });
     await Promise.all(checks);
   } catch (error) {
     testFailed = true;

@@ -193,7 +193,12 @@ export function submissionReceipt(
   return { state: queued ? "queued" : "missing" };
 }
 
-/** Whether the turn running at or after `mark` was interrupted from the prompt, as Claude Code records it (2.1.357). */
+/**
+ * Whether the turn running at or after `mark` was interrupted from the
+ * prompt, as Claude Code records it once the worker has written some of its
+ * reply (2.1.357). A turn interrupted earlier leaves no row, so false does
+ * not say that a turn still runs.
+ */
 export function interruptedSince(entries: TranscriptEntry[], mark: number): boolean {
   return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) &&
     message.content.some((block: unknown) => {

@@ -24535,6 +24535,7 @@ function claudeNativeEffort(effort) {
 var dispatchCounter = 0;
 var SETTLED_CONFIRMATION_POLLS = 5;
 var INTERRUPTION_BOUND_MS = 1e4;
+var INTERRUPTED_REST_POLLS = 2;
 var NOT_YET_RECEIVED = Infinity;
 var CLAUDE_TASK_END_LINE = "(This line only marks where the task above ends; any whitespace before it belongs to the task.)";
 var ClaudeEngineInvocation = class {
@@ -25011,7 +25012,7 @@ var ClaudeEngineInvocation = class {
    *   by its failure, which ends the turn with it.
    * - The receipt differs only by characters Claude Code cleaned out →
    *   `ClaudePromptAlteredError`, once a held session's turn on the cleaned
-   *   text has been interrupted.
+   *   text has been interrupted, or its time to end has run out.
    * - The receipt is missing at the deadline → `ClaudeDeliveryError`, with
    *   the submission left pending: it may yet land, so the next attempt
    *   reads its receipt again before sending (`#accountForPending`).
@@ -25086,7 +25087,6 @@ var ClaudeEngineInvocation = class {
     if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
       await this.#endDifferingTurn(handle, submission, failure, observers);
-      this.#pending = null;
     }
     throw failure;
   }
@@ -25106,20 +25106,47 @@ var ClaudeEngineInvocation = class {
    * The turn's work is wanted by no one. Where the call settles on the
    * failure, nothing is gained by waiting, so the turn is interrupted; where
    * a retry follows, or the interruption does not take, it is followed to
-   * its end.
+   * its end. The submission is accounted for once the session is at rest,
+   * with or without a reply. A cleaned message's turn that cannot be brought
+   * to rest leaves it pending for the session's next turn to account for,
+   * and does not displace the failure that names the character.
    */
   async #endDifferingTurn(handle, submission, failure, observers) {
-    if (failure instanceof ClaudePromptAlteredError && this.#controlPlane.interrupt !== void 0) {
-      await this.#controlPlane.interrupt(handle);
-      const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
-      do {
-        this.#assertOpen();
-        const transcript = await this.#tryReadTranscript(handle, observers);
-        if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) || this.#answered(transcript.entries, this.#collectionMark))) return;
-        await this.#pollDelay();
-      } while (Date.now() < deadline);
+    const settles = failure instanceof ClaudePromptAlteredError;
+    if (!settles || !await this.#interruptTurn(handle, submission, observers)) {
+      try {
+        await this.#runToCompletion(handle, this.#collectionMark, observers);
+      } catch (error) {
+        if (!(error instanceof ClaudeCollectionError)) {
+          if (settles && error instanceof ClaudeWorkerError) return;
+          throw error;
+        }
+      }
     }
-    await this.#runToCompletion(handle, this.#collectionMark, observers);
+    this.#pending = null;
+  }
+  /**
+   * Interrupt the turn a held session is running on `submission`, and say
+   * whether it ended. Claude Code records an interruption only once the
+   * worker has written some of its reply. Before that it writes no row and
+   * puts the message back in its prompt, where the next message replaces it
+   * (2.1.357), so the roster's word that the session is idle counts too.
+   */
+  async #interruptTurn(handle, submission, observers) {
+    if (this.#controlPlane.interrupt === void 0) return false;
+    await this.#controlPlane.interrupt(handle);
+    const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
+    let idlePolls = 0;
+    do {
+      this.#assertOpen();
+      const transcript = await this.#tryReadTranscript(handle, observers);
+      if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) || this.#answered(transcript.entries, this.#collectionMark))) return true;
+      const status = await this.#controlPlane.poll(handle);
+      idlePolls = status.present && status.status === "idle" && status.waitingFor === void 0 ? idlePolls + 1 : 0;
+      if (idlePolls >= INTERRUPTED_REST_POLLS) return true;
+      await this.#pollDelay();
+    } while (Date.now() < deadline);
+    return false;
   }
   /**
    * Read the submission's receipt until the transcript shows one, or shows
@@ -25207,7 +25234,9 @@ var ClaudeEngineInvocation = class {
    *   that one attempt covers one stretch of the transcript.
    *
    * The submission stays pending if following its turn fails, so the next
-   * attempt accounts for it again instead of sending on top of it.
+   * attempt accounts for it again instead of sending on top of it. A session
+   * that came to rest without answering it has nothing left to follow, so
+   * it is dropped there.
    */
   async #accountForPending(handle, pending, observers) {
     const seen = await this.#readTranscript(handle, observers);
@@ -25232,11 +25261,16 @@ var ClaudeEngineInvocation = class {
       }
       if (receipt.state === "differing" && this.#deliveryFailure instanceof ClaudePromptAlteredError) {
         await this.#endDifferingTurn(handle, pending, this.#deliveryFailure, observers);
-        this.#pending = null;
         throw this.#deliveryFailure;
       }
     }
-    const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
+    let transcript;
+    try {
+      transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
+    } catch (error) {
+      if (error instanceof ClaudeCollectionError) this.#pending = null;
+      throw error;
+    }
     this.#pending = null;
     if (receipt.state !== "differing" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
       return this.#buildResult(handle, transcript, this.#collectionMark);

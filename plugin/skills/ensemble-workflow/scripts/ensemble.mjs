@@ -28723,6 +28723,7 @@ var OpenCodeEngineInvocation = class {
     let exportDiagnostic;
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       let exportResult;
       try {

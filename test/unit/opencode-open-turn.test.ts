@@ -146,16 +146,16 @@ test("a lean opencode worker's deadline says to drop lean beside the deadline, a
 });
 
 test("an open turn whose session was never named is disclosed with how to find it", async () => {
-  for (const signal of ["SIGKILL", "SIGTERM"] as const) {
-    const error = await new OpenCodeEngineInvocation({
+  for (const [signal, deadlineExpired] of [["SIGKILL", true], ["SIGTERM", true], ["SIGKILL", false]] as const) {
+    const settled = await new OpenCodeEngineInvocation({
       prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10 },
       runner: {
-        run: async () => ({ exitCode: null, signal, stdout: "", stderr: "", durationMs: 1, deadlineExpired: true, turnLeftOpen: true }),
+        run: async () => ({ exitCode: null, signal, stdout: "", stderr: "", durationMs: 1, deadlineExpired, turnLeftOpen: true }),
         exportSession: async () => assert.fail("there is no session to export"),
         deleteSession: async () => assert.fail("there is no session to delete")
       }
-    }).runAttempt({ attempt: 1 }).catch((failure: unknown) => failure);
-    const stops = unestablishedStopsOf(failedTurnResultOf(error)?.diagnostics);
+    }).runAttempt({ attempt: 1 }).catch((failure: unknown) => failedTurnResultOf(failure));
+    const stops = unestablishedStopsOf(settled?.diagnostics);
     if (signal === "SIGTERM") {
       assert.deepEqual(stops, [], "opencode had not yet opened a session");
     } else {

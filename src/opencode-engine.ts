@@ -513,6 +513,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     let exportDiagnostic: OpenCodeExportDiagnostic;
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       let exportResult: OpenCodeSessionExportResult;
       try {

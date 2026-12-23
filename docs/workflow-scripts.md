@@ -1696,6 +1696,19 @@ attempt records the wait in `background_waits`. The call's `timeoutMs` bounds
 the wait, so a task that never wakes the session times the attempt out;
 without a `timeoutMs`, the wait lasts until the session itself ends.
 
+In a `session()`, a turn waits for every task the session still has running,
+whichever attempt or turn started it, and the wait is recorded on the attempt
+that waited. A command left running by an attempt that ran out of time holds
+the retry open, and the reply that follows the command's end answers it. A task
+an earlier turn left running holds a later turn open too, but does not answer
+it: the later turn's answer is the worker's reply to its own prompt, and what
+the worker writes when the earlier task ends is not returned. A turn that asks
+for the result of such a task can therefore be answered with word that it is
+still running. The task is over by the time that turn returns, so ask again. A
+process that never ends, such as a development server, holds every later turn
+until the worker stops it. A one-shot call that runs out of time has its worker
+stopped, and its retry starts a fresh one.
+
 ### Retry promises
 
 An engine can say that it will retry a failed request itself. Ensemble then

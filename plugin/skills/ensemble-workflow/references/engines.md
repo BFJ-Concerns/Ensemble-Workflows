@@ -87,7 +87,9 @@ Workers are Claude Code background sessions.
 - **Effort:** `none` and `minimal` run as `low`.
 - **The answer is the final reply.** When a worker starts a long command in
   the background and ends its turn to wait, the runtime waits too, for the
-  reply that follows the task's completion. Claude Code may refuse a long
+  reply that follows the task's completion. In a session, a task an earlier
+  turn left running holds a later turn open as well, and that turn's answer
+  is the worker's reply to its own prompt. Claude Code may refuse a long
   foreground command, so tell a worker with long builds or tests to run
   them as background tasks. With a `timeoutMs`, a task that never finishes
   times the attempt out; without one, the wait lasts as long as the session.

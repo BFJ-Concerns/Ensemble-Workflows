@@ -1163,7 +1163,8 @@ The fields present throughout a record's lifetime are:
     can carry that server's exit evidence even though no worker thread
     started for the attempt.
   - `background_waits`: the background tasks the worker started and Ensemble
-    waited on (including Claude native `Workflow` tasks), each
+    waited on in this attempt (including Claude native `Workflow` tasks, and
+    tasks an earlier attempt or turn of the session started), each
     `{ task_id, description, observed_at, ended_at }`
     (`ended_at` is `null` where the attempt ended before the task woke the
     session); empty for engines without background tasks.

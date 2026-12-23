@@ -1078,9 +1078,10 @@ The fields present throughout a record's lifetime are:
     as `provider.quota`) where the error carried them. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
-    `{ status: "incomplete", sessions, unread }` where some of them could not
-    be read whole, with the `session_id` and `model` of each of those, `null`
-    where opencode gave none; or `{ status: "unavailable", error }` where
+    `{ status: "incomplete", sessions, unread }` where the spend of some could
+    not be read whole, with the `session_id` and `model` of each of those,
+    `null` where opencode gave none, and an `error` where opencode stopped
+    answering part-way, so that there may have been more than `sessions`; or `{ status: "unavailable", error }` where
     opencode could not be asked, or never named the worker's session, and the
     usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace

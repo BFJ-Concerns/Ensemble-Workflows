@@ -500,5 +500,6 @@ test("an archived attempt's subagents are read from its usage events and diagnos
   assert.deepEqual(read({
     status: "incomplete", sessions: 2, unread: [{ session_id: "ses_b", model: "gateway/a" }, { session_id: null, model: null }]
   })?.unreadSubagents, ["gateway/a", null]);
+  assert.deepEqual(read({ status: "incomplete", sessions: 1, unread: [], error: "no answer" })?.unreadSubagents, [null]);
   assert.deepEqual(read(undefined)?.tokenUsageEvents[1]?.subagent, { model: "claude-haiku-5-5" });
 });

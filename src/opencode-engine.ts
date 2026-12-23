@@ -296,10 +296,16 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       // The answer is in opencode's own store: neither the project's
       // configuration nor a plugin has a part in it.
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+      let read: SubagentSessions = { sessions: [] };
+      const answered = await this.#withServer(cwd, supervision, env, async (get) => {
+        read = await release.subagentSessions(sessionId, get);
+        return read;
+      });
+      // A server stopped at its deadline leaves what it had answered.
+      return "sessions" in answered ? answered : { ...read, failure: answered.failure };
     } catch (error) {
       // The worker has already run, so this costs its subagents' usage alone.
-      return { failure: error instanceof Error ? error.message : String(error) };
+      return { sessions: [], failure: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -384,6 +390,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     const password = randomBytes(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
+    const ended = new AbortController();
     let printed = "";
     let learnt: Promise<T> | undefined;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
@@ -396,7 +403,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === undefined || learnt !== undefined) return;
-        learnt = converse((request) => fetch(new URL(request, url), { headers })
+        learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal })
           .then(async (response): Promise<OpenCodeAnswer> => response.ok
             ? { stdout: await response.text() }
             : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` })
@@ -404,6 +411,9 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
           .finally(() => finished.abort());
       }
     });
+    // A request still open on a server that is gone gets no answer.
+    ended.abort();
+    if (result.deadlineExpired === true) await learnt?.catch(() => undefined);
     if (learnt === undefined || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
@@ -752,8 +762,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       } };
     }
     const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    if ("failure" in read) return { events: [], diagnostic: { status: "unavailable", error: read.failure } };
-    if (read.sessions.length === 0) return { events: [] };
+    const { failure } = read;
+    if (read.sessions.length === 0) {
+      return { events: [], ...(failure === undefined ? {} : { diagnostic: { status: "unavailable", error: failure } }) };
+    }
     const subagents = read.sessions.map((session) => ({
       session_id: typeof session.id === "string" ? session.id : null,
       model: sessionModel(session),
@@ -775,9 +787,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       .map(({ session_id, model }) => ({ session_id, model }));
     return {
       events: spent,
-      diagnostic: unread.length === 0
+      diagnostic: unread.length === 0 && failure === undefined
         ? { status: "counted", sessions: subagents.length }
-        : { status: "incomplete", sessions: subagents.length, unread }
+        : { status: "incomplete", sessions: subagents.length, unread, ...(failure === undefined ? {} : { error: failure }) }
     };
   }
 

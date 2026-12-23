@@ -4,27 +4,32 @@ import type { JsonObject } from "./types.js";
 
 /**
  * The sessions of a worker's subagents, and of theirs, as opencode describes
- * them (each with its `model`, `tokens` and `cost`), or why they could not be
- * read. One listed in a form that names no session is kept as it stands, so
- * that a subagent nothing can be read of is still known to have run.
+ * them (each with its `model`, `tokens` and `cost`). One listed in a form
+ * that names no session is kept as it stands, so that a subagent nothing can
+ * be read of is still known to have run. `failure` says why the list may lack
+ * some: what opencode did answer is kept beside it.
  */
-export type SubagentSessions = { sessions: JsonObject[] } | { failure: string };
+export interface SubagentSessions {
+  sessions: JsonObject[];
+  failure?: string;
+}
 
 /**
  * What an attempt records, as `diagnostics.opencode.subagent_sessions`, of
  * whether its usage takes in its subagents' sessions; absent where opencode
  * shows it started none. `sessions` is how many there were, and `unread`
- * those whose spend is missing from the usage, in whole or in part.
+ * those whose spend is missing from the usage, in whole or in part. `error`
+ * is why there may be more than were found.
  */
 export type SubagentUsageDiagnostic =
   | { status: "counted"; sessions: number }
-  | { status: "incomplete"; sessions: number; unread: { session_id: string | null; model: string | null }[] }
+  | { status: "incomplete"; sessions: number; unread: { session_id: string | null; model: string | null }[]; error?: string }
   | { status: "unavailable"; error: string };
 
 /**
  * The served model of each subagent whose spend an attempt's diagnostics say
- * was not read: null where opencode did not name it, and a single null where
- * the subagents could not be listed.
+ * was not read: null where opencode did not name it, and one null for all of
+ * those that could not be listed.
  */
 export function unreadSubagentModels(diagnostics: unknown): (string | null)[] {
   const opencode = isObject(diagnostics) ? diagnostics.opencode : undefined;
@@ -32,7 +37,10 @@ export function unreadSubagentModels(diagnostics: unknown): (string | null)[] {
   if (!isObject(account)) return [];
   if (account.status === "unavailable") return [null];
   if (account.status !== "incomplete" || !Array.isArray(account.unread)) return [];
-  return account.unread.map((session) => isObject(session) && typeof session.model === "string" ? session.model : null);
+  return [
+    ...account.unread.map((session) => isObject(session) && typeof session.model === "string" ? session.model : null),
+    ...(account.error === undefined ? [] : [null])
+  ];
 }
 
 /** Asks opencode's API for one path. */
@@ -43,12 +51,16 @@ export async function openCode1SubagentSessions(sessionId: string, get: OpenCode
   const sessions = new Map<string, JsonObject>();
   const unnamed: JsonObject[] = [];
   const parents = [sessionId];
+  let failure: string | undefined;
   for (let parent = parents.shift(); parent !== undefined; parent = parents.shift()) {
     const request = `/session/${encodeURIComponent(parent)}/children`;
     const answer = await get(request);
-    if ("failure" in answer) return answer;
-    const children = parseList(answer.stdout);
-    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
+    const children = "failure" in answer ? null : parseList(answer.stdout);
+    if (children === null) {
+      // The other sessions' children may still be told.
+      failure ??= "failure" in answer ? answer.failure : `opencode's answer to ${request} is not a JSON list`;
+      continue;
+    }
     for (const child of children) {
       if (!isObject(child) || typeof child.id !== "string") {
         unnamed.push(isObject(child) ? child : {});
@@ -59,7 +71,7 @@ export async function openCode1SubagentSessions(sessionId: string, get: OpenCode
       parents.push(child.id);
     }
   }
-  return { sessions: [...sessions.values(), ...unnamed] };
+  return { sessions: [...sessions.values(), ...unnamed], ...(failure === undefined ? {} : { failure }) };
 }
 
 const SESSIONS_PER_PAGE = 1_000;
@@ -73,11 +85,18 @@ const SESSIONS_PER_PAGE = 1_000;
 export async function openCode2SubagentSessions(sessionId: string, get: OpenCodeRequest): Promise<SubagentSessions> {
   const sessions: JsonObject[] = [];
   let query: Record<string, string> = { order: "desc" };
+  let failure: string | undefined;
   while (true) {
     const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
-    if ("failure" in answer) return answer;
+    if ("failure" in answer) {
+      failure = answer.failure;
+      break;
+    }
     const page = parseObject(answer.stdout);
-    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
+    if (page === null || !Array.isArray(page.data)) {
+      failure = "opencode's answer to /api/session holds no list of sessions";
+      break;
+    }
     const listed = page.data.filter(isObject);
     sessions.push(...listed);
     const worker = sessions.find(({ id }) => id === sessionId);
@@ -86,7 +105,7 @@ export async function openCode2SubagentSessions(sessionId: string, get: OpenCode
     if (started !== null && oldest !== null && oldest < started) break;
     const next = isObject(page.cursor) ? page.cursor.next : undefined;
     if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === undefined) return { failure: `opencode does not list the worker's session ${sessionId}` };
+      if (worker === undefined) failure = `opencode does not list the worker's session ${sessionId}`;
       break;
     }
     query = { cursor: next };
@@ -98,7 +117,10 @@ export async function openCode2SubagentSessions(sessionId: string, get: OpenCode
   }
   const descendants = sessions.filter(({ id, parentID }) => id !== sessionId && family.has(parentID as string));
   // A session updated between two pages is listed on both.
-  return { sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()] };
+  return {
+    sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()],
+    ...(failure === undefined ? {} : { failure })
+  };
 }
 
 function timeOf(session: JsonObject | undefined, moment: "created" | "updated"): number | null {

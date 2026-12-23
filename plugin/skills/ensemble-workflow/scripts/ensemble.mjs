@@ -16901,18 +16901,24 @@ function unreadSubagentModels(diagnostics) {
   if (!isObject2(account)) return [];
   if (account.status === "unavailable") return [null];
   if (account.status !== "incomplete" || !Array.isArray(account.unread)) return [];
-  return account.unread.map((session) => isObject2(session) && typeof session.model === "string" ? session.model : null);
+  return [
+    ...account.unread.map((session) => isObject2(session) && typeof session.model === "string" ? session.model : null),
+    ...account.error === void 0 ? [] : [null]
+  ];
 }
 async function openCode1SubagentSessions(sessionId, get) {
   const sessions = /* @__PURE__ */ new Map();
   const unnamed = [];
   const parents = [sessionId];
+  let failure;
   for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
     const request = `/session/${encodeURIComponent(parent)}/children`;
     const answer = await get(request);
-    if ("failure" in answer) return answer;
-    const children = parseList(answer.stdout);
-    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
+    const children = "failure" in answer ? null : parseList(answer.stdout);
+    if (children === null) {
+      failure ??= "failure" in answer ? answer.failure : `opencode's answer to ${request} is not a JSON list`;
+      continue;
+    }
     for (const child of children) {
       if (!isObject2(child) || typeof child.id !== "string") {
         unnamed.push(isObject2(child) ? child : {});
@@ -16923,17 +16929,24 @@ async function openCode1SubagentSessions(sessionId, get) {
       parents.push(child.id);
     }
   }
-  return { sessions: [...sessions.values(), ...unnamed] };
+  return { sessions: [...sessions.values(), ...unnamed], ...failure === void 0 ? {} : { failure } };
 }
 var SESSIONS_PER_PAGE = 1e3;
 async function openCode2SubagentSessions(sessionId, get) {
   const sessions = [];
   let query = { order: "desc" };
+  let failure;
   while (true) {
     const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
-    if ("failure" in answer) return answer;
+    if ("failure" in answer) {
+      failure = answer.failure;
+      break;
+    }
     const page = parseObject(answer.stdout);
-    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
+    if (page === null || !Array.isArray(page.data)) {
+      failure = "opencode's answer to /api/session holds no list of sessions";
+      break;
+    }
     const listed = page.data.filter(isObject2);
     sessions.push(...listed);
     const worker = sessions.find(({ id }) => id === sessionId);
@@ -16942,7 +16955,7 @@ async function openCode2SubagentSessions(sessionId, get) {
     if (started !== null && oldest !== null && oldest < started) break;
     const next = isObject2(page.cursor) ? page.cursor.next : void 0;
     if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
+      if (worker === void 0) failure = `opencode does not list the worker's session ${sessionId}`;
       break;
     }
     query = { cursor: next };
@@ -16952,7 +16965,10 @@ async function openCode2SubagentSessions(sessionId, get) {
     for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
   }
   const descendants = sessions.filter(({ id, parentID }) => id !== sessionId && family.has(parentID));
-  return { sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()] };
+  return {
+    sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()],
+    ...failure === void 0 ? {} : { failure }
+  };
 }
 function timeOf(session, moment) {
   const time = isObject2(session?.time) ? session.time[moment] : void 0;
@@ -29536,9 +29552,14 @@ var OpenCodeCliRunner = class {
         return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0));
       }
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      return await this.#withServer(cwd, supervision, env, (get) => release.subagentSessions(sessionId, get));
+      let read = { sessions: [] };
+      const answered = await this.#withServer(cwd, supervision, env, async (get) => {
+        read = await release.subagentSessions(sessionId, get);
+        return read;
+      });
+      return "sessions" in answered ? answered : { ...read, failure: answered.failure };
     } catch (error) {
-      return { failure: error instanceof Error ? error.message : String(error) };
+      return { sessions: [], failure: error instanceof Error ? error.message : String(error) };
     }
   }
   async deleteSession(sessionId, cwd, onCommandStop) {
@@ -29611,6 +29632,7 @@ var OpenCodeCliRunner = class {
     const password = randomBytes2(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
+    const ended = new AbortController();
     let printed = "";
     let learnt;
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
@@ -29630,9 +29652,11 @@ var OpenCodeCliRunner = class {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === void 0 || learnt !== void 0) return;
-        learnt = converse((request) => fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
+        learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
     });
+    ended.abort();
+    if (result.deadlineExpired === true) await learnt?.catch(() => void 0);
     if (learnt === void 0 || result.deadlineExpired === true) {
       return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
     }
@@ -29933,8 +29957,10 @@ var OpenCodeEngineInvocation = class {
       } };
     }
     const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    if ("failure" in read) return { events: [], diagnostic: { status: "unavailable", error: read.failure } };
-    if (read.sessions.length === 0) return { events: [] };
+    const { failure } = read;
+    if (read.sessions.length === 0) {
+      return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };
+    }
     const subagents = read.sessions.map((session) => ({
       session_id: typeof session.id === "string" ? session.id : null,
       model: sessionModel(session),
@@ -29953,7 +29979,7 @@ var OpenCodeEngineInvocation = class {
     const unread = subagents.filter(({ session_id, tokens }) => session_id === null || !isWholeTokenAccount(tokens)).map(({ session_id, model }) => ({ session_id, model }));
     return {
       events: spent,
-      diagnostic: unread.length === 0 ? { status: "counted", sessions: subagents.length } : { status: "incomplete", sessions: subagents.length, unread }
+      diagnostic: unread.length === 0 && failure === void 0 ? { status: "counted", sessions: subagents.length } : { status: "incomplete", sessions: subagents.length, unread, ...failure === void 0 ? {} : { error: failure } }
     };
   }
   /**

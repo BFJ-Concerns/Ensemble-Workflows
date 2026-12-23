@@ -13,7 +13,7 @@ import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/openc
 
 import type { AgentOptions } from "../../src/types.js";
 
-const ids = (read: SubagentSessions) => "failure" in read ? read.failure : read.sessions.map(({ id }) => id);
+const ids = (read: SubagentSessions) => read.failure ?? read.sessions.map(({ id }) => id);
 const stdout = (value: unknown) => ({ stdout: JSON.stringify(value) });
 
 test("opencode 1's subagents are read level by level, each session once", async () => {
@@ -31,7 +31,12 @@ test("opencode 1's subagents are read level by level, each session once", async 
     stdout(request.includes("ses_a") ? [{ id: "ses_b" }, { title: "no id" }, "ses_c"] : [])),
   { sessions: [{ id: "ses_b" }, { title: "no id" }, {}] });
 
-  assert.deepEqual(await openCode1SubagentSessions("ses_a", async () => ({ failure: "no answer" })), { failure: "no answer" });
+  assert.deepEqual(await openCode1SubagentSessions("ses_a", async () => ({ failure: "no answer" })), { sessions: [], failure: "no answer" });
+  // One session that cannot be asked about costs neither what is known nor what its siblings can tell.
+  assert.deepEqual(await openCode1SubagentSessions("ses_a", async (request) =>
+    request.includes("ses_b") ? { failure: "HTTP 503" }
+      : stdout(request.includes("ses_a") ? [{ id: "ses_b" }, { id: "ses_c" }] : request.includes("ses_c") ? [{ id: "ses_d" }] : [])),
+  { sessions: [{ id: "ses_b" }, { id: "ses_c" }, { id: "ses_d" }], failure: "HTTP 503" });
   assert.match(String(ids(await openCode1SubagentSessions("ses_a", async () => ({ stdout: "<html>" })))), /not a JSON list/);
 });
 
@@ -54,6 +59,18 @@ test("opencode 2's session list is read back to the worker's start, and only its
   });
   assert.deepEqual(ids(read), ["ses_grandchild", "ses_child"]);
   assert.deepEqual(asked.map((query) => query.get("cursor")), [null, "page-2"]);
+
+  // A later page that fails, or cannot be understood, leaves the subagents already listed.
+  for (const [broken, failure] of [[{ failure: "no answer" }, "no answer"], [{ stdout: "<html>" }, "opencode's answer to /api/session holds no list of sessions"]] as const) {
+    let page = 0;
+    const partial = await openCode2SubagentSessions("ses_a", async () => page++ === 0 ? stdout({ data: pages[0], cursor: { next: "page-2" } }) : broken);
+    assert.deepEqual(partial, { sessions: [], failure });
+    page = 0;
+    const child = session("ses_child", "ses_a", 110, 205);
+    assert.deepEqual(await openCode2SubagentSessions("ses_a", async () => page++ === 0
+      ? stdout({ data: [child, session("ses_a", undefined, 100, 200), ...others(998, 190)], cursor: { next: "page-2" } }) : broken),
+    { sessions: [child], failure });
+  }
 
   const unnamed = { parentID: "ses_a", title: "no id" };
   assert.deepEqual(await openCode2SubagentSessions("ses_a", async () =>
@@ -86,6 +103,33 @@ else createServer((request, response) => {
     ]);
     const missing = await new OpenCodeCliRunner(path.join(directory, "absent"), { release: OPENCODE_2 }).subagentSessions("ses_a", directory);
     assert.ok("failure" in missing, "an opencode that no longer starts costs the reading alone");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a runner keeps the subagents opencode told of before it stopped answering, on both releases", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-partial-"));
+  const bin = path.join(directory, "opencode");
+  try {
+    await writeFile(bin, `#!/usr/bin/env node
+import { createServer } from "node:http";
+const args = process.argv.slice(2);
+const child = { id: "ses_b", parentID: "ses_a" };
+if (args[0] === "--standalone") {
+  if (args.at(-1).includes("cursor=")) process.exit(3);
+  const others = Array.from({ length: 998 }, (_, index) => ({ id: "ses_other_" + index }));
+  console.log(JSON.stringify({ data: [{ id: "ses_a" }, child, ...others], cursor: { next: "two" } }));
+} else createServer((request, response) => {
+  if (request.url === "/session/ses_a/children") response.end(JSON.stringify([child]));
+  else response.writeHead(503).end();
+}).listen(0, "127.0.0.1", function () { console.log("opencode server listening on http://127.0.0.1:" + this.address().port); });
+`, { mode: 0o700 });
+    for (const [release, failure] of [[OPENCODE_1, /HTTP 503/], [OPENCODE_2, /cursor=two.*exit code 3/]] as const) {
+      const read = await new OpenCodeCliRunner(bin, { release }).subagentSessions("ses_a", directory);
+      assert.deepEqual(read.sessions, [{ id: "ses_b", parentID: "ses_a" }]);
+      assert.match(read.failure ?? "", failure);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -186,7 +230,7 @@ test("a stopped opencode worker's subagents are counted before its session is de
 });
 
 test("subagents opencode cannot report leave the worker's answer and own usage, and are disclosed", async () => {
-  const { usage, diagnostic } = await call({ tool: "task", subagents: { failure: "no answer" } });
+  const { usage, diagnostic } = await call({ tool: "task", subagents: { sessions: [], failure: "no answer" } });
   assert.deepEqual(usage.map(({ last }) => last.totalTokens), [15]);
   assert.deepEqual(diagnostic, { status: "unavailable", error: "no answer" });
 });
@@ -214,4 +258,12 @@ test("a worker whose session was never named has its subagents disclosed as unre
   }
   assert.equal((await call({ run: { stdout: unnamed }, options: { strip: ["agents"] } })).diagnostic, undefined);
   assert.equal((await call({ run: { stdout: "", exitCode: 1 } })).diagnostic, undefined);
+});
+
+test("a subagent already read keeps its spend and model where opencode then stops answering", async () => {
+  const { usage, diagnostic } = await call({ tool: "task", subagents: {
+    sessions: [{ id: "ses_b", model: { providerID: "gateway", id: "haiku" }, tokens: tokens(10, 4) }], failure: "HTTP 503"
+  } });
+  assert.deepEqual(usage.map(({ last, subagent }) => [last.totalTokens, subagent?.model]), [[15, undefined], [14, "gateway/haiku"]]);
+  assert.deepEqual(diagnostic, { status: "incomplete", sessions: 1, unread: [], error: "HTTP 503" });
 });

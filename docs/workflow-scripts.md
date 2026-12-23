@@ -161,8 +161,10 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   engine's default.
   An opencode entry inherits that variant, and Ensemble refuses the chain
   before any worker spawns if the entry's model does not declare it.
-- `maxAttempts` counts answered attempts across the whole chain; a refusal
-  that moves the call on costs none.
+- `maxAttempts` counts, across the whole chain, every attempt that did not
+  move the call on to its next entry. One that timed out, or whose worker
+  was lost on the last target, counts as an answered one does. An
+  availability failure that moves the call on costs none.
 - A step to the same engine keeps its concurrency slot; a step to another
   engine releases it and is admitted again under that engine's cap and
   budget.

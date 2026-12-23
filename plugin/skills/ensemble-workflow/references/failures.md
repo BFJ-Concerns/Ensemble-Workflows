@@ -95,8 +95,10 @@ These settle a call at once, with no retry:
 ## Retries
 
 A call makes up to `maxAttempts` attempts, three by default. The bound
-counts answered attempts across the call's whole fallback chain; a refusal
-that moves the chain on costs none.
+counts, across the call's whole fallback chain, every attempt that did not
+move the chain on. One that timed out, or whose worker was lost on the last
+target, counts as an answered one does. An availability failure that moves
+the chain on costs none.
 
 A retried worker's side effects are not undone. A worker that edited files
 or ran a command on a failed attempt has still done so when the retry

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,9 +16,11 @@ import { AgentPromptRejectedError, AgySubstrateRefusedError, EngineShutdownError
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { summariseUsage } from "../../src/usage-summary.js";
-import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE } from "../../src/worker-instructions.js";
+import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE, taskFilePointer } from "../../src/worker-instructions.js";
+import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
+import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import type { TokenUsageEvent } from "../../src/types.js";
 
 const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
@@ -937,32 +939,93 @@ test("a one-shot agy worker that finishes opening after its invocation closed is
   assert.equal(agent.prompts.length, 0, "nothing was prompted");
 });
 
-test("an agy prompt is judged against what agy shows whole, with room for agy's wrapper and the longest correction a retry adds, to the byte", async (t) => {
+/** The task file an attempt's diagnostics name, or undefined where its task went whole. */
+const agyTaskFile = (record: RuntimeAgentRecord | null | undefined, attempt = 0): { path: string; bytes: number } | undefined =>
+  (record?.attempts[attempt]?.diagnostics as { agy?: { task_file?: { path: string; bytes: number } } } | undefined)?.agy?.task_file;
+
+test("an agy task too long for what agy shows whole goes to the worker as a file the message names, and the file goes when the run ends", async (t) => {
   // agy shows a worker at most 192,000 bytes of one message, its own wrapper
   // included; 4096 of those are kept for the wrapper, which agy 1.5.29 and
   // 1.6.1 made 411 to 414 bytes.
   assert.equal(AGY_MESSAGE_BYTES, 192_000 - 4_096);
-  const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
-  for (const turnSchema of [undefined, schema]) {
-    const room = AGY_MESSAGE_BYTES - Buffer.byteLength(openingPrompt({
-      task: "", ...(turnSchema !== undefined ? { schema: turnSchema } : {}), previousFailure: LONGEST_CARRIED_FAILURE
-    }), "utf8");
-    assert.doesNotThrow(() => assertAgyPromptFits("x".repeat(room), turnSchema));
-    assert.throws(() => assertAgyPromptFits("x".repeat(room + 1), turnSchema),
-      (error: unknown) => error instanceof AgentPromptRejectedError &&
-        new RegExp(`at most 192000 bytes of one message.*at most ${room} fit`).test(error.message));
-  }
-  // Bytes, not characters: three-byte characters reach the bound at a third of the length.
-  assert.throws(() => assertAgyPromptFits("\u20ac".repeat(70_000), undefined), AgentPromptRejectedError);
+  const room = AGY_MESSAGE_BYTES - Buffer.byteLength(openingPrompt({ task: "" }), "utf8");
+  const fits = "x".repeat(room);
+  // Bytes, not characters: one three-byte character takes the task past the bound.
+  const long = `${"x".repeat(room - 2)}\u20ac`;
+  const { runtime } = await scriptedRuntime(t, { turns: [[ECHO], [ECHO]] });
+  assert.equal(await runtime.agent(fits, { engine: "agy" }), openingPrompt({ task: fits }));
+  assert.equal(agyTaskFile(runtime.lastAgentRecord()), undefined, "a task that fits goes whole");
 
+  const answer = await runtime.agent(long, { engine: "agy" });
+  const taskFile = agyTaskFile(runtime.lastAgentRecord());
+  assert.ok(taskFile !== undefined, "the attempt's diagnostics name the task file");
+  assert.equal(answer, openingPrompt({ task: taskFilePointer(taskFile.path) }));
+  assert.equal(taskFile.bytes, Buffer.byteLength(long, "utf8"));
+  assert.equal(await readFile(taskFile.path, "utf8"), long);
+  assert.equal(runtime.lastAgentRecord()?.prompt, long, "the call's record holds the whole task");
+  await runtime.close();
+  assert.ok(!existsSync(taskFile.path), "the run's ending removed the file");
+});
+
+test("an agy call is refused before any worker spawns only where its schema alone passes what agy shows whole", async (t) => {
+  assert.doesNotThrow(() => assertAgyPromptFits("x".repeat(1_000_000), undefined));
+  const schema = { type: "string", description: "x".repeat(200_000) };
+  assert.throws(() => assertAgyPromptFits("go", schema),
+    (error: unknown) => error instanceof AgentPromptRejectedError &&
+      /at most 192000 bytes of one message.*goes to the worker as a file.*schema is \d+ bytes/.test(error.message));
   const counter = path.join((await scriptedAgy(t)).dir, "turns");
   const { runtime } = await scriptedRuntime(t, { counter, turns: [[say("never sent")]] });
-  const long = "x".repeat(200_000);
-  await assert.rejects(runtime.agent(long, { engine: "agy" }), AgentPromptRejectedError);
+  await assert.rejects(runtime.agent("go", { engine: "agy", schema }), AgentPromptRejectedError);
   const session = runtime.createWorkerSession({ engine: "agy" });
-  await assert.rejects(session.send(long), AgentPromptRejectedError);
+  await assert.rejects(session.send("go", { schema }), AgentPromptRejectedError);
   await session.close();
   assert.ok(!existsSync(counter), "no agy worker was given a turn");
+});
+
+test("an agy call is admitted to the byte with room for the task file's real path, not a worst-case path", async (t) => {
+  const pointer = taskFilePointer(taskFilePathOfLength());
+  assert.ok(taskFilePathOfLength().length < 4_096 - 1_000, "the launcher's own temporary directory gives a path far shorter than PATH_MAX");
+  const base = Buffer.byteLength(openingPrompt({
+    task: pointer, schema: { type: "string", description: "" }, previousFailure: LONGEST_CARRIED_FAILURE
+  }), "utf8");
+  const fitting = { type: "string", description: "x".repeat(AGY_MESSAGE_BYTES - base) };
+  const long = "x".repeat(200_000);
+  assert.doesNotThrow(() => assertAgyPromptFits(long, fitting));
+  assert.throws(() => assertAgyPromptFits(long, { ...fitting, description: `${fitting.description}x` }), AgentPromptRejectedError);
+  const { runtime } = await scriptedRuntime(t, { turns: [[say("sent")]] }, 1);
+  await runtime.agent(long, { engine: "agy", schema: fitting });
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.notEqual(attempt?.failure?.kind, "agy-message-too-long", "the admitted call's message was sent");
+  assert.ok(agyTaskFile(runtime.lastAgentRecord()) !== undefined, "its task went by file");
+});
+
+test("agy's record still judges a message that points at a task file: a cut fails, and the retry points at the same file", async (t) => {
+  const long = "x".repeat(200_000);
+  const { dir } = await scriptedAgy(t);
+  const { runtime } = await scriptedRuntime(t, {
+    counter: path.join(dir, "turns"), record: { bound: [600, 192_000] }, turns: [[say("part")], [ECHO]]
+  });
+  const answer = await runtime.agent(long, { engine: "agy" });
+  const record = runtime.lastAgentRecord();
+  assert.deepEqual(record?.attempts.map((attempt) => attempt.failure?.kind ?? null), ["agy-prompt-cut", null]);
+  const [first, retry] = [agyTaskFile(record, 0), agyTaskFile(record, 1)];
+  assert.ok(first !== undefined && retry !== undefined);
+  assert.equal(retry.path, first.path, "the retry points at the file already written");
+  const failure = record!.attempts[0]!.failure!;
+  assert.equal(answer, openingPrompt({ task: taskFilePointer(first.path), previousFailure: { kind: failure.kind, message: failure.message } }));
+});
+
+test("a held agy session's later turn too long to send whole points at its task's file", async (t) => {
+  const long = "x".repeat(200_000);
+  const { runtime } = await scriptedRuntime(t, { turns: [[say("first")], [ECHO]] }, 1);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  t.after(() => session.close());
+  assert.equal(await session.send("short"), "first");
+  const answer = await session.send(long);
+  const taskFile = agyTaskFile(runtime.lastAgentRecord());
+  assert.ok(taskFile !== undefined);
+  assert.equal(answer, laterTurnPrompt({ task: taskFilePointer(taskFile.path) }));
+  assert.equal(await readFile(taskFile.path, "utf8"), long);
 });
 
 test("an agy turn whose message agy's own record shows cut fails and retries within the bound, and its reply is never the answer", async (t) => {
@@ -1018,7 +1081,7 @@ test("a held agy session catches a cut after its first message: a later turn, an
   assert.equal(answer, `${previousFailureNotice({ kind: failure.kind, message: failure.message })}\n\n${laterTurnPrompt({ task })}`);
 });
 
-test("a prompt agy cannot be given is refused before the primary opens when agy is only a fallback entry", async (t) => {
+test("a schema agy cannot be given is refused before the primary opens when agy is only a fallback entry", async (t) => {
   const { adapter } = await scriptedAdapter(t, { turns: [[say("never sent")]] });
   let opened = 0;
   const primary: EngineAdapter = {
@@ -1031,10 +1094,10 @@ test("a prompt agy cannot be given is refused before the primary opens when agy 
   };
   const runtime = new EnsembleRuntime({ engines: new EngineRegistry([primary, adapter]), cwd: process.cwd(), defaultMaxAttempts: 1 });
   t.after(() => runtime.close());
-  const long = "x".repeat(200_000);
-  await assert.rejects(runtime.agent(long, { engine: "claude", fallback: [{ engine: "agy", model: "tiered-model" }] }), AgentPromptRejectedError);
+  const schema = { type: "string", description: "x".repeat(200_000) };
+  await assert.rejects(runtime.agent("go", { engine: "claude", schema, fallback: [{ engine: "agy", model: "tiered-model" }] }), AgentPromptRejectedError);
   const session = runtime.createWorkerSession({ engine: "claude", fallback: [{ engine: "agy", model: "tiered-model" }] });
-  await assert.rejects(session.send(long), AgentPromptRejectedError);
+  await assert.rejects(session.send("go", { schema }), AgentPromptRejectedError);
   await session.close();
   assert.equal(opened, 0);
 });

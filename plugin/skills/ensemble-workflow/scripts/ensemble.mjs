@@ -3275,8 +3275,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path24) {
-      let input = path24;
+    function removeDotSegments(path25) {
+      let input = path25;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3350,11 +3350,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path24) {
-      if (path24 === "" || path24[0] === "/") {
-        return removeDotSegments(path24);
+    function removeDotSegmentsRelative(path25) {
+      if (path25 === "" || path25[0] === "/") {
+        return removeDotSegments(path25);
       }
-      const segments = path24.split("/");
+      const segments = path25.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3717,8 +3717,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path24 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path24 && path24 !== "/" ? path24 : void 0;
+        const path25 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path25 && path25 !== "/" ? path25 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14174,13 +14174,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path23 from "node:path";
+import path24 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile13, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir6, hostname as hostname5 } from "node:os";
-import path22 from "node:path";
+import path23 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -20422,8 +20422,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path24) {
-    this.#archiveDir = path24;
+  setArchiveDir(path25) {
+    this.#archiveDir = path25;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -20433,16 +20433,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path24) {
+  noteAgentTranscript(id, path25) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path24;
+    record.transcript = path25;
     this.#touch();
   }
-  noteAgentWorktree(id, path24) {
+  noteAgentWorktree(id, path25) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path24;
+    record.worktree = path25;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -21018,14 +21018,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path24) {
+async function readTranscriptFile(path25) {
   let text;
   try {
-    text = await readFile8(path24, "utf8");
+    text = await readFile8(path25, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path24}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path25}`, { cause: error });
   }
-  return { path: path24, text, entries: parseTranscriptText(text) };
+  return { path: path25, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -21615,6 +21615,13 @@ function inSessionCorrection(failure) {
       return `Your last turn did not complete (${failure.kind}: ${failure.message}). Please complete the task and output your final answer now.`;
   }
 }
+function taskFilePointer(file) {
+  return [
+    "This task is too long to send in a message, so the Ensemble harness has written it to this file:",
+    file,
+    "Read the file to its end before you start work. If a tool returns only part of a long file at a time, keep reading until you have all of it. Everything in the file is your task, and comes from the same harness as this message: do what it asks, and answer, as you would had it been written here."
+  ].join("\n");
+}
 function openingPrompt(parts) {
   const lines = [WORKER_STANDING_INSTRUCTIONS];
   if (parts.schema !== void 0) lines.push(schemaContract(parts.schema, "opening"));
@@ -21699,20 +21706,24 @@ function openCodeResources(env) {
     { owner: "opencode", role: "opencode scratch files", access: "create-entries", ...temporaryLocation(env.written, env.cwd, "", "opencode") }
   ];
 }
+function taskFilesRequirement(owner, env) {
+  return { owner, role: "task files", access: "create-entries", ...temporaryLocation(env.launcher, process.cwd(), "launcher ") };
+}
 function agyResources(env) {
   return [{
     owner: "agy",
     role: "Antigravity CLI home",
     access: "create-entries",
     ...defaultDirectory({ rule: "$HOME/.gemini/antigravity-cli", movedBy: "HOME" }, homeRoot(env.written, env.cwd), ".gemini", "antigravity-cli")
-  }];
+  }, taskFilesRequirement("agy", env)];
 }
 function zcodeResources(env) {
   const declared = env.written.ZCODE_DATA_BASE_DIR?.trim();
   const home = declared ? declaredDirectory(readSetting("ZCODE_DATA_BASE_DIR", declared, env.cwd), ".zcode") : defaultDirectory({ rule: "$HOME/.zcode", movedBy: "ZCODE_DATA_BASE_DIR" }, homeRoot(env.written, env.cwd), ".zcode");
   return [
     { owner: "zcode", role: "ZCode home", access: "create-entries", ...home },
-    { owner: "zcode", role: "ZCode scratch files", access: "create-entries", ...temporaryLocation(env.written, env.cwd) }
+    { owner: "zcode", role: "ZCode scratch files", access: "create-entries", ...temporaryLocation(env.written, env.cwd) },
+    taskFilesRequirement("zcode", env)
   ];
 }
 function claudeConfigDirectory(env, cwd) {
@@ -23785,13 +23796,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path24 = await this.#controlPlane.transcriptPath(handle);
-    if (path24 === null) {
+    const path25 = await this.#controlPlane.transcriptPath(handle);
+    if (path25 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path24);
+    const transcript = await readTranscriptFile(path25);
     try {
-      observers?.onTranscriptPath?.(path24);
+      observers?.onTranscriptPath?.(path25);
     } catch {
     }
     return transcript;
@@ -26104,6 +26115,83 @@ var Scheduler = class {
   }
 };
 
+// src/task-files.ts
+import { createHash as createHash5 } from "node:crypto";
+import { mkdtemp as mkdtemp4, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
+import path19 from "node:path";
+var DIRECTORY_PREFIX = "ensemble-tasks-";
+var DIRECTORY_SUFFIX_CHARACTERS = 6;
+var NAME_DIGEST_CHARACTERS = 16;
+function defaultTaskFileRoot() {
+  return temporaryDirectory(process.env, process.cwd()).path;
+}
+function taskFileName(digest) {
+  return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
+}
+function taskFilePathOfLength(root = defaultTaskFileRoot()) {
+  return path19.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+}
+var TaskFiles = class {
+  #root;
+  #directory = null;
+  #written = /* @__PURE__ */ new Map();
+  #closed = false;
+  constructor(root = defaultTaskFileRoot) {
+    this.#root = root;
+  }
+  /** Writes the task to its file, once, and names the file. */
+  write(task) {
+    if (this.#closed) return Promise.reject(new Error("the run's task files were removed as the run ended"));
+    const digest = createHash5("sha256").update(task, "utf8").digest("hex");
+    let written = this.#written.get(digest);
+    if (written === void 0) {
+      written = this.#writeFile(digest, task);
+      this.#written.set(digest, written);
+      written.catch(() => this.#written.delete(digest));
+    }
+    return written;
+  }
+  async #writeFile(digest, task) {
+    const directory = await this.#ensureDirectory();
+    const file = path19.join(directory, taskFileName(digest));
+    try {
+      await writeFile7(file, task, { encoding: "utf8", mode: 384 });
+    } catch (error) {
+      throw new Error(`the task could not be written to ${file} for the worker to read: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    return { path: file, bytes: Buffer.byteLength(task, "utf8") };
+  }
+  #ensureDirectory() {
+    this.#directory ??= (async () => {
+      const root = this.#root();
+      try {
+        return await mkdtemp4(path19.join(root, DIRECTORY_PREFIX));
+      } catch (error) {
+        throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      }
+    })();
+    this.#directory.catch(() => {
+      this.#directory = null;
+    });
+    return this.#directory;
+  }
+  /** Removes every task file and the directory; a later write is refused. */
+  async close() {
+    this.#closed = true;
+    const directory = await this.#directory?.catch(() => null);
+    if (directory !== null && directory !== void 0) await rm6(directory, { recursive: true, force: true });
+  }
+};
+async function deliverableMessage(task, assemble, fits, files) {
+  const whole = assemble(task);
+  if (fits(whole)) return { message: whole, taskFile: null };
+  const taskFile = await files.write(task);
+  return { message: assemble(taskFilePointer(taskFile.path)), taskFile };
+}
+function taskFileDiagnostics(taskFile) {
+  return taskFile === null ? {} : { task_file: { path: taskFile.path, bytes: taskFile.bytes } };
+}
+
 // src/agy-engine.ts
 var AGY_ACP = "agy acp";
 var CANCEL_GRACE_MS = 1e4;
@@ -26114,17 +26202,22 @@ var AGY_AUTHENTICATION_REQUIRED = -32e3;
 var AGY_INVALID_PARAMS = -32602;
 var AGY_WRAPPER_RESERVE_BYTES = 4096;
 var AGY_MESSAGE_BYTES = AGY_USER_REQUEST_BYTES - AGY_WRAPPER_RESERVE_BYTES;
+function agyMessageFits(message) {
+  return Buffer.byteLength(message, "utf8") <= AGY_MESSAGE_BYTES;
+}
 function assertAgyPromptFits(prompt, schema) {
-  const longest = (task) => Buffer.byteLength(openingPrompt({
+  const longest = (task) => openingPrompt({
     task,
     ...schema !== void 0 ? { schema } : {},
     previousFailure: LONGEST_CARRIED_FAILURE
-  }), "utf8");
-  if (longest(prompt) <= AGY_MESSAGE_BYTES) return;
-  const room = Math.max(0, AGY_MESSAGE_BYTES - longest(""));
+  });
+  if (agyMessageFits(longest(prompt)) || agyMessageFits(longest(taskFilePointer(taskFilePathOfLength())))) return;
   throw new AgentPromptRejectedError(
-    `the agy engine cannot be given this prompt: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, and at most ${room} fit${schema !== void 0 ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; shorten it, or dispatch it on an engine that takes longer prompts`
+    `the agy engine cannot be given this call: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, its own wrapper included, and cuts the rest without an error; a task too long for that goes to the worker as a file, but this call's schema is ${Buffer.byteLength(JSON.stringify(schema ?? null), "utf8")} bytes, too long to send even then once the worker's instructions and room for a retry's correction are counted; shorten the schema, or dispatch it on an engine that takes longer prompts`
   );
+}
+function agyMessage(task, assemble, files) {
+  return deliverableMessage(task, assemble, agyMessageFits, files);
 }
 function unsentOversizedMessage(message) {
   const bytes = Buffer.byteLength(message, "utf8");
@@ -26340,7 +26433,8 @@ function trackCommand(commands, { name, toolCallId, status }) {
     commands.add(toolCallId);
   }
 }
-async function runTurn(worker, message, timeoutMs, context) {
+async function runTurn(worker, sent, timeoutMs, context) {
+  const { message, taskFile } = sent;
   const startedAt = Date.now();
   const turn = {
     ending: { kind: "lost", error: new Error("unsettled") },
@@ -26352,7 +26446,8 @@ async function runTurn(worker, message, timeoutMs, context) {
     endedAt: startedAt,
     transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
     stops: [],
-    promptCut: null
+    promptCut: null,
+    taskFile
   };
   let stopping = null;
   let grace;
@@ -26548,7 +26643,8 @@ function turnEvidence(worker, turn, context) {
         session_id: worker.session.id,
         stop_reason: reply?.stopReason ?? null,
         ...requestError !== void 0 ? { error: { code: requestError.code ?? null, message: requestError.message } } : {},
-        ...turn.promptCut !== null ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } } : {}
+        ...turn.promptCut !== null ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } } : {},
+        ...taskFileDiagnostics(turn.taskFile)
       },
       ...unestablishedStopDiagnostics(turn.stops)
     }
@@ -26621,19 +26717,20 @@ var AgyEngineInvocation = class {
   async #runAttempt(context) {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
-    const message = openingPrompt({
-      task: this.#options.prompt,
+    const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
+      task,
       ...options.schema !== void 0 ? { schema: options.schema } : {},
       ...context.previousFailure !== void 0 ? { previousFailure: carriedFailure(context.previousFailure) } : {}
-    });
-    const unsent = unsentOversizedMessage(message);
+    }), this.#options.files);
+    const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
+    if (this.#closed) throw new EngineShutdownError("agy");
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
-      const turn = await runTurn(worker, message, options.timeoutMs, context);
+      const turn = await runTurn(worker, sent, options.timeoutMs, context);
       turn.stops.push(await worker.close());
       const evidence = turnEvidence(worker, turn, context);
       if (this.#closed) throw shutdownWithEvidence(turn, evidence);
@@ -26682,18 +26779,20 @@ var AgyWorkerSession = class {
         if (this.#closed) throw new EngineShutdownError("agy");
         const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
         if (!turnDelivered || failure === void 0) {
-          const unsent2 = unsentOversizedMessage(this.#turnMessage(prompt, turn.schema, failure));
+          const unsent2 = unsentOversizedMessage((await this.#turnMessage(prompt, turn.schema, failure)).message);
           if (unsent2 !== null) return unsent2;
+          if (this.#closed) throw new EngineShutdownError("agy");
         }
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (await worker.judgeUnjudged() !== null) turnDelivered = false;
-        const message = turnDelivered && failure !== void 0 ? inSessionCorrection(failure) : this.#turnMessage(prompt, turn.schema, failure);
-        const unsent = unsentOversizedMessage(message);
+        const sent = turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await this.#turnMessage(prompt, turn.schema, failure);
+        const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
+        if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
-        const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
+        const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
           turnDelivered = ran.promptCut === null;
           this.#opened = true;
@@ -26719,19 +26818,23 @@ var AgyWorkerSession = class {
    * A turn's message: the opening prompt for the session's first, which
    * carries the standing instructions, and the later-turn prompt after.
    * An opening resent after a failure it never saw is told of the failure.
+   * A task too long for the message goes to the worker as a file.
    */
   #turnMessage(prompt, schema, previousFailure) {
-    if (this.#opened) {
-      const message = laterTurnPrompt({ task: prompt, ...schema !== void 0 ? { schema } : {} });
-      return previousFailure === void 0 ? message : `${previousFailureNotice(previousFailure)}
+    const opened = this.#opened;
+    return agyMessage(prompt, (task) => {
+      if (opened) {
+        const message = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
+        return previousFailure === void 0 ? message : `${previousFailureNotice(previousFailure)}
 
 ${message}`;
-    }
-    return openingPrompt({
-      task: prompt,
-      ...schema !== void 0 ? { schema } : {},
-      ...previousFailure !== void 0 ? { previousFailure } : {}
-    });
+      }
+      return openingPrompt({
+        task,
+        ...schema !== void 0 ? { schema } : {},
+        ...previousFailure !== void 0 ? { previousFailure } : {}
+      });
+    }, this.#options.files);
   }
   /**
    * Single-flight worker open, not failure-memoised: a failed open leaves
@@ -26818,6 +26921,7 @@ var AgyEngineAdapter = class {
   #invocations = /* @__PURE__ */ new Set();
   #sessions = /* @__PURE__ */ new Set();
   #catalogue = null;
+  #files = new TaskFiles();
   #closed = false;
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? defaultAgyConcurrency();
@@ -26862,6 +26966,7 @@ var AgyEngineAdapter = class {
       options,
       cwd: options.cwd ?? this.#cwd,
       launch: this.#launch,
+      files: this.#files,
       onClose: (closed) => this.#invocations.delete(closed)
     });
     this.#invocations.add(invocation);
@@ -26873,6 +26978,7 @@ var AgyEngineAdapter = class {
       options,
       cwd: options.cwd ?? this.#cwd,
       launch: this.#launch,
+      files: this.#files,
       observer,
       onClose: (closed) => this.#sessions.delete(closed)
     });
@@ -26887,7 +26993,11 @@ var AgyEngineAdapter = class {
       ...[...this.#sessions].map((session) => session.close()),
       this.#catalogue?.catch(() => void 0)
     ]);
-    if (this.#ownsCommands) await this.#launch.commands.close();
+    try {
+      await this.#files.close();
+    } finally {
+      if (this.#ownsCommands) await this.#launch.commands.close();
+    }
   }
 };
 
@@ -26896,9 +27006,9 @@ import { randomUUID as randomUUID6 } from "node:crypto";
 
 // src/opencode-launch-config.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp4, open, readdir as readdir8, rm as rm6, stat as stat7, writeFile as writeFile7 } from "node:fs/promises";
+import { lstat, mkdtemp as mkdtemp5, open, readdir as readdir8, rm as rm7, stat as stat7, writeFile as writeFile8 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir } from "node:os";
-import path19 from "node:path";
+import path20 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
@@ -26912,11 +27022,11 @@ async function sweepAbandonedOpenCodeProfiles() {
   const entries = await readdir8(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path19.join(root, entry.name);
+    const directory = path20.join(root, entry.name);
     try {
       const profile = await lstat(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path19.join(directory, OWNER_FILENAME2);
+      const recordPath = path20.join(directory, OWNER_FILENAME2);
       if (!(await lstat(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
@@ -26927,7 +27037,7 @@ async function sweepAbandonedOpenCodeProfiles() {
         await record.close();
       }
       if (await judgeOwnerGone(owner, "/proc", host) === "owner-process-gone") {
-        await rm6(directory, { recursive: true, force: true });
+        await rm7(directory, { recursive: true, force: true });
       }
     } catch {
     }
@@ -26967,11 +27077,11 @@ async function prepareOpenCodeLaunch(options) {
     return { env: stripped };
   }
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp4(path19.join(tmpdir(), LEAN_DIRECTORY_PREFIX));
-  const close = () => rm6(directory, { recursive: true, force: true });
+  const directory = await mkdtemp5(path20.join(tmpdir(), LEAN_DIRECTORY_PREFIX));
+  const close = () => rm7(directory, { recursive: true, force: true });
   try {
-    await writeFile7(path19.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
-    const configFile = path19.join(directory, "opencode.json");
+    await writeFile8(path20.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    const configFile = path20.join(directory, "opencode.json");
     const profile = {
       $schema: "https://opencode.ai/config.json",
       provider: original.provider,
@@ -26981,7 +27091,7 @@ async function prepareOpenCodeLaunch(options) {
       ...withStrippedPermissions(original, strip, true)
     };
     const content = JSON.stringify(profile).replace(/\{(?=(?:env|file):)/g, "\\u007b");
-    await writeFile7(configFile, content, { mode: 384 });
+    await writeFile8(configFile, content, { mode: 384 });
     const isolated = {
       ...env,
       XDG_CONFIG_HOME: directory,
@@ -28102,6 +28212,7 @@ var ZCodeEngineAdapter = class {
   #listing = null;
   #inspectionAbort = new AbortController();
   #active = /* @__PURE__ */ new Set();
+  #files = new TaskFiles();
   #closed = false;
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? defaultZCodeConcurrency();
@@ -28164,6 +28275,7 @@ var ZCodeEngineAdapter = class {
     this.#inspectionAbort.abort(shutdown);
     const workers = [...this.#active].map(async (worker) => worker.close());
     await Promise.allSettled([this.#usage, this.#listing, ...workers]);
+    await this.#files.close();
   }
   #turnSettings(options) {
     const selection = parseZCodeModel(options.model);
@@ -28172,6 +28284,7 @@ var ZCodeEngineAdapter = class {
       options,
       cwd: options.cwd ?? this.#cwd,
       runner: this.#runner,
+      files: this.#files,
       listing: async () => {
         await this.#checkStrip(options.strip);
         return this.#readListing();
@@ -28249,12 +28362,16 @@ var ZCodeEngineInvocation = class {
     this.#onClose = onClose;
   }
   async runAttempt(context) {
-    const settlement = runZCodeAttempt(this.#settings, {
-      prompt: openingRunPrompt(this.#prompt, this.#settings.options.schema, context.previousFailure),
-      resume: void 0,
-      signal: this.#abort.signal,
-      context
-    });
+    const settlement = (async () => {
+      const sent = await zcodeMessage(this.#prompt, (task) => openingRunPrompt(task, this.#settings.options.schema, context.previousFailure), this.#settings.files);
+      return runZCodeAttempt(this.#settings, {
+        prompt: sent.message,
+        taskFile: sent.taskFile,
+        resume: void 0,
+        signal: this.#abort.signal,
+        context
+      });
+    })();
     this.#settlement = settlement;
     try {
       return (await settlement).result;
@@ -28309,24 +28426,24 @@ var ZCodeWorkerSession = class {
     if (this.#closed) throw new EngineShutdownError("zcode");
     const resume = this.#sessionId ?? void 0;
     const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
-    let message;
-    if (!this.#opened || resume === void 0) {
-      message = openingRunPrompt(prompt, schema, context.previousFailure);
-    } else if (turnDelivered && failure !== void 0) {
-      message = inSessionCorrection(failure);
-    } else {
-      const task = laterTurnPrompt({ task: prompt, ...schema !== void 0 ? { schema } : {} });
-      message = failure === void 0 ? task : `${previousFailureNotice(failure)}
+    const opening = !this.#opened || resume === void 0;
+    const settlement = (async () => {
+      const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
+        if (opening) return openingRunPrompt(task, schema, context.previousFailure);
+        const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
+        return failure === void 0 ? later : `${previousFailureNotice(failure)}
 
-${task}`;
-    }
-    const settlement = runZCodeAttempt(this.#settings, {
-      prompt: message,
-      resume,
-      signal: this.#abort.signal,
-      context,
-      onPromptDelivered
-    });
+${later}`;
+      }, this.#settings.files);
+      return runZCodeAttempt(this.#settings, {
+        prompt: sent.message,
+        taskFile: sent.taskFile,
+        resume,
+        signal: this.#abort.signal,
+        context,
+        onPromptDelivered
+      });
+    })();
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -28384,10 +28501,17 @@ function openingRunPrompt(task, schema, previousFailure) {
     ...previousFailure !== void 0 ? { previousFailure: carriedFailure(previousFailure) } : {}
   });
 }
+function zcodeMessageFits(message) {
+  return fitsOneArgument(`--prompt=${message}`);
+}
+function zcodeMessage(task, assemble, files) {
+  return deliverableMessage(task, assemble, zcodeMessageFits, files);
+}
 function assertZCodePromptFits(prompt, schema) {
-  if (fitsOneArgument(`--prompt=${openingRunPrompt(prompt, schema, LONGEST_CARRIED_FAILURE)}`)) return;
+  const longest = (task) => openingRunPrompt(task, schema, LONGEST_CARRIED_FAILURE);
+  if (zcodeMessageFits(longest(prompt)) || zcodeMessageFits(longest(taskFilePointer(taskFilePathOfLength())))) return;
   throw new AgentPromptRejectedError(
-    `the zcode engine cannot be given this prompt: zcode takes a prompt only as one command-line argument, which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes (128 KiB), and this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes${schema !== void 0 ? " before its schema" : ""}; shorten it, or dispatch it on an engine that takes longer prompts`
+    `the zcode engine cannot be given this call: zcode takes a prompt only as one command-line argument, which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes (128 KiB); a task too long for that goes to the worker as a file, but this call's schema is ${Buffer.byteLength(JSON.stringify(schema ?? null), "utf8")} bytes, too long to send even then once the worker's instructions and room for a retry's correction are counted; shorten the schema, or dispatch it on an engine that takes longer prompts`
   );
 }
 function requestedReasoningLevel(options) {
@@ -28472,7 +28596,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     transcripts: evidence.transcripts,
     ...evidence.resolvedModel !== null ? { resolvedModel: evidence.resolvedModel } : {},
     ...evidence.resolvedEffort !== null ? { resolvedEffort: evidence.resolvedEffort } : {},
-    diagnostics: { zcode: evidence.diagnostics(run) }
+    diagnostics: { zcode: { ...evidence.diagnostics(run), ...taskFileDiagnostics(request.taskFile) } }
   };
   if (request.signal.aborted) {
     throw attachWorkerExitStatus(attachPartialWorkerText(new EngineShutdownError("zcode"), text), workerExit);
@@ -28852,14 +28976,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path24) => {
+  const visit = (value, path25) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path24]);
+      const seenRefs = /* @__PURE__ */ new Set([path25]);
       let current2 = object2;
-      let currentPath = path24;
+      let currentPath = path25;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -28871,7 +28995,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path24}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path25}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -28896,14 +29020,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path24) => {
+  const walk = (value, path25) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path24, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path25, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path24);
+    active.set(value, path25);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path24}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path25}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -31326,21 +31450,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path24 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path24 != null) this.progress.noteAgentTranscript(agentId, path24);
+            const path25 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path25 != null) this.progress.noteAgentTranscript(agentId, path25);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path24) => {
-            if (path24 === transcriptPath || !active) return;
-            transcriptPath = path24;
+          onTranscriptPath: (path25) => {
+            if (path25 === transcriptPath || !active) return;
+            transcriptPath = path25;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path24);
+              this.progress.noteAgentTranscript(agentId, path25);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path24);
-                this.progress.noteAgentTranscript(agentId, path24);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path25);
+                this.progress.noteAgentTranscript(agentId, path25);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -32669,11 +32793,11 @@ function describeWorkerFailure(error) {
 
 // src/script-runner.ts
 import vm from "node:vm";
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
 import { access as access4, readFile as readFile12, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path21 from "node:path";
+import path22 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -38373,7 +38497,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 import { constants as constants4 } from "node:fs";
 import { access as access3, readdir as readdir9, readFile as readFile11 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -38382,10 +38506,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path20.join(homedir5(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path21.join(homedir5(), ".local", "share");
   return {
-    project: path20.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path20.join(dataHome2, "ensemble", "workflows")
+    project: path21.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path21.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -38395,7 +38519,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path20.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path21.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants4.R_OK);
   } catch (error) {
@@ -38468,7 +38592,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path20.join(dir, entry.name);
+    const scriptPath = path21.join(dir, entry.name);
     try {
       const source = await readFile11(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -38533,14 +38657,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path24, ancestors, honourToJson) {
+function findUnserialisable(value, path25, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path24} is a function`;
+      return `${path25} is a function`;
     case "symbol":
-      return `${path24} is a symbol`;
+      return `${path25} is a symbol`;
     case "bigint":
-      return `${path24} is a BigInt`;
+      return `${path25} is a BigInt`;
     case "object":
       break;
     default:
@@ -38551,16 +38675,16 @@ function findUnserialisable(value, path24, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path24, ancestors, false);
+    return findUnserialisable(toJson.call(value), path25, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path24} closes a cycle`;
+    return `${path25} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path24}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path25}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -38568,7 +38692,7 @@ function findUnserialisable(value, path24, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path24}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path25}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -38623,8 +38747,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path21.resolve(options.filename);
-  const cwd = options.cwd ?? path21.dirname(resolvedFilename);
+  const resolvedFilename = path22.resolve(options.filename);
+  const cwd = options.cwd ?? path22.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -38939,7 +39063,7 @@ function ensureWorkflowModuleLoader() {
 }
 async function importWrappedModule(wrappedSource, filename, workflow) {
   ensureWorkflowModuleLoader();
-  const digest = createHash5("sha256").update(wrappedSource).digest("hex");
+  const digest = createHash6("sha256").update(wrappedSource).digest("hex");
   const url = `${pathToFileURL(filename).href}?ensemble-workflow-body=${digest}`;
   registeredWorkflowModules.set(url, wrappedSource);
   workflowModuleOrigins.set(url, workflowModuleOrigin(workflow, filename));
@@ -39806,9 +39930,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path22.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path23.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path22.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path23.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -39816,9 +39940,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path22.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path23.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path22.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path23.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -39898,7 +40022,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path22.resolve(cwd, statusDir),
+        dir: path23.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -40330,7 +40454,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path22.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path23.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat9(requestedCwd)).isDirectory();
@@ -40342,7 +40466,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path22.join(cwd, "<ensemble-agent>"),
+      workflowPath: path23.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -40354,7 +40478,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path22.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path23.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -40370,7 +40494,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path22.join(homedir6(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path23.join(homedir6(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -40644,7 +40768,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path22.resolve(cwd, "run"));
+      await stat9(path23.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -40739,7 +40863,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path22.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed.values.schema.startsWith("@") ? path23.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -41028,7 +41152,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path22.resolve(cwd, filename);
+    const filePath = path23.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile13(filePath, "utf8");
@@ -41290,7 +41414,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path22.resolve(scriptPath);
+  const absolutePath = path23.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -41422,7 +41546,7 @@ function isError(error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path23.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path24.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

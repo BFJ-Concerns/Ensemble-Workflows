@@ -1042,16 +1042,21 @@ The fields present throughout a record's lifetime are:
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
     `code`, `type`, `message` and attribution `reason` and `source`, or
-    `null`), `session_id`, `exit_code`, `signal`, and the tail of `stderr`
-    where there was any.
+    `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
+    where there was any, and `task_file` (its `path` and the task's
+    `bytes`) where the task was too long to send whole and went to the
+    worker as a file.
     An agy attempt that sent its message supplies `diagnostics.agy`: the
     `session_id`, the turn's `stop_reason` (`null` without a prompt
     reply), the JSON-RPC `error` (`code` and `message`) where agy answered
     the prompt with one, and `prompt_cut` (`kept_bytes`, `cut_bytes` and
     the `record` that shows the cut) where the turn replied and agy's own
-    record shows it cut the turn's message. A turn that ended without a
-    reply carries no `prompt_cut`, and an attempt that sent nothing
-    (`agy-message-too-long`) carries no `diagnostics.agy`.
+    record shows it cut the turn's message, and `task_file` (its `path`
+    and the task's `bytes`) where the task was too long to send whole and
+    went to the worker as a file. A turn that ended without a reply
+    carries no `prompt_cut`, and an attempt that sent nothing
+    (`agy-message-too-long`) carries no `diagnostics.agy`. The agent
+    record's `prompt` holds the whole task either way.
     A failed Claude launch supplies `diagnostics.claudeLaunch`: `failure`
     keeps the launch's account, and `cleanupConfirmed` says whether it was
     safe to reject after teardown. `command` contains the dispatch command's `ok`, `exitCode`, `signal`, `stdout` and

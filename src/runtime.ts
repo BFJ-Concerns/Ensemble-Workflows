@@ -131,7 +131,11 @@ import { assertZCodePromptFits } from "./zcode-engine.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
 
-/** Refuses before spawn a prompt the target's engine cannot be given whole; zcode and agy bound one. */
+/**
+ * Refuses before spawn a call the target's engine cannot be given: zcode
+ * and agy bound one message, and send a task past the bound as a file, so
+ * only a schema too long for the bound on its own is refused.
+ */
 function assertPromptFits(engine: EngineName, prompt: string, schema: JsonSchema | undefined): void {
   if (engine === "zcode") assertZCodePromptFits(prompt, schema);
   if (engine === "agy") assertAgyPromptFits(prompt, schema);

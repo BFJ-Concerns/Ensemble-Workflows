@@ -39,12 +39,21 @@ import { Scheduler } from "./scheduler.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 import { NoWorkerScopes } from "./worker-scopes.js";
 import {
+  deliverableMessage,
+  taskFileDiagnostics,
+  taskFilePathOfLength,
+  TaskFiles,
+  type DeliverableMessage,
+  type TaskFile
+} from "./task-files.js";
+import {
   carriedFailure,
   inSessionCorrection,
   laterTurnPrompt,
   LONGEST_CARRIED_FAILURE,
   openingPrompt,
-  previousFailureNotice
+  previousFailureNotice,
+  taskFilePointer
 } from "./worker-instructions.js";
 
 import type { LeanStartSupport } from "./lean-start.js";
@@ -87,11 +96,13 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   is kept as `deltaText`.
  * - **A message agy would cut is never sent.** agy shows a worker at most
  *   `AGY_USER_REQUEST_BYTES` of a message and cuts the rest without an
- *   error, so a longer prompt is refused before the worker spawns
- *   (`assertAgyPromptFits`), every message is checked again as it is sent,
- *   and a turn agy's own record shows it cut fails rather than answering
- *   (`agy-prompt-cut`). A held session never corrects a turn whose message
- *   agy cut: its retry sends the turn again whole.
+ *   error, so a message whose task would take it past that bound carries
+ *   the task as a file instead (`task-files.ts`). A call whose message
+ *   would not fit even then, its schema alone too long, is refused before
+ *   the worker spawns (`assertAgyPromptFits`); every message is checked
+ *   again as it is sent, and a turn agy's own record shows it cut fails
+ *   rather than answering (`agy-prompt-cut`). A held session never corrects
+ *   a turn whose message agy cut: its retry sends the turn again whole.
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -124,24 +135,38 @@ const AGY_WRAPPER_RESERVE_BYTES = 4_096;
 /** The most bytes of one message the engine sends a worker: what agy shows whole. */
 export const AGY_MESSAGE_BYTES = AGY_USER_REQUEST_BYTES - AGY_WRAPPER_RESERVE_BYTES;
 
+/** Whether agy shows a worker the whole of this message. */
+function agyMessageFits(message: string): boolean {
+  return Buffer.byteLength(message, "utf8") <= AGY_MESSAGE_BYTES;
+}
+
 /**
- * Refuses, before any worker spawns, a prompt agy would not show its worker
- * whole. The bound is judged on the longest message a worker is sent, the
- * opening prompt with room for the longest failure a retry carries; a later
- * turn's prompt and an in-session correction are shorter.
+ * Refuses, before any worker spawns, a call agy could not be sent whole
+ * even with its task in a file: one whose schema alone, with the worker's
+ * instructions, passes the bound. A task of any length fits, since one too
+ * long for the message goes to the worker as a file. The bound is judged on
+ * the longest message a worker is sent, the opening prompt with room for
+ * the longest failure a retry carries and a pointer naming a path as long
+ * as the task file would have; a later turn's prompt and an in-session
+ * correction are shorter.
  */
 export function assertAgyPromptFits(prompt: string, schema: JsonSchema | undefined): void {
-  const longest = (task: string): number => Buffer.byteLength(openingPrompt({
+  const longest = (task: string): string => openingPrompt({
     task, ...(schema !== undefined ? { schema } : {}), previousFailure: LONGEST_CARRIED_FAILURE
-  }), "utf8");
-  if (longest(prompt) <= AGY_MESSAGE_BYTES) return;
-  const room = Math.max(0, AGY_MESSAGE_BYTES - longest(""));
+  });
+  if (agyMessageFits(longest(prompt)) || agyMessageFits(longest(taskFilePointer(taskFilePathOfLength())))) return;
   throw new AgentPromptRejectedError(
-    `the agy engine cannot be given this prompt: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, ` +
-    `its own wrapper included, and cuts the rest without an error; this prompt is ${Buffer.byteLength(prompt, "utf8")} bytes, ` +
-    `and at most ${room} fit${schema !== undefined ? " with its schema" : ""} once the worker's instructions and room for a retry's correction are counted; ` +
-    "shorten it, or dispatch it on an engine that takes longer prompts"
+    `the agy engine cannot be given this call: agy shows a worker at most ${AGY_USER_REQUEST_BYTES} bytes of one message, ` +
+    `its own wrapper included, and cuts the rest without an error; a task too long for that goes to the worker as a file, ` +
+    `but this call's schema is ${Buffer.byteLength(JSON.stringify(schema ?? null), "utf8")} bytes, too long to send even then ` +
+    `once the worker's instructions and room for a retry's correction are counted; shorten the schema, ` +
+    "or dispatch it on an engine that takes longer prompts"
   );
+}
+
+/** A message for agy: the whole task where it fits, else a pointer to the task's file. */
+function agyMessage(task: string, assemble: (task: string) => string, files: TaskFiles): Promise<DeliverableMessage> {
+  return deliverableMessage(task, assemble, agyMessageFits, files);
 }
 
 /**
@@ -439,6 +464,8 @@ interface AgyTurn {
   stops: CommandStop[];
   /** The cut agy's own record shows in the turn's message, or null where it shows none. */
   promptCut: AgyRecordedCut | null;
+  /** The file the turn's task went to, where it was too long to send in the message. */
+  taskFile: TaskFile | null;
 }
 
 /** Track agy's shell commands by tool-call ID, including updates that only name the ID. */
@@ -456,14 +483,16 @@ function trackCommand(commands: Set<string>, { name, toolCallId, status }: JsonO
  * automatic response. The deadline and whitespace bound still apply, and
  * silence after the prompt reply has a bound of its own.
  */
-async function runTurn(worker: AgyWorker, message: string, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
+async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext): Promise<AgyTurn> {
+  const { message, taskFile } = sent;
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
     reply: null, finalText: "", allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
     stops: [],
-    promptCut: null
+    promptCut: null,
+    taskFile
   };
   let stopping: AgyTurnStop | null = null;
   let grace: NodeJS.Timeout | undefined;
@@ -677,7 +706,8 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
         ...(requestError !== undefined ? { error: { code: requestError.code ?? null, message: requestError.message } } : {}),
         ...(turn.promptCut !== null
           ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } }
-          : {})
+          : {}),
+        ...taskFileDiagnostics(turn.taskFile)
       },
       ...unestablishedStopDiagnostics(turn.stops)
     }
@@ -763,6 +793,7 @@ interface AgyInvocationOptions {
   options: EngineTurnOptions;
   cwd: string;
   launch: AgyLaunch;
+  files: TaskFiles;
   onClose: (closed: AgyEngineInvocation) => void;
 }
 
@@ -793,20 +824,21 @@ export class AgyEngineInvocation implements EngineInvocation {
   async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
     if (this.#closed) throw new EngineShutdownError("agy");
     const options = this.#options.options;
-    const message = openingPrompt({
-      task: this.#options.prompt,
+    const sent = await agyMessage(this.#options.prompt, (task) => openingPrompt({
+      task,
       ...(options.schema !== undefined ? { schema: options.schema } : {}),
       ...(context.previousFailure !== undefined ? { previousFailure: carriedFailure(context.previousFailure) } : {})
-    });
-    const unsent = unsentOversizedMessage(message);
+    }), this.#options.files);
+    const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
+    if (this.#closed) throw new EngineShutdownError("agy");
     const worker = await AgyWorker.open(this.#options.launch, workerSettings(this.#options.cwd, options));
     this.#worker = worker;
     try {
       // A close that ran while the worker was opening found nothing to stop.
       if (this.#closed) throw new EngineShutdownError("agy");
       safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
-      const turn = await runTurn(worker, message, options.timeoutMs, context);
+      const turn = await runTurn(worker, sent, options.timeoutMs, context);
       // The containment says whose stop this is: one the run's ending
       // made carries no account for the attempt.
       turn.stops.push(await worker.close());
@@ -844,6 +876,7 @@ interface AgySessionOptions {
   options: EngineTurnOptions;
   cwd: string;
   launch: AgyLaunch;
+  files: TaskFiles;
   observer: EngineSessionObserver | undefined;
   onClose: (closed: AgyWorkerSession) => void;
 }
@@ -879,8 +912,9 @@ class AgyWorkerSession implements EngineWorkerSession {
         const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
         // A turn that would be sent whole is checked before any worker opens for it.
         if (!turnDelivered || failure === undefined) {
-          const unsent = unsentOversizedMessage(this.#turnMessage(prompt, turn.schema, failure));
+          const unsent = unsentOversizedMessage((await this.#turnMessage(prompt, turn.schema, failure)).message);
           if (unsent !== null) return unsent;
+          if (this.#closed) throw new EngineShutdownError("agy");
         }
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
@@ -889,13 +923,14 @@ class AgyWorkerSession implements EngineWorkerSession {
         // correction builds on the message the session holds, so where agy
         // cut that message the turn is sent again whole instead.
         if (await worker.judgeUnjudged() !== null) turnDelivered = false;
-        const message = turnDelivered && failure !== undefined
-          ? inSessionCorrection(failure)
-          : this.#turnMessage(prompt, turn.schema, failure);
-        const unsent = unsentOversizedMessage(message);
+        const sent = turnDelivered && failure !== undefined
+          ? { message: inSessionCorrection(failure), taskFile: null }
+          : await this.#turnMessage(prompt, turn.schema, failure);
+        const unsent = unsentOversizedMessage(sent.message);
         if (unsent !== null) return unsent;
+        if (this.#closed) throw new EngineShutdownError("agy");
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
-        const ran = await runTurn(worker, message, this.#options.options.timeoutMs, context);
+        const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
           // A message agy cut did not reach the worker whole: a retry sends it again rather than correcting it.
           turnDelivered = ran.promptCut === null;
@@ -925,17 +960,21 @@ class AgyWorkerSession implements EngineWorkerSession {
    * A turn's message: the opening prompt for the session's first, which
    * carries the standing instructions, and the later-turn prompt after.
    * An opening resent after a failure it never saw is told of the failure.
+   * A task too long for the message goes to the worker as a file.
    */
-  #turnMessage(prompt: string, schema: JsonSchema | undefined, previousFailure: PreviousAttemptFailure | undefined): string {
-    if (this.#opened) {
-      const message = laterTurnPrompt({ task: prompt, ...(schema !== undefined ? { schema } : {}) });
-      return previousFailure === undefined ? message : `${previousFailureNotice(previousFailure)}\n\n${message}`;
-    }
-    return openingPrompt({
-      task: prompt,
-      ...(schema !== undefined ? { schema } : {}),
-      ...(previousFailure !== undefined ? { previousFailure } : {})
-    });
+  #turnMessage(prompt: string, schema: JsonSchema | undefined, previousFailure: PreviousAttemptFailure | undefined): Promise<DeliverableMessage> {
+    const opened = this.#opened;
+    return agyMessage(prompt, (task) => {
+      if (opened) {
+        const message = laterTurnPrompt({ task, ...(schema !== undefined ? { schema } : {}) });
+        return previousFailure === undefined ? message : `${previousFailureNotice(previousFailure)}\n\n${message}`;
+      }
+      return openingPrompt({
+        task,
+        ...(schema !== undefined ? { schema } : {}),
+        ...(previousFailure !== undefined ? { previousFailure } : {})
+      });
+    }, this.#options.files);
   }
 
   /**
@@ -1046,6 +1085,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   #invocations = new Set<AgyEngineInvocation>();
   #sessions = new Set<AgyWorkerSession>();
   #catalogue: Promise<AgyModelCatalogue> | null = null;
+  #files = new TaskFiles();
   #closed = false;
 
   constructor(options: AgyEngineAdapterOptions = {}) {
@@ -1091,7 +1131,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   createInvocation(prompt: string, options: EngineTurnOptions): EngineInvocation {
     if (this.#closed) throw new EngineShutdownError(this.name);
     const invocation = new AgyEngineInvocation({
-      prompt, options, cwd: options.cwd ?? this.#cwd, launch: this.#launch,
+      prompt, options, cwd: options.cwd ?? this.#cwd, launch: this.#launch, files: this.#files,
       onClose: (closed) => this.#invocations.delete(closed)
     });
     this.#invocations.add(invocation);
@@ -1101,7 +1141,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   createSession(options: EngineTurnOptions, observer?: EngineSessionObserver): EngineWorkerSession {
     if (this.#closed) throw new EngineShutdownError(this.name);
     const session = new AgyWorkerSession({
-      options, cwd: options.cwd ?? this.#cwd, launch: this.#launch, observer,
+      options, cwd: options.cwd ?? this.#cwd, launch: this.#launch, files: this.#files, observer,
       onClose: (closed) => this.#sessions.delete(closed)
     });
     this.#sessions.add(session);
@@ -1116,6 +1156,10 @@ export class AgyEngineAdapter implements EngineAdapter {
       ...[...this.#sessions].map((session) => session.close()),
       this.#catalogue?.catch(() => undefined)
     ]);
-    if (this.#ownsCommands) await this.#launch.commands.close();
+    try {
+      await this.#files.close();
+    } finally {
+      if (this.#ownsCommands) await this.#launch.commands.close();
+    }
   }
 }

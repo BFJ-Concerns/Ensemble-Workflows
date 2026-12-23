@@ -203,6 +203,37 @@ test("ready drains a name change queued behind an older snapshot", { timeout: 30
   }
 });
 
+test("ready settles where every write outlasts the heartbeat", { timeout: 30_000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-status-slow-"));
+  const progress = newProgress();
+  let slow = true;
+  const writer = new StatusFileWriter({ progress, dir, heartbeatMs: 1, fileOperations: {
+    // Each write finishes only after a heartbeat has queued the next one.
+    rename: async (source, destination) => {
+      if (slow) {
+        await new Promise<void>((resolve) => {
+          const stop = progress.onChange(() => { stop(); resolve(); });
+        });
+      }
+      await rename(source, destination);
+    }
+  } });
+  // The writer's own heartbeat does not keep the process alive.
+  const alive = setInterval(() => {}, 1_000);
+  try {
+    assert.equal(await writer.ready(), true, "the run's first snapshot");
+    progress.finish();
+    assert.equal(await writer.ready(), true);
+    assert.equal((JSON.parse(await readFile(writer.path, "utf8")) as ProgressSnapshot).state, "finished");
+  } finally {
+    slow = false;
+    clearInterval(alive);
+    progress.markChanged();
+    await writer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("every published snapshot carries the writer's own liveness evidence and the schema version", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-status-owner-"));
   const writer = new StatusFileWriter({ progress: newProgress(), dir });

@@ -898,6 +898,12 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stderr.write(`[teardown] the archive failed to seal: ${presentOperationalError(error) ?? formatError(error)}\n`);
       }
     } finally {
+      // The sentinel ends the run for whoever is watching it, so the finished
+      // snapshot is published first: asking for it does not wait for the
+      // write, and with recording off nothing else here would. The wait is
+      // for that snapshot and not for later heartbeats, and a status write
+      // that fails never rejects.
+      await statusWriter?.ready();
       // Last, so a supervisor woken by the sentinel finds the archive already
       // sealed — and in its own finally, so a teardown or archive-seal error
       // cannot skip the wake signal. Every terminal transition this launcher

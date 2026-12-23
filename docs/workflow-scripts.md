@@ -1702,7 +1702,8 @@ that waited. A command left running by an attempt that ran out of time holds
 the retry open, and the reply that follows the command's end answers it. A task
 an earlier turn left running holds a later turn open too, but does not answer
 it: the later turn's answer is the worker's reply to its own prompt, and what
-the worker writes when the earlier task ends is not returned. A turn that asks
+the worker writes when the earlier task ends is not returned, even where a
+nudge had to free the worker to write it. A turn that asks
 for the result of such a task can therefore be answered with word that it is
 still running. The task is over by the time that turn returns, so ask again. A
 process that never ends, such as a development server, holds every later turn

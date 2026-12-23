@@ -324,6 +324,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * `null` while no copy of the prompt has been accepted.
    */
   #turnFrom: number | null = null;
+  /** The recovery nudges the session accepted, as typed: each resumes whatever was blocked, an earlier turn's work included. */
+  #nudgeTexts = new Set<string>();
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued: Submission[] = [];
 
@@ -755,6 +757,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    */
   #accept(submission: Submission): void {
     this.#pending = { ...submission, answersTurn: true };
+    if (submission.resumes === true) this.#nudgeTexts.add(submission.message);
     if (submission.carriesTurn) {
       // The copy a redelivery repeats is the turn's own text, without any
       // account of a prompt the valve closed on the way or of a failure.
@@ -792,7 +795,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
   #ownReplies(entries: TranscriptEntry[], answerFrom: number): TranscriptEntry[] {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom);
+    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom, this.#nudgeTexts);
   }
 
   /**
@@ -1599,6 +1602,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#refused = null;
     this.#turn = "unsent";
     this.#turnFrom = null;
+    this.#nudgeTexts.clear();
     this.#deliveryFailure = null;
     this.#queued = [];
     this.#collectFrom(0);

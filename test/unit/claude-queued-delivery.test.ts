@@ -303,6 +303,11 @@ const startsTask = (id: string): object[] => [
   { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: `call-${id}`, name: "Bash", input: { command: "make", description: `build ${id}`, run_in_background: true } }], stop_reason: "tool_use" } },
   { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: `call-${id}`, content: `Command running in background with ID: ${id}.` }] } }
 ];
+/** The rows of the worker stopping task `id` itself, which Claude Code reports in no notification. */
+const stopsTask = (id: string): object[] => [
+  { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: `stop-${id}`, name: "TaskStop", input: { task_id: id } }], stop_reason: "tool_use" } },
+  { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: `stop-${id}`, content: JSON.stringify({ message: `Successfully stopped task: ${id} (make)`, task_id: id }) }] } }
+];
 const ended = (id: string): string => `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>`;
 /** The end of a task, given to a session at rest as a native turn of its own. */
 const wakes = (id: string): object => ({ type: "user", origin: { kind: "task-notification" }, message: { role: "user", content: ended(id) } });
@@ -341,10 +346,12 @@ for (const [name, wake] of [
       if (index === 2) return session.write(user(message), says("the third answer"));
       await session.write(user(message), says("the second answer"));
       session.later(async () => {
+        session.status = BUSY;
         for (const row of wake) {
           await session.write(row);
           await new Promise(resolve => setTimeout(resolve, 10));
         }
+        session.status = IDLE;
       });
     }, SHORT_TURN_MS * 3, async (session) => {
       assert.equal(failed(await session.beginTurn("build it", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
@@ -376,6 +383,44 @@ test("a turn is answered by the reply that covers its own task, whatever an earl
     assert.equal(result.text, "the tests passed");
   });
 });
+
+test("a turn whose own task is stopped while the worker answers an earlier turn's is answered by what follows the stop", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    if (index === 0) return session.write(...startsTask("build1"), says("I'll wait for the build"));
+    await session.write(user(message), ...startsTask("tests"), says("waiting for the tests"));
+    session.later(() => session.write(wakes("build1"), ...stopsTask("tests"), says("the build failed, so I stopped the tests")));
+  }, SHORT_TURN_MS * 3, async (session) => {
+    assert.equal(failed(await session.beginTurn("build it", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+    const result = await session.beginTurn("run the tests", {}).runAttempt({ attempt: 1 });
+    assert.equal(result.attemptFailure, undefined);
+    assert.equal(result.text, "the build failed, so I stopped the tests");
+  });
+});
+
+for (const [name, received] of [
+  ["in a native turn of its own", (nudge: string) => [user(nudge)]],
+  ["in the blocked native turn", (nudge: string) => [enqueued(nudge), ...absorbed(nudge)]]
+] as const) {
+  test(`a nudge that frees an earlier turn's work, received ${name}, leaves the later turn its own answer`, async () => {
+    await withSession(async (session, message, index) => {
+      session.status = IDLE;
+      if (index === 0) return session.write(...startsTask("build1"), says("I'll wait for the build"));
+      if (index === 2) return session.write(...received(message), says("the build is deployed"));
+      await session.write(user(message), says("the second answer"));
+      session.later(async () => {
+        session.status = { status: "idle", state: "blocked", waitingFor: "input needed" };
+        await session.write(wakes("build1"), says("shall I deploy it?", "tool_use"));
+      });
+    }, SHORT_TURN_MS * 3, async (session, plane) => {
+      assert.equal(failed(await session.beginTurn("build it", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+      const result = await session.beginTurn("second", {}).runAttempt({ attempt: 1 });
+      assert.equal(result.attemptFailure, undefined);
+      assert.equal(result.text, "the second answer");
+      assert.equal(plane.messages.length, 3, "the blocked work was nudged once");
+    });
+  });
+}
 
 test("an earlier turn's task that ends while the worker is on a later turn leaves that turn's reply its answer", async () => {
   await withSession(async (session, message, index) => {

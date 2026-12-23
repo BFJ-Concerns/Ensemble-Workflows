@@ -677,15 +677,8 @@ export function outstandingBackgroundTasks(entries: TranscriptEntry[]): Backgrou
     for (const task of startedTasks(entry, toolCalls)) {
       outstanding.set(task.id, task);
     }
-    for (const result of toolResults(entry)) {
-      // Only TaskStop's own result ends a task: the success line quoted by
-      // any other tool's result — a `cat` of this file — ends nothing.
-      if (toolCalls.get(result.toolUseId)?.stops === true) {
-        const stopped = TASK_STOP_RESULT.exec(result.text)?.[1];
-        if (stopped !== undefined && outstanding.has(stopped)) {
-          notified.add(stopped);
-        }
-      }
+    for (const id of stoppedTasks(entry, toolCalls)) {
+      if (outstanding.has(id)) notified.add(id);
     }
     for (const notification of deliveredNotifications(entry)) {
       if (notification.ended && outstanding.has(notification.id)) {
@@ -715,6 +708,18 @@ function startedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, Too
 }
 
 /**
+ * The tasks a row reports the model stopped. Only TaskStop's own result ends
+ * a task: the success line quoted by any other tool's result — a `cat` of
+ * this file — ends nothing.
+ */
+function stoppedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, ToolCall>): string[] {
+  return toolResults(entry).flatMap(({ toolUseId, text }) => {
+    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : undefined;
+    return stopped === undefined ? [] : [stopped];
+  });
+}
+
+/**
  * The transcript with the assistant rows that answer an earlier turn's
  * background tasks blanked, every row keeping its index, so that whatever
  * reads the turn's reply reads only what the worker wrote for this turn.
@@ -726,11 +731,16 @@ function startedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, Too
  * turn is the earlier turn's: one opened, once this turn has a finished
  * reply at or after `answerFrom`, by a notification naming only tasks from
  * before `turnFrom` or from another such native turn. It lasts until a
- * submitted message, or a notification of a task this turn started, reaches
- * the model. A notification the model takes in while still working on this
- * turn opens nothing, and the reply that follows is this turn's.
+ * submitted message, or the ending of a task this turn started (its
+ * notification, or the result of the worker's own `TaskStop`), reaches the
+ * model. A message in `nudges` only resumes the work it finds blocked, so it
+ * ends no such native turn. A notification the model takes in while still
+ * working on this turn opens nothing, and the reply that follows is this
+ * turn's.
  */
-export function repliesToTurn(entries: TranscriptEntry[], turnFrom: number, answerFrom: number): TranscriptEntry[] {
+export function repliesToTurn(
+  entries: TranscriptEntry[], turnFrom: number, answerFrom: number, nudges: ReadonlySet<string>
+): TranscriptEntry[] {
   const toolCalls = new Map<string, ToolCall>();
   const earlierTasks = new Set<string>();
   let replied = false;
@@ -746,7 +756,9 @@ export function repliesToTurn(entries: TranscriptEntry[], turnFrom: number, answ
       for (const task of startedTasks(entry, toolCalls)) earlierTasks.add(task.id);
     }
     const notifications = deliveredNotifications(entry);
-    if (submittedUserText(entry) !== null || notifications.some(({ id }) => !earlierTasks.has(id))) {
+    const submitted = submittedUserText(entry);
+    const reported = [...notifications.map(({ id }) => id), ...stoppedTasks(entry, toolCalls)];
+    if ((submitted !== null && !nudges.has(submitted)) || reported.some((id) => !earlierTasks.has(id))) {
       elsewhere = false;
     } else if (notifications.length > 0 && entry.type === "user" && replied) {
       elsewhere = true;

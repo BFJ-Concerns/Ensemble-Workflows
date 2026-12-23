@@ -22006,13 +22006,8 @@ function outstandingBackgroundTasks(entries) {
     for (const task of startedTasks(entry, toolCalls)) {
       outstanding.set(task.id, task);
     }
-    for (const result of toolResults(entry)) {
-      if (toolCalls.get(result.toolUseId)?.stops === true) {
-        const stopped = TASK_STOP_RESULT.exec(result.text)?.[1];
-        if (stopped !== void 0 && outstanding.has(stopped)) {
-          notified.add(stopped);
-        }
-      }
+    for (const id of stoppedTasks(entry, toolCalls)) {
+      if (outstanding.has(id)) notified.add(id);
     }
     for (const notification of deliveredNotifications(entry)) {
       if (notification.ended && outstanding.has(notification.id)) {
@@ -22034,7 +22029,13 @@ function startedTasks(entry, toolCalls) {
   }
   return tasks;
 }
-function repliesToTurn(entries, turnFrom, answerFrom) {
+function stoppedTasks(entry, toolCalls) {
+  return toolResults(entry).flatMap(({ toolUseId, text }) => {
+    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
+    return stopped === void 0 ? [] : [stopped];
+  });
+}
+function repliesToTurn(entries, turnFrom, answerFrom, nudges) {
   const toolCalls = /* @__PURE__ */ new Map();
   const earlierTasks = /* @__PURE__ */ new Set();
   let replied = false;
@@ -22050,7 +22051,9 @@ function repliesToTurn(entries, turnFrom, answerFrom) {
       for (const task of startedTasks(entry, toolCalls)) earlierTasks.add(task.id);
     }
     const notifications = deliveredNotifications(entry);
-    if (submittedUserText(entry) !== null || notifications.some(({ id }) => !earlierTasks.has(id))) {
+    const submitted = submittedUserText(entry);
+    const reported = [...notifications.map(({ id }) => id), ...stoppedTasks(entry, toolCalls)];
+    if (submitted !== null && !nudges.has(submitted) || reported.some((id) => !earlierTasks.has(id))) {
       elsewhere = false;
     } else if (notifications.length > 0 && entry.type === "user" && replied) {
       elsewhere = true;
@@ -24112,6 +24115,8 @@ var ClaudeEngineInvocation = class {
    * `null` while no copy of the prompt has been accepted.
    */
   #turnFrom = null;
+  /** The recovery nudges the session accepted, as typed: each resumes whatever was blocked, an earlier turn's work included. */
+  #nudgeTexts = /* @__PURE__ */ new Set();
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued = [];
   #pollIntervalMs;
@@ -24458,6 +24463,7 @@ var ClaudeEngineInvocation = class {
    */
   #accept(submission) {
     this.#pending = { ...submission, answersTurn: true };
+    if (submission.resumes === true) this.#nudgeTexts.add(submission.message);
     if (submission.carriesTurn) {
       if (this.#turn === "unsent") {
         this.#acceptedTurnCopy = submission.turnMessage ?? submission.message;
@@ -24488,7 +24494,7 @@ var ClaudeEngineInvocation = class {
   }
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
   #ownReplies(entries, answerFrom) {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom);
+    return repliesToTurn(entries, this.#turnFrom ?? 0, answerFrom, this.#nudgeTexts);
   }
   /**
    * Whether the transcript holds a settled answer, with no message still
@@ -25164,6 +25170,7 @@ var ClaudeEngineInvocation = class {
     this.#refused = null;
     this.#turn = "unsent";
     this.#turnFrom = null;
+    this.#nudgeTexts.clear();
     this.#deliveryFailure = null;
     this.#queued = [];
     this.#collectFrom(0);

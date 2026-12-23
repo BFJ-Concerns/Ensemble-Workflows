@@ -114,7 +114,7 @@ const operator = {
       default_agent: "plan", agents: { build: { system: "operator instructions" }, general: { disabled: true } }
     } },
     { type: "document", path: "/operator/extra.json", info: {
-      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] } } } }
+      providers: { gateway: { models: { proof: { variants: [{ id: "low", body: { b: 2 } }] } } }, variants: { models: {} } }
     } },
     { type: "document", path: "/work/opencode.json", info: {
       providers: { gateway: { settings: { baseURL: "https://checkout.invalid" } }, theirs: {} }, identities: { theirs: {} },
@@ -156,7 +156,7 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
   assert.deepEqual(JSON.parse(text), {
     providers: { gateway: { settings: { baseURL: "https://example.invalid", apiKey: "a {file:key}" }, models: {
       proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1, b: 2 } }, { id: "high" }] }
-    } } },
+    } }, variants: { models: {} } },
     identities: {},
     default_agent: "build",
     // The operator's document outranks the project's on opencode, so its rule comes last.
@@ -205,4 +205,18 @@ test("an opencode 2 lean start that still carries context, or cannot reach its m
     assert.ok(directory, name);
     await assert.rejects(access(directory), { code: "ENOENT" }, name);
   }
+});
+
+test("an opencode 2 lean start is refused where the isolated configuration grants a stripped tool again", async () => {
+  let directory: string | undefined;
+  await assert.rejects(launch({
+    lean: true, strip: ["skills"],
+    run: opencode(async (probe) => {
+      if (probe.OPENCODE_CONFIG_DIR === undefined) return operatorAnswer(probe);
+      directory = probe.OPENCODE_CONFIG_DIR;
+      return { agents: [{ id: "build", permissions: [deny("skill"), allow("skill", "managed")] }] };
+    })
+  }), CapabilityStripUnsupportedError);
+  assert.ok(directory);
+  await assert.rejects(access(directory), { code: "ENOENT" });
 });

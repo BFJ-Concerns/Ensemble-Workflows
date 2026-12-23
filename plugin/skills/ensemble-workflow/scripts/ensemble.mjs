@@ -27429,7 +27429,7 @@ function overlay(base, over) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
-    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" ? overlayVariants(list(existing), list(value)) : value;
+    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }

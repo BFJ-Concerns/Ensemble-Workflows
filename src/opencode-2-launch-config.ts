@@ -168,7 +168,8 @@ function overlay(base: JsonObject, over: JsonObject): JsonObject {
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
     merged[key] = isObject(existing) && isObject(value) ? overlay(existing, value)
-      : key === "variants" ? overlayVariants(list(existing), list(value)) : value;
+      // A provider or a model can bear the name too.
+      : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }

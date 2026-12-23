@@ -36,7 +36,7 @@ test("a read judges only the steps past those already judged, and leaves a line 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const record = path.join(dir, "transcript_full.jsonl");
 
-  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null, modelMessage: null }, "an absent record shows nothing");
+  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null, received: false, modelMessage: null }, "an absent record shows nothing");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE).slice(0, 40));
   const first = await readAgyConversationRecord(record, 0);
@@ -45,5 +45,10 @@ test("a read judges only the steps past those already judged, and leaves a line 
   assert.equal(first.modelMessage, "ok");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE) + "not json\n");
-  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, modelMessage: null }, "an earlier turn's message is not this one's");
+  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, received: false, modelMessage: null }, "an earlier turn's message is not this one's");
+
+  const received = async (judged: number, sent: string): Promise<boolean> => (await readAgyConversationRecord(record, judged, sent)).received;
+  assert.equal(await received(2, "Quote this: \n<truncated 5 bytes>\n and explain it."), true, "the whole message is there");
+  assert.equal(await received(4, "Quote this: \n<truncated 5 bytes>\n and explain it."), false, "it belongs to a turn already judged");
+  assert.equal(await received(0, "Reply with ok.\nBEGIN lorem ipsum dolor"), false, "agy cut it");
 });

@@ -83,6 +83,7 @@ interface TurnState {
   /** Whether the supervisor-facing first-output callback has fired for this turn. */
   firstOutputSeen: boolean;
   onFirstOutput: (() => void) | undefined;
+  onPromptRecorded: TurnStartOptions["onPromptRecorded"];
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
   deltaText: string;
@@ -678,6 +679,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       });
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
+    state.onPromptRecorded = options.onPromptRecorded;
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -1064,6 +1066,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
+      }
+      // Codex emits the prompt as a userMessage item once it has written it
+      // to the thread's history, whatever then becomes of the turn.
+      if (itemType === "userMessage" && speaksForTurn) {
+        try { turn.onPromptRecorded?.(); } catch { /* An observer cannot fail a turn. */ }
       }
       return;
     }
@@ -1454,6 +1461,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       firstOutputSeen: false,
       progress: {},
       onFirstOutput,
+      onPromptRecorded: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
       deltaText: "",

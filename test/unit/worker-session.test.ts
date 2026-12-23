@@ -75,20 +75,27 @@ function spendEvent(
   };
 }
 
+/** One scripted turn: its answer, or the error it fails on, and whether Codex records its prompt first (it does unless told otherwise). */
+type ScriptedTurn = EngineAttemptResult | { fails: Error; promptRecorded: boolean };
+
 class ScriptedTransport implements RuntimeTransport {
   readonly cwd = "/fake/repo";
   readonly openedThreads: ThreadStartOptions[] = [];
   readonly turns: Array<{ threadId: string; prompt: string; options: TurnStartOptions }> = [];
+  /** Failures the next thread openings meet, in order, before one succeeds. */
+  readonly openFailures: Error[] = [];
 
-  #responses: EngineAttemptResult[];
+  #responses: ScriptedTurn[];
   #onTurn: ((result: TurnResult) => void) | undefined;
 
-  constructor(responses: EngineAttemptResult[], onTurn?: (result: TurnResult) => void) {
+  constructor(responses: ScriptedTurn[], onTurn?: (result: TurnResult) => void) {
     this.#responses = [...responses];
     this.#onTurn = onTurn;
   }
 
   async openThread(options: ThreadStartOptions): Promise<string> {
+    const failure = this.openFailures.shift();
+    if (failure !== undefined) throw failure;
     this.openedThreads.push(options);
     return `thread-${this.openedThreads.length}`;
   }
@@ -99,6 +106,11 @@ class ScriptedTransport implements RuntimeTransport {
     if (response === undefined) {
       throw new Error("ScriptedTransport ran out of responses");
     }
+    if ("fails" in response) {
+      if (response.promptRecorded) options.onPromptRecorded?.();
+      throw response.fails;
+    }
+    options.onPromptRecorded?.();
     this.#onTurn?.(response);
     return response;
   }
@@ -181,6 +193,45 @@ test("a session turn's schema failure corrects in-session, on the same thread", 
   assert.equal(transport.turns[1]?.threadId, "thread-1");
   assert.match(transport.turns[1]?.prompt ?? "", /invalid-json/);
   assert.ok(!(transport.turns[1]?.prompt ?? "").includes("produce the flag"));
+  await runtime.close();
+});
+
+test("a codex session whose thread fails to open sends its task when a retry opens one", async () => {
+  const transport = new ScriptedTransport([turnResult("not json at all"), turnResult('{"ok": true}')]);
+  transport.openFailures.push(new Error("thread/start failed: no such luck"));
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3 });
+
+  assert.deepEqual(await session.send("produce the flag", { schema: { type: "object" } }), { ok: true });
+
+  assert.equal(transport.turns.length, 2);
+  assert.match(transport.turns[0]!.prompt, /^produce the flag\n\nA previous attempt failed \(.*\): .*no such luck.* Correct it this time\.$/);
+  // The thread now holds the task, so the next correction names only the failure.
+  assert.match(transport.turns[1]!.prompt, /^A previous attempt failed \(invalid-json\)/);
+  assert.ok(!transport.turns[1]!.prompt.includes("produce the flag"));
+  await runtime.close();
+});
+
+test("a codex session's later turn is retried with its own prompt until the thread holds it", async () => {
+  const transport = new ScriptedTransport([
+    turnResult("first answer"),
+    { fails: new Error("turn/start refused"), promptRecorded: false },
+    { fails: new Error("the stream ended early"), promptRecorded: true },
+    turnResult("second answer")
+  ]);
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3 });
+
+  assert.equal(await session.send("first prompt"), "first answer");
+  assert.equal(await session.send("second prompt"), "second answer");
+
+  assert.equal(transport.openedThreads.length, 1);
+  const [first, refused, resent, corrected] = transport.turns.map((turn) => turn.prompt);
+  assert.equal(first, "first prompt");
+  assert.equal(refused, "second prompt");
+  assert.match(resent!, /^second prompt\n\nA previous attempt failed \(.*\): .*turn\/start refused/);
+  assert.match(corrected!, /^A previous attempt failed \(.*\): .*the stream ended early/);
+  assert.ok(!corrected!.includes("second prompt"));
   await runtime.close();
 });
 

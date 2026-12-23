@@ -1317,8 +1317,10 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
     );
 
     const observed: unknown[] = [];
+    let promptsRecorded = 0;
     const second = await transport.runTurn(threadId, "second turn, live", {
       timeoutMs: 2_000,
+      onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
     assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
@@ -1327,6 +1329,7 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
     // Settled by its own completion, not the straggler's: the fake's turn-2
     // answer arrives only after both turn-1 stragglers have been sent.
     assert.equal(second.text, "the live turn's own answer");
+    assert.equal(promptsRecorded, 1, "the abandoned turn's prompt was taken for the live turn's");
     // The straggler's `model/rerouted` named a model the live turn never
     // ran on; identity gating keeps the served-model slot honest too.
     assert.equal(second.resolvedModel, undefined);
@@ -1352,14 +1355,17 @@ test("a straggler arriving before the live turn learns its id is not learned as 
       TurnTimeoutError
     );
     const observed: unknown[] = [];
+    let promptsRecorded = 0;
     const second = await transport.runTurn(threadId, "second turn, live", {
       timeoutMs: 2_000,
+      onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
     assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
       "the live observer must retain every captured frame, including abandoned-turn stragglers");
     assert.ok(JSON.stringify(observed).includes('"turnId":"turn-1"'));
     assert.equal(second.text, "the live turn's own answer");
+    assert.equal(promptsRecorded, 1, "the abandoned turn's prompt was taken for the live turn's");
   } finally {
     await transport.close();
   }
@@ -2328,6 +2334,7 @@ reader.on("line", (line) => {
         return;
       }
       const stragglers = () => {
+        send({ method: "item/completed", params: { threadId, turnId: "turn-1", item: { type: "userMessage", id: "prompt-1", content: [] } } });
         send({ method: "model/rerouted", params: { threadId, turnId: "turn-1", fromModel: "gpt-live", toModel: "gpt-straggler" } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1" } } });
         send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: false, error: { message: "abandoned turn fell over" } } });
@@ -2344,6 +2351,7 @@ reader.on("line", (line) => {
         setTimeout(stragglers, 50);
       }
       setTimeout(() => {
+        send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { type: "userMessage", id: "prompt-2", content: [] } } });
         send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { itemType: "agentMessage", text: "the live turn's own answer" } } });
         send({ method: "turn/completed", params: { threadId, turn: { id: "turn-2" } } });
       }, 200);

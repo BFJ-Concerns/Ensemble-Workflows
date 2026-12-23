@@ -1234,11 +1234,14 @@ a fresh session if the worker has stopped or tmux is unavailable for the
 correction. A held worker's turn fails with `ClaudeValveError` if tmux is
 unavailable for the correction. Opening delivery also requires tmux.
 
-Codex, opencode and one-shot agy and zcode calls retry with the failure
-appended to the prompt. A held agy session corrects in place while its worker
-lives (see [agy workers](#agy-workers)). A held zcode worker retries in its
-resumed session. The retry includes the task and its schema, if any, when
-ZCode has yet to confirm the turn started.
+opencode and one-shot Codex, agy and zcode calls retry with the failure
+appended to the prompt. A held Codex session retries on its own thread. It is
+sent the failure alone once Codex has recorded the turn's prompt there, and
+the prompt with the failure appended until then, as when the thread failed to
+open or Codex refused the turn. A held agy session corrects in place while
+its worker lives (see [agy workers](#agy-workers)). A held zcode worker
+retries in its resumed session. The retry includes the task and its schema, if
+any, when ZCode has yet to confirm the turn started.
 
 An opencode model absent from the machine registry, a missing model, or an
 unsupported registry variant is refused before worker admission: the call

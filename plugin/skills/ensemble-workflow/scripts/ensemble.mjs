@@ -25052,6 +25052,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       });
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
+    state.onPromptRecorded = options.onPromptRecorded;
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -25365,6 +25366,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
+      }
+      if (itemType === "userMessage" && speaksForTurn) {
+        try {
+          turn.onPromptRecorded?.();
+        } catch {
+        }
       }
       return;
     }
@@ -25688,6 +25695,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       firstOutputSeen: false,
       progress: {},
       onFirstOutput,
+      onPromptRecorded: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
       deltaText: "",
@@ -31299,19 +31307,23 @@ var CodexWorkerSession = class {
     });
   }
   beginTurn(prompt, turn) {
+    let promptRecorded = false;
     return {
-      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context)
+      runAttempt: (context) => this.#runTurnAttempt(prompt, turn.schema, context, promptRecorded, () => {
+        promptRecorded = true;
+      })
     };
   }
-  async #runTurnAttempt(prompt, schema, context) {
+  async #runTurnAttempt(prompt, schema, context, promptRecorded, onPromptRecorded) {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    const message = context.previousFailure === void 0 ? prompt : previousFailureNotice(context.previousFailure);
+    const message = promptRecorded && context.previousFailure !== void 0 ? previousFailureNotice(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
+        onPromptRecorded,
         ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
         ...schema !== void 0 ? { schema: normaliseForCodexOutputSchema(schema) } : {},
         ...this.#options.model !== void 0 ? { model: this.#options.model } : {},

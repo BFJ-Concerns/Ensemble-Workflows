@@ -34,7 +34,8 @@ const workers = new Map();
 let announcement;
 let snapshot;
 let released = false;
-const deadline = Date.now() + (spec.timeoutMs ?? 45_000);
+const limitMs = spec.timeoutMs ?? 45_000;
+const deadline = Date.now() + limitMs;
 async function exists(file) {
   try { await access(file); return true; } catch (error) {
     if (error.code === "ENOENT") return false;
@@ -43,7 +44,7 @@ async function exists(file) {
 }
 try {
   while (!ended) {
-    assert.ok(Date.now() < deadline, `status journey exceeded its deadline\n${stderr}`);
+    assert.ok(Date.now() < deadline, `status journey did not finish within ${limitMs}ms\n${stderr}`);
     const line = stderr.split("\n").find((entry) => entry.startsWith("[status-file] "));
     if (line && !announcement) announcement = JSON.parse(line.slice("[status-file] ".length));
     if (!announcement) { await delay(10); continue; }
@@ -171,6 +172,8 @@ try {
   assert.ok(snapshot, "status file was never read while the launcher lived");
   assert.ok(released, "workflow exited before the consumer observed its settlements");
   assert.equal(await exists(announcement.status_path), false, "status survived normal shutdown");
+  // What the reader never saw of a worker at work, though all it read was right.
+  const unobserved = [];
   for (const expected of spec.workers ?? []) {
     const observed = workers.get(expected.id);
     assert.ok(observed, `worker ${expected.id} was never visible`);
@@ -179,18 +182,18 @@ try {
       if (["queued", "worktree", "growth", "live", "admissionGate"].includes(key)) continue;
       assert.deepEqual(agent[key], value, `worker ${expected.id}: ${key}`);
     }
-    if (expected.queued) assert.ok(observed.states.includes("queued"));
+    if (expected.queued && !observed.states.includes("queued")) unobserved.push(`worker ${expected.id} was never seen queued`);
     if (expected.admissionGate) assert.ok(observed.admissionWaits.some((wait) => wait.gate === expected.admissionGate),
       `worker ${expected.id} never published ${expected.admissionGate}`);
-    if (expected.growth) assert.ok(observed.evidenceTimes.length > 1);
+    if (expected.growth && observed.evidenceTimes.length <= 1) unobserved.push(`worker ${expected.id} was never seen to make progress`);
     if (expected.worktree) {
       assert.ok(path.isAbsolute(agent.worktree));
-      assert.ok(observed.worktreeReadable, "worktree was never readable while running");
+      if (!observed.worktreeReadable) unobserved.push(`worker ${expected.id}'s worktree was never readable while running`);
     }
     if (expected.live) {
       assert.ok(agent.resolvedModel && agent.resolvedEffort && agent.transcript);
       assert.ok(agent.spent > 0, "live worker's own usage never appeared");
-      assert.ok(observed.liveRecordMatched, "transcript never matched its agent record while running");
+      if (!observed.liveRecordMatched) unobserved.push(`worker ${expected.id}'s transcript never matched its agent record while running`);
     }
     if (spec.recording !== false) {
       const record = JSON.parse(await readFile(path.join(snapshot.archiveDir, "agents", String(agent.id).padStart(6, "0"), "agent.json"), "utf8"));
@@ -213,6 +216,10 @@ try {
   }
   if (spec.retainedCount !== undefined) assert.equal(snapshot.agents.length, spec.retainedCount);
   process.stdout.write(JSON.stringify({ announcement, snapshot, workers: [...workers.entries()], stdout: JSON.parse(stdout), stderr }) + "\n");
+  if (unobserved.length > 0) {
+    process.stderr.write(`${unobserved.join("\n")}\n`);
+    process.exitCode = 3;
+  }
 } finally {
   if (!ended) {
     child.kill("SIGTERM");

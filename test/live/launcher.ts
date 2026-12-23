@@ -76,6 +76,7 @@ export interface ArchivedAgent {
   status: string;
   resolved_cwd: string;
   parse_route: string | null;
+  prompt: string;
   raw_output: string | null;
   validated_output: unknown;
   session: { id: string; turn: number } | null;

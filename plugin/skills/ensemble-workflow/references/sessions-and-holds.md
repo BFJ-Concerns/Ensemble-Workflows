@@ -179,8 +179,14 @@ runs out, when its run ends, and when the run that raised it is found dead
 and its holds are retired. So an answer has taken effect only once a later
 listing shows the hold changed: gone, or carrying a rejection made after
 the answer was put in place. A hold that has gone was not necessarily
-accepted. Where the difference matters, read the run's live status file or
-the `hold_events` in its archive ([run-evidence.md](run-evidence.md)).
+accepted, and the run's live status file cannot say which: it only stops
+listing a hold that has gone, whatever ended it. Where the difference
+matters, read `hold_events` in the run's archive
+([run-evidence.md](run-evidence.md)): an accepted answer has an entry for
+that hold whose `event` is `answered`, with its verdict, and a timeout has
+an entry of its own. With archiving turned off, nothing on disk records an
+acceptance, so answer with `node <launcher> holds answer` and not by hand:
+its exit code, in the table above, reports what became of the answer.
 
 **Whose answer it is.** A hold exists because the decision is not the
 script's. Answer on your own account only a hold the user has delegated to

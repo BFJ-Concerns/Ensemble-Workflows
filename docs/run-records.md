@@ -993,9 +993,9 @@ The fields present throughout a record's lifetime are:
 - `raw_output`: final raw model text, or the latest raw failed output, in which
   text kept from several messages has a line break between them. `null`
   means no output was produced; `""` means the worker answered with empty
-  text. Attempt records use the same convention. An opencode attempt that
+  text. Attempt records use the same convention. An opencode or agy attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
+  there can carry the worker's narration; a Codex or zcode attempt whose turn
   failed or was cut short holds all of it too. One whose answer failed its
   schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.

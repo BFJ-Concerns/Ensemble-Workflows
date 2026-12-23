@@ -1061,6 +1061,10 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else if (turn.finalText.trim().length === 0 && turn.written.all.trim().length > 0) {
+        evidence.attemptFailure = {
+          kind: "empty-output", message: "agy's turn ended with no text after its last tool call, so the worker gave no answer"
+        };
       } else {
         evidence.text = turn.finalText;
       }

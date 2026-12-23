@@ -1766,8 +1766,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   attempt's delta text includes the interim messages, and an attempt whose
   turn fails or is cut short keeps every message in its `raw_output`, each
   starting on a line of its own. A turn that completes with nothing written
-  after its last tool call fails as `empty-output` with an empty `raw_output`;
-  its transcript holds what came before. If agy sends no
+  after its last tool call fails as `empty-output`, and its `raw_output` keeps
+  what came before in the same way. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

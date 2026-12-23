@@ -19420,7 +19420,8 @@ async function cgroupEmpty(directory) {
   try {
     return /^populated 0$/m.test(await readFile5(path10.join(directory, "cgroup.events"), "utf8"));
   } catch (error) {
-    return error.code === "ENOENT";
+    const { code } = error;
+    return code === "ENOENT" || code === "ENODEV";
   }
 }
 async function waitUntil(condition, boundMs) {

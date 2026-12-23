@@ -10,7 +10,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
-import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
@@ -24,7 +24,8 @@ for (const engine of ["claude", "codex"] as const) {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 1_200_000
   }, (t) => untilProcedureFollowed(t, async () => {
     const directory = await mkdtemp(path.join(tmpdir(), `live-agent-records-${engine}-`));
-    const processes: Array<Promise<unknown>> = [];
+    const processes: Array<Promise<ProcessResult>> = [];
+    let failure: unknown;
     const acknowledgements = path.join(directory, "observed");
     const probes: HeldProbe[] = ["first", "queued", "held-first", "held-second"].map((name) => ({
       paths: probePaths(directory, name),
@@ -65,12 +66,16 @@ for (const engine of ["claude", "codex"] as const) {
       );
       const readProcess = runNode([consumer, store, "4", "1100000", acknowledgements], {}, 1_110_000);
       processes.push(runProcess, readProcess);
+      void readProcess.then(
+        (result) => observation.abort(new (result.code === 0 ? EndedWhileHeld : Error)(`independent reader exited while a probe was held: ${result.code}\n${result.stderr}`)),
+        (error: unknown) => observation.abort(error)
+      );
       for (const [index, probe] of probes.entries()) {
         // Until this probe is released, it and every later one keep the run open.
         const holding = probes.slice(index);
         // The reader sees these only while this probe's worker is in its turn.
         const acknowledged = (marker: string): Promise<void> =>
-          waitForAcknowledgement(acknowledgements, marker, readProcess, observation.signal, holding, departures);
+          waitForAcknowledgement(acknowledgements, marker, observation.signal, holding, departures);
         await waitUntilHeld(probe, departures, 210_000, observation.signal, holding);
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(),
           probe.evidence.kind === "marker" ? probe.evidence.content : "");
@@ -115,6 +120,7 @@ for (const engine of ["claude", "codex"] as const) {
       }
     } catch (error) {
       testFailed = true;
+      failure = error;
       throw error;
     } finally {
       try {
@@ -125,8 +131,13 @@ for (const engine of ["claude", "codex"] as const) {
           // A failed run may never create all four records the reader expects.
           await appendFile(acknowledgements, "stop\n");
         } finally {
-          await Promise.allSettled(processes);
+          const ended = await Promise.allSettled(processes);
           await removeTestDirectory(directory, testFailed);
+          // A departed worker makes neither the launcher nor the reader fail.
+          await auditDeparture(failure, ended.map((outcome) => () => {
+            if (outcome.status === "rejected") throw outcome.reason;
+            assert.equal(outcome.value.code, 0, outcome.value.stderr);
+          }));
         }
       }
     }
@@ -134,19 +145,13 @@ for (const engine of ["claude", "codex"] as const) {
 }
 
 async function waitForAcknowledgement(
-  file: string, marker: string, reader: Promise<ProcessResult>, ended: AbortSignal, holding: readonly HeldProbe[], departures: DepartureSource
+  file: string, marker: string, ended: AbortSignal, holding: readonly HeldProbe[], departures: DepartureSource
 ): Promise<void> {
   const limitMs = 120_000;
   const deadline = Date.now() + limitMs;
   while (!(await readFile(file, "utf8")).split("\n").includes(marker)) {
     await assertStillHeld(ended, holding, departures);
     await assertUnlessDeparted(Date.now() < deadline, `independent reader never acknowledged ${marker} within ${limitMs}ms`, holding.slice(0, 1), departures);
-    await Promise.race([
-      delay(100),
-      reader.then((result) => {
-        assert.equal(result.code, 0, result.stderr);
-        assert.fail(`independent reader exited before acknowledging ${marker}`);
-      })
-    ]);
+    await delay(100);
   }
 }

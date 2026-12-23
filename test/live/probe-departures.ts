@@ -114,19 +114,42 @@ export async function assertReplied(output: string, probe: HeldProbe, departures
 }
 
 /**
- * Run checks that concern different workers side by side, each to its end,
- * and return what they gave. A failure that no departure explains is thrown
- * ahead of any departure, so one worker's leaving its procedure hides nothing
- * that went wrong with another.
+ * Run checks that concern different workers side by side, each to its end. A
+ * failure that no departure explains is thrown. A departure is handed back
+ * with what the other checks gave (null for one that gave nothing), so that
+ * the caller judges what it has collected before it throws the departure.
  */
-export async function everyCheck<T>(checks: ReadonlyArray<() => Promise<T>>): Promise<T[]> {
-  const results = await Promise.allSettled(checks.map(async (check) => check()));
-  const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+export async function collectChecks<T>(checks: ReadonlyArray<() => Promise<T>>): Promise<{ results: (T | null)[]; departure: ProcedureNotFollowed | null }> {
+  const settled = await Promise.allSettled(checks.map(async (check) => check()));
+  const errors = settled.flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
   const fault = errors.find((error) => !(error instanceof ProcedureNotFollowed));
   if (fault !== undefined) throw fault;
   const departed = errors as ProcedureNotFollowed[];
-  if (departed.length > 0) throw new ProcedureNotFollowed(departed.map(({ message }) => message).join(" "), { cause: departed[0]!.cause });
-  return results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+  return {
+    results: settled.map((result) => result.status === "fulfilled" ? result.value : null),
+    departure: departed.length === 0 ? null
+      : new ProcedureNotFollowed([...new Set(departed.map(({ message }) => message))].join(" "), { cause: departed[0]!.cause })
+  };
+}
+
+/** {@link collectChecks} for checks that leave nothing further to judge: throws the departure too. */
+export async function everyCheck(checks: ReadonlyArray<() => Promise<void>>): Promise<void> {
+  const { departure } = await collectChecks(checks);
+  if (departure !== null) throw departure;
+}
+
+/**
+ * Before a departure ends a test, ask what else ran alongside whether it had
+ * failed: each of `audits` throws where it had. Any other `error` stands.
+ */
+export async function auditDeparture(error: unknown, audits: ReadonlyArray<() => void | Promise<void>>): Promise<void> {
+  if (!(error instanceof ProcedureNotFollowed)) return;
+  for (const audit of audits) await audit();
+}
+
+/** Throw the failure of a run that ended by failing, and nothing for one that is going on or merely ended. */
+export function assertRunSound(ended: AbortSignal): void {
+  if (ended.aborted && !(ended.reason instanceof EndedWhileHeld)) throw ended.reason;
 }
 
 /**
@@ -135,9 +158,8 @@ export async function everyCheck<T>(checks: ReadonlyArray<() => Promise<T>>): Pr
  * explains its end. A run that failed throws its own failure.
  */
 export async function assertStillHeld(ended: AbortSignal, probes: readonly HeldProbe[], departures: DepartureSource): Promise<void> {
-  if (!ended.aborted) return;
-  if (!(ended.reason instanceof EndedWhileHeld)) throw ended.reason;
-  await assertUnlessDeparted(false, ended.reason.message, probes, departures);
+  assertRunSound(ended);
+  if (ended.aborted) await assertUnlessDeparted(false, (ended.reason as EndedWhileHeld).message, probes, departures);
 }
 
 /**

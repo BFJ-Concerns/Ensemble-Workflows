@@ -12,12 +12,14 @@ import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
 import type { HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
-import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import type { DepartureSource } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const consumer = path.resolve("test/consumers/read-live-status.mjs");
+/** How the reader exits where all it read was right and a worker ended before it was seen at work. */
+const UNOBSERVED_EXIT_CODE = 3;
 
 for (const engine of ["claude", "codex"] as const) {
   test(`live ${engine} status alone supervises queued, isolated and held workers`, {
@@ -35,6 +37,7 @@ for (const engine of ["claude", "codex"] as const) {
       holdLimitSeconds: 120
     }));
     let reader: Promise<ProcessResult> | undefined;
+    let failure: unknown;
     let testFailed = false;
     try {
       await mkdir(repo);
@@ -87,7 +90,7 @@ for (const engine of ["claude", "codex"] as const) {
       }, 1_110_000);
       const exited = new AbortController();
       void reader.then(
-        ({ code, stderr }) => exited.abort(new (code === 0 ? EndedWhileHeld : Error)(`status reader exited before its observation: ${code}\n${stderr}`)),
+        ({ code, stderr }) => exited.abort(new (code === 0 || code === UNOBSERVED_EXIT_CODE ? EndedWhileHeld : Error)(`status reader exited before its observation: ${code}\n${stderr}`)),
         (error: unknown) => exited.abort(error)
       );
       for (const [index, probe] of probes.entries()) {
@@ -126,11 +129,17 @@ for (const engine of ["claude", "codex"] as const) {
       else assert.notEqual(held[0][1].latest.transcript, held[1][1].latest.transcript);
     } catch (error) {
       testFailed = true;
+      failure = error;
       throw error;
     } finally {
       await Promise.all(probes.map((probe) => writeFile(probe.paths.release, "")));
-      if (reader) await Promise.allSettled([reader]);
+      const [ended] = await Promise.allSettled(reader ? [reader] : []);
       await removeTestDirectory(directory, testFailed);
+      await auditDeparture(failure, [() => {
+        if (ended?.status === "rejected") throw ended.reason;
+        // A worker that departed may end too soon for the reader to see it at work, and nothing worse.
+        if (ended?.value.code !== UNOBSERVED_EXIT_CODE) assert.equal(ended?.value.code, 0, ended?.value.stderr);
+      }]);
     }
   }));
 }

@@ -15,7 +15,7 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { containingSlice, parentSlice } from "../../src/worker-scopes.js";
 
 import { heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
-import { EndedWhileHeld, archivedDepartures, assertReplied, assertStillHeld, assertUnlessDeparted, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, archivedDepartures, assertReplied, assertRunSound, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { assertWorkersHadCredentials, credentialRefusal } from "./worker-credentials.js";
 
 const execFileAsync = promisify(execFile);
@@ -157,6 +157,7 @@ test("the built launcher preserves an owned supervisor and sibling while moving 
     assert.equal((await supervisorLifecycle(env.CLAUDE_CONFIG_DIR!)).filter(row => row.event === "start").length, 1, "the private home had more than one daemon startup");
   } catch (error) {
     testFailed = true;
+    await auditDeparture(error, runs.map(({ ended }) => () => { assertRunSound(ended); }));
     throw error;
   } finally {
     await Promise.all([first, sibling].map((probe) => writeFile(probe.paths.release, "")));

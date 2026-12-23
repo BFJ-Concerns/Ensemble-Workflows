@@ -6,9 +6,10 @@ import test from "node:test";
 
 import { heldProbePrompt, probePaths, type HeldProbe } from "../live/held-worker-probes.js";
 import {
-  EndedWhileHeld, ProcedureNotFollowed, archivedDepartures, assertReplied, assertStillHeld, assertUnlessDeparted, claudeSessionDepartures,
-  everyCheck, untilProcedureFollowed, waitUntilHeld, type DepartureSource
+  EndedWhileHeld, ProcedureNotFollowed, archivedDepartures, assertReplied, assertRunSound, assertStillHeld, assertUnlessDeparted, auditDeparture,
+  claudeSessionDepartures, collectChecks, everyCheck, untilProcedureFollowed, waitUntilHeld, type DepartureSource
 } from "../live/probe-departures.js";
+import { assertScopeGrouping, assertScopesKept } from "../live/scope-grouping.js";
 
 const START = Date.parse("2026-12-23T12:00:00Z");
 const DECLINED = "I can’t run the requested shell commands.";
@@ -205,7 +206,10 @@ test("one worker's departure hides nothing that went wrong with another", () =>
       assert.equal(runs, 1);
     }
     await assert.rejects(everyCheck([() => assertReplied(output, declined, departures, "lost", 0), async () => undefined]), ProcedureNotFollowed);
-    assert.deepEqual(await everyCheck([async () => 1, async () => 2]), [1, 2]);
+    const collected = await collectChecks([async () => 1, async () => { throw new ProcedureNotFollowed("declined"); }, async () => 3]);
+    assert.deepEqual(collected.results, [1, null, 3]);
+    assert.ok(collected.departure instanceof ProcedureNotFollowed);
+    assert.equal((await collectChecks([async () => 1])).departure, null);
 
     // One departure accounts for one missing worker, not for two, nor for the end of a run another should hold.
     const both = [declined, lost];
@@ -213,3 +217,27 @@ test("one worker's departure hides nothing that went wrong with another", () =>
     await assert.rejects(assertUnlessDeparted(false, "both are gone", both, departures, { settlementMs: 25 }),
       { constructor: Error, message: /^both are gone \(within a further 25ms, 1 of the 2 departures/ });
   }));
+
+test("a departure gives way to the failure of anything that ran alongside", async () => {
+  const departure = new ProcedureNotFollowed("The worker declined.");
+  const crashed = new Error("live transcript lost previously read bytes");
+  const audit = () => { assertRunSound(AbortSignal.abort(crashed)); };
+  await assert.rejects(auditDeparture(departure, [() => undefined, audit]), (error) => error === crashed);
+  await auditDeparture(departure, [() => { assertRunSound(AbortSignal.abort(new EndedWhileHeld("ended"))); }, () => { assertRunSound(new AbortController().signal); }]);
+  // A test failing for a reason of its own keeps that reason.
+  await auditDeparture(new Error("its own"), [audit]);
+});
+
+test("scopes are judged among the workers that wrote theirs", () => {
+  const engines = ["claude", "claude", "codex", "codex"];
+  assertScopeGrouping(["a", "b", "c", "c"], engines, "worker");
+  assertScopeGrouping(["a", "a", "a", "a"], engines, "run");
+  assertScopeGrouping([null, "b", null, "c"], engines, "worker");
+  assertScopesKept(["a", "b", null], ["a", null, "c"]);
+  for (const [groups, grouping] of [
+    [[null, "b", "c", "d"], "worker"], [["a", "a", "c", null], "worker"], [[null, "c", "c", "c"], "worker"], [[null, "a", "a", "b"], "run"]
+  ] as const) {
+    assert.throws(() => assertScopeGrouping(groups, engines, grouping), /should (share a scope|have scopes of their own)/, JSON.stringify(groups));
+  }
+  assert.throws(() => assertScopesKept(["a", "b"], [null, "c"]), /held session 1 changed scope between turns/);
+});

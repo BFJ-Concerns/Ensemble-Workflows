@@ -16784,8 +16784,8 @@ function readHarnessPackageMetadata(fromUrl) {
 
 // src/harness-version.ts
 function harnessVersion(fromUrl = import.meta.url) {
-  if ("0.4.3".trim().length > 0) {
-    return "0.4.3".trim();
+  if ("0.4.4".trim().length > 0) {
+    return "0.4.4".trim();
   }
   const version2 = readHarnessPackageMetadata(fromUrl).version;
   return typeof version2 === "string" && version2.trim().length > 0 ? version2.trim() : "0.0.0";
@@ -17317,14 +17317,16 @@ function buildCostRollup(agents) {
       } else {
         for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
       }
-      for (const [bucket, reason] of gaps) {
+      const leaveOut = (bucket, reason) => {
         bucket.unobserved.push({
           agent: agent.id,
           attempt: attempt.attempt,
           reason,
           measured: measured.has(bucket) ? "partial" : "none"
         });
-      }
+      };
+      for (const [bucket, reason] of gaps) leaveOut(bucket, reason);
+      if (ending !== "settled") for (const bucket of new Set(unread)) leaveOut(bucket, "subagents-unread");
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");
@@ -20534,6 +20536,30 @@ function resolveLeanStart(engine, support) {
     throw new LeanStartUnsupportedError(engine, support?.detail ?? "the engine declares no lean-start route");
   }
   return { route: support.route, detail: support.detail };
+}
+
+// src/attempt-tally.ts
+var UNUSABLE_ANSWER_KINDS = /* @__PURE__ */ new Set(["invalid-json", "schema-validation"]);
+var LOST_BEFORE_ANSWERING_KINDS = /* @__PURE__ */ new Set([
+  "AppServerExitedError",
+  "claude-registration-timeout",
+  "claude-first-life-timeout"
+]);
+function tallyAttempts(attempts) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const attempt of attempts) {
+    const word = attemptTallyWord(attempt);
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  return [...counts].map(([ending, count]) => ({ ending, attempts: count }));
+}
+function attemptTallyWord({ status, failure, classification }) {
+  const kind = failure?.kind ?? "";
+  if (status === "complete" || UNUSABLE_ANSWER_KINDS.has(kind)) return "answered";
+  if (isTimeoutFailureKind(kind)) return "timed out";
+  if (isWorkerLossFailureKind(kind) || LOST_BEFORE_ANSWERING_KINDS.has(kind)) return "lost";
+  if (classification?.class === "output") return "ended with no answer";
+  return classification?.class === "availability" ? "refused" : "failed";
 }
 
 // src/credential-refusal.ts
@@ -30287,6 +30313,8 @@ function replyCutShort(finish) {
 // src/opencode-engine.ts
 var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OPENCODE_COMMAND_TIMEOUT_MS = 3e4;
+var STOP_HOLD_MS = 1e4;
+var STOPPED_SUBAGENT_READ_MS = 5e3;
 var OpenCodeCliRunner = class {
   #bin;
   #killGraceMs;
@@ -30430,12 +30458,12 @@ var OpenCodeCliRunner = class {
       return { ...read, failure: messageOf3(error) };
     }
   }
-  async deleteSession(sessionId, cwd, onCommandStop) {
+  async deleteSession(sessionId, cwd, onCommandStop, timeoutMs = STOP_HOLD_MS) {
     try {
       const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
       const { openTurns } = await this.#installedRelease(cwd, supervision);
       if (openTurns === void 0) return null;
-      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", timeoutMs);
       return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
     } catch (error) {
       return messageOf3(error);
@@ -30543,6 +30571,8 @@ var OpenCodeEngineInvocation = class {
   #reportedUsage = null;
   #budgetEventCounter = 0;
   #abortController = new AbortController();
+  /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
+  #stopHeldMs = 0;
   #closePromise = null;
   #settlement = null;
   #onClose;
@@ -30587,6 +30617,7 @@ var OpenCodeEngineInvocation = class {
   }
   async #runAttempt(context, onCommandStop) {
     this.#reportedUsage = null;
+    this.#stopHeldMs = 0;
     let streamBuffer = "";
     const streamEvents = [];
     let streamSessionId = null;
@@ -30641,13 +30672,10 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
+    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop, true) : { events: [] };
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const timeoutMs = run.deadlineExpired ? this.#options.timeoutMs : void 0;
     if (run.whitespaceLimitReached || timeoutMs !== void 0) {
@@ -30741,10 +30769,7 @@ var OpenCodeEngineInvocation = class {
       }
     }
     if (this.#abortController.signal.aborted) {
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const exported = assistantMessages(exportData);
     const exportedText = writtenText(exportData);
@@ -30823,12 +30848,60 @@ var OpenCodeEngineInvocation = class {
     };
   }
   /**
+   * A cancelled worker's shutdown, with what it had written and, where its
+   * subagents were asked after, what they spent. Without them the runtime's
+   * own account of the attempt's streamed usage is whole.
+   */
+  #cancellation(run, parsedRun, sessionId, usage2, subagents) {
+    const text = streamedMessageText(parsedRun.events);
+    const error = new EngineShutdownError("opencode");
+    if (subagents.diagnostic !== void 0) {
+      const { tokenUsageEvents } = this.#attemptEvidence(parsedRun, null, sessionId, usage2, subagents, false);
+      attachFailedTurnResult(error, {
+        text,
+        resolvedModel: this.#providerModel,
+        deltaText: text,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        tokenUsageEvents,
+        diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } }
+      });
+    }
+    return attachWorkerExitStatus(attachPartialWorkerText(error, text), { exitCode: run.exitCode, signal: run.signal });
+  }
+  /**
+   * What `read` learns from opencode. Where the worker was `stopped`, by
+   * cancellation or by a bound of its own, the reading has
+   * `STOPPED_SUBAGENT_READ_MS`; a cancellation that lands while it runs gives
+   * it that long from then. `cutShort` says it used them up.
+   */
+  async #readWithinStop(stopped, read) {
+    const cancelled = this.#abortController.signal;
+    const limit = new AbortController();
+    let heldFrom;
+    let timer;
+    const hold = () => {
+      heldFrom = Date.now();
+      timer = setTimeout(() => limit.abort(), STOPPED_SUBAGENT_READ_MS);
+    };
+    if (stopped || cancelled.aborted) hold();
+    else cancelled.addEventListener("abort", hold, { once: true });
+    try {
+      return { value: await read(limit.signal), cutShort: limit.signal.aborted };
+    } finally {
+      cancelled.removeEventListener("abort", hold);
+      clearTimeout(timer);
+      if (heldFrom !== void 0) this.#stopHeldMs = Math.min(Date.now() - heldFrom, STOPPED_SUBAGENT_READ_MS);
+    }
+  }
+  /**
    * What the worker's subagents spent, announced as it is learnt. opencode
    * runs each subagent in a session of its own, whose calls the worker's
    * stream and export leave out and which can be on another model.
    */
-  async #subagentSpend({ events, sessionId }, context, onCommandStop) {
-    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+  async #subagentSpend({ events, sessionId }, context, onCommandStop, stopped = false) {
+    if (this.#options.strip?.includes("agents") === true) return { events: [] };
     if (sessionId === null) {
       if (!events.some(isProgressEvent)) return { events: [] };
       return { events: [], diagnostic: {
@@ -30836,8 +30909,8 @@ var OpenCodeEngineInvocation = class {
         error: "opencode did not name the worker's session, so its subagents could not be looked for"
       } };
     }
-    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    const { failure } = read;
+    const { value: read, cutShort } = await this.#readWithinStop(stopped, (signal) => this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
+    const failure = read.failure !== void 0 && cutShort ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1e3} seconds` : read.failure;
     if (read.sessions.length === 0) {
       return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };
     }
@@ -30878,7 +30951,7 @@ var OpenCodeEngineInvocation = class {
       owner = "opencode session of unknown id";
       reason = `its turn was cut off before opencode named the session. If it is there, opencode's background service will resume it when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, and clear it with \`opencode --standalone session delete <id>\``;
     } else {
-      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop, STOP_HOLD_MS - this.#stopHeldMs);
       if (prevented === null) return;
       owner = `opencode session ${sessionId}`;
       const [state, resumption] = run.turnLeftOpen === true ? ["its turn was cut off", "will resume it"] : ["opencode did not record that its turn ended", "may resume it"];
@@ -34583,7 +34656,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
       if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
-        if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
+        const decision = agentRecord.attempts.at(-1)?.chainDecision;
+        if (decision === "exhausted" || decision === "advanced" && this.#runSettlementCause(error) === null && !(error instanceof BudgetExceededError) && !(error instanceof SessionClosedError)) {
           this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
@@ -34640,16 +34714,19 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /**
    * The failure notice. Under a declared chain it also carries how many
    * targets the call reached — the call's own target and one more per
-   * advance, read from the attempts' own decisions — so an exhausted chain
-   * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared. `unanswered`
-   * marks a call leaving as the refusal of its last target, which spent no
-   * attempt.
+   * advance, read from the attempts' own decisions — and, once the chain
+   * advanced, how the call's own target was lost, so an exhausted chain
+   * reads as its first and last targets' failures beside the count, never
+   * as a new failure of its own. Both are null where no chain was declared.
+   * `leaves` says the call throws `thrown` rather than resolving a value:
+   * its last target may then have failed before any attempt was numbered,
+   * and `thrown` alone says how.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown, unanswered = false) {
-    const failure = settledFailureAccount(agentRecord);
+  #announceFailure(engine, identity, agentId, agentRecord, thrown, leaves = false) {
+    const unattempted = leaves && agentRecord.attempts.at(-1)?.chainDecision === "advanced";
+    const failure = unattempted ? failureFromError(thrown) : settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
-    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const [declared] = advancesOf(agentRecord);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -34658,9 +34735,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
         phase: identity.phase,
         status: agentRecord.status,
         attempts: agentRecord.attempts.length,
-        answeredAttempts: agentRecord.attempts.length - refusedTargets,
-        refusedTargets,
-        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord),
+        attemptEndings: tallyAttempts(agentRecord.attempts),
+        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord) + (unattempted ? 1 : 0),
+        leaves,
+        firstTarget: declared === void 0 ? null : { target: declared.target, failure: declared.failure },
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
@@ -43686,7 +43764,7 @@ async function runEnsembleCli(argv, options = {}) {
         return;
       }
       if (event.method.endsWith("/agentFailed")) {
-        if (invocation.kind === "agent") {
+        if (invocation.kind === "agent" && event.params.leaves !== true) {
           return;
         }
         const engine = event.method.slice(0, -"/agentFailed".length);
@@ -43700,10 +43778,11 @@ async function runEnsembleCli(argv, options = {}) {
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
         const account = diagnosis ?? `${kind}: ${message}`;
-        const answered = typeof event.params.answeredAttempts === "number" ? event.params.answeredAttempts : attempts;
-        const refused2 = typeof event.params.refusedTargets === "number" ? event.params.refusedTargets : 0;
-        const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused2} refused target${refused2 === 1 ? "" : "s"}`;
-        const outcome = targetsTried !== null && targetsTried > 1 ? `${chainCount} across ${targetsTried} chain targets \u2014 the last target's failure: ${account}` : `${count} \u2014 ${account}`;
+        const endings = (Array.isArray(event.params.attemptEndings) ? event.params.attemptEndings : []).map(({ attempts: ended, ending: ending2 }) => `${ended} ${ending2}`).join(", ");
+        const first = event.params.firstTarget;
+        const firstKind = typeof first?.failure?.kind === "string" ? boundedEvidence(first.failure.kind) : "unknown";
+        const firstMessage = typeof first?.failure?.message === "string" ? boundedFailure(first.failure.message, recordFileOf(event)) : "";
+        const outcome = targetsTried !== null && targetsTried > 1 ? `${count} (${endings}) across ${targetsTried} chain targets \u2014 the first target's failure, on ${targetName(first?.target)}: ${firstKind}: ${firstMessage}; the last target's failure: ${account}` : `${count} \u2014 ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}
 `);
         return;
@@ -44179,7 +44258,7 @@ function reportSingleFamily(runtime, stderr) {
   const judgement = runtime?.singleFamily?.() ?? null;
   if (judgement !== null) {
     const workers = judgement.workers === 1 ? "1 worker" : `all ${judgement.workers} workers`;
-    stderr.write(`[single-family] ${workers} resolved onto one model family: ${judgement.family}
+    stderr.write(`[single-family] ${workers} resolved onto one model family at dispatch: ${judgement.family}
 `);
   }
   return judgement;

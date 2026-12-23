@@ -385,8 +385,10 @@ Each attempt is one run of the opencode CLI.
   provider, charged for its own input, and spend counts the input of
   every step. A worker that makes many tool calls spends far more than
   its prompt and its answer hold. The calls of a worker's own subagents
-  are added when each attempt ends, so until then a worker that delegates
-  has cost more than the run's budget shows.
+  are added when each attempt ends, one a stopped run cut short included,
+  so until then a worker that delegates has cost more than the run's budget
+  shows. Where they could not be read, the run record's cost roll-up says
+  `subagents-unread`.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`

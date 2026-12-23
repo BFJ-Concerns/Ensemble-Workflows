@@ -51,7 +51,7 @@ function withoutUnpinnedNotice(stderr: string): string {
 }
 
 function withoutSingleFamilyNotice(stderr: string): string {
-  const notice = /^\[single-family\] 1 worker resolved onto one model family: [^\r\n]*\S[^\r\n]*\n/gm;
+  const notice = /^\[single-family\] 1 worker resolved onto one model family at dispatch: [^\r\n]*\S[^\r\n]*\n/gm;
   const matches = stderr.match(notice) ?? [];
   assert.equal(matches.length, 1, `expected exactly one single-family notice, got:\n${stderr}`);
   return stderr.replace(notice, "");

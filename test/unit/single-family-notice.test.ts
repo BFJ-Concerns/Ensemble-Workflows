@@ -213,7 +213,7 @@ test("a run whose workers all resolved onto one family says so on stderr at its 
   const run = await runTwoWorkerWorkflow({ model_families: { "house-model": "claude" } });
   assert.equal(run.exitCode, 0, run.stderr);
   const notices = run.stderr.split("\n").filter((line) => line.startsWith("[single-family] "));
-  assert.deepEqual(notices, ["[single-family] all 2 workers resolved onto one model family: claude"]);
+  assert.deepEqual(notices, ["[single-family] all 2 workers resolved onto one model family at dispatch: claude"]);
   assert.equal(run.manifest.single_family_notice, true);
   assert.deepEqual(run.manifest.single_family, { family: "claude", workers: 2 });
 });
@@ -236,6 +236,37 @@ test("the machine file turns the single-family notice off", async () => {
   assert.equal(run.manifest.single_family, null);
 });
 
+test("the notice says its family is the one dispatched to where a fallback entry of another answered", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-single-family-fallback-"));
+  const claude = new ChainEngine("claude", [claudeRefusal(429, "rate_limit_error")]);
+  const codex = new ChainEngine("codex", [answer("done")]);
+  const stdout = new CaptureStream();
+  const stderr = new CaptureStream();
+  try {
+    const workflowPath = path.join(directory, "fallback.workflow.js");
+    await writeFile(workflowPath, [
+      'export const meta = { name: "fallback" };',
+      'const { answeredBy } = await agent("check it", { engine: "claude", model: "claude-opus-5-5", identity: true,',
+      '  fallback: [{ engine: "codex", model: "gpt-6.2-sol" }] });',
+      'return answeredBy.family;'
+    ].join("\n"));
+    const exitCode = await runEnsembleCli([workflowPath], {
+      cwd: directory,
+      env: { XDG_CONFIG_HOME: path.join(directory, "missing-config"), ENSEMBLE_STATUS: "off" },
+      stdout,
+      stderr,
+      runRecordDir: null,
+      createRuntime: async (options) => new EnsembleRuntime({ ...options, engines: new EngineRegistry([claude, codex]), defaultMaxAttempts: 1 })
+    });
+    assert.equal(exitCode, 0, stderr.text());
+    assert.equal(stdout.text(), '"gpt"\n');
+    assert.match(stderr.text(), /^\[codex\] agent 1 answered by fallback entry 0/m);
+    assert.match(stderr.text(), /^\[single-family\] 1 worker resolved onto one model family at dispatch: claude$/m);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a single-agent run whose worker's family is known says so too", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-single-family-agent-"));
   const codex = new ChainEngine("codex", [answer("OK", "gpt-6.1-sol")]);
@@ -252,7 +283,7 @@ test("a single-agent run whose worker's family is known says so too", async () =
     });
     assert.equal(exitCode, 0, stderr.text());
     const notices = stderr.text().split("\n").filter((line) => line.startsWith("[single-family] "));
-    assert.deepEqual(notices, ["[single-family] 1 worker resolved onto one model family: gpt"]);
+    assert.deepEqual(notices, ["[single-family] 1 worker resolved onto one model family at dispatch: gpt"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

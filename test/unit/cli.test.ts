@@ -15,7 +15,7 @@ import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
-import { AppServerExitedError, AppServerSystemError, CodexSubstrateRefusedError, EngineShutdownError, StopUnconfirmedError } from "../../src/errors.js";
+import { AppServerExitedError, AppServerSystemError, ClaudeDispatchError, CodexSubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, StopUnconfirmedError } from "../../src/errors.js";
 import { HoldManager, enumerateHolds } from "../../src/holds.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
@@ -3738,7 +3738,7 @@ test("CLI logs the resolved Codex default and stays quiet when the model is pinn
   assert.equal(
     withoutLocationAnnouncements(unpinnedStderr.text()),
     "[codex] agent 1 (loose) runs unpinned — resolved ambient default: gpt-resolved-default (high effort)\n" +
-      "[single-family] 1 worker resolved onto one model family: gpt\n"
+      "[single-family] 1 worker resolved onto one model family at dispatch: gpt\n"
   );
 
   const pinnedStderr = new CaptureStream();
@@ -4162,7 +4162,7 @@ test("an answer from a fallback entry is announced naming the refused declared t
     "[claude] agent 1 (scout) answered by fallback entry 1 (claude/opus) — refused targets: " +
       "claude/haiku (claude.rate-limit): claude-worker-diagnostic: API Error: Request rejected (429) slow down; " +
       "claude/sonnet (claude.overloaded): claude-worker-diagnostic: API Error: Request rejected (529)\n" +
-      "[single-family] 1 worker resolved onto one model family: claude\n"
+      "[single-family] 1 worker resolved onto one model family at dispatch: claude\n"
   );
 });
 
@@ -4195,7 +4195,7 @@ test("a declared chain left unconsulted by an unrecognised failure says so once,
       "the declared chain (1 entry) advances on availability failures only\n" +
       "[codex] agent 1 (scout) attempt 1 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
       "[codex] agent 1 (scout) attempt 2 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
-      "[single-family] 1 worker resolved onto one model family: gpt\n"
+      "[single-family] 1 worker resolved onto one model family at dispatch: gpt\n"
   );
 });
 
@@ -4288,7 +4288,7 @@ test("a fallback budget refusal retains every earlier refusal in the envelope an
   }
 });
 
-test("an exhausted chain's failure notice names the last target's own failure and how many targets were tried", async () => {
+test("an exhausted chain's failure notice names its first and last targets' failures and how many targets were tried", async () => {
   const result = await runChainScript(
     `
       export const meta = { name: "chain-exhausted-notice" };
@@ -4311,10 +4311,92 @@ test("an exhausted chain's failure notice names the last target's own failure an
   assert.equal(result.stdout, '{"answer":null}\n');
   assert.equal(
     result.stderr,
-    "[claude] agent 1 (scout) failed after 1 answered attempt, 1 refused target across 2 chain targets — " +
+    "[claude] agent 1 (scout) failed after 2 attempts (2 refused) across 2 chain targets — " +
+      "the first target's failure, on claude/haiku: claude-worker-diagnostic: API Error: Request rejected (429); " +
       "the last target's failure: claude-worker-diagnostic: API Error: Request rejected (529)\n" +
-      "[single-family] 1 worker resolved onto one model family: claude\n"
+      "[single-family] 1 worker resolved onto one model family at dispatch: claude\n"
   );
+});
+
+test("an exhausted chain counts each attempt by how it ended, and as answered only where a model answered", async () => {
+  const lost = async (): Promise<EngineAttemptResult> =>
+    ({ ...turn(""), attemptFailure: { kind: "claude-worker-lost", message: "the session is gone" } });
+  const run = (last: Array<() => Promise<EngineAttemptResult>>, schema = "") => runChainScript(
+    `
+      export const meta = { name: "chain-count-notice" };
+      return { answer: await agent("work", {
+        engine: "claude", model: "haiku", label: "scout", ${schema}
+        fallback: [{ engine: "claude", model: "sonnet" }]
+      }) };
+    `,
+    [new ChainEngine("claude", [lost, ...last], 1)],
+    2
+  );
+  const first = "the first target's failure, on claude/haiku: claude-worker-lost: the session is gone; the last target's failure: ";
+
+  const overloaded = claudeRefusal(529, null, "API Error: Request rejected (529)");
+  const refused = await run([overloaded, overloaded]);
+  assert.equal(refused.stdout, '{"answer":null}\n');
+  assert.ok(refused.stderr.includes(`[claude] agent 1 (scout) failed after 3 attempts (1 lost, 2 refused) across 2 chain targets — ${first}claude-worker-diagnostic: API Error: Request rejected (529)\n`), refused.stderr);
+  assert.doesNotMatch(refused.stderr, /answered/);
+
+  const answered = await run([async () => turn("not json"), async () => turn("")], 'schema: { type: "object" },');
+  assert.ok(answered.stderr.includes(`failed after 3 attempts (1 lost, 1 answered, 1 ended with no answer) across 2 chain targets — ${first}`), answered.stderr);
+});
+
+test("only a reply that held an answer counts as answered, and a worker that never came to life as lost", async () => {
+  const failing = (kind: string) => async (): Promise<EngineAttemptResult> =>
+    ({ ...turn(""), attemptFailure: { kind, message: "fixture" } as NonNullable<EngineAttemptResult["attemptFailure"]> });
+  for (const [engine, kind, word] of [
+    ["agy", "agy-invalid-prompt-reply", "ended with no answer"],
+    ["claude", "claude-registration-timeout", "lost"], ["claude", "claude-first-life-timeout", "lost"],
+    ["claude", "claude-prompt-editor", "refused"], ["claude", "claude-poll-timeout", "timed out"],
+    ["agy", "agy-prompt-error", "failed"], ["agy", "agy-quota-reached", "refused"]
+  ] as const) {
+    const { stderr } = await runChainScript(
+      `export const meta = { name: "ending-words" };
+       return await agent("work", { engine: "codex", model: "first", fallback: [{ engine: "${engine}", model: "last" }] });`,
+      [
+        new ChainEngine("codex", [async () => { throw new CodexSubstrateRefusedError(undefined, new Error("gone")); }]),
+        new ChainEngine(engine, [failing(kind)])
+      ],
+      1
+    );
+    assert.ok(stderr.includes(word === "refused" ? "2 attempts (2 refused)" : `2 attempts (1 refused, 1 ${word})`), `${kind}: ${stderr}`);
+  }
+});
+
+test("a single agent whose chain ends in a throw says how its first target was lost", async () => {
+  const refuse = (message: string) => async () => { throw new CodexSubstrateRefusedError(undefined, new Error(message)); };
+  for (const last of ["refuses", "cannot be prepared", "has a worker"] as const) {
+    const stderr = new CaptureStream();
+    const claude = new ChainEngine("claude", last === "has a worker" ? [async () => turn("")] : [
+      async () => { throw new ClaudeDispatchError("last unavailable"); }
+    ]);
+    if (last === "cannot be prepared") {
+      claude.createInvocation = () => { throw new InvalidAgentOptionValueError("effort", "low", "absent"); };
+    }
+    const directory = await mkdtemp(path.join(tmpdir(), "cli-agent-chain-"));
+    try {
+      assert.equal(await runEnsembleCli([
+        "agent", "--engine=codex", "--model=primary", "--fallback", '[{"engine":"claude","model":"last"}]', "--max-attempts", "1", "hello"
+      ], {
+        cwd: directory, stdout: new CaptureStream(), stderr, runRecordDir: null, statusDir: null,
+        createRuntime: async () => new EnsembleRuntime({
+          engines: new EngineRegistry([new ChainEngine("codex", [refuse("primary unavailable")]), claude]), defaultMaxAttempts: 1
+        })
+      }), 1);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    assert.match(stderr.text(), /primary unavailable/, last);
+    const line = stderr.text().split("\n").find((candidate) => candidate.includes("failed after"));
+    if (last === "has a worker") {
+      assert.equal(line, undefined, "the final diagnostic lists every attempt itself");
+      continue;
+    }
+    assert.match(line ?? "", last === "refuses"
+      ? /failed after 2 attempts \(2 refused\) across 2 chain targets — the first target's failure, on codex\/primary: .*primary unavailable; the last target's failure: .*last unavailable/
+      : /failed after 1 attempt \(1 refused\) across 2 chain targets — the first target's failure, on codex\/primary: .*primary unavailable; the last target's failure: InvalidAgentOptionValueError: .*effort/);
+  }
 });
 
 test("the sentinel carries worker outcomes, so `complete` cannot mean every worker failed", async () => {
@@ -5191,7 +5273,7 @@ test("common invocation mistakes give a one-line repair using the invoked launch
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test("chain exhaustion separates pre-spawn refusals from answered attempts", async () => {
+test("chain exhaustion separates pre-spawn refusals from attempts a worker made", async () => {
   for (const terminalRefuses of [false, true]) {
     const directory = await mkdtemp(path.join(tmpdir(), "cli-chain-counts-"));
     try {
@@ -5212,8 +5294,8 @@ test("chain exhaustion separates pre-spawn refusals from answered attempts", asy
         createRuntime: async () => new EnsembleRuntime({ engines: new EngineRegistry([engine]), defaultMaxAttempts: 1 })
       }), 0, stderr.text());
       assert.ok(stderr.text().includes(terminalRefuses
-        ? "0 answered attempts, 2 refused targets across 2 chain targets"
-        : "1 answered attempt, 1 refused target across 2 chain targets"), stderr.text());
+        ? "2 attempts (2 refused) across 2 chain targets"
+        : "2 attempts (1 refused, 1 ended with no answer) across 2 chain targets"), stderr.text());
       assert.equal(engine.dispatches.length, 2);
     } finally { await rm(directory, { recursive: true, force: true }); }
   }

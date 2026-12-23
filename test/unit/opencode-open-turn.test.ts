@@ -100,7 +100,7 @@ for (const undeletable of [false, true]) test(`an opencode 2 worker that does no
     await invocation.close();
     await attempt;
     assert.equal(await turn(), "open");
-    assert.deepEqual(await commands(), [`--standalone session delete ${SESSION}`]);
+    assert.deepEqual(await commands(), [SUBAGENT_READ, `--standalone session delete ${SESSION}`]);
   }, { stuck: true, undeletable });
 });
 
@@ -302,7 +302,8 @@ ${undeletable ? "echo 'the store is locked' >&2; exit 1" : "exit 0"}
         await closing;
         assert.equal(settled instanceof EngineShutdownError, cancelled);
         assert.deepEqual((await readFile(asked, "utf8")).trim().split("\n"), [
-          ...(cancelled ? [] : [`--standalone session export ${SESSION}`, SUBAGENT_READ]),
+          ...(cancelled ? [] : [`--standalone session export ${SESSION}`]),
+          SUBAGENT_READ,
           `--standalone session delete ${SESSION}`
         ]);
         const { diagnostics } = settled instanceof Error ? failedTurnResultOf(settled) ?? {} : settled as EngineAttemptResult;

@@ -1105,8 +1105,10 @@ The fields present throughout a record's lifetime are:
     opencode could not be asked, or never named the worker's session, and the
     usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace
-    supplies `subagent_sessions` alone, and a cancelled one none of these: its
-    subagents are not counted. One stopped for a broken
+    supplies `subagent_sessions` alone, and so does one the run's ending cut
+    short. opencode is given five seconds to tell of the subagents of an
+    attempt stopped in any of these ways, or for a broken retry promise; what
+    it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
     `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
     error opencode was retrying on.
@@ -1468,7 +1470,7 @@ Each leaf has four fields, and a fifth where it applies:
 - `complete`: `true` only when the figures contain all the spend of every
   attempt booked under the leaf, its subagents' included. Read `tokens` and `cost` as totals only when
   it is `true`; otherwise they are a lower bound.
-- `unobserved`: one entry for each attempt whose spend the figures leave out,
+- `unobserved`: an entry for each attempt whose spend the figures leave out,
   ordered by agent and then attempt. It is empty exactly when `complete` is
   `true`. Each entry is `{ agent, attempt, reason, measured }`. `agent` is the
   agent record's `id` and `attempt` the attempt's number: in its `attempts`,
@@ -1488,12 +1490,14 @@ Each leaf has four fields, and a fifth where it applies:
   | `worker-timed-out` | was cut short by a run or turn deadline the runtime enforced, including a timed-out attempt the runtime then retried, so an agent whose record reads `complete` can still name one here |
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
-  | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
+  | `subagents-unread` | has a subagent whose spend could not be read, or may have one opencode did not tell of. It settled with its worker's own usage reported, or was cut short, in which case this entry stands beside the one that says so. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
   | `usage-unreadable` | settled with usage reported for its worker, while the spend of a model call or turn was missing from it or could not be read whole, so only the rest is in the figures. The breakdown on the usage event has `unreadable` |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
 
   An attempt that was cut short has an entry on every leaf it booked under,
-  since a subagent may have been cut off with it. An unread subagent has its
+  since a subagent may have been cut off with it. Where its subagents could
+  not be read either, a second entry with `subagents-unread` follows on the
+  leaf that lacks their spend. An unread subagent has its
   entry under its own model where opencode named that, and otherwise under
   the worker's.
 - `unnamed_subagent_models`: one `{ agent, attempt }` for each attempt whose

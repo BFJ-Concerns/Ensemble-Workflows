@@ -759,6 +759,14 @@ export class ClaudeDeliveryError extends ClaudeWorkerError {}
  */
 export class ClaudeCommandNotSkillError extends ClaudeWorkerError {}
 
+/**
+ * Claude Code took characters that do not show out of a message, so the
+ * worker was given different text or, where Claude Code held the cleaned
+ * text for review, none. Every retry would meet the same cleaning, so the
+ * call settles on it.
+ */
+export class ClaudePromptAlteredError extends ClaudeWorkerError {}
+
 export class ClaudeTranscriptError extends ClaudeWorkerError {}
 
 /**

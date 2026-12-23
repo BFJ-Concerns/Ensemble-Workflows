@@ -8,8 +8,9 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { claudeConfigDirectory, claudeValveDirectory, temporaryDirectory } from "./engine-resources.js";
+import { cleanedCharacters, cleanedPromptAccount, holdsUnseenCharacter } from "./claude-prompt-cleaning.js";
 import { launchEnvironment, SANDBOXED_WORKSPACE_VARIABLE } from "./engine-environment.js";
-import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, markUndispatched, SubstrateRefusedError, untilDispatched } from "./errors.js";
+import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptAlteredError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, markUndispatched, SubstrateRefusedError, untilDispatched } from "./errors.js";
 import { HOLD_SCOPE_ENV, resolveHoldScope } from "./holds.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
@@ -53,6 +54,10 @@ const VALVE_PANE_CAPTURE_TIMEOUT_MS = 2_000;
 const VALVE_ATTACHMENTS = 2;
 /** Between looks for another editor; the copy helper normally finishes inside the first. */
 const PROMPT_EDITOR_CHECK_MS = 500;
+/** How long an idle session may take to show it is running a turn on a message, before its prompt is looked at for the message. */
+const TURN_START_GRACE_MS = 1_500;
+/** How long looking at the prompt for a message after its Enter may take, before the message is taken as submitted. */
+const PROMPT_REVIEW_TIMEOUT_MS = 10_000;
 /** The file Claude Code hands its prompt editor, on the editor's command line. */
 const PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
 /** What Claude Code draws in place of its prompt while an editor has it (measured on 2.1.357). */
@@ -120,7 +125,8 @@ export interface ClaudeControlPlane {
    *   this target or on the next entry of the call's fallback chain, which
    *   is what classing a rejection as the target being unavailable relies on
    *   (`ClaudeDispatchError`, `ClaudeRegistrationTimeoutError`,
-   *   `ClaudePromptEditorError`). A failure
+   *   `ClaudePromptEditorError`). `ClaudePromptAlteredError` alone settles
+   *   the call: Claude Code held a cleaned prompt back. A failure
    *   that leaves a session holding any part of the prompt is never
    *   reported by rejecting.
    * - Rejects with the reason of `options.signal` — the caller cancelled
@@ -141,6 +147,13 @@ export interface ClaudeControlPlane {
    * see `ValveSubmission`.
    */
   steer(handle: ClaudeSessionHandle, message: string, options?: SteerOptions): Promise<ValveSubmission>;
+  /**
+   * Interrupt the turn a session kept with `keepAlive` is running, as
+   * Escape at its prompt does. Best-effort; never throws: the transcript
+   * says whether the turn ended (`interruptedSince`). Optional: without it
+   * a turn nobody wants is followed to its end.
+   */
+  interrupt?(handle: ClaudeSessionHandle): Promise<void>;
   /** Tear the session down (stop + remove). Best-effort; never throws. */
   stop(handle: ClaudeSessionHandle): Promise<void>;
   /** Whether the tmux valve is usable; gates in-session correction and blocked recovery. */
@@ -211,7 +224,10 @@ export type ClaudeToolSurfaceProbe = (request: ClaudeToolSurfaceProbeRequest) =>
  *   the step that failed and what it said, so the turn's failure record
  *   carries the cause. `otherEditor` marks the one where Claude Code never
  *   opened the valve's copy helper as its prompt editor, or somebody already
- *   had the prompt open in an editor.
+ *   had the prompt open in an editor. `keptText` marks the one where Claude
+ *   Code cleaned the message of unseen characters and kept the result in the
+ *   prompt for review instead of submitting it. It is that result, and the
+ *   valve has cleared it from the prompt.
  * - `submitted: true` — the submit keystroke was accepted. A failure the
  *   valve cannot place before that keystroke is reported this way too: a
  *   wrong "not submitted" invites a second copy of a message the session
@@ -223,7 +239,7 @@ export type ClaudeToolSurfaceProbe = (request: ClaudeToolSurfaceProbeRequest) =>
  */
 export type ValveSubmission =
   | { submitted: true; closedInput?: string }
-  | { submitted: false; reason: string; otherEditor?: true; closedInput?: string };
+  | { submitted: false; reason: string; otherEditor?: true; keptText?: string; closedInput?: string };
 
 export interface SteerOptions {
   /**
@@ -238,6 +254,8 @@ export interface SteerOptions {
 export interface ClaudeDispatchOptions {
   /** The opening text submitted by launch; the engine verifies its receipt. */
   prompt: string;
+  /** The caller's own task within `prompt`, which a failure account gives places in. Unset, it is `prompt` itself. */
+  task?: string;
   /**
    * Text Claude Code appends to its default system prompt for the whole
    * session (`--append-system-prompt`), lean starts included. The session
@@ -842,6 +860,10 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       if (!delivery.submitted) {
         const account = `Claude opening submission failed for worker '${options.name}' in ${options.cwd}: ${delivery.reason}; ` +
           launchAccount(dispatch.result);
+        const altered = delivery.keptText === undefined ? null : cleanedPromptAccount({
+          what: "the opening prompt", sent: options.prompt, received: delivery.keptText, prompt: options.task ?? options.prompt
+        });
+        if (altered !== null) throw new ClaudePromptAlteredError(altered);
         throw delivery.otherEditor === true ? new ClaudePromptEditorError(account) : new ClaudeRegistrationTimeoutError(account);
       }
       return acceptHandle(handle);
@@ -1142,6 +1164,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       const payload = path.join(socketDir, "prompt.txt");
       const editor = path.join(socketDir, "editor.cjs");
       const copied = path.join(socketDir, "copied");
+      let sent = message;
+      let drafts: ReadonlySet<number> = new Set();
       // What Claude Code draws from the first Ctrl+G to the end of the
       // delivery, whichever attachment it is drawn on. It outlasts an editor
       // too brief to be seen running and a notice that has left the screen.
@@ -1201,7 +1225,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
           }
           // The payload is written once the valve knows whether it closed a
           // request, so text that describes the close is true of it.
-          const sent = closure.closedInput !== undefined && options.onInputClosed !== undefined
+          sent = closure.closedInput !== undefined && options.onInputClosed !== undefined
             ? options.onInputClosed(closure.closedInput)
             : message;
           await writeFile(payload, sent, { mode: 0o600 });
@@ -1209,7 +1233,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         // An editor that names a prompt file while the session's prompt is
         // free is somebody's draft: it is neither evidence about this
         // Ctrl+G nor the valve's to close.
-        const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
+        drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         // A notice drawn before the first Ctrl+G is not about this delivery.
         if (attachment === 1) await record();
         const drawnBefore = (await readFile(screen).catch(() => Buffer.alloc(0))).length;
@@ -1236,7 +1260,12 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       if (!submitted.ok) return refused("tmux send-keys (submit)", submitted);
 
       await delay(this.#valveKillSettleMs, signal);
-      return { submitted: true };
+      const kept = holdsUnseenCharacter(sent)
+        ? await this.#keptForReview({ handle, server, valve, editor, socketDir, drafts, sent, idle: status.status !== "busy" }, signal) : null;
+      return kept === null ? { submitted: true } : {
+        submitted: false, keptText: kept,
+        reason: "Claude Code removed characters that do not show and kept the message in its prompt for review"
+      };
     } catch (error) {
       return submitAttempted ? { submitted: true } : {
         submitted: false, reason: `reply valve failed before submission: ${boundedEvidence(error instanceof Error ? error.message : String(error))}`
@@ -1246,6 +1275,61 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       await this.#run(this.#tmuxBin, [...server, "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
       await rm(socketDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * The text Claude Code left in the prompt after a message's Enter, when it
+   * is the message cleaned of unseen characters, and null otherwise. Claude
+   * Code cleans a prompt on Enter. Before 2.1.316 it then always waited for
+   * a second Enter, and 2.1.357 still does after removing a character that
+   * changes the direction of text, or for a command. An idle session that
+   * turns busy has taken the message, and its prompt is left alone. Any other
+   * is opened in the copy helper again, as often as it still holds the
+   * message untouched, since its Enter is then yet to be handled. Cleaned
+   * text is cleared from it. A prompt that cannot be read, or holds anything
+   * else, says nothing about the message.
+   */
+  async #keptForReview(
+    delivery: {
+      handle: ClaudeSessionHandle; server: string[]; valve: string; editor: string; socketDir: string;
+      drafts: ReadonlySet<number>; sent: string; idle: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    const { handle, server, valve, editor, socketDir, drafts, sent, idle } = delivery;
+    const looksFrom = Date.now() + Math.min(TURN_START_GRACE_MS, this.#valveDeliveryTimeoutMs);
+    while (idle) {
+      if ((await this.poll(handle)).status === "busy") return null;
+      if (Date.now() >= looksFrom) break;
+      await delay(100, signal);
+    }
+    const deadline = Date.now() + Math.min(PROMPT_REVIEW_TIMEOUT_MS, this.#valveDeliveryTimeoutMs);
+    const review = path.join(socketDir, "review");
+    const reviewed = path.join(socketDir, "reviewed");
+    const openPrompt = async (script: string): Promise<boolean> => {
+      await rm(reviewed, { force: true });
+      await writeFile(editor, `#!${process.execPath}
+        const fs = require("node:fs");
+        ${script}
+        fs.writeFileSync(${JSON.stringify(reviewed)}, "complete", { mode: 0o600 });
+      `, { mode: 0o700 });
+      const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
+      while (opened.ok && Date.now() < deadline) {
+        if (await access(reviewed).then(() => true, () => false)) return true;
+        await delay(50, signal);
+      }
+      await this.#closePromptEditors(handle, editor, drafts, signal);
+      return false;
+    };
+    let kept = sent;
+    while (kept === sent) {
+      if (!await openPrompt(`fs.copyFileSync(process.argv.at(-1), ${JSON.stringify(review)});`)) return null;
+      kept = await readFile(review, "utf8");
+      if (kept === sent) await delay(250, signal);
+    }
+    if (cleanedCharacters(sent, kept) === null) return null;
+    await openPrompt(`fs.writeFileSync(process.argv.at(-1), "");`);
+    return kept;
   }
 
   /**
@@ -1486,7 +1570,18 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     } catch { /* Reporting cannot stop the roster watch. */ }
   }
 
-  /** A separate, input-free client keeps the native session attached between turns. */
+  async interrupt(handle: ClaudeSessionHandle): Promise<void> {
+    try {
+      await this.#ensureHeldAttachment(handle);
+      const directory = this.#heldAttachments.get(handle.sessionId);
+      if (directory === undefined) return;
+      await this.#run(this.#tmuxBin, [
+        "-S", path.join(directory, "tmux.sock"), "send-keys", "-t", `ensemble-held-${handle.id}`, "Escape"
+      ], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    } catch { /* The caller reads the transcript for whether the turn ended. */ }
+  }
+
+  /** A separate client keeps the native session attached between turns. It types nothing but an interruption. */
   #ensureHeldAttachment(handle: ClaudeSessionHandle, signal?: AbortSignal): Promise<void> {
     const previous = this.#attaching.get(handle.sessionId);
     if (previous !== undefined) return previous;

@@ -1229,7 +1229,10 @@ session's first transcript. A missing or differing receipt is
 `claude-delivery-error`, so it retries on the same target and never advances
 fallback. One-shot retries stop the old session before relaunching. A held
 session follows an altered turn to its end before resending the complete
-opening through the valve; it is never relaunched. A worker that never writes
+opening through the valve; it is never relaunched. An opening that differs
+only because Claude Code took out
+[characters that do not show](#characters-claude-code-takes-out-of-a-prompt)
+settles the call instead. A worker that never writes
 a transcript normally fails as `claude-first-life-timeout`, an availability
 failure. A retained launch whose cleanup is unconfirmed remains an
 unclassified delivery failure even without a transcript, so it cannot advance
@@ -1341,6 +1344,7 @@ to the worker. These failures settle the call immediately:
 - A held session loses its worker (`session-lost`).
 - The whitespace bound stops a held Claude worker (`ClaudeHeldWhitespaceStreamError`).
 - A Claude task opens with a command that runs no skill (`claude-command-not-skill`).
+- Claude Code takes characters that do not show out of a message (`claude-prompt-altered`).
 
 Claude corrects in the same session through the prompt editor while the
 session and tmux are available. For a one-shot worker, Ensemble dispatches
@@ -1481,8 +1485,11 @@ nothing new, so the answer to the turn it freed counts whenever it comes. An att
 message still queued says so, and in a session the retry waits for the same
 message rather than sending another.
 
-Two failures are told apart:
+Three failures are told apart:
 
+- `claude-prompt-altered`: Claude Code took characters that do not show out
+  of the message. No attempt follows it; see
+  [below](#characters-claude-code-takes-out-of-a-prompt).
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
   refused message again in the same session, within the call's
@@ -1533,7 +1540,7 @@ showed the request when delivery timed out. If the resend finds the request
 still waiting, the valve closes it again before submitting the message.
 
 In a `session()`, a turn the worker took on altered text runs to its end
-before the attempt fails, with its text kept on the attempt record, so the
+before the attempt fails (or is interrupted, for `claude-prompt-altered`), with its text kept on the attempt record, so the
 session is between turns when the retry begins. Work from an earlier turn
 cannot be returned as a later turn's value: the later turn's prompt must
 verify first. A recovery nudge's matching receipt never verifies altered task
@@ -1558,6 +1565,41 @@ work, and launching the prompt on another target would start that work a
 second time. A failed launch moves down the chain only when no worker held
 the prompt: the launch was refused, no session registered, or the session
 never wrote a transcript.
+
+### Characters Claude Code takes out of a prompt
+
+Claude Code removes characters that do not show from a prompt before it
+submits it, however the prompt was entered: the zero-width space (U+200B),
+the byte-order mark (U+FEFF), the word joiner (U+2060), soft hyphens,
+direction marks, control characters and others like them. It turns a form
+feed, a vertical tab or a lone carriage return into a line feed. It decides
+by the characters around each one and by its version. Claude Code 2.1.357
+keeps the joiners inside an emoji or a Persian word and the zero-width space
+between Khmer letters, and those reach the worker.
+
+Ensemble never alters a prompt to get it through, so a call whose prompt
+loses a character this way fails at once as `claude-prompt-altered` (rule
+`claude.prompt-altered`). It is not retried and does not move down its
+fallback chain, because every copy would be cleaned alike. The failure names
+the first character taken, its line and column in the prompt, and how many
+were taken. Claude Code also turns every CRLF line ending of a prompt it
+cleans into a line feed; it leaves them alone otherwise, so the failure
+neither names nor counts them. Lines and columns count from 1, and a column is one character.
+Where the character sits in text Ensemble added, such as the output schema,
+the place given is in the whole message, and the failure says so.
+
+Ensemble judges this by what Claude Code did with the prompt, not by a list
+of characters. Some versions submit the cleaned text, and the worker has
+begun on it by the time the transcript shows it: a one-shot worker is
+stopped, and a session's turn is interrupted. Others keep the cleaned text
+in the prompt for a person to review, so nothing is submitted, and Ensemble
+clears it. To tell the two apart, Ensemble looks at the prompt again after
+submitting a message that holds such a character, unless the worker has
+visibly started on it. That can add a few seconds to the delivery. In a
+`session()`, only the turn whose message was cleaned fails.
+
+To get such text to a Claude worker, write the characters as escapes, or put
+the text in a file and have the worker read it.
 
 When a single `ensemble agent` run times out, the error says which deadline
 expired, because the remedies differ: the call's own `timeoutMs` (raise it or
@@ -2066,7 +2108,9 @@ await builder.close();
   `claude-delivery-error`, including UTF-8 lengths and SHA-256 digests for a
   mismatch. Ensemble applies no whitespace conversion to the caller's task;
   delivery compares the complete framed message where tags are needed. Any
-  other transformation by native submission still fails equality.
+  other transformation by native submission still fails equality, and
+  [one that only takes out characters that do not show](#characters-claude-code-takes-out-of-a-prompt)
+  settles the turn.
   Claude Code can [retry a long message by file](#claude-opening-delivery)
   after a context error. If the rejection reaches Ensemble, the failed
   attempt retains the model's diagnostic.

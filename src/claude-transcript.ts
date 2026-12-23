@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 
+import { cleanedCharacters } from "./claude-prompt-cleaning.js";
 import { ClaudeTranscriptError } from "./errors.js";
 import { addUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
 
@@ -146,9 +147,10 @@ function commandReceives(content: string, message: string): boolean {
  *
  * - `verified` — the session holds the message exactly as sent, in the
  *   entry at `at`. What the model writes after that entry can answer it.
- * - `queued` — Claude Code has the message exactly as sent, and is keeping
- *   it until the running turn can take it in or ends. The model has not
- *   seen it yet.
+ * - `queued` — Claude Code has the message, exactly as sent or cleaned of
+ *   unseen characters, and is keeping it until the running turn can take it
+ *   in or ends. The model has not seen it yet, and the row that gives it to
+ *   the model says which of the two it was.
  * - `differing` — the session took a submission in its place whose text is
  *   not the message (`received`). A turn is running, or ran, on text nobody
  *   sent; its reply answers that text and is never the message's answer.
@@ -166,8 +168,8 @@ export type SubmissionReceipt =
  * entries: the first submission recorded at or after the mark, compared
  * with the message for equality and nothing looser, save the unrecorded
  * separator of an expanded command (`commandReceives`). A message Claude
- * Code queued is already known to have arrived as sent, so a different
- * submission ahead of it is another message's and is passed over, as are
+ * Code queued is already known to have arrived, so a different submission
+ * ahead of it is another message's and is passed over, as are
  * the messages the caller names as still queued `ahead` of it. Pure, so
  * the same submission can be judged again from the same mark for as long as
  * its receipt is missing or queued.
@@ -186,22 +188,32 @@ export function submissionReceipt(
     if (received === message || content === message || (typeof content === "string" && commandReceives(content, message))) {
       return { state: "verified", at: index };
     }
-    if (!queued && !ahead.includes(received)) return { state: "differing", received };
+    if ((!queued && !ahead.includes(received)) || cleanedCharacters(message, received) !== null) return { state: "differing", received };
   }
   return { state: queued ? "queued" : "missing" };
 }
 
+/** Whether the turn running at or after `mark` was interrupted from the prompt, as Claude Code records it (2.1.357). */
+export function interruptedSince(entries: TranscriptEntry[], mark: number): boolean {
+  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) &&
+    message.content.some((block: unknown) => {
+      const text = asRecord(block)?.text;
+      return typeof text === "string" && text.startsWith("[Request interrupted by user");
+    }));
+}
+
 /**
- * Whether Claude Code queued `message` at or after `mark` and has not
- * dropped it since (rows measured on Claude Code 2.1.341 and 2.1.357). It
- * leaves the queue for the model by a `dequeue`, which names no prompt, or
- * by a `remove` with the reason `absorbed_mid_turn`; the row that delivers
- * it follows either.
+ * Whether Claude Code queued `message` at or after `mark`, as sent or
+ * cleaned of unseen characters, and has not dropped it since (rows measured
+ * on Claude Code 2.1.341 and 2.1.357). It leaves the queue for the model by
+ * a `dequeue`, which names no prompt, or by a `remove` with the reason
+ * `absorbed_mid_turn`; the row that delivers it follows either.
  */
 function isQueued(entries: TranscriptEntry[], mark: number, message: string): boolean {
   let queued = false;
   for (const entry of entries.slice(Math.max(0, mark))) {
-    if (entry.type !== "queue-operation" || entry.content !== message) continue;
+    if (entry.type !== "queue-operation" || typeof entry.content !== "string" ||
+      (entry.content !== message && cleanedCharacters(message, entry.content) === null)) continue;
     if (entry.operation === "enqueue") queued = true;
     if (entry.operation === "remove" && entry.reason !== "absorbed_mid_turn") queued = false;
   }

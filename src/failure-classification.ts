@@ -78,7 +78,9 @@ const SETTLING_FAILURE_KINDS: ReadonlySet<string> = new Set([
   // The engine had to stop the native session to end its whitespace stream.
   "ClaudeHeldWhitespaceStreamError",
   // Claude Code ran no skill for the command the task opens with, and a retry sends the same opening.
-  "claude-command-not-skill"
+  "claude-command-not-skill",
+  // Claude Code cleaned the message of characters that do not show, and cleans every copy alike.
+  "claude-prompt-altered"
 ]);
 
 /**
@@ -386,6 +388,9 @@ const CLAUDE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // The task opened with a command Claude Code ran no skill for: the
   // operator's text named something absent, not the engine unavailable.
   ["claude-command-not-skill", { class: "unclassified", rule: "claude.command-not-skill" }],
+  // Claude Code took unseen characters out of the message: the text is what
+  // it will not carry, and the engine is available for any other.
+  ["claude-prompt-altered", { class: "unclassified", rule: "claude.prompt-altered" }],
   ["claude-transcript-error", { class: "unclassified", rule: "claude.transcript" }],
   ["claude-collection-error", { class: "unclassified", rule: "claude.collection" }]
 ]);

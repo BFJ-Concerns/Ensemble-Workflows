@@ -3,7 +3,7 @@ import { mkdir, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
-import { runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
+import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
 
 export interface IsolatedWorktree {
   path: string;
@@ -65,10 +65,33 @@ interface RepositoryRoots {
   container: string;
 }
 
+/**
+ * How long git may take over one step. A step that outlasts its limit fails
+ * like any other git failure: a worktree not yet handed to a worker is not
+ * opened, and a finished one is kept in an unknown state.
+ */
+export interface WorktreeGitLimits {
+  /** `git worktree add`, which writes out the whole checkout and may run filters and hooks of the user's. */
+  checkoutMs: number;
+  /** Every other command: reads of the repository, and the removal of an unchanged worktree and its branch. */
+  commandMs: number;
+}
+
+const DEFAULT_WORKTREE_GIT_LIMITS: WorktreeGitLimits = { checkoutMs: 60 * 60_000, commandMs: 2 * 60_000 };
+
 export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
+  #limits: WorktreeGitLimits;
   #counter = 0;
   #repoRoots = new Map<string, Promise<RepositoryRoots>>();
   #worktreeRoots = new Map<string, string>();
+
+  constructor(limits: Partial<WorktreeGitLimits> = {}) {
+    this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
+  }
+
+  #git(cwd: string, args: string[]): Promise<string> {
+    return git(cwd, args, { timeoutMs: this.#limits.commandMs });
+  }
 
   async create(baseCwd: string): Promise<IsolatedWorktree> {
     const repoRoots = await this.#gitRepoRoots(baseCwd);
@@ -79,8 +102,11 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     await mkdir(path.dirname(worktreePath), { recursive: true });
     // A checkout can be long, and can prompt through a filter or hook of the
     // user's, so Ctrl-C still ends it; git removes what it had made.
-    await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], { endsWithTerminalInterrupt: true });
-    const baseCommit = (await git(worktreePath, ["rev-parse", "HEAD"])).trim();
+    await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], {
+      timeoutMs: this.#limits.checkoutMs,
+      endsWithTerminalInterrupt: true
+    });
+    const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
     this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
 
     return {
@@ -91,12 +117,12 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
   }
 
   async finish(worktree: IsolatedWorktree): Promise<IsolatedWorktreeRecord> {
-    const status = await git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
     // A worker that commits its work leaves a clean status but moves the branch
     // tip; either observation keeps the worktree, or `branch -D` below would
     // orphan the commits.
-    const tip = (await git(worktree.path, ["rev-parse", "HEAD"])).trim();
-    const branch = (await git(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    const tip = (await this.#git(worktree.path, ["rev-parse", "HEAD"])).trim();
+    const branch = (await this.#git(worktree.path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
     const finalBranch = branch === "HEAD" ? null : branch;
     const state = inspectedState({
       committed: tip !== worktree.baseCommit,
@@ -123,14 +149,14 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     // were made on the created branch. Keep that ref unless its entire history
     // is already reachable from the base, independently of the current HEAD.
     const createdRef = `refs/heads/${worktree.branch}`;
-    const createdTip = (await git(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
-    const extraCommits = (await git(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
+    const createdTip = (await this.#git(repoRoot, ["rev-parse", "--verify", createdRef])).trim();
+    const extraCommits = (await this.#git(repoRoot, ["rev-list", "--count", `${worktree.baseCommit}..${createdTip}`])).trim();
     if (extraCommits !== "0") {
       throw new Error(`retaining worktree ${worktree.path}: branch ${worktree.branch} at ${createdTip} holds commits absent from base ${worktree.baseCommit}`);
     }
-    await git(repoRoot, ["worktree", "remove", worktree.path]);
+    await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
     // Compare-and-delete also protects a ref moved after the inspection.
-    await git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
+    await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
     // When this was the container's last worktree, the empty directory goes
     // with it rather than persisting beside the user's repository. rmdir is
@@ -159,6 +185,8 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     if (repoRoots === undefined) {
       repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error: unknown) => {
         if (error instanceof WorktreeGitUnavailableError) throw error;
+        // A git that gave no answer has not said this is no repository.
+        if (error instanceof Error && error.cause instanceof LauncherCommandError && error.cause.cutShort) throw error;
         throw new WorktreePlacementRejectedError(resolvedCwd, {
           cause: error
         });
@@ -174,11 +202,11 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
   }
 
   async #resolveRepoRoots(cwd: string): Promise<RepositoryRoots> {
-    const checkout = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim();
-    const common = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+    const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
+    const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
     // Address the main Git directory so config.worktree is read from there,
     // rather than from the linked checkout that happens to dispatch this call.
-    const worktree = (await git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
+    const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
     // Placement depends only on shared metadata, including when no main
     // checkout is recorded (bare repositories and separate git directories).
     // A .git directory places the container beside its parent;
@@ -207,7 +235,7 @@ function inspectedState(observed: { committed: boolean; uncommitted: boolean }):
 async function git(
   cwd: string,
   args: string[],
-  options: Pick<LauncherCommandOptions, "endsWithTerminalInterrupt"> = {}
+  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt">
 ): Promise<string> {
   try {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
@@ -226,10 +254,6 @@ async function git(
 }
 
 function formatExecError(error: unknown): string {
-  if (typeof error === "object" && error !== null) {
-    const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
-    const message = "message" in error && typeof error.message === "string" ? error.message : "";
-    return stderr.length > 0 ? stderr : message;
-  }
-  return String(error);
+  if (error instanceof LauncherCommandError) return error.account;
+  return error instanceof Error ? error.message : String(error);
 }

@@ -25,7 +25,7 @@ import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-preparation.js";
 import type { PreparedStrip } from "../../src/capability-stripping.js";
-import type { TokenUsageEvent } from "../../src/types.js";
+import type { JsonObject, TokenUsageEvent } from "../../src/types.js";
 
 const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 
@@ -619,6 +619,61 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     assert.equal(await runtime.agent("go", { engine: "agy" }), null);
     assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected, `${text.slice(0, 80)} (${logged?.slice(0, 80)})`);
   }
+});
+
+test("a rate limit and a refused key in agy's log are availability, and the failure gives the logged status and name", async (t) => {
+  const rateLimit = { class: "availability", rule: "agy.rate-limit" };
+  const refused = { class: "availability", rule: "agy.authentication-failure" };
+  const quota = { class: "availability", rule: "agy.quota-reached" };
+  const other = { class: "unclassified", rule: "agy.turn-error" };
+  const openAiKey = '{"error":{"message":"Incorrect API key provided: x.","type":"invalid_request_error","code":"invalid_api_key"}}';
+  // The notice, the status, name and message agy 1.6.3 logs beside it, and whether the notice gives the first two itself.
+  const cases: [string, number, string, string, { class: string; rule: string }, boolean][] = [
+    ["Slow down", 429, "RESOURCE_EXHAUSTED", "Slow down", rateLimit, false],
+    ["request failed (code 429): Slow down", 429, "request failed", "Slow down", rateLimit, true],
+    ["request failed with empty body (code 429)", 429, "request failed with empty body", "", rateLimit, true],
+    ["You have exhausted your quota on this model.", 429, "RESOURCE_EXHAUSTED", "You have exhausted your quota on this model.", quota, false],
+    ["Who are you", 401, "UNAUTHENTICATED", "Who are you", refused, false],
+    ["request failed with empty body (code 401)", 401, "request failed with empty body", "", refused, true],
+    [`request failed (code 401): ${openAiKey}`, 401, "request failed", openAiKey, refused, true],
+    ["API key not valid. Please pass a valid API key.", 400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key.", refused, false],
+    ["No entry", 403, "UNAUTHENTICATED", "No entry", refused, false],
+    ["Your API key lacks a permission", 403, "PERMISSION_DENIED", "Your API key lacks a permission", other, false],
+    ["Something odd happened", 400, "INVALID_ARGUMENT", "Something odd happened", other, false],
+    ["Something odd happened", 501, "UNIMPLEMENTED", "Something odd happened", { class: "availability", rule: "agy.provider-internal-error" }, false]
+  ];
+  const { runtime } = await scriptedRuntime(t, {
+    counter: await turnCounter(t),
+    turns: cases.map(([text, status, name, message]) => [
+      { log: `generating and executing: ${name} (code ${status})${message === "" ? "" : `: ${message}`}` }, notice(text), UNMETERED
+    ])
+  }, 1);
+  for (const [text, status, name, message, expected, given] of cases) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    const label = `${text} (${status})`;
+    assert.deepEqual(attempt?.classification, expected, label);
+    assert.deepEqual((attempt?.diagnostics?.agy as JsonObject).logged_error, { status, name, message }, label);
+    const said = attempt?.failure?.message ?? "";
+    assert.ok(said.endsWith(given ? `⚠ ${text}` : `⚠ ${text} (in agy's log: ${name} (code ${status}))`), said);
+    assert.equal(/Run `agy` and sign in, or, .*AGY_LLM_GATEWAY_API_KEY/.test(said), expected === refused, said);
+  }
+});
+
+test("a rate limit in agy's log steps the call to its next chain entry", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { turns: [[{ log: "generating and executing: RESOURCE_EXHAUSTED (code 429): Slow down" }, notice("Slow down"), UNMETERED]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("go", { engine: "agy", fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+});
+
+test("a notice with nothing in agy's log is recorded and read by its own words", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[notice("Slow down"), UNMETERED]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.classification?.rule, "agy.turn-error");
+  assert.ok(attempt?.failure?.message.endsWith("⚠ Slow down"));
+  assert.equal("logged_error" in (attempt?.diagnostics?.agy as JsonObject), false);
 });
 
 test("a held agy session's failed turn is not judged by an earlier turn's error", async (t) => {

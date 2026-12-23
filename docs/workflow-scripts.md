@@ -1406,17 +1406,19 @@ which fails the run if uncaught, and one that has had a worker resolves
 `null`. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
-to sign in through `agy`. Codex, Claude, opencode and zcode record
-`authentication-failure`, the engine's diagnostic and a recovery step
-(`codex login` or checking the credentials configured for the model provider
-on Codex, `claude auth login`, `opencode auth login`, or configuring
-the provider's credentials in ZCode). For a lean opencode worker the step is
-to drop `lean`, since signing in may not supply what the lean start withheld.
+to sign in through `agy`. A credential the model provider refuses is
+recorded on every engine as `authentication-failure`, with the engine's
+diagnostic and a recovery step: `codex login` or checking the credentials
+configured for the model provider on Codex, `claude auth login`,
+`opencode auth login`, signing in through `agy` or correcting its model
+gateway's key, or configuring the provider's credentials in ZCode. For a lean
+opencode worker the step is to drop `lean`, since signing in may not supply
+what the lean start withheld.
 Where Codex finds the variable its model provider takes a key from unset, the
 message names that variable. Where the machine configuration declares a credential for the engine's workers,
 the message names [that entry](configuration.md#when-a-declared-key-is-refused)
 ahead of any other step.
-Their credential failures follow the
+These credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
@@ -1923,17 +1925,29 @@ signed in to, and the `agy` binary is found on the worker environment's
     `agy.quota-reached`) is availability, so the call moves to its next
     chain entry. With none left it retries within the attempt bound and
     resolves its failure value.
+  - A rate limit that outlasted agy's own retries (`agy-rate-limited`,
+    `agy.rate-limit`) is availability too, where agy's log gives the
+    provider's 429. agy 1.6.3 retried one for over two minutes, inside the
+    turn.
   - An overloaded provider (`agy-overloaded`, `agy.overloaded`), one that
     answers with a server error (`agy-provider-error`,
     `agy.provider-internal-error`) and one agy cannot reach
     (`agy-provider-unreachable`, `agy.provider-unreachable`) are
     availability too.
+  - A credential the provider refuses (`authentication-failure`,
+    `agy.authentication-failure`) is availability, and the message gives the
+    step that mends it. A 401 in agy's log shows one, as do a 400, 403, 407
+    or 422 whose words or name refuse the credential itself.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
     the runtime knows on every engine, such as a refused sign-in.
 
-  agy waits out a short rate limit itself, inside the turn. A held
-  session's retry sends the whole turn again, since agy never answered it.
+  A notice can leave out the provider's status and the name of its error, as
+  it does for a model gateway's JSON error. Ensemble reads both from the log
+  agy's server keeps and adds them to the failure's message, as in `⚠ Slow
+  down (in agy's log: RESOURCE_EXHAUSTED (code 429))`. The attempt's
+  `diagnostics.agy.logged_error` holds them too. Where the log shows
+  nothing, the notice is read by itself. A held session's retry sends the whole turn again, since agy never answered it.
 - **Prompt size:** agy (1.5.29 and 1.6.1) takes a prompt's text as one
   user request, wraps it in sections of its own (the local time, and the
   model on a first turn) and shows the worker at most 192,000 bytes of the

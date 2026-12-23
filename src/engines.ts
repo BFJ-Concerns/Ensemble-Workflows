@@ -144,6 +144,7 @@ export interface EngineAttemptFailure {
     | "agy-sign-in-required"
     | "agy-prompt-error"
     | "agy-quota-reached"
+    | "agy-rate-limited"
     | "agy-overloaded"
     | "agy-provider-error"
     | "agy-provider-unreachable"

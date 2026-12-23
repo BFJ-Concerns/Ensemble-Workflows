@@ -436,11 +436,6 @@ class AgyWorker {
     return modelMessage?.trim() === message;
   }
 
-  /** The provider's error behind agy's notice, from agy's log or else the notice's own words; null where neither gives it. */
-  async errorBehind(notice: string): Promise<AgyReportedError | null> {
-    return await this.log.turnError() ?? agyReportedError(noticeWords(notice));
-  }
-
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
   async unprovenStrip(turn: AgyRepliedTurn): Promise<EngineAttemptFailure | null> {
     return await this.guard?.unproven(this.#recordOf, turn) ?? null;
@@ -651,8 +646,8 @@ interface AgyTurn {
   finalText: string;
   /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
   notice: string | null;
-  /** The provider's error behind that notice, or null where agy shows none. */
-  noticeError: AgyReportedError | null;
+  /** The provider's error behind that notice, or null where agy's log shows none. */
+  loggedError: AgyReportedError | null;
   /** Every message of the turn. */
   written: MessageTexts;
   startedAt: number;
@@ -737,7 +732,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, noticeError: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, loggedError: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -949,7 +944,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
-  if (turn.notice !== null) turn.noticeError = await worker.errorBehind(turn.notice);
+  if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
   return turn;
 }
 
@@ -1065,6 +1060,7 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
         session_id: worker.session.id,
         stop_reason: turn.replies.at(-1)?.stopReason ?? null,
         ...(requestError !== undefined ? { error: { code: requestError.code ?? null, message: requestError.message } } : {}),
+        ...(turn.loggedError !== null ? { logged_error: { ...turn.loggedError } } : {}),
         ...(turn.promptCut !== null
           ? { prompt_cut: { kept_bytes: turn.promptCut.keptBytes, cut_bytes: turn.promptCut.cutBytes, record: turn.promptCut.record } }
           : {}),
@@ -1088,7 +1084,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeError, modelless);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.loggedError, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -1110,7 +1106,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeError, modelless);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.loggedError, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -1169,19 +1165,31 @@ function isProviderOutage(error: AgyReportedError, words: string): boolean {
     ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
 }
 
-/**
- * What a turn that ended in agy's own notice failed with. `error` is the
- * provider's, or null where agy shows none; the notice's words stand for a
- * server error or a lost connection only then, since a provider can write
- * the same of a request it refuses. `modelless` is a turn whose session has
- * no model to run on, which agy opens where it could not fetch its model
- * list.
- */
-function noticeFailure(notice: string, error: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
+/** The notice as a failure's message, with the status and name agy's log gives the error where the notice leaves them out. */
+function noticeMessage(notice: string, logged: AgyReportedError | null): string {
   const message = `agy reported a failure in place of an answer: ${notice}`;
+  return logged === null || notice.includes(`${logged.name} (code ${logged.status})`)
+    ? message : `${message} (in agy's log: ${logged.name} (code ${logged.status}))`;
+}
+
+/**
+ * What a turn that ended in agy's own notice failed with. `logged` is the
+ * provider's error in agy's log, or null where it shows none; the head of the
+ * notice then stands in for it. The notice's words stand for a server error
+ * or a lost connection only where neither gives one, since a provider can
+ * write the same of a request it refuses. A logged 401 is made a credential
+ * failure by the runtime's diagnosis (`diagnoseAttemptFailure`), which reads
+ * the logged error from the attempt's diagnostics. `modelless` is a turn
+ * whose session has no model to run on, which agy opens where it could not
+ * fetch its model list.
+ */
+function noticeFailure(notice: string, logged: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
+  const message = noticeMessage(notice, logged);
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (logged?.status === 429) return { kind: "agy-rate-limited", message };
   const words = noticeWords(notice);
+  const error = logged ?? agyReportedError(words);
   if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };

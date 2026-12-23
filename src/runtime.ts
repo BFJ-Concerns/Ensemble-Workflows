@@ -3183,7 +3183,8 @@ export class EnsembleRuntime {
         chainDecisionAfter(attempts, classification, !refused && !settles && boundRemains(attempts.ledger))
       )
     );
-    return { failure, refused, settles };
+    const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
+    return { failure: carriedToRetry(failure, timeLimit), refused, settles };
   }
 
   /**
@@ -3279,7 +3280,8 @@ export class EnsembleRuntime {
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
       )
     );
-    return { refused, leaves, failure: observed, settles };
+    const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
+    return { refused, leaves, failure: carriedToRetry(observed, timeLimit), settles };
   }
 
   /**
@@ -3673,6 +3675,11 @@ function requireTransport(transport: RuntimeTransport | undefined): RuntimeTrans
     throw new Error("EnsembleRuntime requires either engines or a Codex transport");
   }
   return transport;
+}
+
+/** A failure as the next attempt is given it, with the time limit that ended the attempt where one did. */
+function carriedToRetry(failure: { kind: string; message: string }, turnLimitMs: number | null): PreviousAttemptFailure {
+  return { kind: failure.kind, message: failure.message, ...(turnLimitMs === null ? {} : { turnLimitMs }) };
 }
 
 /** Whether the shared bound leaves the loop another attempt (one bound across the whole chain). */

@@ -34512,7 +34512,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
         chainDecisionAfter(attempts, classification, !refused2 && !settles && boundRemains(attempts.ledger))
       )
     );
-    return { failure, refused: refused2, settles };
+    const timeLimit = failure.kind === "claude-poll-timeout" ? record.options.timeoutMs : null;
+    return { failure: carriedToRetry(failure, timeLimit), refused: refused2, settles };
   }
   /**
    * A thrown failure (the Codex transport's shape, and any engine's
@@ -34576,7 +34577,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
         settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
       )
     );
-    return { refused: refused2, leaves, failure: observed2, settles };
+    const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
+    return { refused: refused2, leaves, failure: carriedToRetry(observed2, timeLimit), settles };
   }
   /**
    * What a target needs before its attempts can run: a placement, a resolved
@@ -34895,6 +34897,9 @@ function requireTransport(transport) {
     throw new Error("EnsembleRuntime requires either engines or a Codex transport");
   }
   return transport;
+}
+function carriedToRetry(failure, turnLimitMs) {
+  return { kind: failure.kind, message: failure.message, ...turnLimitMs === null ? {} : { turnLimitMs } };
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;

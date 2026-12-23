@@ -54,12 +54,10 @@ const VALVE_ATTACHMENTS = 2;
 const PROMPT_EDITOR_CHECK_MS = 500;
 /** The file Claude Code hands its prompt editor, on the editor's command line. */
 const PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
-/**
- * What Claude Code draws when it hands its terminal to a prompt editor, and
- * draws once more as it takes the terminal back (measured on 2.1.357, for
- * editors that stay open, that exit at once and that cannot be started).
- */
-const PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+/** What Claude Code draws in place of its prompt while an editor has it (measured on 2.1.357). */
+const PROMPT_EDITOR_OPEN = /Save and close the editor to continue…?/g;
+/** Stands, in the text of a recording, for Claude Code giving its terminal up to another program. */
+const TERMINAL_LENT = "\f";
 /** What Claude Code says, on a line of its own, about an editor that would not start or that failed. */
 const PROMPT_EDITOR_NOTICE = /^ *((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?) *\n/gm;
 /**
@@ -1240,10 +1238,10 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== undefined) return { kind: "open", command: other.command };
         const drawn = await readFile(delivery.screen).catch(() => Buffer.alloc(0));
-        const handovers = drawnText(drawn.subarray(delivery.drawnBefore)).match(PROMPT_EDITOR_OPEN)?.length ?? 0;
-        if (handovers === 0 && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
+        const editor = promptEditorState(drawnText(drawn.subarray(delivery.drawnBefore)));
+        if (editor === "none" && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
-        editorEnded = handovers > 1;
+        editorEnded = editor === "ended";
         if (editorEnded) continue;
       }
       await delay(50, signal);
@@ -1796,19 +1794,38 @@ function refused(step: string, result: CommandResult): ValveSubmission {
 }
 
 // eslint-disable-next-line no-control-regex -- terminal control sequences are what these match
-const [MOVE_ALONG_LINE, MOVE_OFF_LINE] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g];
+const [MOVE_ALONG_LINE, MOVE_OFF_LINE, LEND_TERMINAL] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g, /\x1b\[\?2004l/g];
 
 /**
  * The text in a recording of a terminal, one line for each line drawn. A
  * move along a line stands for the blanks it passes over, which is how
  * Claude Code draws them on a cleared screen without colour; any other move
- * ends the line.
+ * ends the line. `TERMINAL_LENT` marks where the terminal was given up.
  */
 function drawnText(recording: Buffer): string {
   const moved = recording.toString("utf8")
     .replace(MOVE_ALONG_LINE, " ")
-    .replace(MOVE_OFF_LINE, "\n");
+    .replace(MOVE_OFF_LINE, "\n")
+    .replace(LEND_TERMINAL, TERMINAL_LENT);
   return stripVTControlCharacters(moved).replace(/ +/g, " ");
+}
+
+/**
+ * Whether Claude Code has opened a prompt editor since a Ctrl+G, and whether
+ * it is still waiting for it, from what it has drawn since. It lends its
+ * terminal to an editor that runs in one, and redraws the line that says so
+ * on taking the terminal back; to an editor with a window of its own, which
+ * it knows by name, it lends nothing and draws that line once. Either way
+ * the prompt is drawn after the last such line, on a terminal Claude Code
+ * has not since given up, when the editor is done with. The copy helper
+ * draws nothing, so nothing is drawn while it runs. Only a finished line
+ * counts: the recording can end part-way through a character or a sequence.
+ */
+function promptEditorState(drawn: string): "none" | "open" | "ended" {
+  const line = [...drawn.matchAll(PROMPT_EDITOR_OPEN)].at(-1);
+  if (line === undefined) return "none";
+  const since = drawn.slice(line.index + line[0].length);
+  return !since.includes(TERMINAL_LENT) && /[^\s─].*\n/.test(since) ? "ended" : "open";
 }
 
 /** Claude Code's latest account of an editor that would not start or that failed, or null where it gives none. */

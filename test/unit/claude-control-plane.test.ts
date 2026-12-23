@@ -906,18 +906,24 @@ async function installValveStubs(dir: string, mode = "exact") {
     // second copy while one is up, so a new attachment's first drawing can be
     // the only one that carries it.
     const unstartable = "\\x1b[H\\r\\x1b[2C\\x1b[19BCouldn't\\x1b[12Gopen\\x1b[17GDangling:\\x1b[27GENOENT: no such file or directory, posix_spawn '/bin\u2026\\x1b[24;1H";
+    const missing = "\\x1b[H\\r\\x1b[5C\\x1b[19BCouldn't\\x1b[15Gopen\\x1b[20GCode-missing:\\x1b[34GExecutable\\x1b[45Gnot\\x1b[49Gfound\\x1b[55Gin\\x1b[58G$PATH: \\"code-missing\\"\\x1b[24;1H";
     const unconfigured = "\\x1b[H\\r\\x1b[30C\\x1b[19BNo\\x1b[34Geditor\\x1b[41Gis\\x1b[44Gconfigured.\\x1b[56GSet\\x1b[60G$EDITOR or $VISUAL.\\x1b[1B\u2500\u2500";
     if (command[0] === "pipe-pane") {
       if (attached === 2 && mode === "editor-unstartable") draw(unstartable);
+      if (attached === 2 && mode === "window-editor-missing") draw(missing);
       if (attached === 2 && mode.startsWith("no-editor")) draw(unconfigured);
       process.exit(0);
     }
     // The line as Claude Code 2.1.357 draws it on lending the terminal, and
     // as it draws it on taking the terminal back with colour and without.
-    const lent = "                     Save and close the editor to continue\u2026\\x1b[K";
+    // An editor with a window of its own is not lent the terminal, and the
+    // line is drawn for it only once.
+    const waiting = "                     Save and close the editor to continue\u2026\\x1b[K\\r\\x1b[1B\u2500\u2500\u2500\u2500\\x1b[24;1H\\x1b[?1004l";
+    const lent = waiting + "\\x1b[?2004l\\x1b[0m\\x1b[?25h";
+    const prompt = "\\x1b[?1004h\\x1b[H\\r\\x1b[60C\\x1b[19B\u25d0\\x1b[63Gmedium\\r\\x1b[1B\u2500\u2500\u2500\u2500\\r\\x1b[1B\u276f\u00a0\\x1b[7m \\x1b[27m\\x1b[K";
     const cleared = "\\x1b[?1049h\\x1b[2J\\x1b[H";
-    const back = cleared + "\\x1b[21C\\x1b[1B\\x1b[38;5;248m\\x1b[3mSave and close the editor to continue\u2026";
-    const colourlessBack = cleared + "\\x1b[21C\\x1b[1BSave\\x1b[27Gand\\x1b[31Gclose\\x1b[37Gthe\\x1b[41Geditor\\x1b[48Gto\\x1b[51Gcontinue\u2026";
+    const back = cleared + "\\x1b[21C\\x1b[1B\\x1b[38;5;248m\\x1b[3mSave and close the editor to continue\u2026" + prompt;
+    const colourlessBack = cleared + "\\x1b[21C\\x1b[1BSave\\x1b[27Gand\\x1b[31Gclose\\x1b[37Gthe\\x1b[41Geditor\\x1b[48Gto\\x1b[51Gcontinue\u2026" + prompt;
     appendFileSync(${JSON.stringify(path.join(dir, "calls.jsonl"))}, JSON.stringify({
       argv: process.argv.slice(2), env: {
         base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN,
@@ -948,6 +954,10 @@ async function installValveStubs(dir: string, mode = "exact") {
       draw(lent);
       const { editor } = JSON.parse(readFileSync(state, "utf8"));
       spawn("sh", ["-c", 'sleep 3; exec "$0" "$1"', editor, target], { detached: true, stdio: "ignore" }).unref();
+      process.exit(0);
+    }
+    if (step === "C-g" && (mode === "window-editor-missing" || (mode === "window-editor-once" && attached === 1))) {
+      draw(waiting + prompt);
       process.exit(0);
     }
     if (step === "C-g" && mode === "wrapped-editor") {
@@ -1078,6 +1088,7 @@ test("a prompt Claude Code opens in another editor is taken back by attaching ag
 for (const [mode, account] of [
   ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\/vi \+1 .*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["editor-unstartable", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Dangling: ENOENT: .*\), and did so again .*restarting Claude Code's daemon cleared it/],
+  ["window-editor-missing", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Code-missing: Executable not found in \$PATH: "code-missing"\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["no-editor", /^Claude Code found no prompt editor to open, although Ensemble had set one, and did so again .*restarting Claude Code's daemon cleared it/]
 ] as const) {
   test(`a prompt that never reaches the copy helper is refused as such before the delivery bound: ${mode}`, async () => {
@@ -1099,7 +1110,7 @@ for (const [mode, account] of [
   });
 }
 
-test("a prompt whose editor came and went is taken back by attaching again", async () => {
+for (const mode of ["brief-editor-once", "window-editor-once"] as const) test(`a prompt whose editor came and went is taken back by attaching again: ${mode}`, async () => {
   // Seen from the terminal alone: no process can be read here. The socket
   // path is one tmux would rewrite as a format and a date.
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-brief-editor-"));
@@ -1107,7 +1118,7 @@ test("a prompt whose editor came and went is taken back by attaching again", asy
   try {
     process.env.TMUX_TMPDIR = path.join(dir, "it's-#S-%Y");
     await mkdir(process.env.TMUX_TMPDIR);
-    const stub = await installValveStubs(dir, "brief-editor-once");
+    const stub = await installValveStubs(dir, mode);
     const control = new ClaudeCliControlPlane({
       claudeBin: stub.claude, tmuxBin: stub.tmux, projectsDir: dir, valveAttachSettleMs: 0, procDir: path.join(dir, "no-proc")
     });

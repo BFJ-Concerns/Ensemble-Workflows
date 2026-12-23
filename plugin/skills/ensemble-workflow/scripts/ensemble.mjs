@@ -21949,7 +21949,8 @@ var VALVE_PANE_CAPTURE_TIMEOUT_MS = 2e3;
 var VALVE_ATTACHMENTS = 2;
 var PROMPT_EDITOR_CHECK_MS = 500;
 var PROMPT_EDITOR_FILE = /\/claude-prompt-[\w-]+\.md\b/;
-var PROMPT_EDITOR_OPEN = /Save and close the editor to continue/g;
+var PROMPT_EDITOR_OPEN = /Save and close the editor to continue…?/g;
+var TERMINAL_LENT = "\f";
 var PROMPT_EDITOR_NOTICE = /^ *((?:Couldn't open .+: |.+ (?:quit|closed) unexpectedly \().*?) *\n/gm;
 var PROMPT_EDITOR_NOTICE_WAIT_MS = 9e3;
 var NO_PROMPT_EDITOR = /^ *No editor is configured\. Set \$EDITOR or \$VISUAL\. *\n/m;
@@ -22587,10 +22588,10 @@ var ClaudeCliControlPlane = class {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== void 0) return { kind: "open", command: other.command };
         const drawn = await readFile9(delivery.screen).catch(() => Buffer.alloc(0));
-        const handovers = drawnText(drawn.subarray(delivery.drawnBefore)).match(PROMPT_EDITOR_OPEN)?.length ?? 0;
-        if (handovers === 0 && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
+        const editor = promptEditorState(drawnText(drawn.subarray(delivery.drawnBefore)));
+        if (editor === "none" && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
-        editorEnded = handovers > 1;
+        editorEnded = editor === "ended";
         if (editorEnded) continue;
       }
       await delay(50, signal);
@@ -23075,10 +23076,16 @@ function refused(step, result) {
   const said = result.stderr.trim() || result.stdout.trim() || "exited without a message";
   return { submitted: false, reason: `${step} failed: ${boundedEvidence(said)}` };
 }
-var [MOVE_ALONG_LINE, MOVE_OFF_LINE] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g];
+var [MOVE_ALONG_LINE, MOVE_OFF_LINE, LEND_TERMINAL] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g, /\x1b\[\?2004l/g];
 function drawnText(recording) {
-  const moved = recording.toString("utf8").replace(MOVE_ALONG_LINE, " ").replace(MOVE_OFF_LINE, "\n");
+  const moved = recording.toString("utf8").replace(MOVE_ALONG_LINE, " ").replace(MOVE_OFF_LINE, "\n").replace(LEND_TERMINAL, TERMINAL_LENT);
   return stripVTControlCharacters(moved).replace(/ +/g, " ");
+}
+function promptEditorState(drawn) {
+  const line = [...drawn.matchAll(PROMPT_EDITOR_OPEN)].at(-1);
+  if (line === void 0) return "none";
+  const since = drawn.slice(line.index + line[0].length);
+  return !since.includes(TERMINAL_LENT) && /[^\s─].*\n/.test(since) ? "ended" : "open";
 }
 async function promptEditorNotice(screen, signal) {
   const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;

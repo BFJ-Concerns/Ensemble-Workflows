@@ -19,7 +19,9 @@ const BRIEF = "#!/bin/sh\nexit 0\n";
 const WRAPPER = "#!/bin/sh\nexec sleep 90\n";
 // Without colour Claude Code draws a cleared screen by other means, and the
 // recording of it is what tells that an editor has gone.
-for (const { every, rival, refusal, colourless, name } of [
+// An editor whose name Claude Code knows for one with its own window is not
+// lent the terminal, which it draws differently again.
+for (const { every, rival, refusal, colourless, windowed, name } of [
   { every: false, rival: LASTING, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
   { every: false, rival: BRIEF, name: "a client whose editor exits at once does not cost a Claude opening" },
   { every: false, rival: BRIEF, colourless: true, name: "a client whose editor exits at once does not cost a Claude opening without colour" },
@@ -27,7 +29,9 @@ for (const { every, rival, refusal, colourless, name } of [
   { every: true, rival: WRAPPER, refusal: /\(sleep 90\).*restarting Claude Code's daemon/, name: "an editor that hides the prompt file fails a Claude opening as the prompt editor" },
   { every: true, rival: BRIEF, refusal: /came back from its prompt editor .*\(it gave no reason\).*restarting Claude Code's daemon/, name: "an editor that exits at once every time fails a Claude opening as the prompt editor" },
   { every: true, rival: null, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started fails a Claude opening with Claude Code's own account of it" },
-  { every: true, rival: null, colourless: true, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started without colour fails a Claude opening with Claude Code's own account of it" }
+  { every: true, rival: null, colourless: true, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started without colour fails a Claude opening with Claude Code's own account of it" },
+  { every: false, rival: BRIEF, windowed: true, name: "a client whose windowed editor exits at once does not cost a Claude opening" },
+  { every: true, rival: null, windowed: true, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "a windowed editor that cannot be started fails a Claude opening with Claude Code's own account of it" }
 ]) {
   test(name, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 120_000
@@ -42,7 +46,8 @@ for (const { every, rival, refusal, colourless, name } of [
       await mkdir(configDir);
       await writeFile(path.join(configDir, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
       await writeFile(path.join(configDir, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }));
-      const rivalEditor = path.join(dir, "rival-editor");
+      const rivalEditor = path.join(dir, windowed ? "code-rival" : "rival-editor");
+      const rivalCommand = windowed ? `${rivalEditor} --wait` : rivalEditor;
       if (rival !== null) await writeFile(rivalEditor, rival, { mode: 0o755 });
       const tmux = execFileSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
       const wrapper = path.join(dir, "tmux.mjs");
@@ -57,7 +62,7 @@ for (const { every, rival, refusal, colourless, name } of [
           writeFileSync(attached, "");
           const id = args[args.indexOf("-t") + 1].replace(/^ensemble-valve-(.*)-\\d+$/, "$1");
           spawnSync(${JSON.stringify(tmux)}, ["-S", ${JSON.stringify(rivals)}, "-f", "/dev/null", "new-session", "-d", "--", "claude", "attach", id], {
-            stdio: "inherit", env: { ...process.env, VISUAL: ${JSON.stringify(rivalEditor)}, EDITOR: ${JSON.stringify(rivalEditor)} }
+            stdio: "inherit", env: { ...process.env, VISUAL: ${JSON.stringify(rivalCommand)}, EDITOR: ${JSON.stringify(rivalCommand)} }
           });
           await new Promise(resolve => setTimeout(resolve, 4_000));
         }

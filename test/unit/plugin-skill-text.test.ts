@@ -132,7 +132,7 @@ test("the skill runs the launcher by its path and teaches no command on PATH", (
 
 test("the flags the skill names and the flags the launcher's help names are the same", () => {
   // Flags of other tools that the text names when it explains an engine.
-  const otherTools = new Set(["--dangerously-skip-permissions"]);
+  const otherTools = new Set(["--dangerously-skip-permissions", "--standalone"]);
   const offered = flagsIn(launcherHelp());
   const named = flagsIn(wholeText);
   assert.deepEqual([...named].filter((flag) => !offered.has(flag) && !otherTools.has(flag)), [], "named by the skill, unknown to the launcher");

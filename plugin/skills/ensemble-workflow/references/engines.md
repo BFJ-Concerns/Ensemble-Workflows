@@ -139,6 +139,28 @@ Each attempt is one run of the opencode CLI.
   opencode server, run in the worker's own environment. It does not join
   the opencode background service the user may have running, and starts
   none.
+- **A stopped worker:** on opencode 2 a worker the runtime stops, at an
+  interrupt, a deadline, a stall or a failed run's teardown, stays
+  stopped. The runtime cannot see to that when it is itself killed
+  outright, as by SIGKILL. A worker whose processes outlive it runs on to
+  the end of its turn. One that dies with it, or whose processes are ended
+  by force afterwards, leaves a session with its turn still open, and
+  opencode's background service resumes every such session when it next
+  starts: it tells the model to carry on, and the model can run commands
+  again with nobody watching. Delete the session before opencode is next
+  started, from the directory the worker ran in:
+
+  ```sh
+  opencode --standalone session list
+  opencode --standalone session delete <id>
+  ```
+
+  Every session the runtime made is titled `ensemble-worker`, a finished
+  worker's included; delete the ones the killed run left. Keep
+  `--standalone`: without it the command starts the background service
+  itself. Where the runtime stopped a worker and could not make its
+  session safe, stderr names the session and gives the same command.
+  opencode 1 has no such service and resumes nothing.
 - **`strip`:** the call is refused before the worker spawns where a
   permission rule in the operator's opencode configuration overrides the
   denial. On opencode 1 it is refused as well where an external plugin is
@@ -156,18 +178,25 @@ Each attempt is one run of the opencode CLI.
   still apply. A call whose model has its provider defined only in the
   project's configuration is refused before the worker spawns, as a
   `LeanStartUnsupportedError` saying that the isolated configuration
-  cannot reach the registered model. The same call without `lean` can use
-  that provider, because an ordinary worker reads the project's
-  configuration as opencode itself does. Where the leg has to stay lean,
-  the provider has to be defined in the operator's configuration: ask the
-  user.
-  On opencode 1.19.6 a lean worker fails as `authentication-failure` when
-  its provider's API key is kept in the operator's opencode configuration.
-  opencode masks the key in the configuration it reports, which is what a
-  lean worker's configuration is built from, and the provider refuses the
-  mask. The key itself is good, and the same call without `lean` answers:
-  drop `lean` from that call before asking the user to sign in. Lean on
-  opencode 2.6.7 does not fail this way.
+  cannot reach the registered model.
+  A lean worker reaches its provider with the credential an ordinary
+  worker would use: a key in the operator's opencode configuration, one
+  kept by `opencode auth login`, or one the provider finds in the
+  environment or the home directory, such as an AWS profile for Bedrock or
+  Google application credentials for Vertex. It is given none that only
+  the project's opencode configuration or an external plugin supplies. The
+  provider then refuses it, and the attempt fails as
+  `authentication-failure` with a message that names `lean`.
+  In both cases drop `lean` from the call, which under a run-wide `--lean`
+  means running without the flag: an ordinary worker reads the project's
+  configuration and loads the operator's plugins as opencode itself does,
+  and signing in supplies nothing the lean start withheld. The message
+  names `lean` whatever made the provider refuse, so a call that fails as
+  `authentication-failure` without `lean` as well has a credential the
+  provider does not accept, and its message then names the sign-in step.
+  Where the leg has to stay lean, the provider has to be defined in the
+  operator's configuration, with a credential a lean worker is given: ask
+  the user.
 - **Concurrency:** 2 at once unless raised.
 
 ## `agy`
@@ -252,7 +281,7 @@ Each turn is one headless run of the ZCode CLI.
 
 | What the failure says | What to do |
 |---|---|
-| `authentication-failure`, or a sign-in is required | Give the user the sign-in step the message names. Signing in is the user's to do. For a `lean` worker on opencode 1, read *`lean`* under `opencode` first |
+| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker it is a sign-in step: give it to the user, because signing in is the user's to do |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |

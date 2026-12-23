@@ -77,6 +77,12 @@ export interface OpenCodeRunOptions {
 export interface OpenCodeRunResult extends StreamedCommandResult {
   /** The run ended without finishing or cancelling its turn, and this release will resume the turn (`OpenTurnHandling`). */
   turnLeftOpen?: boolean;
+  /**
+   * The run failed with nothing here stopping it, on a release that resumes
+   * turns. It exits the same way when the turn failed, which closes the
+   * turn, and when its private server died, which leaves the turn open.
+   */
+  turnMayBeOpen?: boolean;
 }
 
 export interface OpenCodeEngineInvocationOptions {
@@ -217,11 +223,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         const stopped = signal?.aborted === true || wasStopped(result);
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
         const { openTurns } = release;
-        const turnLeftOpen = openTurns !== undefined && (result.exitCode === null ||
-          (stopped && result.exitCode !== 0 && result.exitCode !== openTurns.cancelledExitCode));
-        return turnLeftOpen ? { ...result, turnLeftOpen } : result;
+        if (openTurns === undefined || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
+        return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
       } finally {
-        await launch.close?.();
+        // The run's result names a session that may need deleting, so it is
+        // not lost to a profile that stays. A later launcher sweeps that up.
+        await launch.close?.().catch(() => undefined);
       }
     } catch (error) {
       if (signal?.aborted) return stoppedBeforeLaunch();
@@ -486,6 +493,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
+    // Cancellation can also land once the run has failed by itself. Nothing
+    // is exported then to show that its turn ended.
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       // A cancelled worker is a shutdown, not an opencode failure — and a
@@ -551,32 +560,33 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       exportDiagnostic = { status: "no-session-id" };
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
-      let exportResult: OpenCodeSessionExportResult;
       try {
-        exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+        const exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+        if (exportResult.status === "command-failed") {
+          exportDiagnostic = {
+            status: "command-failed",
+            exit_code: exportResult.exitCode,
+            signal: exportResult.signal,
+            stderr: exportResult.stderr
+          };
+        } else {
+          const parsedExport = parseExport(exportResult.stdout);
+          if (parsedExport.ok) {
+            exportData = parsedExport.data;
+            exportDiagnostic = { status: "available" };
+          } else {
+            exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
+          }
+        }
       } catch (error) {
         if (error instanceof Error) {
           attachPartialWorkerText(error, streamedText);
         }
         throw error;
       } finally {
-        // A worker killed from outside: what it left is read before it goes.
-        if (!stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
-      }
-      if (exportResult.status === "command-failed") {
-        exportDiagnostic = {
-          status: "command-failed",
-          exit_code: exportResult.exitCode,
-          signal: exportResult.signal,
-          stderr: exportResult.stderr
-        };
-      } else {
-        const parsedExport = parseExport(exportResult.stdout);
-        if (parsedExport.ok) {
-          exportData = parsedExport.data;
-          exportDiagnostic = { status: "available" };
-        } else {
-          exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
+        // A worker or a server killed from outside: what it left is read before it goes.
+        if (!stopped && (run.turnLeftOpen === true || !turnFailureRecorded(parsedRun.events, exportData))) {
+          await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
         }
       }
     }
@@ -681,7 +691,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
    * signal from before it opens a session.
    */
   async #deleteOpenTurn(run: OpenCodeRunResult, sessionId: string | null, onCommandStop: (stop: CommandStop) => void): Promise<void> {
-    if (run.turnLeftOpen !== true) return;
+    // A run that failed by itself names its session in its error, unless it had none to prompt.
+    if (run.turnLeftOpen !== true && (run.turnMayBeOpen !== true || sessionId === null)) return;
     let owner: string;
     let reason: string;
     if (sessionId === null) {
@@ -694,7 +705,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
       if (prevented === null) return;
       owner = `opencode session ${sessionId}`;
-      reason = `its turn was cut off and it could not be deleted: ${prevented}. opencode's background service will resume it ` +
+      const [state, resumption] = run.turnLeftOpen === true
+        ? ["its turn was cut off", "will resume it"]
+        : ["opencode did not record that its turn ended", "may resume it"];
+      reason = `${state} and it could not be deleted: ${prevented}. opencode's background service ${resumption} ` +
         `when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
@@ -1109,6 +1123,23 @@ function streamedFailure(events: unknown[]): OpenCodeReportedFailure | null {
 
 function lastRetriedError(events: unknown[]): OpenCodeReportedFailure | null {
   return errorFromEvent(events.findLast(isRetryEvent));
+}
+
+/**
+ * Whether opencode 2 ended a failed run itself. It then waits for the
+ * session's background work, and the last error it prints is the failure
+ * that the session records on an `idle` message. A run that lost its server
+ * prints the loss, which no session records, even where the worker's own
+ * turn was over and only a subagent's was still open.
+ */
+function turnFailureRecorded(events: unknown[], exportData: OpenCodeExport | null): boolean {
+  const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  if (printed === null || !Array.isArray(exportData?.messages)) return false;
+  return exportData.messages.some((message) => {
+    if (!isRecord(message) || message.type !== "idle") return false;
+    const recorded = errorFromEvent(message);
+    return recorded !== null && recorded.type === printed.type && recorded.message === printed.message;
+  });
 }
 
 /** The error behind the last promised retry, unless the run has moved on since. */

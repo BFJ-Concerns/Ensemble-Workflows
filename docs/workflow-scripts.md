@@ -1415,9 +1415,14 @@ in opencode's own list.
 
 If opencode does not cancel in that time, or its process was killed from
 outside, Ensemble deletes the session from opencode's store, subagents'
-sessions included. The attempt keeps the text, stream and any export it had
-already read. If the deletion fails, `diagnostics.unestablishedStops` and
-stderr name the session and the command that clears it.
+sessions included. It does the same after a run that failed by itself, unless
+the session records the failure the run reported: `opencode run` also exits
+with an error when its private server alone is killed, for want of memory say,
+and that leaves the worker's or a subagent's turn open. A run that ends on a
+provider's error keeps its session. The attempt keeps the text, stream and any
+export it had already read. If the deletion fails,
+`diagnostics.unestablishedStops` and stderr name the session and the command
+that clears it.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its

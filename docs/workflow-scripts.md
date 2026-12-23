@@ -686,12 +686,19 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
 `strip` combine; a call can add strips but never lift a run-wide one.
 
 - **Codex** applies both through a per-thread configuration overlay when the
-  thread starts. For `skills`, Ensemble first discovers the installed skills,
+  thread starts. For `agents`, the overlay sets `agents.enabled` to `false`
+  and turns off the `multi_agent_v2` feature, which would otherwise override
+  that setting when the operator's configuration enables it. Codex then
+  withholds the tools that spawn, message and manage agents, and
+  `list_agent_models`, which only lists the models a spawned agent can use.
+  Every other tool stays. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
   then disables bundled skills and denies each discovered skill by name. The
   result is cached per working directory for the run. If discovery errors or
   never settles, the call fails before the worker spawns rather than run
-  unstripped.
+  unstripped. Codex has no skill tool: the strip removes the skill listing
+  from the worker's context and stops a `$name` mention loading a skill, and
+  the worker keeps every tool.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble

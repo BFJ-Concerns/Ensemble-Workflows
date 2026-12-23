@@ -35,6 +35,11 @@ neither can pass unnoticed:
 
 - an unrecognised option, an invalid option value, or an option the named
   engine cannot honour (`lean` on `codex`, `session()` on `opencode`);
+- a `strip` or `lean` the engine could not arrange on this machine
+  (`CapabilityStripUnsupportedError`, `LeanStartUnsupportedError`). The
+  refusal says what stood in the way. For `opencode`, where the cause can
+  be opencode's own commands failing, read its `strip` and `lean` entries
+  in [engines.md](engines.md) before acting on the refusal's advice;
 - no `engine` and no `target`, an unknown engine, a `target` the machine
   does not bind, or a `target` beside an `engine` or `model`;
 - an `opencode` or `zcode` call with no model, or an `opencode` model the

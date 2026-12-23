@@ -340,6 +340,13 @@ record and stderr, without changing the attempt's or run's outcome. A command
 the run's own ending cuts short there produces a teardown failure because
 descendants that left the group cannot be confirmed stopped.
 
+The `git worktree add` that makes an isolated worktree takes a scope of its own
+under either setting, apart from the workers' scopes. It is stopped only when
+the worktree is given up; what a hook started for a worktree that was made
+keeps running. Without a scope, Ensemble ends the processes it can trace to
+that git and reports the worktree as not certainly gone, since one it could
+not trace may still write it back.
+
 Stopping a scope ends every process in it, including one a worker started in
 a session of its own or one reparented away from the worker. Each scope gets
 SIGTERM, then SIGKILL two seconds later, and three more seconds to be seen

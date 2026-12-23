@@ -106,6 +106,10 @@ engine. The prompt must be a non-empty string.
 - Without a schema, it returns the worker's final text (trimmed, non-empty),
   or `null` on the same terms.
 
+Either is read from the last message the worker's model wrote. A worker that
+writes its report and then a closing note is answered by the note; the
+report is in its transcript.
+
 A worker failure returns `null`; pre-spawn rejections and run endings throw.
 See [Failures](#failures). A Claude call with no `model` is flagged on stderr.
 
@@ -486,8 +490,8 @@ ceiling, counts every token class an engine reports, cached input included:
   charged for its own input, plus any total a step reports without a
   breakdown. The calls of a worker's own subagents, and of theirs, are added
   when its attempt ends, one stopped at its deadline included; until then a
-  worker that delegates has spent more than `spent()` shows. Where opencode
-  cannot be asked for them, the attempt's
+  worker that delegates has spent more than `spent()` shows. Where some of
+  them could not be read, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says
   so. An independent session a worker opens on opencode 2, one that is no
   subagent of its own, is not counted. To keep subagents out of a budget
@@ -503,8 +507,8 @@ Set a Claude ceiling with that in mind. The run record's
 [token usage](run-records.md#token-usage-and-cost) shows each class
 separately. opencode spend is read from
 the session export when one can be read, and otherwise from token-bearing step
-events in the output stream. Across a multi-step turn it counts the final
-input and cache-read figures once, plus every output and reasoning delta. A
+events in the output stream. Either way, input, cached input, output and
+reasoning are each summed over every step of the turn. A
 stream with no usable token data records no spend.
 
 `worktrees` lists the finished worktrees from `isolation: "worktree"` calls on
@@ -517,7 +521,7 @@ and a `state` saying where its work is:
 | `"uncommitted"` | The work is only in the worktree's files (staged, unstaged, or untracked); the branch still points at `baseCommit` |
 | `"committed"` | `tipCommit` holds all of the work |
 | `"committed-and-uncommitted"` | `tipCommit` holds commits, and the worktree also has uncommitted files |
-| `"unknown"` | Clean-up failed, so nothing is claimed about the worktree's contents; it is kept |
+| `"unknown"` | Clean-up failed, after the worker or after the worktree's making did, so nothing is claimed about the worktree's contents; what is there is kept |
 
 `tipCommit` is the commit the worktree ended on, or `null` when the state is
 `"unknown"`. `branch` names the branch checked out at finalisation, or is
@@ -675,6 +679,11 @@ is an availability failure, so a remaining fallback entry runs instead.
   resumes, which zcode does only once it has stored the task. Otherwise it
   sends the task again, with the opening instructions where the session has
   none.
+- A zcode run in which no model was asked for anything gives no answer. zcode
+  ends one so, as finished, where a `UserPromptSubmit` hook of its
+  configuration blocks the prompt; the attempt fails as
+  `zcode-no-model-request`, with the hook's reason in its message, and is
+  retried within the attempt bound.
 - zcode closes every run it handles with a `result` line, so a run whose
   process ends without one — killed, or crashed — is a dead worker: an
   availability failure that advances a remaining fallback entry.
@@ -1022,7 +1031,12 @@ worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
 since it was not proven unchanged. Git has two minutes for each step of
 opening or cleaning up a worktree, and an hour to write out the checkout; a
-step that takes longer is ended and counts as failed. A linked
+step that takes longer is stopped and counts as failed. One that outlives even
+SIGKILL is left behind, and the step fails without waiting for it. A worktree that could not
+be made, whether git or a `post-checkout` hook failed or the run ended first,
+is removed whatever a hook put in it, with its branch. Where part of it cannot
+be removed, a hook committed to the branch, or a process a hook started may
+still write it back, stderr says so, and the worktree is recorded with the state `"unknown"`. A linked
 worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
@@ -1040,6 +1054,19 @@ stderr shows a line for each failed worker:
 ```text
 [codex] agent 3 (scan) failed after 3 attempts — <cause>
 ```
+
+An attempt that failed and is tried again on the same target has a line of its
+own, whether or not a later attempt answers, since what it spent and any change
+it made stand:
+
+```text
+[codex] agent 3 (scan) attempt 1 failed and is being tried again — <kind>: <message>
+```
+
+A message too long for its line is cut in the middle, at ` […] `, and the line
+then ends with the path of the agent record that holds the whole message. Where
+no record holds it, as with `ENSEMBLE_RUN_RECORD=0`, the line carries the
+message whole, however long.
 
 A script that wants a failed call to stop the run checks for `null`.
 
@@ -1397,7 +1424,15 @@ message has no text gave an empty answer, and the attempt fails as
 `empty-output`. A message with nothing to add after a finished answer
 leaves that answer standing. An attempt that ends without an answer,
 however it ends, keeps in its `raw_output` all the text opencode reported
-the worker had written, narration included.
+the worker had written, narration included, with a line break between one
+message and the next.
+
+A model that reaches its output limit part-way through an answer ends its
+message there. opencode 1 ends the turn with it, and the cut text is the
+answer. opencode 2 asks the model to go on in a further message, up to twice:
+the answer is then the last of those messages, which may hold only the end of
+the work or start it again, and the transcript holds them all. A turn still cut
+after that, or one that then stays empty, is an opencode run error.
 
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
@@ -1516,7 +1551,9 @@ sessions included. It does the same after a run that failed by itself, unless
 the session records the failure the run reported: `opencode run` also exits
 with an error when its private server alone is killed, for want of memory say,
 and that leaves the worker's or a subagent's turn open. A run that ends on a
-provider's error keeps its session. The attempt keeps the text, stream and any
+provider's error keeps its session only where Ensemble could read the
+session's export and found that error recorded there; otherwise its session
+is deleted too. The attempt keeps the text, stream and any
 export it had already read. If the deletion fails,
 `diagnostics.unestablishedStops` and stderr name the session and the command
 that clears it.
@@ -1698,11 +1735,17 @@ signed in to, and the `agy` binary is found on the worker environment's
   session. It throws `InvalidAgentOptionValueError` if the model offers
   no level or the session cannot use the resolved level. A model with
   one level encoded in its name can clamp to that level.
-- **The answer** is the message text after the turn's last tool call. If
+- **The answer** is the last message with any text in it that the worker
+  writes after the turn's last tool call. A line it wrote before that message,
+  such as a status report as a subagent finishes, is no part of it. If
   agy returns `end_turn` while its shell commands are running, Ensemble keeps
   the worker open until agy reports that those commands have ended and the
   automatic follow-up has settled. The follow-up is the answer. The
-  attempt's delta text includes the interim messages. If agy sends no
+  attempt's delta text includes the interim messages, and an attempt whose
+  turn fails or is cut short keeps every message in its `raw_output`, each
+  starting on a line of its own. A turn that completes with nothing written
+  after its last tool call fails as `empty-output` with an empty `raw_output`;
+  its transcript holds what came before. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

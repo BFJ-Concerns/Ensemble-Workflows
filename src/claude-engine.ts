@@ -69,6 +69,7 @@ import type {
   EngineTurnOptions,
   EngineWorkerSession
 } from "./engines.js";
+import { MessageTexts } from "./message-texts.js";
 import type {
   BackgroundTaskWaitSnapshot,
   BackgroundTaskWait, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, TurnResult } from "./types.js";
@@ -1074,7 +1075,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const firstLifeDeadline = startedAt + this.#firstLifeTimeoutMs;
     const whitespace = new WhitespaceStream(startedAt);
     let observedEntries = fromIndex;
-    let observedText = "";
+    const observedText = new MessageTexts();
     // Corrections necessarily operate on an existing transcript. The guard is
     // only for a newly dispatched child that never starts writing one.
     let sawLife = fromIndex > 0;
@@ -1162,8 +1163,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           if (output === null) {
             whitespace.observeActivity();
           } else {
-            whitespace.observeText(output);
-            observedText += output;
+            whitespace.observeText(output.text);
+            observedText.add(output.message, output.text);
           }
         }
         observedEntries = transcript.entries.length;
@@ -1195,7 +1196,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const whitespaceDeadline = whitespace.expiresAt();
       if (Date.now() >= whitespaceDeadline && whitespaceDeadline < deadline) {
         const error = this.#multiTurn ? new ClaudeHeldWhitespaceStreamError() : new WhitespaceStreamError();
-        throw attachPartialWorkerText(error, observedText);
+        throw attachPartialWorkerText(error, observedText.all);
       }
 
       if (!sawLife && opening !== undefined && openingCommandName !== null) {
@@ -1505,7 +1506,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #reportUsage(handle: ClaudeSessionHandle, entries: TranscriptEntry[], observers?: AttemptObservers): void {
     const total = this.#unaccountedUsage(handle, entries);
     const last = subtractUsage(total, this.#reportedUsage);
-    if (last.totalTokens === 0) {
+    if (last.totalTokens === 0 && last.unreadable === undefined) {
       return;
     }
     this.#reportedUsage = total;

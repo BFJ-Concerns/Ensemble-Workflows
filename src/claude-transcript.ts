@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import { ClaudeTranscriptError } from "./errors.js";
+import { addUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
 
 import type { TokenUsageBreakdown } from "./types.js";
 
@@ -323,8 +324,12 @@ export function finalAssistantText(entries: TranscriptEntry[], fromIndex = 0): s
   return null;
 }
 
-/** Text and tool or reasoning activity recorded since the previous transcript read. */
-export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<string | null> {
+/**
+ * Text, with what tells its message from another, and tool or reasoning
+ * activity (null), recorded since the previous transcript read. Claude Code
+ * writes one message across several entries that share its id.
+ */
+export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number): Iterable<{ message: unknown; text: string } | null> {
   for (const entry of entries.slice(fromIndex)) {
     const content = entry.message?.content;
     if (entry.type === "user" && Array.isArray(content) &&
@@ -332,13 +337,14 @@ export function* streamOutputSince(entries: TranscriptEntry[], fromIndex: number
       yield null;
     }
     if (entry.type !== "assistant" || entry.message?.model === SYNTHETIC_MODEL_PLACEHOLDER) continue;
+    const message = entry.message?.id ?? entry;
     if (typeof content === "string") {
-      yield content;
+      yield { message, text: content };
     } else if (Array.isArray(content)) {
       for (const block of content) {
         const part = asRecord(block);
         if (part?.type === "text" && typeof part.text === "string") {
-          yield part.text;
+          yield { message, text: part.text };
         } else if (part?.type === "thinking" || part?.type === "redacted_thinking" ||
                    part?.type === "tool_use" || part?.type === "server_tool_use") {
           yield null;
@@ -484,7 +490,8 @@ export function turnComplete(entries: TranscriptEntry[], fromIndex = 0): boolean
  * of the same session and is never counted again, so a held session's later
  * turn attributes only the calls it made. Claude does not report a separate
  * reasoning measurement, so the optional field stays absent and thinking
- * rides `outputTokens`. Returns all-zero when no assistant usage is present.
+ * rides `outputTokens`. A call whose usage is missing or unreadable is counted
+ * as `unreadable`. Returns all-zero when there is no call.
  */
 export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsageBreakdown {
   const start = Math.max(0, fromIndex);
@@ -496,51 +503,49 @@ export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsag
     }
   }
 
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheRead = 0;
-  let cacheCreation = 0;
-  let sawUsage = false;
-
+  const calls = new Map<string | number, TokenUsageBreakdown>();
   for (let index = start; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === undefined || entry.type !== "assistant") {
       continue;
     }
-    const usage = asRecord(entry.message?.usage);
-    if (usage === null) {
+    const { id, usage, model } = entry.message ?? {};
+    // A reply Claude Code composed itself was no call, so it has no spend to tell.
+    if ((typeof id === "string" && counted.has(id)) || (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER)) {
       continue;
     }
-    const id = entry.message?.id;
-    if (typeof id === "string") {
-      if (counted.has(id)) {
-        continue;
-      }
-      counted.add(id);
-    }
-    sawUsage = true;
-    inputTokens += numeric(usage.input_tokens);
-    outputTokens += numeric(usage.output_tokens);
-    cacheRead += numeric(usage.cache_read_input_tokens);
-    cacheCreation += numeric(usage.cache_creation_input_tokens);
+    const call = typeof id === "string" ? id : index;
+    const told = callUsage(usage);
+    // Another row of the call can tell what the first did not.
+    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
   }
 
-  if (!sawUsage) {
-    return zeroUsage();
-  }
+  let total: TokenUsageBreakdown | null = null;
+  for (const call of calls.values()) total = addUsage(total, call);
+  return total ?? zeroUsage();
+}
 
-  // Claude separates cache reads from cache creation and they mean different
-  // things to a consumer scoring cache efficiency, so the creation share is
-  // carried beside the combined figure: `cachedInputTokens` stays the sum
-  // (the budget's admission arithmetic is unchanged), and
-  // `cacheCreationInputTokens` says how much of it was writes.
-  const cachedInputTokens = cacheRead + cacheCreation;
+/**
+ * One call's usage. Claude separates cache reads from cache creation and they
+ * mean different things to a consumer scoring cache efficiency, so the
+ * creation share is carried beside the combined figure: `cachedInputTokens`
+ * stays the sum (the budget's admission arithmetic is unchanged), and
+ * `cacheCreationInputTokens` says how much of it was writes.
+ */
+function callUsage(reported: unknown): TokenUsageBreakdown {
+  const usage = asRecord(reported);
+  const counts = new TokenCountReader();
+  const inputTokens = counts.required(usage?.input_tokens) ?? 0;
+  const outputTokens = counts.required(usage?.output_tokens) ?? 0;
+  const cacheCreationInputTokens = counts.optional(usage?.cache_creation_input_tokens) ?? 0;
+  const cachedInputTokens = (counts.optional(usage?.cache_read_input_tokens) ?? 0) + cacheCreationInputTokens;
   return {
     cachedInputTokens,
-    cacheCreationInputTokens: cacheCreation,
+    ...(usage === null ? {} : { cacheCreationInputTokens }),
     inputTokens,
     outputTokens,
-    totalTokens: inputTokens + cachedInputTokens + outputTokens
+    totalTokens: inputTokens + cachedInputTokens + outputTokens,
+    ...counts.mark
   };
 }
 
@@ -860,10 +865,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function numeric(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function zeroUsage(): TokenUsageBreakdown {

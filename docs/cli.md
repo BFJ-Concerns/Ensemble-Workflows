@@ -147,14 +147,24 @@ Branches containing changed work are kept. A detached checkout reports
 `(detached at <commit>)` in place of the branch. Workflow runs report the same
 lines for changed worktrees, omitting unchanged ones. A finalisation failure
 reports `[worktree] finalisation failed for <path> (<branch>): <message>`;
-the retained result's state is `unknown`. Cleanup also retains a created
+the retained result's state is `unknown`. A worktree whose making failed or was
+interrupted is removed with its branch; where part of it could not be, stderr
+reports `[worktree] left behind <path> (<branch>): <what remains and why>`, and
+the worker's result state is `unknown`. On a machine where git could not be
+given a systemd scope, a process one of its hooks or filters started may be
+running unseen, so stderr reports
+`[worktree] not certainly gone: <path> (<branch>): <why>` with the same state,
+though nothing is there: look again before relying on it. Cleanup also retains a created
 branch holding commits absent from its base, even when the worker checked
 out the base again; the diagnostic names that branch and its commit.
 
 A failed worker exits 1 with the partial-result envelope (below) rather than
 printing a bare `null`. Its `error.kind` and `error.message` carry the last
 attempt's failure, including the engine diagnostic and any recovery step.
-Authentication failures name the engine's sign-in command; Codex
+Authentication failures name the engine's sign-in command, or for zcode say to
+configure the provider's credentials there. A [lean](workflow-scripts.md#lean-workers)
+opencode worker's says to drop `lean` instead, since that start withholds
+credentials a sign-in would not restore. Codex
 `modelNotFound` errors explain how to choose an available model. If the schema accepts JSON `null`
 and the worker returns it, the command exits 0 and prints `null`.
 
@@ -394,11 +404,15 @@ code. Other stdout errors remain failures.
   stop and record the run are out of a terminal Ctrl-C's reach, so the run
   still ends `interrupted` with exit code 130 (143 when the first signal was
   SIGTERM). Each of those commands has a time limit, and one that passes it is
-  killed and counts as failed, so a stalled one cannot hold the run open.
+  stopped and counts as failed. One that outlives even SIGKILL is left behind,
+  so a stalled one cannot hold the run open.
   SIGKILL remains the way to end the process sooner, at the cost of the
   sentinel, and of an opencode 2 worker's session that opencode may later
   resume (see
   [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
+  A worktree still being made for a worker is given up: what git and its hooks
+  had made of it is removed, the processes they started are ended, and the
+  worker counts as cut short.
   A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.
 - **`process.exit` in a script.** The script runs in the launcher's own

@@ -756,7 +756,8 @@ test("unmetered cut-short turns and refused substrates name why usage was not ob
 
     for (const [engine, kind] of [
       ["claude", "ClaudeDispatchError"], ["codex", "CodexSubstrateRefusedError"],
-      ["codex", "SubstrateRefusedError"], ["claude", "SubstrateRefusedError"], ["opencode", "SubstrateRefusedError"]
+      ["codex", "SubstrateRefusedError"], ["claude", "SubstrateRefusedError"], ["opencode", "SubstrateRefusedError"],
+      ["opencode", "LeanStartUnsupportedError"], ["zcode", "CapabilityStripUnsupportedError"]
     ] as const) {
       const record = agentRecord(++id, engine, null, 0);
       record.status = "failed";

@@ -41,6 +41,7 @@ import type {
 import { readBoundedLines } from "./bounded-line-reader.js";
 import { tokenUsageEventFromParams } from "./budget.js";
 import { launchEnvironment } from "./engine-environment.js";
+import { MessageTexts } from "./message-texts.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 
 interface PendingRequest {
@@ -101,7 +102,10 @@ interface TurnState {
   promptId: string | undefined;
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
-  deltaText: string;
+  /** What each agent message streamed. */
+  deltaTexts: MessageTexts;
+  /** Every agent message of the turn: as completed, or what had streamed of it. */
+  written: MessageTexts;
   itemText?: string;
   items: Map<string, number>;
   tokenUsageEvents: TokenUsageEvent[];
@@ -1060,10 +1064,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
     }
 
     // A frame known to be another turn's has gone. One whose id merely
-    // differs from the live turn's still counts for text, usage and item
-    // accounting, which would otherwise be lost silently on any identity
-    // mismatch; the silence clock, the turn's settlement and its
-    // served-model stamp ask for an exact match through `speaksForTurn`.
+    // differs from the live turn's still counts for streamed deltas, usage
+    // and item accounting, which would otherwise be lost silently on any
+    // identity mismatch; the silence clock, the turn's settlement, its
+    // served-model stamp and the text its attempt answers with or keeps ask
+    // for an exact match through `speaksForTurn`.
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
     if (speaksForTurn) {
       this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -1117,8 +1122,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
         turn.firstDeltaAt = now;
       }
       if (typeof params.delta === "string") {
-        turn.deltaText += params.delta;
-        if (speaksForTurn) turn.whitespace.observeText(params.delta);
+        turn.deltaTexts.add(params.itemId, params.delta);
+        if (speaksForTurn) {
+          turn.written.add(params.itemId, params.delta);
+          turn.whitespace.observeText(params.delta);
+        }
       }
       return;
     }
@@ -1128,7 +1136,10 @@ export class CodexAppServerTransport implements RuntimeTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
-        if (speaksForTurn) turn.whitespace.observeText(item.text);
+        if (speaksForTurn) {
+          turn.written.complete(item.id, item.text);
+          turn.whitespace.observeText(item.text);
+        }
       }
       // Codex emits the prompt as a userMessage item once it has written it
       // to the thread's history, whatever then becomes of the turn.
@@ -1449,8 +1460,6 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * with the turn state.
    */
   #rejectTurn(threadId: string, turn: TurnState, error: Error): void {
-    // itemText first, mirroring #completeTurn: a worker whose text arrived
-    // as a completed item rather than deltas has still said it.
     this.#turns.delete(threadId);
     // thread/start confirms configuration before the provider accepts the
     // model. An explicit rejection invalidates that tentative served identity,
@@ -1498,8 +1507,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       }
       this.#interruptTurn(threadId, "");
     }
-    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaText.length > 0
-      ? turn.deltaText : turn.itemText ?? turn.deltaText));
+    turn.reject(attachPartialWorkerText(error, turn.written.all));
   }
 
   #completeTurn(threadId: string, turn: TurnState): void {
@@ -1510,7 +1518,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.deltaText;
+    const text = turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result: TurnResult = {
       text,
@@ -1520,7 +1528,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       ...(transcript?.resolvedEffort !== null && transcript?.resolvedEffort !== undefined
         ? { resolvedEffort: transcript.resolvedEffort }
         : {}),
-      deltaText: turn.deltaText,
+      deltaText: turn.deltaTexts.all,
       durationMs: turn.completedAt === null ? null : turn.completedAt - turn.startedAt,
       firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
       items: Object.fromEntries(turn.items),
@@ -1604,7 +1612,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       promptId: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
-      deltaText: "",
+      deltaTexts: new MessageTexts(),
+      written: new MessageTexts(),
       items: new Map<string, number>(),
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,

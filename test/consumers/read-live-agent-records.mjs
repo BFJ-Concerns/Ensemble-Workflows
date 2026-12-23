@@ -38,7 +38,7 @@ async function readJson(file) {
 }
 
 for (;;) {
-  assert.ok(Date.now() < deadline, "archive did not settle before the consumer deadline");
+  assert.ok(Date.now() < deadline, `archive did not settle within ${timeout}ms`);
   const controls = acknowledgements === undefined ? [] : (await readFile(acknowledgements, "utf8")).split("\n");
   // The observer can fail before every expected agent exists. Its cleanup
   // stops this reader without waiting for an archive that cannot complete.

@@ -1819,7 +1819,12 @@ test("opencode records a missing stream session id separately without attempting
 
   assert.equal(result.text, "answer without a session id");
   assert.deepEqual(result.diagnostics, {
-    opencode: { session_export: { status: "no-session-id" } }
+    opencode: {
+      session_export: { status: "no-session-id" },
+      subagent_sessions: {
+        status: "unavailable", error: "opencode did not name the worker's session, so its subagents could not be looked for"
+      }
+    }
   });
   assert.deepEqual(runner.exports, []);
 });

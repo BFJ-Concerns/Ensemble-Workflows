@@ -155,14 +155,14 @@ export interface AcpSelect {
   values: readonly string[];
 }
 
-/** A turn's token counts as the prompt's reply gave them; null for a count the agent left out. */
+/** A turn's token counts as the prompt's reply gave them, unchecked; null for a count the agent left out. */
 export interface AcpUsage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cachedReadTokens: number | null;
-  cachedWriteTokens: number | null;
-  thoughtTokens: number | null;
-  totalTokens: number | null;
+  inputTokens: unknown;
+  outputTokens: unknown;
+  cachedReadTokens: unknown;
+  cachedWriteTokens: unknown;
+  thoughtTokens: unknown;
+  totalTokens: unknown;
 }
 
 export interface AcpPromptResult {
@@ -697,9 +697,9 @@ function selectValues(options: unknown): string[] {
 }
 
 function usageOf(usage: unknown): AcpUsage | null {
-  const reported = asObject(usage);
-  if (reported === null) return null;
-  const count = (key: string): number | null => (typeof reported[key] === "number" ? (reported[key] as number) : null);
+  if (usage === undefined || usage === null) return null;
+  const reported = asObject(usage) ?? {};
+  const count = (key: string): unknown => reported[key] ?? null;
   return {
     inputTokens: count("inputTokens"),
     outputTokens: count("outputTokens"),

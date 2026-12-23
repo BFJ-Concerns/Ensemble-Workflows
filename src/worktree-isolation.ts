@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rmdir, stat } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
+import { CheckoutProcesses, createCheckoutScopes } from "./checkout-processes.js";
+import { WorktreeCreationError, WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
 import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
+import type { WorkerScopes } from "./worker-scopes.js";
 
 export interface IsolatedWorktree {
   path: string;
@@ -56,7 +58,13 @@ export function unknownWorktreeRecord(worktree: IsolatedWorktree): IsolatedWorkt
 }
 
 export interface WorktreeIsolationManager {
-  create(baseCwd: string): Promise<IsolatedWorktree>;
+  /**
+   * Make a worktree. `signal` aborts when the run ends: a creation still
+   * under way then stops, takes away what it had made, and rejects. A
+   * manager that ignores it is waited for, and `finish` is called on what it
+   * resolves with.
+   */
+  create(baseCwd: string, options?: { signal?: AbortSignal }): Promise<IsolatedWorktree>;
   finish(worktree: IsolatedWorktree): Promise<IsolatedWorktreeRecord>;
 }
 
@@ -67,8 +75,8 @@ interface RepositoryRoots {
 
 /**
  * How long git may take over one step. A step that outlasts its limit fails
- * like any other git failure: a worktree not yet handed to a worker is not
- * opened, and a finished one is kept in an unknown state.
+ * like any other git failure: a worktree not yet handed to a worker is
+ * removed, and a finished one is kept in an unknown state.
  */
 export interface WorktreeGitLimits {
   /** `git worktree add`, which writes out the whole checkout and may run filters and hooks of the user's. */
@@ -85,7 +93,11 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
   #repoRoots = new Map<string, Promise<RepositoryRoots>>();
   #worktreeRoots = new Map<string, string>();
 
-  constructor(limits: Partial<WorktreeGitLimits> = {}) {
+  #scopes: Promise<WorkerScopes> | undefined;
+
+  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
+  constructor(limits: Partial<WorktreeGitLimits> = {}, scopes?: WorkerScopes) {
+    if (scopes !== undefined) this.#scopes = Promise.resolve(scopes);
     this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
   }
 
@@ -93,27 +105,95 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     return git(cwd, args, { timeoutMs: this.#limits.commandMs });
   }
 
-  async create(baseCwd: string): Promise<IsolatedWorktree> {
+  async create(baseCwd: string, options: { signal?: AbortSignal } = {}): Promise<IsolatedWorktree> {
+    const { signal } = options;
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
     const worktreePath = path.join(repoRoots.container, name);
 
-    await mkdir(path.dirname(worktreePath), { recursive: true });
-    // A checkout can be long, and can prompt through a filter or hook of the
-    // user's, so Ctrl-C still ends it; git removes what it had made.
-    await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], {
-      timeoutMs: this.#limits.checkoutMs,
-      endsWithTerminalInterrupt: true
-    });
-    const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
-    this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
+    const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const scopes = await (this.#scopes ??= createCheckoutScopes());
+    if (signal?.aborted) {
+      throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
+    }
 
-    return {
-      path: worktreePath,
-      branch,
-      baseCommit
+    await mkdir(repoRoots.container, { recursive: true });
+    const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name), scopes);
+    try {
+      // A checkout can be long, and can prompt through a filter or hook of
+      // the user's, so it stays within a terminal Ctrl-C's reach.
+      await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
+        timeoutMs: this.#limits.checkoutMs,
+        endsWithTerminalInterrupt: true,
+        env: CheckoutProcesses.environment(name),
+        ...(signal === undefined ? {} : { signal }),
+        beforeStart: (pid) => processes.own(pid)
+      });
+      if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
+      // Read in the worktree: a hook may have committed there, and those
+      // commits are the worker's starting point, not its work.
+      const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
+      this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
+      return { path: worktreePath, branch, baseCommit };
+    } catch (error) {
+      if (error instanceof WorktreeGitUnavailableError) {
+        await removeEmptyContainer(repoRoots.container);
+        throw error;
+      }
+      const worktree = { path: worktreePath, branch, baseCommit: startCommit };
+      const remains = await this.#discard(repoRoots, worktree, processes);
+      const unseen = processes.unseen === null ? null
+        : `${processes.unseen}, so a process that one of git's hooks or filters started may still be running unseen and write ${worktreePath} back`;
+      throw new WorktreeCreationError(
+        error instanceof Error ? error.message : String(error),
+        remains === null && unseen === null ? null : { worktree, remains, unseen },
+        { cause: error }
+      );
+    }
+  }
+
+  /**
+   * Take away a worktree no worker was given: its directory whatever it
+   * holds, its registration, and its branch unless something moved that.
+   * git keeps all three when it is stopped, or its `post-checkout` hook
+   * fails, after the files are written out. Resolves null once none is
+   * there and nothing the checkout started is known to be running, and
+   * otherwise with what remains and why.
+   */
+  async #discard(
+    { checkout, container }: RepositoryRoots,
+    { path: directory, branch, baseCommit }: IsolatedWorktree,
+    processes: CheckoutProcesses
+  ): Promise<string | null> {
+    const ref = `refs/heads/${branch}`;
+    const failures: string[] = [];
+    const attempt = async (step: Promise<unknown>): Promise<void> => {
+      await step.catch((error: unknown) => failures.push(error instanceof Error ? error.message : String(error)));
     };
+    const running = await processes.end();
+    await attempt(rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    // Both fail where git had not got that far. What is there afterwards is
+    // what counts, so a failure is only told beside something that remains.
+    // Given twice, --force also covers the lock git holds while it is making one.
+    await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
+    await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref, baseCommit]));
+
+    // A read that fails has not shown the thing gone.
+    const directoryThere = await lstat(directory).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list) =>
+      list.split("\n").some((line) => line.startsWith("worktree ") && path.basename(line) === path.basename(directory)), () => true);
+    const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref])
+      .then((refs) => refs.trim().length > 0, () => true);
+    await removeEmptyContainer(container);
+    const remains = [
+      ...(directoryThere ? [`the directory ${directory}`] : []),
+      ...(registered ? [`git's registration of the worktree ${directory}`] : []),
+      ...(branchThere ? [`the branch ${branch}`] : []),
+      ...(running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : [])
+    ];
+    if (remains.length === 0) return null;
+    return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
   }
 
   async finish(worktree: IsolatedWorktree): Promise<IsolatedWorktreeRecord> {
@@ -158,17 +238,7 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     // Compare-and-delete also protects a ref moved after the inspection.
     await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
-    // When this was the container's last worktree, the empty directory goes
-    // with it rather than persisting beside the user's repository. rmdir is
-    // non-recursive by contract, so a container still holding siblings —
-    // including one being created concurrently — fails ENOTEMPTY and is
-    // kept; that atomicity is the concurrency safety, not a check-then-act.
-    try {
-      await rmdir(path.dirname(worktree.path));
-    } catch {
-      // ENOTEMPTY (siblings remain) and ENOENT (already gone) are both
-      // fine outcomes; container cleanup never fails a finished worker.
-    }
+    await removeEmptyContainer(path.dirname(worktree.path));
 
     return {
       ...worktree,
@@ -224,6 +294,22 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
   }
 }
 
+/**
+ * When a removed worktree was the container's last, the empty directory goes
+ * with it rather than persisting beside the user's repository. rmdir is
+ * non-recursive by contract, so a container still holding siblings —
+ * including one being created concurrently — fails ENOTEMPTY and is
+ * kept; that atomicity is the concurrency safety, not a check-then-act.
+ */
+async function removeEmptyContainer(container: string): Promise<void> {
+  try {
+    await rmdir(container);
+  } catch {
+    // ENOTEMPTY (siblings remain) and ENOENT (already gone) are both fine
+    // outcomes; container cleanup never fails a worker.
+  }
+}
+
 /** The state two successful reads establish: whether the tip moved, and whether files are left uncommitted. */
 function inspectedState(observed: { committed: boolean; uncommitted: boolean }): Exclude<WorktreeState, "unknown"> {
   if (observed.committed) {
@@ -235,7 +321,7 @@ function inspectedState(observed: { committed: boolean; uncommitted: boolean }):
 async function git(
   cwd: string,
   args: string[],
-  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt">
+  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt" | "env" | "signal" | "beforeStart">
 ): Promise<string> {
   try {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });

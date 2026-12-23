@@ -2,6 +2,7 @@ import type { EffortBounds } from "./effort-resolution.js";
 import type { EngineAttemptResult } from "./engines.js";
 import type { OpenCodeModelRegistry } from "./opencode-model-registry.js";
 import type { EngineTranscriptArtifact } from "./types.js";
+import type { IsolatedWorktree } from "./worktree-isolation.js";
 
 export class EnsembleError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -300,6 +301,34 @@ export function payloadBesideMessage(diagnostic: AppServerDiagnostic): string {
     return diagnostic.payload;
   }
   return rendered === "(the diagnostic above)" ? "" : JSON.stringify(rendered);
+}
+
+/** Errors thrown by an attempt that had sent nothing to a model (`untilDispatched`). */
+const undispatched = new WeakSet<Error>();
+
+/**
+ * Runs an attempt, or the part of one that prepares and starts its worker,
+ * and marks whatever it throws before it calls `dispatched` as a failure that
+ * can have spent nothing: no worker existed yet, or a held one was not sent
+ * the turn. The mark says nothing of how the call goes on; a failure to
+ * prepare a worker is retried like any other.
+ */
+export async function untilDispatched<T>(run: (dispatched: () => void) => Promise<T>): Promise<T> {
+  let reached = false;
+  try {
+    return await run(() => { reached = true; });
+  } catch (error) {
+    if (!reached) markUndispatched(error);
+    throw error;
+  }
+}
+
+export function markUndispatched(error: unknown): void {
+  if (error instanceof Error) undispatched.add(error);
+}
+
+export function wasUndispatched(error: unknown): boolean {
+  return error instanceof Error && undispatched.has(error);
 }
 
 /**
@@ -809,6 +838,35 @@ export class WorktreeGitUnavailableError extends AgentOptionRejectedError {
 export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
   constructor(cwd: string, options?: ErrorOptions) {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
+  }
+}
+
+/**
+ * A worktree that could not be made, or whose making the run's end stopped.
+ * What git had made of it was taken away again, and `left` is null where that
+ * is certain. Otherwise `left` identifies the worktree, `remains` says what is
+ * still in the repository and why, and `unseen` why something may still be
+ * running that writes the worktree back; either is null where it does not
+ * apply.
+ */
+export class WorktreeCreationError extends EnsembleError {
+  readonly left: IsolatedWorktree | null;
+  readonly remains: string | null;
+  readonly unseen: string | null;
+
+  constructor(
+    account: string,
+    leftover: { worktree: IsolatedWorktree; remains: string | null; unseen: string | null } | null,
+    options?: ErrorOptions
+  ) {
+    super([
+      account,
+      ...(leftover?.remains == null ? [] : [`left behind: ${leftover.remains}`]),
+      ...(leftover?.unseen == null ? [] : [leftover.unseen])
+    ].join("; "), options);
+    this.left = leftover?.worktree ?? null;
+    this.remains = leftover?.remains ?? null;
+    this.unseen = leftover?.unseen ?? null;
   }
 }
 

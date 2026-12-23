@@ -17,6 +17,13 @@ const text = (words: string) => event("text", { part: { type: "text", text: word
 const step = (reason: string, words: string) => [
   event("step_start", { part: { type: "step-start" } }), text(words), event("step_finish", { part: { type: "step-finish", reason } })
 ];
+/** A step as opencode names its message, and the promise to try one again. */
+const namedStep = (messageID: string, reason: string, words: string) => [
+  event("step_start", { part: { type: "step-start", messageID } }), event("text", { part: { type: "text", text: words, messageID } }),
+  event("step_finish", { part: { type: "step-finish", reason, messageID } })
+];
+const overloaded = (messageID?: string) =>
+  event("retry", { attempt: 2, ...(messageID === undefined ? {} : { messageID }), error: { type: "provider.internal", message: "overloaded" } });
 const fetchAdvice = "For more information, pass `verbose: true` in the second argument to fetch()";
 const reset = "ECONNRESET: The socket connection was closed unexpectedly.";
 /** What `opencode run` 2.6.7 prints when its private server is killed, and what it prints of a provider's own lost connection. */
@@ -77,6 +84,46 @@ const endings: Ending[] = [
     events: [text("so far"), event("error", { error: serverGone })],
     messages: [user, assistant("error", "so far", { error: providerGone }), { type: "idle", outcome: "failed", error: providerGone }],
     kind: "opencode-worker-lost", message: /private opencode server it ran on died/, kept: "so far", partial: true },
+  // What a call still being retried leaves undone, and what only the stream or only the session holds.
+  ...([
+    ["its process", killed, []], ["its server", failed, [event("error", { error: serverGone })]]
+  ] as const).flatMap(([what, run, ending]): Ending[] => {
+    const kind = "opencode-worker-lost" as const;
+    const message = what === "its process" ? /ended by signal SIGKILL/ : /private opencode server it ran on died/;
+    const looked = assistant("tool-calls", "Checking.");
+    const opened = [event("step_start", { part: { type: "step-start" } }), text(" More text")];
+    const both = { run, kind, message };
+    return [
+      { ...both, how: `lost ${what} with a call being retried after an answer`, events: [...step("stop", "Done."), overloaded(), ...ending],
+        kept: "Done.", partial: true },
+      { ...both, how: `lost ${what} with a call being retried after a reply cut at the output limit`,
+        events: [...step("length", "The ans"), overloaded(), ...ending], kept: "The ans", partial: true },
+      { ...both, how: `lost ${what} with a call being retried that the session, over by its record, does not show`,
+        events: [...step("stop", "Done."), overloaded(), ...ending], messages: [user, assistant("stop", "Done."), succeeded], kept: "Done.", partial: true },
+      { ...both, how: `lost ${what} with a retried message its session marks as failed`,
+        events: [...namedStep("msg_1", "tool-calls", "Checking."), overloaded("msg_2"), ...ending],
+        messages: [user, { id: "msg_1", ...looked }, { id: "msg_2", ...assistant("error", "", { error: { type: "aborted", message: "Step interrupted" } }) }],
+        kept: "Checking.", partial: true },
+      { ...both, how: `lost ${what} in a step its session had not stored`, events: [...step("tool-calls", "Checking."), ...opened, ...ending],
+        messages: [user, looked], kept: "Checking. More text", partial: true },
+      { ...both, how: `lost ${what} in a later turn its session had not stored`, events: [...step("stop", "Done."), ...opened, ...ending],
+        messages: [user, assistant("stop", "Done."), succeeded], kept: "Done. More text", partial: true },
+      { ...both, how: `lost ${what} in a step its session had stored in part`,
+        events: [...namedStep("msg_1", "tool-calls", "Checking."), ...namedStep("msg_2", "tool-calls", " More text"), ...ending],
+        messages: [user, { id: "msg_1", ...looked }, { id: "msg_2", ...assistant("error", " More", { error: { type: "aborted", message: "Step interrupted" } }) }],
+        kept: "Checking. More text", partial: true },
+      { ...both, how: `lost ${what} in a step that its session shows more of than its stream`, events: [...step("tool-calls", "Checking."), ...ending],
+        messages: [user, looked, assistant("error", " More text", { error: { type: "aborted", message: "Step interrupted" } })],
+        kept: "Checking. More text", partial: true }
+    ];
+  }),
+  { how: "was killed after a retried message was finished in its session", run: killed,
+    events: [...namedStep("msg_1", "tool-calls", "Checking."), overloaded("msg_2")],
+    messages: [user, { id: "msg_1", ...assistant("tool-calls", "Checking.") }, { id: "msg_2", ...assistant("stop", " Done.") }, succeeded],
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking. Done.", partial: false },
+  { how: "was killed once an answer its session had not stored was over", run: killed,
+    events: [...step("tool-calls", "Checking."), ...step("stop", " Done.")], messages: [user, assistant("tool-calls", "Checking.")],
+    kind: "opencode-run-error", message: /was ended by signal SIGKILL$/, kept: "Checking. Done.", partial: false },
   { how: "never had its server ready", run: failed,
     events: [{ type: "error", sessionID: "", error: { type: "unknown", message: "Standalone server exited before reporting readiness" } }],
     kind: "opencode-worker-lost", message: /private opencode server it was to run on ended as it started/, kept: "", partial: true },

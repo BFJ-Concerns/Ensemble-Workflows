@@ -29705,7 +29705,7 @@ var OpenCodeEngineInvocation = class {
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
       const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : void 0;
       const error = timeoutMs === void 0 ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` + (advice === void 0 ? "" : ` (${advice})`),
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events, streamedMessages(parsedRun.events))}` + (advice === void 0 ? "" : ` (${advice})`),
         {
           kind: "turn",
           timeoutMs,
@@ -29799,15 +29799,18 @@ var OpenCodeEngineInvocation = class {
     }
     const exported = assistantMessages(exportData);
     const exportedText = exported.map(({ text }) => text).join("");
+    const streamed = streamedMessages(parsedRun.events);
+    const session = run.exitCode === 0 ? exported : withStreamed(exported, streamed);
     let written;
     let answer;
     let messages;
     if (exportedText.trim().length > 0) {
-      messages = exported.filter(({ fields }) => fields.summary !== true);
+      messages = session.filter(({ fields }) => fields.summary !== true);
       answer = answerText(messages);
-      written = exportedText;
+      const sessionText = session.map(({ text }) => text).join("");
+      written = streamedText.startsWith(sessionText) ? streamedText : sessionText;
     } else {
-      messages = streamedMessages(parsedRun.events);
+      messages = streamed;
       answer = streamedAnswer(parsedRun.events);
       written = streamedText || answer;
       if (exportData !== null) {
@@ -29819,19 +29822,20 @@ var OpenCodeEngineInvocation = class {
     const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
-    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, session, answer);
     const serverLoss = privateServerLoss(parsedRun.events, exportData);
     const cutOff = serverLoss !== null || reportedFailure === null && run.exitCode !== 0;
-    const turnOver = cutOff ? workerTurnOver(messages, exportData) : reportedFailure === null && modelEndedTurn(messages) !== false;
+    const record = session.length > exported.length ? null : exportData;
+    const turnOver = cutOff ? workerTurnOver(parsedRun.events, messages, record) : reportedFailure === null && modelEndedTurn(messages) !== false;
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
-      const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events));
+      const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
-          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
+          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -30047,8 +30051,23 @@ function assistantMessages(exportData) {
     const content = message.parts ?? message.content;
     const parts = Array.isArray(content) ? content.filter(isRecord) : [];
     const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
-    return [{ fields, parts, text, finish: fields.finish }];
+    return [{ id: fields.id, fields, parts, text, finish: fields.finish }];
   });
+}
+function withStreamed(exported, streamed) {
+  const session = exported.map((message) => ({ ...message }));
+  const turn = session.filter(({ fields }) => fields.summary !== true);
+  const identified = [...session, ...streamed].every(({ id }) => typeof id === "string");
+  for (const [index, shown] of streamed.entries()) {
+    const stored = identified ? session.find(({ id }) => id === shown.id) : turn[index];
+    if (stored === void 0) {
+      session.push({ ...shown, fields: {}, parts: [] });
+      continue;
+    }
+    if (shown.text.startsWith(stored.text)) stored.text = shown.text;
+    if (stored.finish === void 0 || errorFromEvent(stored.fields)?.type === "aborted") stored.finish = shown.finish ?? stored.finish;
+  }
+  return session;
 }
 function answerText(messages) {
   const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
@@ -30062,8 +30081,8 @@ function runTextPart(event) {
 function streamedMessages(events) {
   const messages = [];
   let open2 = null;
-  const begin = () => {
-    const message = { text: "", finish: void 0 };
+  const begin = (id) => {
+    const message = { id, text: "", finish: void 0 };
     messages.push(message);
     return message;
   };
@@ -30071,10 +30090,10 @@ function streamedMessages(events) {
     if (!isRecord(event) || !isRecord(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
-      open2 = begin();
+      open2 = begin(event.part.messageID);
     } else if (text !== null) {
       if (open2 === null && answerText(messages).length > 0) continue;
-      open2 ??= begin();
+      open2 ??= begin(event.part.messageID);
       open2.text += text;
     } else if (event.type === "step_finish" && event.part.type === "step-finish") {
       if (open2 !== null) open2.finish = event.part.reason;
@@ -30203,9 +30222,10 @@ function modelEndedTurn(messages) {
 }
 function streamShowsCompletion(events) {
   const messages = streamedMessages(events);
-  return modelEndedTurn(messages) === true && !replyCutShort(messages.at(-1)?.finish) && outstandingRetryError(events) === null;
+  return workerTurnOver(events, messages, null) && !replyCutShort(messages.at(-1)?.finish);
 }
-function workerTurnOver(messages, exportData) {
+function workerTurnOver(events, messages, exportData) {
+  if (outstandingRetryError(events, messages) !== null) return false;
   const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord).at(-1) : void 0;
   if (last?.type === "idle") return last.outcome === "succeeded";
   if (last !== void 0 && (isRecord(last.info) ? last.info.role : last.type) !== "assistant") return false;
@@ -30229,15 +30249,15 @@ function privateServerLoss(events, exportData) {
   }
   return null;
 }
-function workerProcessLoss(run, events) {
+function workerProcessLoss(run, events, messages) {
   const signal = endingSignal(run);
   if (signal === null) return null;
-  const retried = outstandingRetryError(events);
+  const retried = outstandingRetryError(events, messages);
   const stderr = run.stderr.trim();
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
 }
-function openCodeFailureMessage(run, events) {
-  const reported = streamedFailure(events) ?? outstandingRetryError(events);
+function openCodeFailureMessage(run, events, messages) {
+  const reported = streamedFailure(events) ?? outstandingRetryError(events, messages);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
@@ -30277,16 +30297,19 @@ function turnFailureRecorded(events, exportData) {
     return recorded !== null && recorded.type === printed.type && recorded.message === printed.message;
   });
 }
-function outstandingRetryError(events) {
-  return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
+function outstandingRetryError(events, messages) {
+  const last = events.findLastIndex(isRetryEvent);
+  if (events.slice(last + 1).some(isProgressEvent)) return null;
+  const retry = events[last];
+  const retried = isRecord(retry) && typeof retry.messageID === "string" ? messages.find(({ id }) => id === retry.messageID) : void 0;
+  return typeof retried?.finish === "string" && retried.finish !== "error" ? null : lastRetriedError(events);
 }
-function reportedRunFailure(run, events, exportData, text) {
+function reportedRunFailure(run, events, messages, text) {
   const eventError = streamedFailure(events);
   if (eventError !== null) {
     return eventError;
   }
   const isTraceOfDeath = (failure) => failure?.type === "aborted" && run.exitCode !== 0;
-  const messages = assistantMessages(exportData);
   const assistantError = errorFromEvent(messages.at(-1)?.fields);
   if (assistantError !== null && !isTraceOfDeath(assistantError)) {
     return assistantError;

@@ -1219,18 +1219,19 @@ background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
 run --format json` event stream plus the session export when available, and
 are marked `partial: true` where the turn failed, was cut off before it was
-over, or ended on a tool call the model never answered or on a reply that
-finished with `length` or `content-filter`. agy transcripts
-(`transcript.agy.jsonl`) hold, for each attempt, each message sent, every
-`session/update` the turn produced and each `session/prompt` reply, one JSON
-value per line; a turn is marked `partial: true` unless agy ended it with
-stop reason `end_turn` and an answer, not a notice that the model's request
-failed. zcode transcripts keep the run's `--output-format stream-json` event
-lines, its closing `result` line included, and are marked `partial: true`
-unless that line says the turn finished, or `turn.completed` does where the
-run died before that line, and the last reply did not stop with `length` or
-`content-filter`; a held session's transcripts are per turn, each naming the
-zcode session id it resumed.
+over or with a call still being retried, or ended on a tool call the model
+never answered or on a reply that finished with `length` or
+`content-filter`. agy transcripts (`transcript.agy.jsonl`) hold, for each
+attempt, each message sent, every `session/update` the turn produced and
+each `session/prompt` reply, one JSON value per line; a turn is marked
+`partial: true` unless agy ended it with stop reason `end_turn` and an
+answer, not a notice that the model's request failed. zcode transcripts keep
+the run's `--output-format stream-json` event lines, its closing `result`
+line included, and are marked `partial: true` unless that line says the turn
+finished, or `turn.completed` does where the run died before that line, and
+the last reply did not stop with `length` or `content-filter`; a held
+session's transcripts are per turn, each naming the zcode session id it
+resumed.
 
 #### Failure classification rules
 

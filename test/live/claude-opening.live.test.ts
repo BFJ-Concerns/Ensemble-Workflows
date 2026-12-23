@@ -9,18 +9,49 @@ import { inspect } from "node:util";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeRegistrationTimeoutError, failedTurnResultOf } from "../../src/errors.js";
-import { parseTranscriptText } from "../../src/claude-transcript.js";
+import { parseTranscriptText, type TranscriptEntry } from "../../src/claude-transcript.js";
 import { findOnlyFile, runNode } from "../integration/estate-process.js";
 import { TYPED_FOLLOW_UP_OPENING_PROMPT } from "./claude-follow-up-typed-prompts.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
+
+function assertClaudePromptDelivery(entries: TranscriptEntry[], opening: string, expectFile: boolean): void {
+  const saved = entries.find(entry => entry.type === "attachment" &&
+    (entry.attachment as { type?: string } | undefined)?.type === "prompt_as_file");
+  if (!expectFile) {
+    assert.equal(saved, undefined, "a shorter opening unexpectedly went by file");
+    return;
+  }
+  assert.ok(saved, "Claude Code did not save the oversized message to a file");
+  const file = saved.attachment as { characters: number; path: string };
+  assert.equal(file.characters, opening.length);
+  assert.ok(path.isAbsolute(file.path));
+  assert.ok(entries.some(entry => entry.type === "system" &&
+    typeof entry.content === "string" && entry.content.includes("saved to a file")),
+    "the archived transcript omitted Claude Code's file notice");
+
+  // The first request can contain the full message. Check the retry
+  // itself for both the file reference and the two delivered excerpts.
+  const request = entries.findLast(entry => entry.type === "api-request") as
+    { tail: string[] } | undefined;
+  assert.ok(request, "no native request in the transcript");
+  const preview = opening.slice(0, 2_000) +
+    `\n[${opening.length - 4_000} characters left out]\n` + opening.slice(-2_000);
+  assert.ok(entries.some(entry => {
+    if (entry.type !== "api-request-blob" || entry.message?.role !== "user" ||
+      !request.tail.includes((entry as { hash: string }).hash)) return false;
+    const blocks = entry.message.content as Array<{ text?: string }>;
+    return blocks.some(block => block.text?.includes(file.path)) &&
+      blocks.some(block => block.text === preview);
+  }), "the request must show the file path and the first and last 2,000 UTF-16 units");
+}
 
 for (const [size, suffix, expectedAnswer, description] of [
   [0, "\n", "PINEAPPLE", "a trailing newline"],
   [0, "\n \t\u00a0\u2003\n", "PINEAPPLE", "mixed trailing whitespace"],
   [300_000, "END", "OK", "300,000 characters"],
   [300_000, "END\n \t\u00a0\u2003\n", "OK", "whitespace after 300,000 characters"],
-  [2_000_000, "END\n", null, "whitespace after 2,000,000 characters"]
+  [2_000_000, "END\n", "OK", "whitespace after 2,000,000 characters"]
 ] as const) {
   test(`built Claude opening preserves ${description} in one exact native user turn`, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 360_000
@@ -59,17 +90,13 @@ for (const [size, suffix, expectedAnswer, description] of [
       const users = entries.filter(entry => entry.type === "user");
       assert.equal(users.length, 1, "opening split into multiple turns or acquired a bootstrap turn");
       const opening = users[0]?.message?.content;
-      assert.equal(typeof opening, "string");
-      assert.ok((opening as string).includes(prompt), "the native opening lost or transformed the caller's task bytes");
+      assert.ok(typeof opening === "string" && opening.includes(prompt),
+        "the native opening lost or transformed the caller's task bytes");
+      assertClaudePromptDelivery(entries, opening, size === 2_000_000);
       assert.equal(record.attempts.length, 1);
       assert.equal(JSON.parse(result.stdout), expectedAnswer, result.stderr);
-      if (expectedAnswer !== null) {
-        assert.equal(record.status, "complete");
-        assert.equal(record.attempts[0]?.failure, null);
-      } else {
-        assert.equal(record.status, "failed", "the oversized task must retain the native context rejection");
-        assert.notEqual(record.attempts[0]?.failure?.kind, "claude-delivery-error");
-      }
+      assert.equal(record.status, "complete");
+      assert.equal(record.attempts[0]?.failure, null);
       console.log(JSON.stringify({ size: prompt.length, bytes: Buffer.byteLength(prompt), sha256: createHash("sha256").update(prompt).digest("hex"), session: reference.session_id, status: record.status, failure: record.attempts.at(-1)?.failure, exact: true, answer: JSON.parse(result.stdout) }));
     } catch (error) {
       testFailed = true;

@@ -1561,8 +1561,10 @@ showed the request when delivery timed out. If the resend finds the request
 still waiting, the valve closes it again before submitting the message.
 
 In a `session()`, a turn the worker took on altered text runs to its end
-before the attempt fails (or is interrupted, for `claude-prompt-altered`), with its text kept on the attempt record, so the
-session is between turns when the retry begins. Work from an earlier turn
+before the attempt fails, with its text kept on the attempt record, so the
+session is between turns when the retry begins. A turn that ends with no
+reply ends the wait too. For `claude-prompt-altered`, which has no retry,
+the turn is interrupted instead. Work from an earlier turn
 cannot be returned as a later turn's value: the later turn's prompt must
 verify first. A recovery nudge's matching receipt never verifies altered task
 or correction text. That delivery failure
@@ -1617,7 +1619,14 @@ in the prompt for a person to review, so nothing is submitted, and Ensemble
 clears it. To tell the two apart, Ensemble looks at the prompt again after
 submitting a message that holds such a character, unless the worker has
 visibly started on it. That can add a few seconds to the delivery. In a
-`session()`, only the turn whose message was cleaned fails.
+`session()`, only the turn whose message was cleaned fails, on its one
+attempt. The same worker takes the next message, with everything it was told
+before. What it had begun to write on the cleaned text stays in its
+conversation, marked as interrupted; if it had written nothing yet, Claude
+Code drops the cleaned message from the conversation as well. If the turn
+cannot be interrupted, Ensemble waits for it to end, within the turn's time
+limit. A turn still running then holds up the session's next message, whose
+first attempt waits for it and fails, and whose retry is sent.
 
 To get such text to a Claude worker, write the characters as escapes, or put
 the text in a file and have the worker read it.
@@ -2145,8 +2154,9 @@ await builder.close();
   for a native input dialog to close or for the editor to copy the prompt
   expires, the failure includes a short excerpt of the visible pane or says
   why it could not be captured. Ensemble removes the delivery files and tmux
-  server when the attempt ends. The separate, input-free lifetime attachment
-  remains until the held session closes.
+  server when the attempt ends. The separate lifetime attachment
+  remains until the held session closes. It types nothing but the Escape that
+  interrupts a turn on a [cleaned message](#characters-claude-code-takes-out-of-a-prompt).
   It loads no tmux configuration and does not appear among your own sessions.
   Delivery requires a new native user row equal to the message sent (or the
   matching command name and arguments for a slash command). Roster activity

@@ -564,3 +564,74 @@ test("a follow-up Claude Code kept in its prompt fails its turn alone, with noth
     assert.deepEqual(plane.messages, [plane.messages[0], "next"]);
   });
 });
+
+test("a cleaned follow-up interrupted before the worker wrote anything leaves no row, and the session takes its next turn", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = index === 1 ? BUSY : IDLE;
+    if (index !== 1) return session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+    session.interrupt = async () => { session.status = { status: "idle", state: "working" }; };
+    await session.write(user(message.replaceAll("\u200b", "")));
+  }, TURN_MS, async (session, plane) => {
+    assert.equal((await runTurn(session, "first")).text, "answer 0");
+    const altered = failed(await runTurn(session, "zero\u200bwidth\nand a second line"));
+    assert.equal(altered.kind, "claude-prompt-altered");
+    assert.match(altered.message ?? "", CLEANED);
+    assert.equal((await runTurn(session, "next")).text, "answer 2");
+    assert.deepEqual(plane.messages.slice(1), ["zero\u200bwidth\nand a second line", "next"]);
+  });
+});
+
+test("a cleaned follow-up whose turn outlasts its time limit still names the character, and a later turn waits for it to end", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = index === 1 ? BUSY : IDLE;
+    if (index !== 1) return session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+    session.interrupt = async () => {};
+    await session.write(user(message.replaceAll("\u200b", "")));
+    session.later(async () => {
+      await session.write(says("reply to other text"));
+      session.status = IDLE;
+    });
+  }, SHORT_TURN_MS, async (session, plane) => {
+    await runTurn(session, "first");
+    const altered = failed(await runTurn(session, "zero\u200bwidth"));
+    assert.equal(altered.kind, "claude-prompt-altered");
+    assert.match(altered.message ?? "", CLEANED);
+    const next = session.beginTurn("next", {});
+    const waited = await next.runAttempt({ attempt: 1 });
+    assert.match(failed(waited).message ?? "", /^the follow-up turn submitted earlier reached the session late/);
+    assert.equal(waited.text, "reply to other text");
+    assert.equal((await next.runAttempt({ attempt: 2 })).text, "answer 2");
+    assert.deepEqual(plane.messages.slice(1), ["zero\u200bwidth", "next"]);
+  });
+});
+
+test("a turn on different text that ends without a reply fails by the text, and the retry sends the message again", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    if (index === 1) return session.write(user("warped"));
+    await session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+  }, TURN_MS, async (session) => {
+    await runTurn(session, "first");
+    const turn = session.beginTurn("wanted", {});
+    const altered = failed(await turn.runAttempt({ attempt: 1 }));
+    assert.equal(altered.kind, "claude-delivery-error");
+    assert.match(altered.message ?? "", /the session received different text/);
+    assert.equal((await turn.runAttempt({ attempt: 2 })).text, "answer 2");
+  });
+});
+
+test("an earlier turn's message that arrived late and drew no reply is accounted for once", async () => {
+  await withSession(async (session, message, index) => {
+    session.status = IDLE;
+    // The second message is submitted, and its row appears only once its turn has failed.
+    if (index !== 1) await session.write(...(index === 0 ? [] : [user(message)]), says(`answer ${index}`));
+  }, TURN_MS, async (session, plane) => {
+    await runTurn(session, "first");
+    assert.match(failed(await runTurn(session, "second")).message ?? "", /no receipt for it appeared/);
+    await plane.write(user("second"));
+    const next = session.beginTurn("next", {});
+    assert.equal(failed(await next.runAttempt({ attempt: 1 })).kind, "claude-collection-error");
+    assert.equal((await next.runAttempt({ attempt: 2 })).text, "answer 2");
+    assert.deepEqual(plane.messages.slice(1), ["second", "next"]);
+  });
+});

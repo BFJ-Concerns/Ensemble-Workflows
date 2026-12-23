@@ -150,7 +150,8 @@ export interface ClaudeControlPlane {
   /**
    * Interrupt the turn a session kept with `keepAlive` is running, as
    * Escape at its prompt does. Best-effort; never throws: the transcript
-   * says whether the turn ended (`interruptedSince`). Optional: without it
+   * (`interruptedSince`) or, for a turn with no reply yet, the roster says
+   * whether the turn ended. Optional: without it
    * a turn nobody wants is followed to its end.
    */
   interrupt?(handle: ClaudeSessionHandle): Promise<void>;
@@ -1578,7 +1579,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       await this.#run(this.#tmuxBin, [
         "-S", path.join(directory, "tmux.sock"), "send-keys", "-t", `ensemble-held-${handle.id}`, "Escape"
       ], AbortSignal.timeout(this.#reclaimTimeoutMs));
-    } catch { /* The caller reads the transcript for whether the turn ended. */ }
+    } catch { /* The caller reads the transcript and the roster for whether the turn ended. */ }
   }
 
   /** A separate client keeps the native session attached between turns. It types nothing but an interruption. */

@@ -15343,9 +15343,16 @@ var StatusFileWriter = class {
     this.#heartbeat.unref();
     this.#request();
   }
-  /** Wait until all pending changes have been published before continuing. */
+  /**
+   * Waits until every change made before this call has been published, or
+   * its write has failed. Changes made while it waits are not waited for:
+   * the heartbeat makes them for as long as the run lives, so on a directory
+   * slower than its interval an empty queue never comes.
+   */
   async ready() {
-    while (this.#writing !== null) {
+    const queued = this.#dirty;
+    await this.#writing;
+    if (queued) {
       await this.#writing;
     }
     return this.#published;
@@ -40678,6 +40685,7 @@ async function runEnsembleCli(argv, options = {}) {
 `);
       }
     } finally {
+      await statusWriter?.ready();
       const settled = finalRecord ?? { status: "failed", exitCode: 1 };
       teardownError ??= judgeLateEnding();
       const terminal = teardownError === null ? settled : { status: "failed", exitCode: 1 };

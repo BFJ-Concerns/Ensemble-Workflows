@@ -19,8 +19,8 @@ export const meta = {
 };
 
 export const defaults = {
-  codex: { effort: "low" },
-  claude: { effort: "medium" },
+  codex: { model: "<a Codex model>", effort: "low" },
+  claude: { model: "<a Claude model>", effort: "medium" },
 };
 
 const summaries = await parallel(
@@ -54,6 +54,15 @@ return agent(`Write a one-paragraph overview from these summaries:\n\n${usable.j
   timers), the filesystem and network, `require(…)` and dynamic `import()`
   resolving from the script's own path, and `import.meta`. Static `import`
   statements do not work, because the body is not a module's top level.
+- The runtime declares every hook, `meta` and `require` in that function's
+  own scope, so the body cannot declare one of those names again at its top
+  level, whatever the kind of declaration: `const log = …`,
+  `function phase() { … }` and `class parallel { … }` all fail at load,
+  before any worker spawns. The error points at the declaring line, says
+  the name is one the runtime provides, and lists them all; choose another
+  name. A function or block nested in the body may declare one. There the
+  name is the script's own and shadows the runtime's, so the hook cannot be
+  called from inside that scope, and outside it the hook is untouched.
 - A free identifier that is neither a Node global, a hook, nor a binding in
   the script fails at load, and the error names it. A `typeof X` probe is
   fine. A syntax error is reported with the script's own line and column.

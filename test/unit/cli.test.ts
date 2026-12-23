@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { access, glob, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -3174,6 +3174,36 @@ test("CLI removes the live status file only after the completion sentinel is wri
   assert.equal(sentinelAtStatusRemoval, true, "the sentinel is on disk before the status file is removed");
   assert.deepEqual(await statusFiles(), []);
 });
+
+for (const [ending, body, expectedExit] of [["returned", 'return "ok";', 0], ["failed", 'throw new Error("stopped");', 1]] as const) {
+  test(`CLI publishes the finished status of a run that ${ending} before writing its sentinel, with recording off`, async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-finished-"));
+    const statusDir = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-finished-dir-"));
+    const script = path.join(directory, "workflow.js");
+    await writeFile(script, `export const meta = { name: "status-finished" }; ${body}`);
+
+    // Recording off leaves no archive seal to give the status write time, and
+    // the snapshot is read synchronously as the sentinel write is asked for,
+    // so the test's own reading gives it none either.
+    const stderr = new CaptureStream();
+    const writeTerminal = CompletionSentinel.prototype.writeTerminal;
+    let statusAtSentinelWrite = null as Array<ProgressSnapshot["state"]> | null;
+    CompletionSentinel.prototype.writeTerminal = function (this: CompletionSentinel, ...args) {
+      statusAtSentinelWrite = readdirSync(statusDir).filter(isStatusFileName)
+        .map((name) => (JSON.parse(readFileSync(path.join(statusDir, name), "utf8")) as ProgressSnapshot).state);
+      return writeTerminal.apply(this, args);
+    };
+    try {
+      const exitCode = await runEnsembleCli([script], {
+        cwd: directory, stdout: new CaptureStream(), stderr, statusDir, runRecordDir: null
+      });
+      assert.equal(exitCode, expectedExit, stderr.text());
+    } finally {
+      CompletionSentinel.prototype.writeTerminal = writeTerminal;
+    }
+    assert.deepEqual(statusAtSentinelWrite, ["finished"]);
+  });
+}
 
 test("CLI still removes the live status file when the sentinel write fails", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-status-sentinel-fail-"));

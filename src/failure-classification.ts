@@ -126,7 +126,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
-    return authenticationFailure(evidence);
+    // The lean start may have withheld a credential whatever the words, but a declared one was sent: it is at fault only where it was refused.
+    const refused = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
+    return authenticationFailure(refused ? evidence : { ...evidence, credentials: [] });
   }
   // opencode 2 names one too, where no request went out to be refused.
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
@@ -135,7 +137,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
-      refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
+      saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
   // Substrate failures may quote credential errors from recent stderr.
@@ -144,7 +146,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
-  const unsetKey = engine === "codex" && status == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined) : undefined;
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
+    ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
+    : undefined;
   if (unsetKey !== undefined) {
     return {
       kind: "authentication-failure",
@@ -190,13 +194,24 @@ const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 
 const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 
 /**
- * Codex hands on the body of a provider's 400 as the turn's error, without
- * its status. Read as a 400, the body is held to the provider's own words,
- * and a prompt it quotes is not taken for them.
+ * Codex hands on the body of a provider's 400, JSON or plain text, as the
+ * turn's error, with neither its status nor a word of its own to say so. An
+ * error it names no condition for is therefore read as a 400, unless it opens
+ * with a 401.
  */
 function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefined {
-  return evidence.engine === "codex" && evidence.appServerDiagnostic?.code === "other" &&
-    codexTurnErrorOf(evidence).some((said) => /^\s*\{/.test(said)) ? 400 : undefined;
+  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return undefined;
+  const said = codexTurnErrorOf(evidence);
+  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : undefined;
+}
+
+/** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
+function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
+  const { engine, failure, diagnostics } = evidence;
+  return refusesCredential(
+    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
+  );
 }
 
 /** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
@@ -693,7 +708,7 @@ function classifyClaudeFailure(kind: string, diagnostics: JsonObject | undefined
 }
 
 /** The `{ status, code }` the Claude engine records under `diagnostics.apiError`, when the transcript carried one. */
-function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number | null; code: string | null } | null {
+function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number | null; code: string | null; type: string | null } | null {
   const apiError = diagnostics?.apiError;
   if (typeof apiError !== "object" || apiError === null || Array.isArray(apiError)) {
     return null;
@@ -701,7 +716,8 @@ function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number
   const record = apiError as Record<string, unknown>;
   return {
     status: typeof record.status === "number" ? record.status : null,
-    code: typeof record.code === "string" ? record.code : null
+    code: typeof record.code === "string" ? record.code : null,
+    type: typeof record.type === "string" ? record.type : null
   };
 }
 

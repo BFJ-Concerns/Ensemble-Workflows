@@ -20561,7 +20561,7 @@ var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key
 var REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
   const end = "(?=$|[.,:!(]|,? or )";
-  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
+  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent|found))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
   const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
   const determiner = "(?:(?:the|your|this|an?|provided|supplied|given|specified) )*";
   return new RegExp(`^(?:${[
@@ -20576,23 +20576,26 @@ var REFUSAL = (() => {
 })();
 var LABEL = new RegExp("^(?:" + [
   "opencode was silent for \\d+ms after a promised retry: ",
+  String.raw`Failed to authenticate\. `,
+  String.raw`Reconnecting\.\.\. `,
   String.raw`\d+/\d+: `,
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request|[\w.]+) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 function sentencesOf(text) {
-  return text.replace(/, url: \S+.*$/s, "").replace(/"[^"]*"|`[^`]*`|“[^”]*”|(?<![\w])'[^']*'(?!\w)/g, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => {
-    const readings = [sentence.trim().replace(/;$/, "")];
-    for (let rest = readings[0]; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
-    return readings;
-  });
+  return text.replace(/, url: \S+.*$/s, "").replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
+}
+function withoutLabels(text) {
+  const readings = [text];
+  for (let rest = text; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
+  return readings;
 }
 function jsonIn(message) {
   const start = message.search(/[{[]/);
-  if (start === -1) return null;
+  if (start === -1 || withoutLabels(`${message.slice(0, start)}{`).at(-1) !== "{") return null;
   const text = message.slice(start, Math.max(message.lastIndexOf("}"), message.lastIndexOf("]")) + 1);
   const value = parsed(text);
   return value === void 0 ? null : { text, value, before: message.slice(0, start) };
@@ -20660,20 +20663,21 @@ function diagnosedCause(evidence) {
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
-    return authenticationFailure(evidence);
+    const refused2 = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
+    return authenticationFailure(refused2 ? evidence : { ...evidence, credentials: [] });
   }
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
-  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && refusesCredential(engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message], openCodeProviderCodes(evidence))) {
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
-  const unsetKey = engine === "codex" && status == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
   if (unsetKey !== void 0) {
     return {
       kind: "authentication-failure",
@@ -20701,7 +20705,16 @@ function diagnosedCause(evidence) {
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 function codexBadRequestStatus(evidence) {
-  return evidence.engine === "codex" && evidence.appServerDiagnostic?.code === "other" && codexTurnErrorOf(evidence).some((said) => /^\s*\{/.test(said)) ? 400 : void 0;
+  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return void 0;
+  const said = codexTurnErrorOf(evidence);
+  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : void 0;
+}
+function saysCredentialRefused(evidence) {
+  const { engine, failure, diagnostics } = evidence;
+  return refusesCredential(
+    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
+  );
 }
 function codexTurnErrorOf({ appServerDiagnostic }) {
   if (appServerDiagnostic?.payload == null) return [];
@@ -21041,7 +21054,8 @@ function claudeApiErrorOf(diagnostics) {
   const record = apiError;
   return {
     status: typeof record.status === "number" ? record.status : null,
-    code: typeof record.code === "string" ? record.code : null
+    code: typeof record.code === "string" ? record.code : null,
+    type: typeof record.type === "string" ? record.type : null
   };
 }
 function isEffortRejection(message) {
@@ -22022,7 +22036,8 @@ function apiErrorSince(entries, fromIndex = 0) {
     }
     return {
       status: typeof entry.apiErrorStatus === "number" ? entry.apiErrorStatus : null,
-      code: typeof entry.error === "string" ? entry.error : null
+      code: typeof entry.error === "string" ? entry.error : null,
+      ...typeof entry.apiErrorType === "string" ? { type: entry.apiErrorType } : {}
     };
   }
   return null;

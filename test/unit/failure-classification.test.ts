@@ -317,6 +317,12 @@ test("a provider that says the credential itself is refused is believed on 400, 
       }
     }
   }
+  const typed = (type: string) => {
+    const input = refusalOf("claude", 403, "Access denied");
+    return diagnoseAttemptFailure({ ...input, diagnostics: { apiError: { status: 403, code: "authentication_failed", type } } });
+  };
+  for (const type of ["invalid_api_key", "authentication_error"]) assert.match(typed(type).message, /^claude authentication failed.*DEMO_KEY/);
+  assert.equal(typed("permission_error").kind, "claude-worker-diagnostic");
   for (const code of ["invalid_api_key", "invalid_token", "UNAUTHENTICATED"]) {
     assert.equal(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", [code])).kind, "authentication-failure");
   }
@@ -328,7 +334,10 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     "Invalid token count", "Invalid token count: 9000", "Invalid token in JSON", "Invalid token in JSON at position 4", "Invalid token: unexpected end of input",
     "missing required parameter: api_key", "Invalid parameter api_key", "blocked", "maximum context length is 8192 tokens",
     'The prompt holds "invalid_api_key"', "The prompt holds `Invalid API key`", "Your prompt mentions invalid_api_key, which is not allowed",
-    'Content refused: "x. Invalid API key. y"',
+    'Content refused: "x. Invalid API key. y"', 'Prompt refused: "x. Invalid API key. y', 'Prompt refused: "a \\"b\\" c. Invalid API key. d"', "Prompt rejected: invalid_api_key",
+    'Prompt refused: `{"error":{"code":"invalid_api_key"}}`', 'Prompt refused: {"error":{"code":"invalid_api_key"}}', 'Prompt refused.\n{"error":{"message":"Invalid API key"}}',
+    "Prompt refused: '[{\"error\":{\"type\":\"authentication_error\"}}]'", 'Prompt rejected: ```\n{"code":"invalid_token"}\n```',
+    JSON.stringify({ error: { message: 'Prompt refused: `{"error":{"code":"invalid_api_key"}}`' } }),
     JSON.stringify({ error: { type: "invalid_request_error", message: 'Prompt refused: "invalid_api_key"' } }),
     JSON.stringify({ error: { type: "permission_error", message: "Your API key is missing the required permissions for this model" } })
   ]) {
@@ -343,18 +352,20 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
 });
 
 test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {
-  const diagnosed = (error: Record<string, string>) => {
-    const body = JSON.stringify({ error });
+  const diagnosed = (error: Record<string, string> | string) => {
+    const body = typeof error === "string" ? error : JSON.stringify({ error });
     return diagnoseAttemptFailure(evidence({
       engine: "codex", failure: { kind: "AppServerRequestError", message: `turn notification failed (other): other: ${body}` },
       appServerDiagnostic: { code: "other", httpStatusCode: null, payload: JSON.stringify({ error: { message: body, codexErrorInfo: "other" } }) }
     })).kind;
   };
-  for (const error of [{ message: "Invalid API key: x" }, { message: "Invalid token" }, { message: "denied", code: "invalid_api_key" }]) {
+  for (const error of [{ message: "Invalid API key: x" }, { message: "Invalid token" }, { message: "denied", code: "invalid_api_key" },
+    "Incorrect API key provided: fake-example", "Invalid token", "unexpected status 401 Unauthorized: denied", "401 Unauthorized"]) {
     assert.equal(diagnosed(error), "authentication-failure", JSON.stringify(error));
   }
   for (const message of ['Prompt refused: "invalid_api_key"', "Invalid token in JSON", "Your API key is missing the required permissions for this model"]) {
     assert.equal(diagnosed({ message, type: "invalid_request_error" }), "AppServerRequestError", message);
+    assert.equal(diagnosed(message), "AppServerRequestError", message);
   }
 });
 
@@ -403,6 +414,16 @@ test("a refused credential the machine declares is named before any sign-in, and
   const lean = refusal("opencode", null, { lean: true }).message;
   assert.match(lean, /worker_environment\.opencode\.GATEWAY_KEY.*Otherwise: Drop `lean` from the call/);
   assert.doesNotMatch(lean, /auth login/);
+  for (const [status, said, named] of [
+    [401, "denied", true], [403, "Invalid API key", true], [400, "Missing API key", true],
+    [400, "Your API key is missing the required permissions for this model", false], [422, "Your API key is missing the required permissions for this model", false],
+    [403, "Invalid token count", false], [407, "Invalid token in JSON", false], [403, 'Prompt refused: "invalid_api_key"', false], [403, "blocked", false]
+  ] as const) {
+    const { kind, message } = diagnoseAttemptFailure({ ...refusalOf("opencode", status, said), lean: true });
+    assert.equal(kind, "authentication-failure", said);
+    assert.equal(message.includes("DEMO_KEY"), named, `${status} ${said}`);
+    assert.match(message, /Drop `lean` from the call/);
+  }
 });
 
 test("a lean opencode worker's credential failure names lean, and not a sign-in, as the thing to change", () => {

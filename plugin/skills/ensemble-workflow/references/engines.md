@@ -305,7 +305,8 @@ Each attempt is one run of the opencode CLI.
     about a key, a credential or authentication) fails the attempt as
     `authentication-failure`, with a message that says to drop `lean`.
     Where the machine configuration declares a key for `opencode`
-    workers, the message names that entry first: see *When a declared
+    workers and the provider says that a key itself is refused, the
+    message names that entry first: see *When a declared
     key is refused* in
     [machine-configuration.md](machine-configuration.md). A
     provider can word a missing credential in any way, so most other

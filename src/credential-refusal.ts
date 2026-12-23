@@ -45,7 +45,7 @@ const REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
   // What a sentence may go on to say without making the refusal one of something else.
   const end = "(?=$|[.,:!(]|,? or )";
-  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
+  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent|found))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
   const refused = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
   const determiner = "(?:(?:the|your|this|an?|provided|supplied|given|specified) )*";
   return new RegExp(`^(?:${[
@@ -63,11 +63,13 @@ const REFUSAL = (() => {
 /** What stands before a provider's words: the engine's account of the failure, a status, the name of an error class. */
 const LABEL = new RegExp("^(?:" + [
   "opencode was silent for \\d+ms after a promised retry: ",
+  String.raw`Failed to authenticate\. `,
+  String.raw`Reconnecting\.\.\. `,
   String.raw`\d+/\d+: `,
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request|[\w.]+) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 
@@ -75,20 +77,27 @@ const LABEL = new RegExp("^(?:" + [
 function sentencesOf(text: string): string[] {
   return text
     .replace(/, url: \S+.*$/s, "")
-    .replace(/"[^"]*"|`[^`]*`|“[^”]*”|(?<![\w])'[^']*'(?!\w)/g, "\"\"")
+    // A quotation whose end was cut off runs to the end of the text.
+    .replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, "\"\"")
     .split(/(?<=[.!?;])\s+|\n+/)
-    .flatMap((sentence) => {
-      // Each label comes off in turn, since the last one can be the provider's own (`authentication_error: …`).
-      const readings = [sentence.trim().replace(/;$/, "")];
-      for (let rest = readings[0]!; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
-      return readings;
-    });
+    .flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
 }
 
-/** The JSON a message carries, as a provider's response is often passed on whole, and the text before it. */
+/** The text with each of its labels taken off in turn, since the last one can be the provider's own (`authentication_error: …`). */
+function withoutLabels(text: string): string[] {
+  const readings = [text];
+  for (let rest = text; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
+  return readings;
+}
+
+/**
+ * The provider's response where the engine passed it on whole, and the text
+ * before it. JSON that follows words of the provider's own is something it
+ * quotes, such as the prompt, and is left in the text.
+ */
 function jsonIn(message: string): { text: string; value: unknown; before: string } | null {
   const start = message.search(/[{[]/);
-  if (start === -1) return null;
+  if (start === -1 || withoutLabels(`${message.slice(0, start)}{`).at(-1) !== "{") return null;
   const text = message.slice(start, Math.max(message.lastIndexOf("}"), message.lastIndexOf("]")) + 1);
   const value = parsed(text);
   return value === undefined ? null : { text, value, before: message.slice(0, start) };

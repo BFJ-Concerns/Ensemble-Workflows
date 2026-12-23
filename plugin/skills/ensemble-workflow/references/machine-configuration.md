@@ -251,7 +251,8 @@ engine:
   then the sign-in step for a provider that reads none of them. A name
   that says nothing can still be the key's, so leave no entry out.
 - **A lean `opencode` worker:** what follows `Otherwise:` is to drop
-  `lean`, and no sign-in step is named. The entries still come first. A
+  `lean`, and no sign-in step is named. The entries still come first,
+  and are named only where the provider refused a key itself. A
   declared variable reaches a worker lean or not, so dropping `lean`
   mends nothing where the provider reads its key from one of them: that
   key is the user's to correct, and the call stays lean. Drop `lean`

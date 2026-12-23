@@ -41,6 +41,7 @@ import type {
 import { readBoundedLines } from "./bounded-line-reader.js";
 import { tokenUsageEventFromParams } from "./budget.js";
 import { launchEnvironment } from "./engine-environment.js";
+import { MessageTexts } from "./message-texts.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
 
 interface PendingRequest {
@@ -89,7 +90,8 @@ interface TurnState {
   promptId: string | undefined;
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
-  deltaText: string;
+  /** What each agent message streamed. */
+  deltaTexts: MessageTexts;
   itemText?: string;
   items: Map<string, number>;
   tokenUsageEvents: TokenUsageEvent[];
@@ -1061,7 +1063,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         turn.firstDeltaAt = now;
       }
       if (typeof params.delta === "string") {
-        turn.deltaText += params.delta;
+        turn.deltaTexts.add(params.itemId, params.delta);
         if (speaksForTurn) turn.whitespace.observeText(params.delta);
       }
       return;
@@ -1370,8 +1372,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
         // terminal cause and replacement attempts must still be able to run.
       });
     }
-    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaText.length > 0
-      ? turn.deltaText : turn.itemText ?? turn.deltaText));
+    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaTexts.all.length > 0
+      ? turn.deltaTexts.all : turn.itemText ?? turn.deltaTexts.all));
   }
 
   #completeTurn(threadId: string, turn: TurnState): void {
@@ -1382,7 +1384,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.deltaText;
+    const text = turn.itemText ?? turn.deltaTexts.all;
     const transcript = this.#transcripts.get(threadId);
     const result: TurnResult = {
       text,
@@ -1392,7 +1394,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       ...(transcript?.resolvedEffort !== null && transcript?.resolvedEffort !== undefined
         ? { resolvedEffort: transcript.resolvedEffort }
         : {}),
-      deltaText: turn.deltaText,
+      deltaText: turn.deltaTexts.all,
       durationMs: turn.completedAt === null ? null : turn.completedAt - turn.startedAt,
       firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
       items: Object.fromEntries(turn.items),
@@ -1474,7 +1476,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       promptId: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
-      deltaText: "",
+      deltaTexts: new MessageTexts(),
       items: new Map<string, number>(),
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,

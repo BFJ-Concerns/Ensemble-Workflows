@@ -106,6 +106,10 @@ engine. The prompt must be a non-empty string.
 - Without a schema, it returns the worker's final text (trimmed, non-empty),
   or `null` on the same terms.
 
+Either is read from the last message the worker's model wrote. A worker that
+writes its report and then a closing note is answered by the note; the
+report is in its transcript.
+
 A worker failure returns `null`; pre-spawn rejections and run endings throw.
 See [Failures](#failures). A Claude call with no `model` is flagged on stderr.
 
@@ -672,6 +676,11 @@ is an availability failure, so a remaining fallback entry runs instead.
   resumes, which zcode does only once it has stored the task. Otherwise it
   sends the task again, with the opening instructions where the session has
   none.
+- A zcode run in which no model was asked for anything gives no answer. zcode
+  ends one so, as finished, where a `UserPromptSubmit` hook of its
+  configuration blocks the prompt; the attempt fails as
+  `zcode-no-model-request`, with the hook's reason in its message, and is
+  retried within the attempt bound.
 - zcode closes every run it handles with a `result` line, so a run whose
   process ends without one — killed, or crashed — is a dead worker: an
   availability failure that advances a remaining fallback entry.
@@ -1359,7 +1368,15 @@ message has no text gave an empty answer, and the attempt fails as
 `empty-output`. A message with nothing to add after a finished answer
 leaves that answer standing. An attempt that ends without an answer,
 however it ends, keeps in its `raw_output` all the text opencode reported
-the worker had written, narration included.
+the worker had written, narration included, with a line break between one
+message and the next.
+
+A model that reaches its output limit part-way through an answer ends its
+message there. opencode 1 ends the turn with it, and the cut text is the
+answer. opencode 2 asks the model to go on in a further message, up to twice:
+the answer is then the last of those messages, which may hold only the end of
+the work or start it again, and the transcript holds them all. A turn still cut
+after that, or one that then stays empty, is an opencode run error.
 
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
@@ -1644,11 +1661,15 @@ signed in to, and the `agy` binary is found on the worker environment's
   session. It throws `InvalidAgentOptionValueError` if the model offers
   no level or the session cannot use the resolved level. A model with
   one level encoded in its name can clamp to that level.
-- **The answer** is the message text after the turn's last tool call. If
+- **The answer** is the last message the worker writes after the turn's last
+  tool call. A line it wrote before that message, such as a status report as
+  a subagent finishes, is no part of it. If
   agy returns `end_turn` while its shell commands are running, Ensemble keeps
   the worker open until agy reports that those commands have ended and the
   automatic follow-up has settled. The follow-up is the answer. The
-  attempt's delta text includes the interim messages. If agy sends no
+  attempt's delta text includes the interim messages, and an attempt that
+  ends without an answer keeps every message in its `raw_output`, each
+  starting on a line of its own. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

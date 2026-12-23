@@ -87,6 +87,7 @@ import type {
   PreviousAttemptFailure,
   StripPreparationContext
 } from "./engines.js";
+import { MessageTexts } from "./message-texts.js";
 import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 /**
@@ -616,12 +617,12 @@ interface AgyTurn {
   replies: AcpPromptResult[];
   /** An RPC error received after cancellation, kept alongside the stop reason. */
   cancellationError?: AcpRequestError;
-  /** The message text after the turn's last tool call. */
+  /** The last message since the turn's latest tool call: the answer, where the turn ends in one. */
   finalText: string;
   /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
   notice: string | null;
-  /** Every message chunk of the turn, in order. */
-  allText: string;
+  /** Every message of the turn. */
+  written: MessageTexts;
   startedAt: number;
   firstDeltaAt: number | null;
   endedAt: number;
@@ -703,7 +704,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    replies: [], finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
+    replies: [], finalText: "", notice: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [],
     stops: [],
     reached: false,
@@ -746,6 +747,11 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     // With no command left to cancel, nothing would show that the cancel took.
     if (commands.size === 0) waiting.end();
   };
+  /** Sets aside what the worker has said so far, which something after it showed to be no answer. */
+  const supersede = (): void => {
+    turn.finalText = "";
+    turn.written.end();
+  };
   let seen = false;
   let messageId: unknown;
   worker.listen((update) => {
@@ -759,8 +765,10 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     if (text !== null) {
       waiting?.disarm("settle");
       turn.firstDeltaAt ??= update.receivedAt;
-      turn.allText += text;
-      turn.finalText += text;
+      turn.written.add(update.body.messageId, text);
+      // A message with nothing in it leaves the one before it as the last.
+      const { latest } = turn.written;
+      if (latest.trim().length > 0 || turn.finalText.trim().length === 0) turn.finalText = latest;
       whitespace.observeText(text);
       // A chunk that continues a message is the worker's own words.
       const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
@@ -786,7 +794,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       // prompt reply. A failed update for the last outstanding command is
       // evidence of cancellation; an unrelated tool failure is not.
       if (stopping !== null && backgroundCommand && status === "failed" && commands.size === 0) waiting?.end();
-      turn.finalText = "";
+      supersede();
       // A command that ends after a notice is no word from the model.
       if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
@@ -830,7 +838,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
       if (stopping === null && reply.stopReason === "end_turn" && (commands.size > 0 || guard?.checking === true)) {
         left = turn.notice;
-        turn.finalText = "";
+        supersede();
         turn.notice = null;
         wait = new FollowUpWait();
         resetSilence(wait);
@@ -853,7 +861,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     let reply = await converse(message);
     while (guard?.leftStopped === true && stopping === null) {
       turn.shown ||= guard.showedMessage;
-      turn.finalText = "";
+      supersede();
       // Whitespace the stopped turn showed says nothing of the message that takes it up.
       whitespace.observeActivity();
       reply = await converse(BLANK_MESSAGE);
@@ -960,7 +968,7 @@ class AgyAccount {
 }
 
 /**
- * What a turn showed, as an attempt result with no failure yet: its text,
+ * What a turn showed, as an attempt result with no failure yet: all its text,
  * its usage (accounted and reported here), its transcript and agy's own
  * diagnostics.
  */
@@ -980,12 +988,11 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
   const { guard } = worker;
   const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
   return {
-    // What an unchecked worker said is no answer, so all of it is kept.
-    text: stripHeld ? turn.finalText : turn.allText,
+    text: turn.written.all,
     ...(guard !== null ? { stripEnforcement: stripHeld ? guard.enforcement : {} } : {}),
     ...(model !== null ? { resolvedModel: model } : {}),
     ...(worker.effort !== null ? { resolvedEffort: worker.effort } : {}),
-    deltaText: turn.allText,
+    deltaText: turn.written.all,
     durationMs: turn.endedAt - turn.startedAt,
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
@@ -1008,17 +1015,16 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
 
 /**
  * Settles a turn's evidence as the attempt's outcome: the answer, or a
- * returned failure the runtime's retry rule governs. A deadline and the
- * whitespace bound throw, carrying the evidence, as they do on every engine.
- * A turn that gave no answer of its own fails for its own reason, whatever
- * its strip shows.
+ * returned failure the runtime's retry rule governs, which keeps all the
+ * worker wrote. A deadline and the whitespace bound throw, carrying the
+ * evidence, as they do on every engine. A turn that gave no answer of its own
+ * fails for its own reason, whatever its strip shows.
  */
 function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: string, timeoutMs: number | undefined): EngineAttemptResult {
   const ending = turn.ending;
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.text = turn.allText;
         evidence.attemptFailure = noticeFailure(turn.notice);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
@@ -1026,16 +1032,17 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else {
+        evidence.text = turn.finalText;
       }
       return evidence;
     case "deadline": {
       const error = new TurnTimeoutError(`agy turn timed out after ${timeoutMs}ms`, { kind: "turn", timeoutMs: timeoutMs ?? 0, threadId: sessionId });
-      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(error, evidence), turn.written.all);
     }
     case "whitespace":
-      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+      throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.text = turn.allText;
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":
@@ -1094,7 +1101,7 @@ function promptCutMessage(cut: AgyRecordedCut): string {
  * attempt keeps them.
  */
 function shutdownWithEvidence(turn: AgyTurn, evidence: EngineAttemptResult): EngineShutdownError {
-  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.allText);
+  return attachPartialWorkerText(attachFailedTurnResult(new EngineShutdownError("agy"), evidence), turn.written.all);
 }
 
 /** The stop reasons agy gives a turn that had begun. `cancelled` can precede that. */

@@ -1986,6 +1986,7 @@ for (const [activity, row] of [
         const attempt = runtime.lastAgentRecord()?.attempts[0];
         assert.equal(attempt?.failure?.kind, "WhitespaceStreamError");
         assert.deepEqual(attempt?.classification, { class: "output", rule: "output" });
+        if (activity === "text") assert.equal(attempt?.rawOutput, " \npartial answer\n\t\n", "each message starts on its own line");
       } finally {
         t.mock.timers.reset();
         await runtime.close();

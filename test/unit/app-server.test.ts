@@ -851,7 +851,7 @@ for (const activity of ["foreign", "text", "tool", "reasoning"] as const) {
       t.mock.timers.tick(1);
       await assert.rejects(turn, (error: unknown) => {
         assert.ok(error instanceof WhitespaceStreamError);
-        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \tpartial answer\n" : " \t\n");
+        assert.equal(partialWorkerTextOf(error), activity === "text" ? " \t\npartial answer\n" : " \t\n");
         return true;
       });
     } finally {
@@ -2438,18 +2438,18 @@ reader.on("line", (line) => {
         return;
       }
       send({ method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: " \\t" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-1", delta: " \\t" } });
       if (mode !== "whitespace-stream") {
         send({ method: "test/clock", params: { threadId } });
         if (mode === "whitespace-with-text") {
-          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "partial answer" } });
+          send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: "message-2", delta: "partial answer" } });
         } else if (mode === "whitespace-with-tool") {
           send({ method: "item/mcpToolCall/progress", params: { threadId, turnId: "turn-1", itemId: "tool-1", message: "working" } });
         } else {
           send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-1", delta: "current turn" } });
         }
       }
-      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "\\n" } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", itemId: mode === "whitespace-with-text" ? "message-2" : "message-1", delta: "\\n" } });
       send({ method: "item/reasoning/textDelta", params: { threadId, turnId: "turn-0", delta: "old turn" } });
       send({ method: "test/streamed", params: { threadId } });
       return;

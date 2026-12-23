@@ -38,6 +38,7 @@ import type {
   EngineInvocation,
   EngineTurnOptions
 } from "./engines.js";
+import { joinMessageTexts, MessageTexts } from "./message-texts.js";
 import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 export interface OpenCodeRunner {
@@ -522,7 +523,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const streamedText = parsedRun.events.map(runTextPart).join("");
+    const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     // A stopped worker's stream may not show a subagent that was still at
     // work, and deleting its session deletes its subagents' too.
@@ -652,7 +653,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       );
     }
     const exported = assistantMessages(exportData);
-    const exportedText = exported.map(({ text }) => text).join("");
+    const exportedText = joinMessageTexts(exported.map(({ text }) => text));
     // All the worker wrote, which the attempt keeps where it ends without an answer.
     let written: string;
     let answer: string;
@@ -994,6 +995,17 @@ function answerText(messages: AnswerCandidate[]): string {
 function runTextPart(event: unknown): string | null {
   if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
+}
+
+/** All the text a run's stream shows: each step is a message, and so is text outside any. */
+function streamedMessageText(events: unknown[]): string {
+  const messages = new MessageTexts();
+  for (const event of events) {
+    const text = runTextPart(event);
+    if (text !== null) messages.add(undefined, text);
+    else if (isRecord(event) && (event.type === "step_start" || event.type === "step_finish")) messages.end();
+  }
+  return messages.all;
 }
 
 /** The assistant messages a run's stream shows, each from its step's start to its finish. */

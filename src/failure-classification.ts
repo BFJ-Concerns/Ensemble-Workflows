@@ -333,6 +333,7 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // substrate died before it answered.
   ["zcode-worker-lost", { class: "availability", rule: "zcode.worker-dead" }],
   ["zcode-run-error", { class: "unclassified", rule: "zcode.run-error" }],
+  ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 

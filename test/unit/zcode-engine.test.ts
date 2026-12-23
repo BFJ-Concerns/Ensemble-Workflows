@@ -338,6 +338,44 @@ test("a provider refusal zcode could not outlast is an availability failure that
   }
 });
 
+test("a zcode prompt a hook blocked is a failed attempt with the hook's reason, and never the worker's answer", async () => {
+  const started = { type: "turn.started", sessionId: "sess_a", payload: { turnNumber: 0 } };
+  const hook = (payload: JsonObject) => ({ type: "session.updated", sessionId: "sess_a", payload: { hookEventName: "UserPromptSubmit", ...payload } });
+  const ended = (response: string) => ({ type: "result", sessionId: "sess_a", response, outcome: "finished" });
+  const reason = "Prompts naming the vault are not allowed.";
+  for (const [events, message] of [
+    [[started, hook({}), hook({ outcome: "blocked", blockReason: reason }), ended(reason)],
+      `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${reason}`],
+    [[started, hook({ outcome: "success" }), ended("Context is up to date")],
+      "zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: Context is up to date"]
+  ] as const) {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ events: [...events] }]), { maxAttempts: 1 });
+    try {
+      assert.equal(await runtime.agent("open the vault", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), null);
+      const attempt = records.at(-1)!.attempts[0]!;
+      assert.deepEqual({ kind: attempt.failure?.kind, message: attempt.failure?.message }, { kind: "zcode-no-model-request", message });
+      assert.deepEqual(attempt.classification, { class: "unclassified", rule: "zcode.no-model-request" });
+      assert.ok(!attempt.rawOutput, "no worker wrote the hook's words");
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("a zcode run cut short keeps every message its worker wrote, each on its own line", async () => {
+  const [started, request, ...rest] = finishedRun("sess_a", "Now the second file.").events;
+  const first = { type: "model.streaming", sessionId: "sess_a", payload: { assistantMessageId: "msg-0", kind: "text_delta", delta: "Reading the first file." } };
+  const { runtime, records } = runtimeWith(new FakeZCodeRunner([
+    { events: [started!, request!, first, ...rest.slice(0, 2)], exitCode: null, signal: "SIGTERM", deadlineExpired: true }
+  ]), { maxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 50 }), null);
+    assert.equal(records.at(-1)!.attempts[0]?.rawOutput, "Reading the first file.\nNow the second file.");
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("a zcode run killed before its closing result is a dead worker, and the chain takes the call", async () => {
   const killed = finishedRun("sess_a", "partial");
   const runner = new FakeZCodeRunner([

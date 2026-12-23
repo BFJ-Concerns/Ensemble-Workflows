@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { CapabilityStripUnsupportedError } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
 
@@ -66,6 +67,18 @@ test("a runner asks opencode's version once, and again after a run fails", async
     assert.deepEqual(await commands(), [
       "--version ", "run --auto", "export ses_a", "run --auto", "--version ", "run --standalone", "--standalone session"
     ]);
+  });
+});
+
+test("a runner asks opencode's version again after a stripped worker is refused", async () => {
+  await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
+    const runner = new OpenCodeCliRunner(bin);
+    const stripped = () => runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model", strip: ["skills"] });
+    await setVersion("1.19.6");
+    await assert.rejects(stripped(), CapabilityStripUnsupportedError);
+    await setVersion("opencode v2.6.7");
+    await assert.rejects(stripped(), CapabilityStripUnsupportedError);
+    assert.deepEqual(await commands(), ["--version ", "debug config", "--version ", "--standalone debug"]);
   });
 });
 

@@ -27661,15 +27661,24 @@ var OpenCodeCliRunner = class {
           onCommandStop: options.onCommandStop,
           watchLine: watchOpenCodeLine
         });
-        if (result.exitCode !== 0) this.#release = this.#declaredRelease;
+        if (result.exitCode !== 0) this.#forgetRelease();
         return result;
       } finally {
         await launch.close?.();
       }
     } catch (error) {
       if (signal?.aborted) return stoppedBeforeLaunch();
+      this.#forgetRelease();
       throw error;
     }
+  }
+  /**
+   * An update to another major release during a long workflow fails its workers
+   * on their arguments, or refuses their strip or lean start before that, so
+   * the next worker asks for the version again.
+   */
+  #forgetRelease() {
+    this.#release = this.#declaredRelease;
   }
   async exportSession(sessionId, cwd, signal, onCommandStop) {
     const supervision = { ...signal === void 0 ? {} : { signal }, ...onCommandStop === void 0 ? {} : { onCommandStop } };

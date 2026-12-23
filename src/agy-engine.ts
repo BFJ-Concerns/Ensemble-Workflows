@@ -1157,7 +1157,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
 
 /** agy 1.6.2's wordings for a used-up allowance, and the provider's status where agy passes that on. */
 const QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
-/** Its wording for an overloaded provider, and that provider's status. */
+/** Its wording for an overloaded provider, and that provider's status under its name, wherever agy gives the two. */
 const PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
 
 /** What it says, on 1.6.3, once its retries on a connection that breaks are spent. */
@@ -1191,8 +1191,12 @@ function isProviderOutage(error: AgyReportedError, words: string): boolean {
 /** The notice as a failure's message, with the status and name agy's log gives the error where the notice leaves them out. */
 function noticeMessage(notice: string, logged: AgyReportedError | null): string {
   const message = `agy reported a failure in place of an answer: ${notice}`;
-  return logged === null || notice.includes(`${logged.name} (code ${logged.status})`)
-    ? message : `${message} (in agy's log: ${logged.name} (code ${logged.status}))`;
+  return logged === null || notice.includes(reportedStatus(logged)) ? message : `${message} (in agy's log: ${reportedStatus(logged)})`;
+}
+
+/** The error's name and status, as agy writes the two in a notice and in its log. */
+function reportedStatus({ name, status }: AgyReportedError): string {
+  return `${name} (code ${status})`;
 }
 
 /**
@@ -1209,7 +1213,7 @@ function noticeMessage(notice: string, logged: AgyReportedError | null): string 
 function noticeFailure(notice: string, logged: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
   const message = noticeMessage(notice, logged);
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
-  if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (PROVIDER_OVERLOADED.test(notice) || (logged !== null && PROVIDER_OVERLOADED.test(reportedStatus(logged)))) return { kind: "agy-overloaded", message };
   if (logged?.status === 429) return { kind: "agy-rate-limited", message };
   const words = noticeWords(notice);
   const error = logged ?? agyReportedError(words);

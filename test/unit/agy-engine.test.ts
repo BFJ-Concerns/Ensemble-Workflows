@@ -653,6 +653,8 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
   const outage = { class: "availability", rule: "agy.provider-internal-error" };
   const unreachable = { class: "availability", rule: "agy.provider-unreachable" };
   const other = { class: "unclassified", rule: "agy.turn-error" };
+  const overloaded = { class: "availability", rule: "agy.overloaded" };
+  const refused = { class: "availability", rule: "agy.authentication-failure" };
   const timedOut = "The request timed out waiting for a response from the server. Please try again.";
   const disconnected = "There was a network issue connecting to the server, please try again.";
   const long = "word ".repeat(4_000);
@@ -693,6 +695,15 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["Internal server error", null, outage],
     ["Bad Gateway", null, outage],
     ["Something odd happened", null, other],
+    // An overload is known by the provider's status and its name for it, not by what else it says.
+    ["The model is overloaded", "UNAVAILABLE (code 503): The model is overloaded", overloaded],
+    ["The model is overloaded", "transport error (Unavailable, HTTP 503): The model is overloaded: UNAVAILABLE (code 503): The model is overloaded", overloaded],
+    ["Something odd happened", "UNAVAILABLE (code 503): Something odd happened", overloaded],
+    ["The model is overloaded", "INTERNAL (code 500): The model is overloaded", outage],
+    ["The model is overloaded", "request failed (code 503): The model is overloaded", outage],
+    ["The model is overloaded", "UNAVAILABLE (code 502): The model is overloaded", outage],
+    ["authentication failed", "UNAVAILABLE (code 503): authentication failed", refused],
+    ["UNAVAILABLE (code 503): authentication failed", null, refused],
     ["The prompt is refused: it quotes INTERNAL (code 500)", null, other],
     ["invalid_argument (code 501): Internal server error", null, other],
     ["request failed with empty body (code 500)", null, outage]

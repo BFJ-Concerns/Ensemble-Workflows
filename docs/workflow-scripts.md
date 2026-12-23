@@ -1966,10 +1966,12 @@ signed in to, and the `agy` binary is found on the worker environment's
     provider's 429. agy 1.6.3 retried one for over two minutes, inside the
     turn.
   - An overloaded provider (`agy-overloaded`, `agy.overloaded`), one that
-    answers with a server error (`agy-provider-error`,
+    answers with any other server error (`agy-provider-error`,
     `agy.provider-internal-error`) and one agy cannot reach
     (`agy-provider-unreachable`, `agy.provider-unreachable`) are
-    availability too.
+    availability too. An overload is agy's own words for high traffic, or
+    a 503 under the name `UNAVAILABLE`, whether agy gives the two in its
+    notice or only in its log.
   - A credential the provider refuses (`authentication-failure`,
     `agy.authentication-failure`) is availability, and the message gives the
     step that mends it. A 401 in agy's log shows one, as do a 400, 403, 407

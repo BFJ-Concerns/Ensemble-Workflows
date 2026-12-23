@@ -149,8 +149,8 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
   // agy's notice can refuse a credential in words alone, under a server
-  // error's status or none, so those words are read below.
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
+  // error's status, an overload's included, or none, so those words are read below.
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null

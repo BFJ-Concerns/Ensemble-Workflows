@@ -20768,7 +20768,7 @@ function diagnosedCause(evidence) {
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
@@ -29844,12 +29844,15 @@ function isProviderOutage(error, words) {
 }
 function noticeMessage(notice, logged) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
-  return logged === null || notice.includes(`${logged.name} (code ${logged.status})`) ? message : `${message} (in agy's log: ${logged.name} (code ${logged.status}))`;
+  return logged === null || notice.includes(reportedStatus(logged)) ? message : `${message} (in agy's log: ${reportedStatus(logged)})`;
+}
+function reportedStatus({ name, status }) {
+  return `${name} (code ${status})`;
 }
 function noticeFailure(notice, logged, modelless) {
   const message = noticeMessage(notice, logged);
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
-  if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (PROVIDER_OVERLOADED.test(notice) || logged !== null && PROVIDER_OVERLOADED.test(reportedStatus(logged))) return { kind: "agy-overloaded", message };
   if (logged?.status === 429) return { kind: "agy-rate-limited", message };
   const words = noticeWords(notice);
   const error = logged ?? agyReportedError(words);

@@ -830,6 +830,9 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
+  opencode 1.19.6 masks an API key kept in its configuration when it reports
+  that configuration, so a lean worker there is refused by a provider whose
+  key is kept that way.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.

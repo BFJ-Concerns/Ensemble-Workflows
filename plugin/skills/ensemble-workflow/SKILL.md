@@ -302,9 +302,11 @@ the user's request, or from the operator's or the project's own guidance. A
 named target the machine binds gives a model as well, but only where its
 binding carries one, and a call that names `target` cannot pass `model`
 beside it: where the binding carries none, the model is the one `defaults`
-gives for the engine the name is bound to, or else that engine's own
-default. Choose a model or an effort for the work only where none of these
-gives that one, and pin what you chose.
+gives for the engine the name is bound to. Where `defaults` gives none
+either, the call runs the engine's own default on `codex`, `claude` and
+`agy`, and is refused before it spawns on `opencode` and `zcode`, which
+have no default. Choose a model or an effort for the work only where none
+of these gives that one, and pin what you chose.
 
 A named target never gives an effort: a binding holds an engine, an
 optional model and an optional fallback chain, and nothing else. So a call

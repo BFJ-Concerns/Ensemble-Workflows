@@ -3,14 +3,15 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { UNRELEASED_REPLY, holdLimitSeconds, waitForPath, type HeldProbe } from "./held-worker-probes.js";
+import { findClaudeTranscript } from "./claude-transcript-path.js";
 import { archivedAgents, type ArchivedAgent } from "./launcher.js";
 
 /**
  * Tells a held probe's worker that did not follow its procedure from a fault
  * of Ensemble's.
  *
- * A model does not always do as a probe asks. `gpt-6-luna` declines about one
- * probe in fifty in its first response ("I can't run the requested shell
+ * A model does not always do as a probe asks. `gpt-6-luna` declines one or two
+ * probes in a hundred in its first response ("I can't run the requested shell
  * commands"), at default effort and at `low`, and some of those workers go on
  * to reply `UNRELEASED`, all without having run a command. Ensemble carried
  * such a turn correctly and the test learnt nothing from it, so a test of held
@@ -22,6 +23,11 @@ import { archivedAgents, type ArchivedAgent } from "./launcher.js";
  * turn, and that the turn's last message is the reply Ensemble recorded. A
  * turn Ensemble cut short, or a reply it misreported, therefore stays an
  * ordinary failure, as does a worker still at work when a wait runs out.
+ *
+ * A departure excuses only what it caused. A test consults it where a check
+ * needs the worker to have done as it was told ({@link waitUntilHeld},
+ * {@link assertStillHeld}, {@link assertUnlessDeparted}), so a failure of any
+ * other check fails the test whatever its workers did.
  */
 export class ProcedureNotFollowed extends Error {}
 
@@ -50,79 +56,170 @@ export async function untilProcedureFollowed(
   }
 }
 
+/** A worker's ending its turn without following the procedure. */
+export interface Departure {
+  /** One sentence saying which worker, and what it did. */
+  account: string;
+  reply: string;
+}
+
+/** Finds the departures among the workers of `probes`. */
+export type DepartureSource = (probes: readonly HeldProbe[]) => Promise<Departure[]>;
+
 /**
- * The error a test of held workers fails with: a {@link ProcedureNotFollowed}
- * with `error` as its cause where the archive under `recordStore` shows that
- * a probe's worker departed from its procedure, and `error` itself where it
- * shows none. Call it before the test's clean-up writes the release files,
- * whose times are part of the evidence.
+ * A run that ended with nothing wrong while a probe's worker should have been
+ * holding it open. An abort reason of this kind is one a departed worker
+ * explains; any other reason is a failure of the run's own.
  */
-export async function explainDepartures(error: unknown, recordStore: string, probes: readonly HeldProbe[]): Promise<unknown> {
-  if (error instanceof ProcedureNotFollowed) return error;
-  const departures = await procedureDepartures(recordStore, probes);
-  return departures.length === 0 ? error : new ProcedureNotFollowed(departures.join(" "), { cause: error });
+export class EndedWhileHeld extends Error {}
+
+/** How long a failed check waits for the record of a turn that has only just ended. */
+const SETTLEMENT_MS = 10_000;
+
+/**
+ * Assert `condition`, a thing that a worker of `probes` makes false by
+ * departing from its procedure, such as that it is still alive. Where it is
+ * false and one of them departed, the failure is {@link ProcedureNotFollowed}.
+ *
+ * Give it only such a condition, and only the probes whose departure would
+ * make it false. What Ensemble did with a worker (its scope, its record, its
+ * teardown) is for a plain assertion, which no departure excuses.
+ */
+export async function assertUnlessDeparted(
+  condition: boolean, message: string, probes: readonly HeldProbe[], departures: DepartureSource, settlementMs = SETTLEMENT_MS
+): Promise<void> {
+  if (condition) return;
+  const failure = new Error(message);
+  const deadline = Date.now() + settlementMs;
+  for (;;) {
+    const found = await departures(probes);
+    if (found.length > 0) throw new ProcedureNotFollowed(found.map(({ account }) => account).join(" "), { cause: failure });
+    if (Date.now() >= deadline) throw failure;
+    await delay(250);
+  }
+}
+
+/**
+ * Assert that `output`, what Ensemble gave as the reply of `probe`'s worker,
+ * holds the probe's token. A worker that departed excuses its absence only
+ * where the worker never wrote it: a token written and then lost is Ensemble's.
+ */
+export async function assertReplied(output: string, probe: HeldProbe, departures: DepartureSource, message: string, settlementMs = SETTLEMENT_MS): Promise<void> {
+  const withoutToken: DepartureSource = async (probes) => (await departures(probes)).filter(({ reply }) => !reply.includes(probe.token));
+  await assertUnlessDeparted(output.includes(probe.token), message, [probe], withoutToken, settlementMs);
+}
+
+/**
+ * Assert that the run whose end aborts `ended` is still going, as it is while
+ * the workers of `probes` hold it open. A run that failed throws its own failure.
+ */
+export async function assertStillHeld(ended: AbortSignal, probes: readonly HeldProbe[], departures: DepartureSource): Promise<void> {
+  if (!ended.aborted) return;
+  if (!(ended.reason instanceof EndedWhileHeld)) throw ended.reason;
+  await assertUnlessDeparted(false, ended.reason.message, probes, departures);
 }
 
 /**
  * Wait for a probe's ready file as {@link waitForPath} does, and no longer
- * than its worker's turn: a worker that has ended its turn without making
- * the file never will, though the rest of its run goes on.
+ * than its worker's turn or the run whose end aborts `ended`: a worker that
+ * has ended its turn without making the file never will, though the rest of
+ * its run goes on.
  */
-export async function waitUntilHeld(probe: HeldProbe, recordStore: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+export async function waitUntilHeld(probe: HeldProbe, departures: DepartureSource, timeoutMs: number, ended = new AbortController().signal): Promise<void> {
   const departed = new AbortController();
   const finished = new AbortController();
   const watching = (async () => {
     while (!finished.signal.aborted) {
-      const [departure] = await procedureDepartures(recordStore, [probe]);
-      if (departure !== undefined) departed.abort(new ProcedureNotFollowed(departure));
+      const [departure] = await departures([probe]);
+      if (departure !== undefined) departed.abort(new ProcedureNotFollowed(departure.account));
       await delay(1_000, undefined, { signal: finished.signal }).catch(() => undefined);
     }
   })();
-  // A failure to read the archive ends the wait with that failure.
+  // A failure to read the evidence ends the wait with that failure.
   watching.catch((error: unknown) => departed.abort(error));
   try {
-    await waitForPath(probe.paths.ready, timeoutMs, signal === undefined ? departed.signal : AbortSignal.any([signal, departed.signal]));
+    await waitForPath(probe.paths.ready, timeoutMs, AbortSignal.any([ended, departed.signal]));
+  } catch (error) {
+    await assertStillHeld(ended, [probe], departures);
+    throw error;
   } finally {
     finished.abort();
   }
 }
 
-/** One sentence for each of `probes` whose worker ended its turn without following the procedure. */
-export async function procedureDepartures(recordStore: string, probes: readonly HeldProbe[]): Promise<string[]> {
-  // Only the archive tree: a starting run makes and removes directories beside it.
-  const archives = path.join(recordStore, "runs");
-  if (!(await exists(archives))) return [];
-  const departures: string[] = [];
-  for (const agent of await archivedAgents(archives)) {
-    // The token is in the probe's prompt and in no other, so it finds the turn.
-    const probe = probes.find(({ token }) => agent.prompt.includes(token));
-    const departure = probe === undefined ? null : await departureOf(agent, probe);
-    if (departure !== null) departures.push(departure);
-  }
-  return departures;
+/** Departures among the workers of the runs archived under `recordStore`. */
+export function archivedDepartures(recordStore: string): DepartureSource {
+  return async (probes) => {
+    // Only the archive tree: a starting run makes and removes directories beside it.
+    const archives = path.join(recordStore, "runs");
+    if (!(await exists(archives))) return [];
+    const departures: Departure[] = [];
+    for (const agent of await archivedAgents(archives)) {
+      // The token is in the probe's prompt and in no other, so it finds the turn.
+      const probe = probes.find(({ token }) => agent.prompt.includes(token));
+      const departure = probe === undefined ? null : await departureOf(agent, probe);
+      if (departure !== null) departures.push(departure);
+    }
+    return departures;
+  };
 }
 
-async function departureOf(agent: ArchivedAgent, probe: HeldProbe): Promise<string | null> {
+/**
+ * The departure of the one worker in a Claude session that a test dispatched
+ * itself, outside any recorded run. Claude's transcript is all there is to
+ * read, so it gives the times too.
+ */
+export function claudeSessionDepartures(projectsRoot: string, sessionId: string): DepartureSource {
+  return async (probes) => {
+    const transcript = await findClaudeTranscript(projectsRoot, sessionId);
+    if (transcript === null) return [];
+    // Claude is still writing the file, so its last line may be unfinished.
+    const lines = (await readFile(transcript, "utf8")).split("\n").slice(0, -1).filter((line) => line.trim() !== "");
+    const entries = lines.map((line) => JSON.parse(line) as ClaudeEntry);
+    const turn = claudeTurn(entries);
+    const times = entries.flatMap(({ timestamp }) => timestamp === undefined ? [] : Date.parse(timestamp));
+    if (turn === null || turn.endedAt === null) return [];
+    const [probe, ...others] = probes;
+    if (probe === undefined || others.length > 0) throw new Error("a session dispatched by the test holds one probe");
+    const departure = await describeDeparture(probe, {
+      worker: "claude worker outside the run", startedAt: Math.min(...times), endedAt: turn.endedAt, reply: turn.reply, commands: turn.commands
+    });
+    return departure === null ? [] : [departure];
+  };
+}
+
+async function departureOf(agent: ArchivedAgent, probe: HeldProbe): Promise<Departure | null> {
   const attempt = agent.attempts.at(-1);
   if (agent.status !== "complete" || agent.raw_output === null || attempt?.started_at == null || attempt.ended_at === null) return null;
-  const startedAt = Date.parse(attempt.started_at);
-  const endedAt = Date.parse(attempt.ended_at);
+  const turn = await engineTurn(agent);
+  if (turn === null || turn.reply.trim() !== agent.raw_output.trim()) return null;
+  return describeDeparture(probe, {
+    worker: `${agent.engine} worker ${agent.label ?? "without a label"}`,
+    startedAt: Date.parse(attempt.started_at), endedAt: Date.parse(attempt.ended_at), reply: agent.raw_output, commands: turn.commands
+  });
+}
+
+/** Judge a turn its engine ended by the probe's files: null where the worker did as it was told. */
+async function describeDeparture(
+  probe: HeldProbe,
+  turn: { worker: string; startedAt: number; endedAt: number; reply: string; commands: number }
+): Promise<Departure | null> {
+  const { startedAt, endedAt, reply, commands } = turn;
   const readyAt = await modifiedAt(probe.paths.ready);
   const releasedAt = await modifiedAt(probe.paths.release);
   const releasedInTurn = releasedAt !== null && releasedAt <= endedAt;
   if (readyAt !== null) {
-    if (releasedInTurn && agent.raw_output.includes(probe.token)) return null;
+    if (releasedInTurn && reply.includes(probe.token)) return null;
     // Held past the limit its prompt names, the worker was right to stop.
-    if (agent.raw_output.includes(UNRELEASED_REPLY) && (releasedInTurn ? releasedAt : endedAt) - readyAt >= holdLimitSeconds(probe) * 1000) return null;
+    if (reply.includes(UNRELEASED_REPLY) && (releasedInTurn ? releasedAt : endedAt) - readyAt >= holdLimitSeconds(probe) * 1000) return null;
   }
-  const turn = await engineTurn(agent);
-  if (turn === null || turn.reply.trim() !== agent.raw_output.trim()) return null;
   const did = readyAt === null ? "without making its ready file"
     : releasedInTurn ? "without the reply it was told to give once released"
       : "before it was released";
-  return `The ${agent.engine} worker ${agent.label ?? "without a label"} did not follow the probe procedure: ` +
+  const account = `The ${turn.worker} did not follow the probe procedure: ` +
     `it ended its own turn after ${Math.round((endedAt - startedAt) / 1000)}s ${did}, ` +
-    `having run ${turn.commands === 0 ? "no command" : `${turn.commands} command${turn.commands === 1 ? "" : "s"}`}, and replied ${JSON.stringify(agent.raw_output)}.`;
+    `having run ${commands === 0 ? "no command" : `${commands} command${commands === 1 ? "" : "s"}`}, and replied ${JSON.stringify(reply)}.`;
+  return { account, reply };
 }
 
 /** What an engine's transcript says of the last turn in it. */
@@ -159,21 +256,25 @@ function codexTurn(entries: CodexEntry[]): EngineTurn | null {
 interface ClaudeEntry {
   type?: string;
   isSidechain?: boolean;
+  timestamp?: string;
   message?: { content?: string | Array<{ type: string; text?: string }>; stop_reason?: string | null };
 }
 
 /** Claude's transcript is the session's, so the turn is what follows the last prompt in it. */
-function claudeTurn(entries: ClaudeEntry[]): EngineTurn | null {
+function claudeTurn(entries: ClaudeEntry[]): (EngineTurn & { endedAt: number | null }) | null {
   const main = entries.filter(({ isSidechain }) => isSidechain !== true);
   const prompt = main.findLastIndex(({ type, message }) =>
     type === "user" && (typeof message?.content === "string" || message?.content?.some((block) => block.type === "text") === true));
-  const messages = main.slice(prompt + 1).filter(({ type }) => type === "assistant").flatMap(({ message }) => message ?? []);
+  const answers = main.slice(prompt + 1).filter(({ type, message }) => type === "assistant" && message !== undefined);
+  const messages = answers.flatMap(({ message }) => message ?? []);
+  const endedAt = answers.at(-1)?.timestamp;
   const last = messages.at(-1);
   if (last?.stop_reason !== "end_turn" || !Array.isArray(last.content)) return null;
   const blocks = messages.flatMap(({ content }) => Array.isArray(content) ? content : []);
   return {
     reply: last.content.flatMap(({ type, text }) => type === "text" ? text ?? "" : []).join(""),
-    commands: blocks.filter(({ type }) => type === "tool_use").length
+    commands: blocks.filter(({ type }) => type === "tool_use").length,
+    endedAt: endedAt === undefined ? null : Date.parse(endedAt)
   };
 }
 

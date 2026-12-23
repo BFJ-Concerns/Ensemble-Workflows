@@ -5,7 +5,10 @@ import path from "node:path";
 import test from "node:test";
 
 import { heldProbePrompt, probePaths, type HeldProbe } from "../live/held-worker-probes.js";
-import { ProcedureNotFollowed, explainDepartures, procedureDepartures, untilProcedureFollowed, waitUntilHeld } from "../live/probe-departures.js";
+import {
+  EndedWhileHeld, ProcedureNotFollowed, archivedDepartures, assertReplied, assertStillHeld, assertUnlessDeparted, claudeSessionDepartures,
+  untilProcedureFollowed, waitUntilHeld, type DepartureSource
+} from "../live/probe-departures.js";
 
 const START = Date.parse("2026-12-23T12:00:00Z");
 const DECLINED = "I can’t run the requested shell commands.";
@@ -26,7 +29,7 @@ interface Turn {
 }
 
 /** A record store holding one worker's settled turn, in the shapes the runtime and the engines write. */
-async function withTurn(turn: Turn, use: (store: string, probe: HeldProbe) => Promise<void>): Promise<void> {
+async function withTurn(turn: Turn, use: (departures: DepartureSource, probe: HeldProbe) => Promise<void>): Promise<void> {
   const root = await mkdtemp(path.join(tmpdir(), "ensemble-probe-departures-"));
   try {
     const probe: HeldProbe = { paths: probePaths(root, "probe"), evidence: { kind: "cgroup" }, token: "RELEASED_TOKEN", holdLimitSeconds: 120 };
@@ -60,7 +63,7 @@ async function withTurn(turn: Turn, use: (store: string, probe: HeldProbe) => Pr
       await writeFile(file, "");
       await utimes(file, new Date(START + at * 1000), new Date(START + at * 1000));
     }
-    await use(store, probe);
+    await use(archivedDepartures(store), probe);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -76,9 +79,9 @@ const departed: Array<[string, Turn, RegExp]> = [
   ["runs on Claude, whose transcript holds its earlier turns", { engine: "claude", reply: "UNRELEASED", commands: 1, seconds: 6 }, /^The claude worker .* having run 1 command, and/]
 ];
 for (const [name, turn, account] of departed) {
-  test(`a worker did not follow the probe procedure where it ${name}`, () => withTurn(turn, async (store, probe) => {
-    const [departure, ...others] = await procedureDepartures(store, [probe]);
-    assert.match(departure ?? "", account);
+  test(`a worker did not follow the probe procedure where it ${name}`, () => withTurn(turn, async (departures, probe) => {
+    const [departure, ...others] = await departures([probe]);
+    assert.match(departure?.account ?? "", account);
     assert.deepEqual(others, []);
   }));
 }
@@ -93,20 +96,20 @@ const notDeparted: Array<[string, Turn]> = [
   ["a reply recorded otherwise than the engine gave it", { reply: "UNRELEASED", transcriptReply: "RELEASED_TOKEN", commands: 5, seconds: 40, ready: 5, release: 35 }]
 ];
 for (const [name, turn] of notDeparted) {
-  test(`${name} stays the test's own failure`, () => withTurn(turn, async (store, probe) => {
-    const failure = new Error("the assertion the test met");
-    assert.equal(await explainDepartures(failure, store, [probe]), failure);
+  test(`${name} stays the test's own failure`, () => withTurn(turn, async (departures, probe) => {
+    assert.deepEqual(await departures([probe]), []);
+    await assert.rejects(assertUnlessDeparted(false, "the worker is gone", [probe], departures, 0), { constructor: Error, message: "the worker is gone" });
   }));
 }
 
 test("a wait for a held worker ends when that worker ends its turn, and otherwise names the whole wait", async () => {
-  await withTurn({ reply: DECLINED, seconds: 3 }, async (store, probe) => {
-    await assert.rejects(waitUntilHeld(probe, store, 420_000), ProcedureNotFollowed);
+  await withTurn({ reply: DECLINED, seconds: 3 }, async (departures, probe) => {
+    await assert.rejects(waitUntilHeld(probe, departures, 420_000), ProcedureNotFollowed);
   });
-  await withTurn({ status: "in-progress", reply: "", seconds: 3 }, async (store, probe) => {
-    await assert.rejects(waitUntilHeld(probe, store, 600), { message: `${probe.paths.ready} did not appear within 600ms` });
+  await withTurn({ status: "in-progress", reply: "", seconds: 3 }, async (departures, probe) => {
+    await assert.rejects(waitUntilHeld(probe, departures, 600), { message: `${probe.paths.ready} did not appear within 600ms` });
     const ended = new Error("the launcher ended");
-    await assert.rejects(waitUntilHeld(probe, store, 420_000, AbortSignal.abort(ended)), (error) => error === ended);
+    await assert.rejects(waitUntilHeld(probe, departures, 420_000, AbortSignal.abort(ended)), (error) => error === ended);
   });
 });
 
@@ -134,4 +137,55 @@ test("a test of held workers runs again only where a worker did not follow the p
   runs = 0;
   await assert.rejects(untilProcedureFollowed(t, async () => { runs += 1; throw met; }), (error) => error === met);
   assert.equal(runs, 1);
+});
+
+test("a departure excuses the check it made false and no other failure of the test", () =>
+  withTurn({ reply: "UNRELEASED", commands: 3, seconds: 30, ready: 5, release: 25 }, async (departures, probe) => {
+    // The worker departed, and the test meets a fault that has nothing to do with it.
+    let runs = 0;
+    const fault = new assert.AssertionError({ message: "held sessions changed scope between turns" });
+    await assert.rejects(untilProcedureFollowed({ diagnostic: () => undefined }, async () => {
+      runs += 1;
+      await assertUnlessDeparted(true, "the worker is gone", [probe], departures);
+      if (runs === 1) throw fault;
+    }), (error) => error === fault);
+    assert.equal(runs, 1);
+
+    // A run that failed is a fault of its own; one that merely ended is what a departure brings about.
+    const crashed = new Error("the launcher failed");
+    await assert.rejects(assertStillHeld(AbortSignal.abort(crashed), [probe], departures), (error) => error === crashed);
+    await assert.rejects(assertStillHeld(AbortSignal.abort(new EndedWhileHeld("the launcher ended")), [probe], departures), ProcedureNotFollowed);
+    await assertStillHeld(new AbortController().signal, [probe], departures);
+    // Another worker's departure explains nothing about this one.
+    await assert.rejects(assertUnlessDeparted(false, "gone", [{ ...probe, token: "ANOTHER" }], departures, 0), { constructor: Error, message: "gone" });
+  }));
+
+test("a missing token is excused only where the worker never wrote it", async () => {
+  await withTurn({ reply: "UNRELEASED", commands: 3, seconds: 30, ready: 5, release: 25 }, async (departures, probe) => {
+    await assertReplied(`["${probe.token}"]`, probe, departures, "lost", 0);
+    await assert.rejects(assertReplied("UNRELEASED", probe, departures, "lost", 0), ProcedureNotFollowed);
+  });
+  await withTurn({ reply: "RELEASED_TOKEN", commands: 2, seconds: 9, ready: 5, release: 40 }, async (departures, probe) => {
+    await assert.rejects(assertReplied("", probe, departures, "lost", 0), { constructor: Error, message: "lost" });
+  });
+});
+
+test("a Claude session the test dispatched itself is judged by Claude's transcript", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "ensemble-probe-session-"));
+  try {
+    const probe: HeldProbe = { paths: probePaths(root, "sibling"), evidence: { kind: "cgroup" }, token: "SIBLING_TOKEN", holdLimitSeconds: 120 };
+    const departures = claudeSessionDepartures(path.join(root, "projects"), "session");
+    assert.deepEqual(await departures([probe]), [], "no transcript yet");
+    await mkdir(path.join(root, "projects", "-cwd"), { recursive: true });
+    const at = (seconds: number) => new Date(START + seconds * 1000).toISOString();
+    const write = (...entries: object[]) => writeFile(path.join(root, "projects", "-cwd", "session.jsonl"),
+      [{ type: "user", timestamp: at(0), message: { content: heldProbePrompt(probe) } }, ...entries].map((entry) => `${JSON.stringify(entry)}\n`).join("") + '{"type":"assis');
+    await write({ type: "assistant", timestamp: at(4), message: { content: [{ type: "tool_use" }], stop_reason: "tool_use" } });
+    assert.deepEqual(await departures([probe]), [], "still in its turn");
+    await write({ type: "assistant", timestamp: at(4), message: { content: [{ type: "text", text: DECLINED }], stop_reason: "end_turn" } });
+    const [departure] = await departures([probe]);
+    assert.match(departure?.account ?? "", /^The claude worker outside the run did not follow the probe procedure: it ended its own turn after 4s without making its ready file, having run no command/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

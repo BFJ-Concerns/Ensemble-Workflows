@@ -14,9 +14,9 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { ClaudeCliControlPlane, type ClaudeSessionHandle } from "../../src/claude-control-plane.js";
 import { readProcessStartTicks } from "../../src/process-owner-evidence.js";
 import { SystemdWorkerScopes, containingSlice, processTree } from "../../src/worker-scopes.js";
-import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
+import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, type HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
-import { explainDepartures, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, archivedDepartures, assertReplied, assertStillHeld, assertUnlessDeparted, claudeSessionDepartures, untilProcedureFollowed, waitUntilHeld, type DepartureSource } from "./probe-departures.js";
 import { credentialRefusal } from "./worker-credentials.js";
 
 const exec = promisify(execFile);
@@ -76,6 +76,7 @@ for (const scenario of scenarios) {
     t.after(async () => { await claude?.dispose(); });
     const root = await mkdtemp(path.join(tmpdir(), "ensemble-worker-scopes-live-"));
     const recordStore = path.join(root, "records");
+    const departures = archivedDepartures(recordStore);
     const config = path.join(root, "claude");
     const xdg = path.join(root, "config");
     const id = randomUUID().replaceAll("-", "");
@@ -98,6 +99,7 @@ for (const scenario of scenarios) {
     let siblingScopes: SystemdWorkerScopes | undefined;
     let siblingPlane: ClaudeCliControlPlane | undefined;
     let siblingHandle: ClaudeSessionHandle | undefined;
+    let siblingDepartures: DepartureSource | undefined;
     const env: NodeJS.ProcessEnv = {
       ...(claude?.env ?? process.env), CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SANDBOXED: "1",
       XDG_CONFIG_HOME: xdg, ENSEMBLE_RUN_RECORD: "on", ENSEMBLE_CONCURRENCY_CLAUDE: "2", ENSEMBLE_CONCURRENCY_CODEX: "2", ENSEMBLE_RUN_RECORD_DIR: recordStore,
@@ -139,13 +141,15 @@ for (const scenario of scenarios) {
       // its descendants receive the unreachable address in fallback scenarios.
       const childEnv = scenario.fallback ? ["env", `DBUS_SESSION_BUS_ADDRESS=unix:path=${root}/missing-bus`, `XDG_RUNTIME_DIR=${root}/missing-runtime`] : [];
       run = launch(["--user", "--scope", "--quiet", "--collect", `--unit=${box}`, `--slice=${slice}`, "--", ...childEnv, process.execPath, launcher, ...args], env);
-      const firstPaths = await observe(probes, run, recordStore, engines, env, slice, box, scenario.fallback === true, units);
+      const firstPaths = await observe(probes, run, departures, engines, env, slice, box, scenario.fallback === true, units);
       observations.first = firstPaths;
       if (claude && engines.includes("claude") && !scenario.fallback) {
         supervisorState = await supervisorSnapshot(claude.executable, env);
         observations.supervisorStartStatus = supervisorState;
         supervisor = supervisorState.identity.pid;
-        assert.ok(supervisor !== null, "the launcher did not start the private supervisor");
+        // The supervisor stays for as long as a session is open.
+        await assertUnlessDeparted(supervisor !== null, "the launcher did not start the private supervisor", probesOf("claude", probes, engines), departures);
+        assert.ok(supervisor !== null);
         assert.equal(supervisorState.selectedVersion, claude.version);
         assertFixedClaudeVersion(supervisorState, supervisorState, "private supervisor startup");
         observations.supervisorBeforeSibling = await knownProcess(supervisor);
@@ -163,7 +167,8 @@ for (const scenario of scenarios) {
         siblingHandle = await siblingPlane.dispatch({
           prompt: heldProbePrompt(sibling), name: `sibling-${id}`, cwd: root, model: claudeModel
         });
-        await waitForPath(sibling.paths.ready, SIBLING_START_MS);
+        siblingDepartures = claudeSessionDepartures(path.join(config, "projects"), siblingHandle.sessionId);
+        await waitUntilHeld(sibling, siblingDepartures, SIBLING_START_MS);
         const siblingGroup = (await readFile(sibling.paths.evidence, "utf8")).trim().slice(3);
         assert.equal(containingSlice(`0::${siblingGroup}`), parent, "the sibling is inside the tested run's slice");
         const afterSibling = await supervisorSnapshot(claude.executable, env);
@@ -174,7 +179,7 @@ for (const scenario of scenarios) {
         assert.equal(containingSlice(supervisorState.identity.cgroup!), parent, "the supervisor is inside the tested run's slice");
         observations.supervisorBeforeTeardown = supervisorState;
         observations.outsideSibling = { sessionId: siblingHandle.sessionId, cgroup: siblingGroup };
-        assert.equal(run.settled, false, "launcher settled before supervisor observation");
+        await assertStillHeld(run.ended, probes, departures);
       }
       if (claude && engines.includes("claude") && scenario.fallback) {
         const fallbackSupervisor = await supervisorSnapshot(claude.executable, env);
@@ -191,7 +196,7 @@ for (const scenario of scenarios) {
       } else {
         await Promise.all(probes.map((probe) => writeFile(probe.paths.release, "")));
         if (scenario.followUp) {
-          const next = await observe(follow, run, recordStore, engines, env, slice, box, false, units);
+          const next = await observe(follow, run, departures, engines, env, slice, box, false, units);
           observations.followUp = next;
           assert.deepEqual(next, firstPaths, "held sessions changed scope between turns");
           await Promise.all(follow.map((probe) => writeFile(probe.paths.release, "")));
@@ -200,10 +205,7 @@ for (const scenario of scenarios) {
       const result = await run.result;
       observations.result = result;
       if (scenario.interrupt) assert.notEqual(result.code, 0, JSON.stringify(result));
-      else {
-        assert.equal(result.code, 0, JSON.stringify(result));
-        for (const probe of [...probes, ...(scenario.followUp ? follow : [])]) assert.ok(result.stdout.includes(probe.token), JSON.stringify(result));
-      }
+      else assert.equal(result.code, 0, JSON.stringify(result));
       const manifests = (await readdir(recordStore, { recursive: true })).filter(entry => path.basename(entry) === "manifest.json");
       assert.equal(manifests.length, 1, "the launcher must write one real run manifest");
       const manifest = JSON.parse(await readFile(path.join(recordStore, manifests[0]!), "utf8")) as {
@@ -221,28 +223,34 @@ for (const scenario of scenarios) {
       observations.manifestSettings = { schema_version: manifest.schema_version, worker_scope: manifest.worker_scope, cli_flags: manifest.cli_flags };
       for (const unit of units) await waitInactive(unit);
       if (claude && supervisor !== null) {
+        const { stdout } = await exec(claude.executable, ["agents", "--json"], { env, maxBuffer: 32 * 1024 * 1024 });
+        const rows = JSON.parse(stdout) as { sessionId?: string; pid?: number }[];
+        assert.ok(Array.isArray(rows), "the surviving supervisor cannot serve its roster");
+        const siblingRow = rows.find((row) => row.sessionId === siblingHandle!.sessionId);
+        // The supervisor and the sibling's process last only while the sibling holds.
+        await assertUnlessDeparted(typeof siblingRow?.pid === "number", "worker teardown lost the outside sibling", [sibling], siblingDepartures!);
         const after = await supervisorSnapshot(claude.executable, env);
         observations.supervisorAfterTeardown = after;
         observations.afterTeardownTransition = assertFixedClaudeVersion(supervisorState!, after, "worker teardown");
         supervisorState = after;
         assert.equal(containingSlice(after.identity.cgroup!), parent, "the supervisor moved into the tested run's slice");
-        const { stdout } = await exec(claude.executable, ["agents", "--json"], { env, maxBuffer: 32 * 1024 * 1024 });
-        const rows = JSON.parse(stdout) as { sessionId?: string; pid?: number }[];
-        assert.ok(Array.isArray(rows), "the surviving supervisor cannot serve its roster");
-        const siblingRow = rows.find((row) => row.sessionId === siblingHandle!.sessionId);
-        assert.ok(typeof siblingRow?.pid === "number", "worker teardown lost the outside sibling");
-        const siblingGroup = (await readFile(`/proc/${siblingRow.pid}/cgroup`, "utf8")).trim().slice(3);
+        const siblingGroup = (await readFile(`/proc/${siblingRow!.pid}/cgroup`, "utf8")).trim().slice(3);
         assert.equal(containingSlice(`0::${siblingGroup}`), parent, "the outside sibling moved into the tested run");
-        assert.equal((await siblingPlane!.poll(siblingHandle!)).state, "working", "worker teardown settled the outside sibling");
+        const { state } = await siblingPlane!.poll(siblingHandle!);
+        await assertUnlessDeparted(state === "working", `worker teardown settled the outside sibling: ${state}`, [sibling], siblingDepartures!);
         const afterRoster = await supervisorSnapshot(claude.executable, env);
         observations.supervisorAfterRoster = afterRoster;
         observations.afterRosterTransition = assertFixedClaudeVersion(supervisorState, afterRoster, "roster access");
         supervisorState = afterRoster;
         assert.equal(containingSlice(afterRoster.identity.cgroup!), parent, "the supervisor moved into the tested run's slice");
       }
+      // Last, so that a worker's wrong reply hides nothing the run itself did wrong.
+      for (const probe of scenario.interrupt ? [] : [...probes, ...(scenario.followUp ? follow : [])]) {
+        await assertReplied(result.stdout, probe, departures, `the launcher's reply lacks ${probe.token}: ${JSON.stringify(result)}`);
+      }
     } catch (error) {
       testFailed = true;
-      throw await explainDepartures(error, recordStore, [...probes, ...follow]);
+      throw error;
     } finally {
       // Capture before releasing held workers or stopping proof-owned units:
       // teardown would otherwise hide why the original supervisor ended.
@@ -265,19 +273,15 @@ for (const scenario of scenarios) {
   }));
 }
 
-async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, recordStore: string, engines: readonly string[], env: NodeJS.ProcessEnv, slice: string, box: string, fallback: boolean, units: Set<string>): Promise<string[]> {
-  const ended = new AbortController();
-  void run.result.then((result) => {
-    ended.abort(credentialRefusal(result.stderr) ?? new Error(`launcher settled before handshake: ${JSON.stringify(result)}`));
-  });
-  await Promise.all(probes.map((probe) => waitUntilHeld(probe, recordStore, PROBE_START_MS, ended.signal)));
-  assert.equal(run.settled, false, "worker settled before release");
+async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, departures: DepartureSource, engines: readonly string[], env: NodeJS.ProcessEnv, slice: string, box: string, fallback: boolean, units: Set<string>): Promise<string[]> {
+  await Promise.all(probes.map((probe) => waitUntilHeld(probe, departures, PROBE_START_MS, run.ended)));
+  await assertStillHeld(run.ended, probes, departures);
   const raw = await Promise.all(probes.map((probe) => readFile(probe.paths.evidence, "utf8")));
   const groups = raw.map((value) => {
     assert.match(value, /^0::\/\S+\n?$/);
     return value.trim().slice(3);
   });
-  for (const group of groups) {
+  for (const [index, group] of groups.entries()) {
     assert.equal(containingSlice(`0::${group}`), slice);
     const unit = path.basename(group);
     if (fallback) {
@@ -286,16 +290,17 @@ async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, reco
     }
     units.add(unit);
     assert.match(unit, /^ensemble-\d+-.*\.scope$/);
-    assert.equal(await property(unit, "Slice"), slice);
-    assert.equal(await property(unit, "ControlGroup"), group);
-    assert.equal(await property(unit, "Delegate"), "yes");
-    assert.equal(await property(unit, "ActiveState"), "active");
+    const scope = await properties(unit, ["ActiveState", "Slice", "ControlGroup", "Delegate"]);
+    // A scope lasts only while its worker does.
+    await assertUnlessDeparted(scope.ActiveState === "active", `${unit} is ${scope.ActiveState}`, [probes[index]!], departures);
+    assert.deepEqual(scope, { ActiveState: "active", Slice: slice, ControlGroup: group, Delegate: "yes" });
   }
   if (engines.includes("claude")) {
     const { stdout } = await exec("claude", ["agents", "--json"], { env, maxBuffer: 32 * 1024 * 1024 });
     const rows = JSON.parse(stdout) as { pid?: number; kind?: string }[];
-    const memberships = await Promise.all(rows.filter((row) => row.kind === "background" && typeof row.pid === "number").map(async (row) => ({ pid: row.pid!, group: (await readFile(`/proc/${row.pid}/cgroup`, "utf8")).trim().slice(3) })));
-    assert.ok(memberships.length >= engines.filter((engine) => engine === "claude").length, "roster is missing concurrent Claude workers");
+    const memberships = await Promise.all(rows.filter((row) => row.kind === "background" && typeof row.pid === "number").map(async (row) => ({ pid: row.pid!, group: await cgroupOf(row.pid!) })));
+    const workers = probesOf("claude", probes, engines);
+    await assertUnlessDeparted(memberships.filter(({ group }) => group !== null).length >= workers.length, "roster is missing concurrent Claude workers", workers, departures);
     for (const [index, engine] of engines.entries()) {
       if (engine === "claude") assert.ok(memberships.some((row) => row.group === groups[index]), `roster does not witness ${groups[index]}: ${JSON.stringify(memberships)}`);
     }
@@ -304,15 +309,32 @@ async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, reco
   if (engines.includes("codex")) {
     const members = (await readFile(`/sys/fs/cgroup${await property(box, "ControlGroup")}/cgroup.procs`, "utf8")).trim().split(/\s+/).map(Number);
     const descendants = await processTree(await findNode(members));
-    const codexGroups: string[] = [];
+    const codexGroups: (string | null)[] = [];
     for (const pid of descendants) {
       const comm = (await readFile(`/proc/${pid}/comm`, "utf8").catch(() => "")).trim();
-      if (comm === "codex") codexGroups.push((await readFile(`/proc/${pid}/cgroup`, "utf8")).trim().slice(3));
+      if (comm === "codex") codexGroups.push(await cgroupOf(pid));
     }
+    // The app-server lasts only while a Codex worker does.
+    await assertUnlessDeparted(codexGroups.some((group) => group !== null), "no launcher-owned Codex process is running", probesOf("codex", probes, engines), departures);
     assert.ok(codexGroups.includes(groups[engines.indexOf("codex")]!), `no launcher-owned Codex process witnesses worker evidence: ${JSON.stringify(codexGroups)}`);
   }
   if (engines.filter((engine) => engine === "codex").length === 2) assert.equal(groups[2], groups[3], "Codex threads do not share their app-server scope");
   return groups;
+}
+
+function probesOf(engine: string, probes: readonly HeldProbe[], engines: readonly string[]): HeldProbe[] {
+  return probes.filter((_, index) => engines[index] === engine);
+}
+
+/** The cgroup of a process, or null once it has ended. */
+async function cgroupOf(pid: number): Promise<string | null> {
+  return readFile(`/proc/${pid}/cgroup`, "utf8").then((line) => line.trim().slice(3), () => null);
+}
+
+/** Several properties of a unit, read at one moment. */
+async function properties(unit: string, names: readonly string[]): Promise<Record<string, string>> {
+  const { stdout } = await exec("systemctl", ["--user", "show", unit, `--property=${names.join(",")}`]);
+  return Object.fromEntries(stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 }
 
 async function property(unit: string, name: string): Promise<string> {
@@ -327,18 +349,20 @@ async function findNode(pids: number[]): Promise<number> {
 async function waitInactive(unit: string): Promise<void> {
   // This is a hang guard, not a ten-second stop deadline: systemd may wait
   // for its configured TimeoutStopSec before terminating remaining members.
-  const deadline = Date.now() + 300_000;
+  const limitMs = 300_000;
+  const deadline = Date.now() + limitMs;
   while (Date.now() < deadline) {
     const state = await property(unit, "ActiveState").catch(() => "not-found");
     if (["inactive", "failed", "not-found"].includes(state)) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.fail(`${unit} survived launcher teardown`);
+  assert.fail(`${unit} survived launcher teardown for ${limitMs}ms`);
 }
 
-function launch(args: string[], env: NodeJS.ProcessEnv): { settled: boolean; result: Promise<{ code: number | null; signal: string | null; stdout: string; stderr: string }> } {
+function launch(args: string[], env: NodeJS.ProcessEnv): { ended: AbortSignal; result: Promise<{ code: number | null; signal: string | null; stdout: string; stderr: string }> } {
   const child = spawn("systemd-run", args, { env, cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
-  const run = { settled: false, result: Promise.resolve({ code: null as number | null, signal: null as string | null, stdout: "", stderr: "" }) };
+  const ended = new AbortController();
+  const run = { ended: ended.signal, result: Promise.resolve({ code: null as number | null, signal: null as string | null, stdout: "", stderr: "" }) };
   run.result = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -346,8 +370,14 @@ function launch(args: string[], env: NodeJS.ProcessEnv): { settled: boolean; res
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => { stdout += chunk; });
     child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-    child.on("error", (error) => { run.settled = true; resolve({ code: null, signal: null, stdout, stderr: `${stderr}\n${error.message}` }); });
-    child.on("close", (code, signal) => { run.settled = true; resolve({ code, signal, stdout, stderr }); });
+    child.on("error", (error) => { ended.abort(error); resolve({ code: null, signal: null, stdout, stderr: `${stderr}\n${error.message}` }); });
+    child.on("close", (code, signal) => {
+      const account = JSON.stringify({ code, signal, stdout, stderr });
+      ended.abort(credentialRefusal(stderr) ?? (code === 0
+        ? new EndedWhileHeld(`the launcher settled while its workers should have been held: ${account}`)
+        : new Error(`the launcher failed while its workers were held: ${account}`)));
+      resolve({ code, signal, stdout, stderr });
+    });
   });
   return run;
 }

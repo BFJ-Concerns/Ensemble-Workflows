@@ -10,10 +10,11 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
-import { explainDepartures, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
+import type { DepartureSource } from "./probe-departures.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const consumer = path.resolve("test/consumers/read-live-agent-records.mjs");
@@ -32,6 +33,7 @@ for (const engine of ["claude", "codex"] as const) {
       holdLimitSeconds: 120
     }));
     const store = path.join(directory, "records");
+    const departures = archivedDepartures(store);
     let testFailed = false;
     try {
       const workflow = path.join(directory, "workflow.mjs");
@@ -52,32 +54,33 @@ for (const engine of ["claude", "codex"] as const) {
         } finally { await held.close(); }
         return "complete";
       `);
-      let settled = false;
       const observation = new AbortController();
       const runProcess = runNodeWithMachineConfiguration([bundle, workflow], {
         ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0",
         ENSEMBLE_CONCURRENCY_CODEX: "1", ENSEMBLE_CONCURRENCY_CLAUDE: "1"
-      }, 1_100_000).finally(() => { settled = true; });
+      }, 1_100_000);
       void runProcess.then(
-        (result) => observation.abort(new Error(`workflow settled while its probe was held: ${result.code}\n${result.stderr}`)),
+        (result) => observation.abort(new (result.code === 0 ? EndedWhileHeld : Error)(`workflow settled while its probe was held: ${result.code}\n${result.stderr}`)),
         (error: unknown) => observation.abort(error)
       );
       const readProcess = runNode([consumer, store, "4", "1100000", acknowledgements], {}, 1_110_000);
       processes.push(runProcess, readProcess);
       for (const [index, probe] of probes.entries()) {
-        await waitUntilHeld(probe, store, 210_000, observation.signal);
-        assert.equal(settled, false, "workflow settled while its probe was held");
+        // The reader sees these only while this probe's worker is in its turn.
+        const acknowledged = (marker: string): Promise<void> =>
+          waitForAcknowledgement(acknowledgements, marker, readProcess, observation.signal, probe, departures);
+        await waitUntilHeld(probe, departures, 210_000, observation.signal);
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(),
           probe.evidence.kind === "marker" ? probe.evidence.content : "");
-        await waitForAcknowledgement(acknowledgements, `observed:${index + 1}:1:started`, readProcess, observation.signal);
+        await acknowledged(`observed:${index + 1}:1:started`);
         // Growth after the reader's first open proves a scrolling live file.
-        await waitForAcknowledgement(acknowledgements, `growth:${index + 1}:1`, readProcess, observation.signal);
-        if (index === 0) await waitForAcknowledgement(acknowledgements, "queued:queued", readProcess, observation.signal);
+        await acknowledged(`growth:${index + 1}:1`);
+        if (index === 0) await acknowledged("queued:queued");
         // Claude can append session bookkeeping after the captured turn ends.
         // Retain every byte observed while the probe is held, then release it.
         await appendFile(acknowledgements, `seal:${index + 1}:1\n`);
-        await waitForAcknowledgement(acknowledgements, `sealed:${index + 1}:1`, readProcess, observation.signal);
-        assert.equal(settled, false, "workflow settled before release");
+        await acknowledged(`sealed:${index + 1}:1`);
+        await assertStillHeld(observation.signal, [probe], departures);
         await writeFile(probe.paths.release, "");
       }
       const [run, read] = await Promise.all([runProcess, readProcess]);
@@ -110,7 +113,7 @@ for (const engine of ["claude", "codex"] as const) {
       }
     } catch (error) {
       testFailed = true;
-      throw await explainDepartures(error, store, probes);
+      throw error;
     } finally {
       try {
         // Release every possible hold even when an observation fails.
@@ -128,13 +131,16 @@ for (const engine of ["claude", "codex"] as const) {
   }));
 }
 
-async function waitForAcknowledgement(file: string, marker: string, reader: Promise<ProcessResult>, signal: AbortSignal): Promise<void> {
-  const deadline = Date.now() + 120_000;
-  signal.throwIfAborted();
+async function waitForAcknowledgement(
+  file: string, marker: string, reader: Promise<ProcessResult>, ended: AbortSignal, probe: HeldProbe, departures: DepartureSource
+): Promise<void> {
+  const limitMs = 120_000;
+  const deadline = Date.now() + limitMs;
   while (!(await readFile(file, "utf8")).split("\n").includes(marker)) {
-    assert.ok(Date.now() < deadline, `independent reader never acknowledged ${marker}`);
+    await assertStillHeld(ended, [probe], departures);
+    await assertUnlessDeparted(Date.now() < deadline, `independent reader never acknowledged ${marker} within ${limitMs}ms`, [probe], departures);
     await Promise.race([
-      delay(100, undefined, { signal }),
+      delay(100),
       reader.then((result) => {
         assert.equal(result.code, 0, result.stderr);
         assert.fail(`independent reader exited before acknowledging ${marker}`);

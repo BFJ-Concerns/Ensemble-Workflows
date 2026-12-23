@@ -287,7 +287,7 @@ test("a connection lost past the engine's own retries is an unreachable provider
   assert.equal(claude("API Error: the reply could not be read", unanswered).rule, "claude.api-refusal");
 });
 
-test("a server error past Claude Code's own retries is availability, unless it says the request is at fault", () => {
+test("a server error past Claude Code's own retries is availability, unless a name puts the fault on the request", () => {
   const claude = (status: number, words: string, type?: string, code = "server_error") => classifyAttemptFailure(evidence({
     engine: "claude",
     failure: {
@@ -309,11 +309,10 @@ test("a server error past Claude Code's own retries is availability, unless it s
   const refusal = { class: "unclassified", rule: "claude.api-refusal" };
   assert.deepEqual(claude(500, "messages: text content blocks must be non-empty", "invalid_request_error"), refusal);
   assert.deepEqual(claude(501, "model: x", "not_found_error"), refusal);
-  assert.deepEqual(claude(502, "unknown provider for model claude-x", "api_error"), refusal);
   assert.deepEqual(claude(500, "no words for it", "api_error", "invalid_request"), refusal, "Claude Code's own code says so");
-  // Claude Code gives this the code server_error, and the type says no more: only the words blame the request.
-  assert.deepEqual(claude(500, "messages.0.content.0.text.text: Field required", "api_error"), refusal);
-  assert.deepEqual(claude(500, "context deadline exceeded", "api_error"), outage);
+  // Words alone name nothing.
+  assert.deepEqual(claude(500, "Invalid request: messages must be non-empty", "api_error"), outage);
+  assert.deepEqual(claude(502, "unknown provider for model claude-x", "api_error"), outage);
 });
 
 test("an opencode configuration error is availability whatever its file is called, and is not put down to a lean start", () => {

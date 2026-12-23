@@ -20602,6 +20602,10 @@ function providerErrorCodes(responseBody) {
   const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
   return [...new Set(codes)];
 }
+function responseErrorNames(message) {
+  const body = jsonIn(message);
+  return body === null ? [] : providerErrorCodes(body.text);
+}
 var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
 var REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
@@ -20667,67 +20671,32 @@ function isRecord(value) {
 }
 
 // src/request-fault.ts
-function blamesRequest(...said) {
-  const words = said.filter((part) => part !== null);
-  return words.some((part) => REQUEST_NAMED.test(part)) || !words.some((part) => FAILURE_BEHIND.test(part)) && words.some((part) => REQUEST_DESCRIBED.test(part));
+var REQUEST_FAULTS = /* @__PURE__ */ new Set([
+  // Anthropic's error types, and Claude Code's own code.
+  "invalid_request_error",
+  "not_found_error",
+  "request_too_large",
+  "invalid_request",
+  // OpenAI's error codes, which gateways copy.
+  "model_not_found",
+  "context_length_exceeded",
+  "string_above_max_length",
+  "invalid_value",
+  "invalid_type",
+  "unknown_parameter",
+  "unsupported_parameter",
+  "unsupported_value",
+  "missing_required_parameter",
+  "bad_request",
+  "bad_request_error",
+  // Google's status names, as agy gives them too.
+  "invalid_argument",
+  "out_of_range",
+  "not_found"
+]);
+function namesRequestFault(names, message) {
+  return [...names, ...responseErrorNames(message)].some((name) => name !== null && REQUEST_FAULTS.has(name.toLowerCase()));
 }
-var REQUEST_NAMED = new RegExp("\\b(?:invalid_request(?:_error)?|INVALID_ARGUMENT|not_found_error|model_not_found|(?:request|string)_too_(?:large|long)|context_length_exceeded|unsupported_(?:parameter|value)|invalid_(?:value|type)|missing_required_parameter)\\b", "i");
-var FAILURE_BEHIND = new RegExp([
-  "\\b(?:unavailable|unreachable|overloaded|timed out|time-?out|deadline (?:exceeded|expired)|no such host|out of memory|crashed)\\b",
-  "\\bconnection (?:was |is )?(?:refused|reset|closed|lost|error|failed|aborted|terminated)\\b|\\bbroken pipe\\b",
-  // What the upstream said back, as against what it was sent.
-  "\\b(?:returned|received|got|sent|gave|replied with|responded with) (?:an? |back )*(?:invalid|malformed|bad|unexpected|empty|unparseable|incomplete|truncated)\\b(?! request\\b)",
-  "\\b(?:response|reply|body|payload|JSON|data|output) (?:received |returned )?from (?:the |an? )?(?:upstream|backend|provider|server|model|origin|worker)\\b",
-  "\\b(?:upstream|backend|provider|server|model|origin|worker)(?:'s)? (?:response|reply|output)\\b|\\bresponse (?:body|payload|stream|JSON|was|is|could)\\b|\\bin (?:the )?response\\b",
-  "\\bupstream (?:\\w+ )?(?:failed|failure|closed|disconnected|is down)\\b",
-  "\\b(?:rate|quota|retries|per (?:second|minute|hour|day)|time limit)\\b"
-].join("|"), "i");
-var PARAMETER = "(?:temperature|top_p|top_k|n_predict|max_tokens|max_completion_tokens|max_output_tokens|budget_tokens|stop_sequences|response_format|response_mime_type|response_schema|tool_choice|tool_config|function_declarations|generation_config|output_config|reasoning_effort|thinking_budget|thinking_level|frequency_penalty|presence_penalty|logprobs|top_logprobs|input_schema|cache_control)";
-var PLAIN_PARAMETER = "(?:messages|contents|tools|system|input|model|metadata|thinking|functions|stop|seed)";
-var PARAMETER_PATH = "(?:messages|contents|tools|system|input|metadata|thinking|functions)(?:\\.(?!(?:py|m?[jt]sx?|go|rs|java|rb|c|cc|cpp)\\b)\\w+|\\[\\d+\\])+";
-var PART = "(?:prompt|input|request (?:body|payload|size|length)|body|payload|request entity|context|messages?|contents?|image|document|file|schema|system prompt)";
-var RULE = "(?:must|cannot|can't|can not|can only|may not|may only|should|is (?:a )?required|are required|(?:is|are) not (?!available|ready|running|responding|loaded|loading|reachable)|(?:does not|do not|doesn't|don't) (?:support|match|allow|accept|have|contain)|exceeds?|(?:is|are) (?:invalid|incompatible|mutually|only|too|deprecated|unsupported)|expects?|requires?)";
-var KIND = "(?:string|integer|number|boolean|bool|int|list|array|dictionary|dict|object|enum|base64)";
-var REQUEST_DESCRIBED = new RegExp([
-  // The request as a whole.
-  "\\b(?:invalid|bad|malformed) request(?: error)?\\b(?! ids?\\b)",
-  "\\brequest (?:is |was |body is )?(?:invalid|malformed|not valid)\\b",
-  "\\b(?:invalid|malformed) (?:JSON )?(?:payload|(?:request )?body)\\b|\\b(?:invalid|malformed) JSON (?:in|format)\\b",
-  "\\b(?:parse|decode|deserialize) (?:the |your )?(?:JSON )?(?:request|body of your request|JSON body)\\b",
-  "\\brequest contains an invalid argument\\b",
-  // A parameter of it, by a path, or a rule about one.
-  `\\b${PARAMETER_PATH}`,
-  `\\b${PARAMETER}\\b['"\`]?:? .{0,80}?\\b(?:${RULE}|(?:less|greater|more) than|not (?:allowed|supported|permitted)|[<>]=?)`,
-  `\\b${PARAMETER}\\b['"\`]?: \\S+ [<>]`,
-  `(?:^|[:.] |\\d{3} |['"\`])${PLAIN_PARAMETER}['"\`]?(?:: | )(?:[^.]{0,60} )?${RULE}\\b`,
-  `['"\`]\\w+['"\`] (?:must|cannot|can only|may not|is required|is not (?:allowed|supported|permitted|valid))\\b`,
-  "\\b(?:invalid|unknown|unsupported|unrecognized|unexpected|missing(?: required)?|extra) (?:request )?(?:parameter|argument|field|property|key|name|value|type|input|model)s?\\b(?!$)",
-  "\\b(?:parameter|argument|field|property)s? (?:is|are) (?:required|missing|not (?:allowed|supported|permitted|valid))\\b",
-  "\\bfield required\\b|\\bextra inputs are not permitted\\b",
-  `\\binput should (?:be|have|match)\\b|\\bnot (?:a|of) (?:valid |type )['"]?${KIND}\\b|\\bexpected (?:an? )?${KIND}\\b`,
-  // Things that may not go together, or must.
-  "\\bcannot (?:both )?be (?:both )?(?:specified|used|set|combined|enabled|provided|passed)\\b|\\bcannot (?:specify|use|combine|set) both\\b",
-  "\\bmutually exclusive\\b|\\b(?:only|exactly) one of\\b|\\bat least one (?:message|tool|content|part|of)\\b",
-  "\\bfunction (?:call|response|declaration)s? (?:parts?|turn|name)\\b|\\bnumber of (?:function|tool) (?:response|call|result)",
-  "\\btool_(?:use|result|call)s?\\W+(?:ids?|blocks?|messages?|must)\\b|\\brole ['\"`]?tool['\"`]?\\b|\\broles must alternate\\b",
-  "\\bplease ensure (?:that )?(?:the |your )?(?:number|request|messages?|contents?|prompt|input|function|tool|schema|model|parameters?)\\b",
-  // A bound.
-  "\\b(?:less|greater|larger|smaller|more|longer|fewer) than (?:the )?(?:minimum|maximum)(?: allowed)?(?: value| length| size)? of \\d",
-  `\\bmust (?:not be (?:empty|null|blank)|be non-empty|contain at least|have at least|be (?:one of|at least|at most|between|less than|greater than|followed by|preceded by|(?:an? )?(?:valid )?(?:${KIND}|positive|valid)|[<>]))`,
-  `\\b${PART}\\b.{0,20} (?:cannot|can't|may not|should not) be (?:empty|null|blank)\\b`,
-  // Its length.
-  `\\b${PART}(?: length)?(?: (?:is|are|was))? too (?:long|large|big)\\b`,
-  `\\b(?:${PART}|tokens?)(?: \\S+){0,4} exceeds?\\b`,
-  "\\bmax(?:imum)? (?:context|input|prompt|output) (?:length|window|size|tokens?)\\b",
-  "\\bmaximum (?:allowed )?(?:number of )?(?:input |output |prompt )?tokens\\b",
-  "\\bexceeds?(?: \\S+){0,3} (?:context|token) (?:length|limit|window|size|count)\\b",
-  "\\breduce the length of\\b|\\brequest too large\\b",
-  // What it asks for.
-  "\\bunknown provider for model\\b",
-  "\\bmodels?(?:/\\S+)?:? (?:\\S+ )?(?:does not exist|(?:is |was )?not (?:found|supported))\\b",
-  "\\b(?:model|endpoint|parameter|tool|schema|image|format|media type|value)\\b.{0,60} (?:does not support|do(?:es)?n't support|(?:is|are) not (?:supported|permitted|allowed))\\b",
-  "\\bcould not process (?:the )?(?:image|document|file)\\b"
-].join("|"), "i");
 
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
@@ -20782,7 +20751,7 @@ function diagnosedCause(evidence) {
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
-  if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
@@ -21173,7 +21142,7 @@ function classifyClaudeFailure({ kind, message }, diagnostics) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
-      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.code, apiError.type, message) ? "claude.provider-internal-error" : void 0;
+      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message) ? "claude.provider-internal-error" : void 0;
       const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== void 0) {
         return { class: "availability", rule };
@@ -28548,13 +28517,16 @@ async function removeSealed(directory) {
 // src/agy-server-log.ts
 import { readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
 import path23 from "node:path";
-var REPORTED_STATUS = /^(?:[A-Z_]+|request failed(?: with empty body)?) \(code (\d{3})\)(?:: |$)/;
+var REPORTED_ERROR = /^(?:([A-Z_]+)|request failed(?: with empty body)?) \(code (\d{3})\)(?:: |$)/;
 var FAILED_TURN = "generating and executing: ";
-function agyReportedStatus(words) {
-  const status = REPORTED_STATUS.exec(words)?.[1];
-  return status === void 0 ? null : Number(status);
+function agyReportedError(words) {
+  const reported = REPORTED_ERROR.exec(words);
+  return reported === null ? null : { status: Number(reported[2]), name: reported[1] ?? null };
 }
-async function agyLoggedStatus(home, pid, notice) {
+function agyReportedMessage(words) {
+  return words.replace(REPORTED_ERROR, "");
+}
+async function agyLoggedError(home, pid, notice) {
   const directory = path23.join(home, "log");
   let log;
   try {
@@ -28569,7 +28541,7 @@ async function agyLoggedStatus(home, pid, notice) {
     const at2 = line.indexOf(FAILED_TURN);
     if (at2 === -1) continue;
     const said = line.slice(at2 + FAILED_TURN.length).trimEnd();
-    if (said.endsWith(`: ${message}`)) return agyReportedStatus(said);
+    if (said.endsWith(`: ${message}`)) return agyReportedError(said);
   }
   return null;
 }
@@ -28895,11 +28867,11 @@ var AgyWorker = class _AgyWorker {
     const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
     return modelMessage?.trim() === message;
   }
-  /** The status of the provider's reply behind agy's notice, from its words or else agy's log; null where neither gives it. */
-  async statusBehind(notice) {
+  /** The provider's error behind agy's notice, from its words or else agy's log; null where neither gives it. */
+  async errorBehind(notice) {
     const words = noticeWords(notice);
     const { pid } = this.client;
-    return agyReportedStatus(words) ?? (pid === null ? null : await agyLoggedStatus(this.#home, pid, words));
+    return agyReportedError(words) ?? (pid === null ? null : await agyLoggedError(this.#home, pid, words));
   }
   /** Why the turn that just replied cannot be answered under the worker's strip, or null. */
   async unprovenStrip(turn) {
@@ -29095,7 +29067,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     replies: [],
     finalText: "",
     notice: null,
-    noticeStatus: null,
+    noticeError: null,
     written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
@@ -29286,7 +29258,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
-  if (turn.notice !== null) turn.noticeStatus = await worker.statusBehind(turn.notice);
+  if (turn.notice !== null) turn.noticeError = await worker.errorBehind(turn.notice);
   return turn;
 }
 function safely(observe2) {
@@ -29398,7 +29370,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeStatus, modelless);
+        evidence.attemptFailure = noticeFailure(turn.notice, turn.noticeError, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -29421,7 +29393,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeStatus, modelless);
+      evidence.attemptFailure = noticeFailure(ending.notice, turn.noticeError, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -29455,14 +29427,15 @@ var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i
 var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
 var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
-function noticeFailure(notice, status, modelless) {
+function noticeFailure(notice, error, modelless) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
-  const serverError = isServerErrorStatus(status) || status === null && SERVER_ERROR_WORDS.test(noticeWords(notice));
-  if (PROVIDER_TIMED_OUT.test(notice) || serverError && !blamesRequest(notice)) return { kind: "agy-provider-error", message };
+  const words = noticeWords(notice);
+  const serverError = error === null ? SERVER_ERROR_WORDS.test(words) : isServerErrorStatus(error.status) && !namesRequestFault([error.name], agyReportedMessage(words));
+  if (PROVIDER_TIMED_OUT.test(notice) || serverError) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {

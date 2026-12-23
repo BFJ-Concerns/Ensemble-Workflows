@@ -543,9 +543,11 @@ test("agy's notice of a provider's server error, or of one out of reach, is avai
     ["The request timed out waiting for a response from the server. Please try again.", outage],
     ["There was a network issue connecting to the server, please try again.", unreachable],
     ["INTERNAL (code 500): {\"type\":\"invalid_request_error\"}", other],
-    ["INTERNAL (code 500): Invalid request: prompt is too long", other],
-    ["request failed (code 502): model not found: x", other],
-    ["UNKNOWN (code 502): context deadline exceeded", outage],
+    ["INTERNAL (code 500): Invalid request: prompt is too long", outage],
+    ["INVALID_ARGUMENT (code 500): The supplied data is incorrect.", other],
+    ["request failed (code 500): {\"error\":{\"type\":\"server_error\",\"code\":\"context_length_exceeded\"}}", other],
+    // The words refuse a credential, which is read before the server error.
+    ["INTERNAL (code 500): authentication failed", { class: "availability", rule: "agy.authentication-failure" }],
     ["INVALID_ARGUMENT (code 400): the tool answered INTERNAL (code 500)", other],
     // The session has a model here, so the words are not a missing list's.
     [NO_MODEL_NOTICE, other]
@@ -567,7 +569,9 @@ test("agy's notice that leaves out the provider's status is judged by the one in
     ["Something odd happened", "UNIMPLEMENTED (code 501)", outage],
     ["Something odd happened", "INVALID_ARGUMENT (code 400)", other],
     ["Internal server error", "INVALID_ARGUMENT (code 400)", other],
-    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500)", other],
+    ["The supplied data is incorrect.", "INVALID_ARGUMENT (code 501)", other],
+    ["max_tokens: 0 is less than the minimum of 1", "INTERNAL (code 500)", outage],
+    ["{\"type\":\"invalid_request_error\"}", "request failed (code 501)", other],
     // With no log to read, only the standard wording of a server error stands for its status.
     ["Internal server error", null, outage],
     ["Bad Gateway", null, outage],

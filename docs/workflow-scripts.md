@@ -1635,8 +1635,9 @@ engine's own diagnostic:
   answered: Codex's `usageLimitExceeded`, `rateLimitExceeded`, or
   `serverOverloaded`, a refused connection, Codex running out of its own
   retries (`responseTooManyFailedAttempts`) on a 429 or 5xx, or an app-server
-  that died or never started; a Claude API refusal carrying a 429
-  or a 5xx that does not say the request itself is at fault, a dispatch
+  that died or never started; a Claude API refusal carrying a 429,
+  503 or 529, or another 5xx whose error has no name that puts the fault on
+  the request, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
   before answering (`claude.worker-lost`), or an opencode worker whose process

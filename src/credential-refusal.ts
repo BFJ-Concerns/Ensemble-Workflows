@@ -39,6 +39,12 @@ export function providerErrorCodes(responseBody: unknown): string[] {
   return [...new Set(codes)];
 }
 
+/** The names a provider's response gives its error, where the engine's `message` passes the response on whole. */
+export function responseErrorNames(message: string): string[] {
+  const body = jsonIn(message);
+  return body === null ? [] : providerErrorCodes(body.text);
+}
+
 const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
 
 const REFUSAL = (() => {

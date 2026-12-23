@@ -1,7 +1,7 @@
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
 import { refusesCredential } from "./credential-refusal.js";
-import { blamesRequest } from "./request-fault.js";
+import { namesRequestFault } from "./request-fault.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -144,7 +144,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // Substrate failures may quote credential errors from recent stderr.
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
-  if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
+  // agy passes on a provider's own words with no status this reads, so a
+  // credential they refuse is read below, as in any other notice of agy's.
+  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
@@ -339,8 +341,8 @@ export function isServerErrorStatus(status: number | null | undefined): boolean 
  * recognises its words: a prompt too long is `invalid_request`. The entry is
  * written once Claude Code's own retries are spent. The engine surfaces all
  * three as attempt diagnostics; `classifyClaudeFailure` reads them. A 5xx
- * with no row here is `claude.provider-internal-error`, unless it blames the
- * request.
+ * with no row here is `claude.provider-internal-error`, unless it is
+ * named as the request's own fault (`namesRequestFault`).
  */
 const CLAUDE_AVAILABILITY_STATUSES = new Map<number, string>([
   [429, "claude.rate-limit"],
@@ -751,7 +753,7 @@ function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failur
       const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
         ? "claude.provider-unreachable" : undefined;
-      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.code, apiError.type, message)
+      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message)
         ? "claude.provider-internal-error" : undefined;
       const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== undefined) {

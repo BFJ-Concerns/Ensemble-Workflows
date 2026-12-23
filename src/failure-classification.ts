@@ -166,8 +166,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return { kind: "effort-rejected", message: failure.message };
   }
   // An explicit status outranks incidental error words in a gateway message.
-  // agy's notice is read for them whatever status its log gives.
-  const authentication = status != null && engine !== "agy" ? status === 401 :
+  // agy's notice is still read for them under a server error's status, and not
+  // under one whose words have been judged above.
+  const authentication = status != null && (engine !== "agy" || AMBIGUOUS_REFUSAL_STATUSES.has(status)) ? status === 401 :
     status === 401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
     /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {

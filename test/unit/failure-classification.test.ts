@@ -354,7 +354,15 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
 });
 
 /** A refusal with `status` in the words each engine gives a provider's `said`, and the codes opencode reads from its response. */
-function refusalOf(engine: "codex" | "claude" | "opencode", status: number, said: string, codes?: string[]): AttemptFailureEvidence {
+function refusalOf(engine: "codex" | "claude" | "opencode" | "agy", status: number, said: string, codes?: string[]): AttemptFailureEvidence {
+  if (engine === "agy") {
+    return evidence({
+      engine,
+      failure: { kind: "agy-turn-error", message: `agy reported a failure in place of an answer: ⚠ ${said} (in agy's log: REFUSED (code ${status}))` },
+      diagnostics: { agy: { logged_error: { status, name: "REFUSED", message: said } } },
+      credentials: [{ entry: "worker_environment.agy.DEMO_KEY", file: "/keys/demo", certain: false }]
+    });
+  }
   const text = engine === "codex" ? `unexpected status ${status} Refused: ${said}, url: http://127.0.0.1/v1/responses`
     : engine === "claude" ? `API Error: ${status} ${said}` : `opencode run failed: ${said}`;
   return evidence({
@@ -369,7 +377,7 @@ function refusalOf(engine: "codex" | "claude" | "opencode", status: number, said
 }
 
 test("a provider that says the credential itself is refused is believed on 400, 403, 407 and 422 alone", () => {
-  for (const engine of ["codex", "claude", "opencode"] as const) {
+  for (const engine of ["codex", "claude", "opencode", "agy"] as const) {
     for (const said of [
       "Invalid API key", "API key not valid. Please pass a valid API key.", "Incorrect API key provided: x. Find yours online.", "Your access token has expired",
       "OAuth token has been revoked", "The API key is disabled", "Missing API key", "No API key provided", "Missing API key in request headers", "Invalid token", "invalid_token",
@@ -384,6 +392,8 @@ test("a provider that says the credential itself is refused is believed on 400, 
         assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
         assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
       }
+      // agy's notice is read for a refused credential under those statuses too.
+      if (engine === "agy") continue;
       for (const status of [404, 429, 503]) {
         assert.notEqual(diagnoseAttemptFailure(refusalOf(engine, status, said)).kind, "authentication-failure", `${engine} ${status} ${said}`);
       }
@@ -413,7 +423,7 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     JSON.stringify({ error: { type: "invalid_request_error", message: 'Prompt refused: "invalid_api_key"' } }),
     JSON.stringify({ error: { type: "permission_error", message: "Your API key is missing the required permissions for this model" } })
   ]) {
-    for (const engine of ["codex", "claude", "opencode"] as const) {
+    for (const engine of ["codex", "claude", "opencode", "agy"] as const) {
       for (const status of [400, 403, 407, 422]) {
         const input = refusalOf(engine, status, said);
         assert.deepEqual(diagnoseAttemptFailure(input), input.failure, `${engine} ${status} ${said}`);

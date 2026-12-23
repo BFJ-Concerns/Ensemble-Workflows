@@ -5,7 +5,8 @@ classed and retried, and every way a run can end.
 
 ## A failed call is a value
 
-Once a worker has spawned, its call cannot throw on the worker's account. It
+Once a worker has spawned, its call does not throw on the worker's account,
+save for an `agy` `skills` strip found not to hold ([below](#what-throws)). It
 resolves the answer, or `null` when the attempts are spent. This covers bad
 output on every attempt, an availability failure no fallback entry answered,
 a transport error, a deadline, and a schema Codex rejected. Stderr carries
@@ -54,8 +55,15 @@ neither can pass unnoticed:
   the engine needs that the launching process cannot use
   (`ResourcePreflightRefusedError`).
 
-They pass through `parallel()` and `pipeline()`. Uncaught, one fails the
-run: exit code 1, with the partial-result envelope on stdout. A script may
+One refusal can also come after the worker has started. Where a `skills`
+strip on `agy` is found not to hold while the worker runs, the call throws
+`CapabilityStripUnsupportedError`, whose message says the worker had
+started. Where `agy`'s skills could not be read, a remaining fallback entry
+takes the call, and otherwise it throws `AgySubstrateRefusedError`. The
+worker may have done some work, and its answer is not used.
+
+All of these pass through `parallel()` and `pipeline()`. Uncaught, one fails
+the run: exit code 1, with the partial-result envelope on stdout. A script may
 catch one where it has a real alternative, such as stopping a loop when the
 budget refuses.
 

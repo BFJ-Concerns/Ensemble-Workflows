@@ -154,6 +154,9 @@ reader.on("line", (line) => {
       platformOs: "linux",
       userAgent: "ensemble-post-promise-fixture"
     });
+  } else if (message.method === "config/read") {
+    const result = { config: {}, origins: {}, layers: [] };
+    send({ id: message.id, result }, "v2/ConfigReadResponse.json", result);
   } else if (message.method === "thread/start") {
     threadCounter += 1;
     const result = {

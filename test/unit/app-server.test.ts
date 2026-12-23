@@ -1913,6 +1913,30 @@ test("Codex app-server sends full access explicitly on the thread and every turn
   }
 });
 
+test("Codex app-server sends standing instructions after the ones Codex's configuration sets, and opens no thread where it cannot read them", async () => {
+  const opened = async (configuration: Record<string, unknown>) => {
+    const transport = await CodexAppServerTransport.start({
+      cwd: process.cwd(),
+      codexBin: await fakeCodexTurnServer({ configuration }),
+      requestTimeoutMs: 2_000,
+      startupHandshakeTimeoutMs: 2_000,
+      clientName: "ensemble-test",
+      clientVersion: "0.0.0"
+    });
+    try {
+      const threadId = await transport.openThread({ standingInstructions: "Stand." });
+      const transcript = (await transport.runTurn(threadId, "hello?", {})).transcripts?.[0]?.content ?? "";
+      const events = transcript.trim().split("\n").map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+      return events.find((event) => event.method === "thread/start")?.params?.developerInstructions;
+    } finally {
+      await transport.close();
+    }
+  };
+  assert.equal(await opened({ config: { developer_instructions: "The operator's.\n" } }), "The operator's.\n\n\nStand.");
+  for (const developer_instructions of [undefined, null, " \n"]) assert.equal(await opened({ config: { developer_instructions } }), "Stand.");
+  await assert.rejects(opened({}), AppServerRequestError);
+});
+
 test("Codex app-server sends a thread config overlay only when one is given", async () => {
   // The capability-stripping route: thread/start's `config` field is a
   // per-thread overlay of the machine's config.toml. The full-params
@@ -2450,6 +2474,10 @@ reader.on("line", (line) => {
   const message = JSON.parse(line);
   if (message.method === "initialize") {
     send({ id: message.id, result: {} });
+    return;
+  }
+  if (message.method === "config/read") {
+    send({ id: message.id, result: { config: {}, origins: {} } });
     return;
   }
   if (message.method === "thread/start") {

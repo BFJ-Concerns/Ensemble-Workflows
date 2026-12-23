@@ -233,6 +233,11 @@ const handleLine = (line) => {
     send({ id: message.id, result }, "v2/ModelListResponse.json", result);
     return;
   }
+  if (message.method === "config/read") {
+    const result = { config: {}, origins: {}, layers: [] };
+    send({ id: message.id, result }, "v2/ConfigReadResponse.json", result);
+    return;
+  }
   if (message.method === "thread/start") {
     if (requiredThreadModel !== undefined && message.params.model !== requiredThreadModel) {
       throw new Error(`thread/start model was ${JSON.stringify(message.params.model)}, expected ${JSON.stringify(requiredThreadModel)}`);

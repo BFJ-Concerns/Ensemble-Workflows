@@ -70,6 +70,7 @@ const answer = line => {
   const message = JSON.parse(line);
   appendFileSync(${JSON.stringify(path.join(directory, "requests.jsonl"))}, line + "\\n");
   if (message.method === "initialize") send({ id: message.id, result: {} });
+  if (message.method === "config/read") send({ id: message.id, result: { config: {}, origins: {} } });
   if (message.method === "thread/start") send({ id: message.id, result: { thread: { id: threadId }, model: "test" } });
   if (message.method !== "turn/start") return;
   if (first === undefined) {

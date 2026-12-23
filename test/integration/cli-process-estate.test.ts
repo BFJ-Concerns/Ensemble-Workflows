@@ -1954,7 +1954,7 @@ test("built CLI interrupts an abandoned turn before replacement without awaiting
       const messages = await fixture.messages();
       assert.deepEqual(
         messages.map((message) => message.method),
-        ["initialize", "initialized", "thread/start", "turn/start", "turn/interrupt", "thread/start", "turn/start"]
+        ["initialize", "initialized", "config/read", "thread/start", "turn/start", "turn/interrupt", "config/read", "thread/start", "turn/start"]
       );
       const interrupt = messages.find((message) => message.method === "turn/interrupt");
       assert.deepEqual(interrupt?.params, { threadId: "thread-1", turnId: "turn-1" });
@@ -2024,7 +2024,7 @@ test("built CLI interrupts and settles a turn that times out before any turn not
     const messages = await fixture.messages();
     assert.deepEqual(
       messages.map((message) => message.method),
-      ["initialize", "initialized", "thread/start", "turn/start", "turn/interrupt"]
+      ["initialize", "initialized", "config/read", "thread/start", "turn/start", "turn/interrupt"]
     );
     assert.deepEqual(messages.at(-1)?.params, { threadId: "thread-1", turnId: "turn-1" });
     assert.equal((await loadOnlyAgentRecord(recordStore)).status, "timed-out");

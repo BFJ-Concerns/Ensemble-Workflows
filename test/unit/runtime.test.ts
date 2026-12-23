@@ -64,6 +64,7 @@ import type {
   TurnResult,
   TurnStartOptions
 } from "../../src/types.js";
+import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 import type {
   IsolatedWorktree,
   IsolatedWorktreeRecord,
@@ -1260,7 +1261,7 @@ test("Codex agents pass only turn options that remain configurable", async () =>
 
   await runtime.agent("read", { engine: "codex" });
 
-  assert.deepEqual(transport.openedThreads, [{ cwd: "/fake/repo" }]);
+  assert.deepEqual(transport.openedThreads, [{ cwd: "/fake/repo", standingInstructions: WORKER_STANDING_INSTRUCTIONS }]);
   // The liveness callback is runtime plumbing on every turn; the remaining
   // options are the configurable surface this test pins.
   const { onFirstOutput, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
@@ -1280,7 +1281,7 @@ test("a per-call cwd reaches the Codex thread and overrides the run-wide cwd", a
 
   try {
     await runtime.agent("read", { engine: "codex", cwd: directory });
-    assert.deepEqual(transport.openedThreads, [{ cwd: directory }]);
+    assert.deepEqual(transport.openedThreads, [{ cwd: directory, standingInstructions: WORKER_STANDING_INSTRUCTIONS }]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1315,7 +1316,8 @@ test("worktree isolation uses the isolated cwd and records the finished worktree
   assert.equal(result, "ok");
   assert.deepEqual(transport.openedThreads, [
     {
-      cwd: "/fake/worktree-1"
+      cwd: "/fake/worktree-1",
+      standingInstructions: WORKER_STANDING_INSTRUCTIONS
     }
   ]);
   const { onFirstOutput, onTranscriptEvent, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
@@ -1423,9 +1425,9 @@ test("one worktree stays open across every retry in one agent call", async () =>
   assert.deepEqual(worktreeManager.createdFrom, ["/fake/repo"]);
   assert.equal(worktreeManager.finished.length, 1);
   assert.deepEqual(transport.openedThreads, [
-    { cwd: "/fake/worktree-1" },
-    { cwd: "/fake/worktree-1" },
-    { cwd: "/fake/worktree-1" }
+    { cwd: "/fake/worktree-1", standingInstructions: WORKER_STANDING_INSTRUCTIONS },
+    { cwd: "/fake/worktree-1", standingInstructions: WORKER_STANDING_INSTRUCTIONS },
+    { cwd: "/fake/worktree-1", standingInstructions: WORKER_STANDING_INSTRUCTIONS }
   ]);
 });
 
@@ -3361,7 +3363,7 @@ test("a Codex agents-only strip keeps skills untouched", async () => {
   try {
     await runtime.agent("restricted work", { engine: "codex", strip: ["agents"] });
     assert.deepEqual(transport.discoveredSkillCwds, []);
-    assert.deepEqual(transport.openedThreads, [{ cwd: process.cwd(), threadConfig: { agents: { enabled: false }, features: { multi_agent_v2: false } } }]);
+    assert.deepEqual(transport.openedThreads, [{ cwd: process.cwd(), standingInstructions: WORKER_STANDING_INSTRUCTIONS, threadConfig: { agents: { enabled: false }, features: { multi_agent_v2: false } } }]);
     assert.deepEqual(records[0]?.strip, {
       requested: ["agents"],
       enforcement: {

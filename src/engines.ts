@@ -34,7 +34,7 @@ import { presentOperationalError } from "./operator-diagnosis.js";
 import { createOpenCodeModelRegistry, defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { Scheduler } from "./scheduler.js";
 import { normaliseForCodexOutputSchema } from "./schema.js";
-import { inSessionCorrection, previousFailureNotice } from "./worker-instructions.js";
+import { inSessionCorrection, previousFailureNotice, WORKER_STANDING_INSTRUCTIONS } from "./worker-instructions.js";
 import {
   defaultClaudeConcurrency,
   defaultCodexConcurrency,
@@ -1169,8 +1169,9 @@ export async function createDefaultEngineRegistry(
 /**
  * Opens the thread a Codex attempt runs on: the strip overlay first, then
  * `thread/start`, then the check that an `agents` strip took effect, which
- * refuses the thread before any turn. The overlay is sent only when this
- * dispatch strips: an unstripped worker's thread/start stays byte-identical, keeping whatever
+ * refuses the thread before any turn. The thread carries the worker's
+ * standing instructions, so no turn's prompt repeats them. The overlay is
+ * sent only when this dispatch strips: an unstripped worker keeps whatever
  * default tool surface the machine's own config.toml gives it (stripping is
  * opt-in in both directions — a strip removes nothing unasked, and its
  * absence grants nothing the machine had turned off).
@@ -1204,6 +1205,7 @@ async function startCodexThread(
   try {
     const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
     const threadId = await transport.openThread({
+      standingInstructions: WORKER_STANDING_INSTRUCTIONS,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: options.effort } : {}),

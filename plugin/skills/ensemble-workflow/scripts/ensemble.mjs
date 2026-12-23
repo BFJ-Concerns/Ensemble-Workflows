@@ -26294,16 +26294,21 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
   }
   async openThread(options) {
+    const cwd = options.cwd ?? this.cwd;
     const config = threadStartConfig(options);
-    const requestParams = {
-      cwd: options.cwd ?? this.cwd,
-      approvalPolicy: "never",
-      sandbox: "danger-full-access",
-      ephemeral: true,
-      ...options.model !== void 0 ? { model: options.model } : {},
-      ...config !== void 0 ? { config } : {}
+    const start = async (developerInstructions) => {
+      const requestParams2 = {
+        cwd,
+        approvalPolicy: "never",
+        sandbox: "danger-full-access",
+        ephemeral: true,
+        ...options.model !== void 0 ? { model: options.model } : {},
+        ...developerInstructions !== void 0 ? { developerInstructions } : {},
+        ...config !== void 0 ? { config } : {}
+      };
+      return { requestParams: requestParams2, result: await this.#request("thread/start", requestParams2) };
     };
-    const result = await this.#request("thread/start", requestParams);
+    const { requestParams, result } = options.standingInstructions === void 0 ? await start() : await this.#startInstructed(options.standingInstructions, cwd, start);
     const resultObject = asJsonObject(result);
     const directThreadId = resultObject?.threadId;
     const nestedThread = asJsonObject(resultObject?.thread);
@@ -26341,6 +26346,47 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       message: "response did not contain result.thread.id or result.threadId",
       data: result
     });
+  }
+  /**
+   * Starts a thread whose developer instructions are the ones Codex's
+   * configuration gives it for `cwd`, then `standing`. `thread/start`'s field
+   * replaces the configured ones, so they are read first and sent with it.
+   *
+   * Codex marks a project it has not met as trusted when a thread starts
+   * there, and only then takes the project's own configuration. That can
+   * change what is configured, so where the first reading left a project's
+   * file out it is read again, and a thread started with other instructions
+   * is left unused for one that has them. No turn has been sent by then.
+   */
+  async #startInstructed(standing, cwd, start) {
+    const before = await this.#configuredInstructions(cwd);
+    const withStanding = (configured) => configured === null ? standing : `${configured}
+
+${standing}`;
+    const started = await start(withStanding(before.instructions));
+    if (!before.projectLeftOut) return started;
+    const after = await this.#configuredInstructions(cwd);
+    return after.instructions === before.instructions ? started : start(withStanding(after.instructions));
+  }
+  /** The `developer_instructions` Codex's configuration files set for `cwd`, and whether Codex left a project's file out. */
+  async #configuredInstructions(cwd) {
+    const { config, layers } = await this.#readConfiguration({ cwd, includeLayers: true });
+    const instructions = config.developer_instructions;
+    return {
+      instructions: typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null,
+      projectLeftOut: Array.isArray(layers) && layers.map(asJsonObject).some((layer) => asJsonObject(layer?.name)?.type === "project" && typeof layer?.disabledReason === "string")
+    };
+  }
+  async #readConfiguration(params) {
+    const result = asJsonObject(await this.#request("config/read", params));
+    const config = asJsonObject(result?.config);
+    if (config === null) {
+      throw new AppServerRequestError("config/read", {
+        code: "invalid_response",
+        message: "response omitted the configuration"
+      });
+    }
+    return { config, origins: asJsonObject(result?.origins), layers: result?.layers };
   }
   onTermination(listener) {
     if (this.#closing) return () => {
@@ -26406,21 +26452,13 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     return listed;
   }
   async readThreadAgentSettings(threadId, cwd = this.cwd) {
-    const [features, configuration] = await Promise.all([
+    const [features, { config, origins }] = await Promise.all([
       this.#requestEveryPage("experimentalFeature/list", { threadId }),
-      this.#request("config/read", { cwd })
+      this.#readConfiguration({ cwd })
     ]);
     const multiAgentV2 = features.map(asJsonObject).find((feature) => feature?.name === "multi_agent_v2")?.enabled;
-    const result = asJsonObject(configuration);
-    const config = asJsonObject(result?.config);
-    if (config === null) {
-      throw new AppServerRequestError("config/read", {
-        code: "invalid_response",
-        message: "response omitted the configuration"
-      });
-    }
     const agentsEnabled = asJsonObject(config.agents)?.enabled;
-    const layer = asJsonObject(asJsonObject(asJsonObject(result?.origins)?.["agents.enabled"])?.name)?.type;
+    const layer = asJsonObject(asJsonObject(origins?.["agents.enabled"])?.name)?.type;
     return {
       multiAgentV2: typeof multiAgentV2 === "boolean" ? multiAgentV2 : null,
       agentsEnabled: typeof agentsEnabled === "boolean" ? { value: agentsEnabled, layer: typeof layer === "string" ? layer : null } : null
@@ -33907,6 +33945,7 @@ async function startCodexThread(transport, options, cwd) {
   try {
     const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
     const threadId = await transport.openThread({
+      standingInstructions: WORKER_STANDING_INSTRUCTIONS,
       ...cwd !== void 0 ? { cwd } : {},
       ...options.model !== void 0 ? { model: options.model } : {},
       ...options.effort !== void 0 ? { effort: options.effort } : {},

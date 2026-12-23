@@ -142,6 +142,26 @@ test("an agy worker's answer is its last message alone, for a text and a schema 
   assert.equal(await runtime.agent("count", { engine: "agy" }), report);
   const schema = { type: "object", required: ["harbour"], properties: { harbour: { type: "number" } } };
   assert.deepEqual(await runtime.agent("count", { engine: "agy", schema }), { harbour: 7 });
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.rawOutput, report, "the schema is checked against that message only");
+});
+
+test("agy text without a message id continues the message before it", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "The answer"), say(" is 42.")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "The answer is 42.");
+});
+
+test("an agy turn that completes with nothing written after its last tool call gives no answer", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "Looking."), tool("t1")]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "empty-output");
+  assert.equal(attempt.rawOutput, "");
+});
+
+test("agy's notice is not the answer where a blank message follows it", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[notice("Individual quota reached. Resets in 1h."), write("m2", "\n"), UNMETERED]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-quota-reached");
 });
 
 test("an agy message with nothing in it leaves the answer before it standing", async (t) => {

@@ -1945,7 +1945,7 @@ test("a vanished one-shot Claude worker is archived as lost with its partial ans
 });
 
 for (const [activity, row] of [
-  ["text", assistantLine({ text: "partial answer", stop: null })],
+  ["text", [assistantLine({ id: "msg_a", text: "partial", stop: null }), assistantLine({ id: "msg_a", text: " answer", stop: null })].join("\n")],
   ["tool use", JSON.stringify({
     type: "assistant", message: { content: [{ type: "tool_use", id: "tool-1", name: "Read", input: {} }], stop_reason: "tool_use" }
   })],

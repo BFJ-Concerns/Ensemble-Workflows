@@ -20013,7 +20013,8 @@ var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
   SESSION_LOST_KIND,
   "agy-strip-refused",
   "agy-strip-unread",
-  "agy-strip-unchecked"
+  "agy-strip-unchecked",
+  "zcode-no-model-request"
 ]);
 var SETTLING_FAILURE_KINDS = /* @__PURE__ */ new Set([
   // Codex refused the authored schema before generation, and a retry sends the same schema.
@@ -23392,13 +23393,20 @@ var MessageTexts = class {
   #ended = false;
   /**
    * Adds text to the message its `id` names. Text without an id continues
-   * the message before it, unless that message had ended or had an id.
+   * the message before it, unless that message had ended.
    */
   add(id, text) {
     const last = this.#messages.at(-1);
-    if (last !== void 0 && last.id === id && (id !== void 0 || !this.#ended)) last.text += text;
+    if (last !== void 0 && (id === void 0 ? !this.#ended : last.id === id)) last.text += text;
     else this.#messages.push({ id, text });
     this.#ended = false;
+  }
+  /** Gives a finished message's whole text, in place of what was streamed of it. */
+  complete(id, text) {
+    const streamed = id === void 0 ? this.#ended ? void 0 : this.#messages.at(-1) : this.#messages.findLast((message) => message.id === id);
+    if (streamed === void 0) this.#messages.push({ id, text });
+    else streamed.text = text;
+    this.#ended = true;
   }
   /** Says that something other than text followed, so that text without an id after it opens a message. */
   end() {
@@ -25493,6 +25501,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }
       if (typeof params.delta === "string") {
         turn.deltaTexts.add(params.itemId, params.delta);
+        turn.written.add(params.itemId, params.delta);
         if (speaksForTurn) turn.whitespace.observeText(params.delta);
       }
       return;
@@ -25502,6 +25511,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
+        turn.written.complete(item.id, item.text);
         if (speaksForTurn) turn.whitespace.observeText(item.text);
       }
       if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
@@ -25753,7 +25763,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       }).catch(() => {
       });
     }
-    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaTexts.all.length > 0 ? turn.deltaTexts.all : turn.itemText ?? turn.deltaTexts.all));
+    turn.reject(attachPartialWorkerText(error, turn.written.all));
   }
   #completeTurn(threadId, turn) {
     this.#turns.delete(threadId);
@@ -25763,7 +25773,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.deltaTexts.all;
+    const text = turn.itemText ?? turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result = {
       text,
@@ -25837,6 +25847,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       onTranscriptEvent: void 0,
       completedAt: null,
       deltaTexts: new MessageTexts(),
+      written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,
@@ -27913,7 +27924,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
       whitespace.observeText(text);
       const opensMessage = update.body.messageId === void 0 || update.body.messageId !== messageId;
       messageId = update.body.messageId;
-      turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      if (latest.trim().length > 0) turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       const { notice } = turn;
       if (notice !== null && waiting !== null && stopping === null) {
         const last = commands.size === 0;

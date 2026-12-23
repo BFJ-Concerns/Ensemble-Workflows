@@ -408,8 +408,8 @@ Each worker is one session of Google's Antigravity CLI.
   overloaded provider does the same as `agy-overloaded`. Any other such
   notice fails as `agy-turn-error` and is retried on `agy`, unless its words
   show a failure known on every engine, such as a refused sign-in.
-- **The answer** is the last message the worker writes after the turn's last
-  tool call. When
+- **The answer** is the last message with any text in it that the worker
+  writes after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the
   answer.

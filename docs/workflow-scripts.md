@@ -1661,9 +1661,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   session. It throws `InvalidAgentOptionValueError` if the model offers
   no level or the session cannot use the resolved level. A model with
   one level encoded in its name can clamp to that level.
-- **The answer** is the last message the worker writes after the turn's last
-  tool call. A line it wrote before that message, such as a status report as
-  a subagent finishes, is no part of it. If
+- **The answer** is the last message with any text in it that the worker
+  writes after the turn's last tool call. A line it wrote before that message,
+  such as a status report as a subagent finishes, is no part of it. If
   agy returns `end_turn` while its shell commands are running, Ensemble keeps
   the worker open until agy reports that those commands have ended and the
   automatic follow-up has settled. The follow-up is the answer. The

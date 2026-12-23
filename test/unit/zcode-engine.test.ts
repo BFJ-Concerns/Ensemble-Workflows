@@ -342,7 +342,8 @@ test("a zcode prompt a hook blocked is a failed attempt with the hook's reason, 
   const started = { type: "turn.started", sessionId: "sess_a", payload: { turnNumber: 0 } };
   const hook = (payload: JsonObject) => ({ type: "session.updated", sessionId: "sess_a", payload: { hookEventName: "UserPromptSubmit", ...payload } });
   const ended = (response: string) => ({ type: "result", sessionId: "sess_a", response, outcome: "finished" });
-  const reason = "Prompts naming the vault are not allowed.";
+  // Words that would read as a refused credential in a provider's mouth.
+  const reason = "API key is missing";
   for (const [events, message] of [
     [[started, hook({}), hook({ outcome: "blocked", blockReason: reason }), ended(reason)],
       `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${reason}`],
@@ -359,6 +360,18 @@ test("a zcode prompt a hook blocked is a failed attempt with the hook's reason, 
     } finally {
       await runtime.close();
     }
+  }
+});
+
+test("a zcode run that streamed text is answered by its last message, with no request event or closing response", async () => {
+  const wrote = (assistantMessageId: string, delta: string) => ({ type: "model.streaming", sessionId: "sess_a", payload: { assistantMessageId, kind: "text_delta", delta } });
+  const { runtime } = runtimeWith(new FakeZCodeRunner([
+    { events: [wrote("msg-0", "Looking."), wrote("msg-1", "The answer."), { type: "result", sessionId: "sess_a", outcome: "finished" }] }
+  ]), { maxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent("work", { engine: "zcode", model: "gateway/gpt-6.2-sol" }), "The answer.");
+  } finally {
+    await runtime.close();
   }
 });
 

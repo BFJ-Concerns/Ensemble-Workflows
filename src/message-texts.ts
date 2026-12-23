@@ -18,13 +18,23 @@ export class MessageTexts {
 
   /**
    * Adds text to the message its `id` names. Text without an id continues
-   * the message before it, unless that message had ended or had an id.
+   * the message before it, unless that message had ended.
    */
   add(id: unknown, text: string): void {
     const last = this.#messages.at(-1);
-    if (last !== undefined && last.id === id && (id !== undefined || !this.#ended)) last.text += text;
+    if (last !== undefined && (id === undefined ? !this.#ended : last.id === id)) last.text += text;
     else this.#messages.push({ id, text });
     this.#ended = false;
+  }
+
+  /** Gives a finished message's whole text, in place of what was streamed of it. */
+  complete(id: unknown, text: string): void {
+    const streamed = id === undefined
+      ? this.#ended ? undefined : this.#messages.at(-1)
+      : this.#messages.findLast((message) => message.id === id);
+    if (streamed === undefined) this.#messages.push({ id, text });
+    else streamed.text = text;
+    this.#ended = true;
   }
 
   /** Says that something other than text followed, so that text without an id after it opens a message. */

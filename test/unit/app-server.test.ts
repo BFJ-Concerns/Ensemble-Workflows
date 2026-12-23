@@ -972,6 +972,26 @@ test("itemText reaches the terminal rejection when no deltas were streamed", asy
   }
 });
 
+test("a Codex turn that fails part-way through a message keeps it and the messages before it", async () => {
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer("message-cut-by-error")));
+  try {
+    const threadId = await transport.openThread({});
+    await assert.rejects(transport.runTurn(threadId, "go", {}), (error: unknown) => partialWorkerTextOf(error) === "Looking.\nThe answer");
+  } finally {
+    await transport.close();
+  }
+});
+
+test("a Codex turn that completes with its messages only streamed answers with the last", async () => {
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer("messages-never-completed")));
+  try {
+    const threadId = await transport.openThread({});
+    assert.equal((await transport.runTurn(threadId, "go", {})).text, "The answer");
+  } finally {
+    await transport.close();
+  }
+});
+
 test("a started turn with no output expires before its ordinary timeout and records the terminal attempt", async () => {
   const codexBin = await fakeCodexFailingTurnServer("no-first-delta");
   const runtime = await createRuntime({
@@ -2270,6 +2290,8 @@ async function fakeCodexFailingTurnServer(
     | "terminated-garbage-line"
     | "delta-no-turn-start-ack"
     | "item-then-error"
+    | "message-cut-by-error"
+    | "messages-never-completed"
     | "promise-then-silence"
     | "promise-then-delta-recovery"
     | "promise-then-server-request-recovery"
@@ -2370,6 +2392,18 @@ reader.on("line", (line) => {
     if (mode === "no-turn-start-ack") {
       // The server accepted the connection but never acknowledges turn/start:
       // only the transport's request deadline can end this call.
+      return;
+    }
+    if (mode === "message-cut-by-error" || mode === "messages-never-completed") {
+      const cut = mode === "message-cut-by-error";
+      send({ id: message.id, result: {} });
+      send({ method: "turn/started", params: { threadId } });
+      send({ method: "item/agentMessage/delta", params: { threadId, itemId: "message-1", delta: "Looking." } });
+      if (cut) send({ method: "item/completed", params: { threadId, item: { id: "message-1", itemType: "agentMessage", text: "Looking." } } });
+      send({ method: "item/agentMessage/delta", params: { threadId, itemId: "message-2", delta: "The answer" } });
+      send(cut
+        ? { method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } }
+        : { method: "turn/completed", params: { threadId } });
       return;
     }
     if (mode === "item-then-error") {

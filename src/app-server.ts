@@ -92,6 +92,8 @@ interface TurnState {
   completedAt: number | null;
   /** What each agent message streamed. */
   deltaTexts: MessageTexts;
+  /** Every agent message of the turn: as completed, or what had streamed of it. */
+  written: MessageTexts;
   itemText?: string;
   items: Map<string, number>;
   tokenUsageEvents: TokenUsageEvent[];
@@ -1064,6 +1066,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       }
       if (typeof params.delta === "string") {
         turn.deltaTexts.add(params.itemId, params.delta);
+        turn.written.add(params.itemId, params.delta);
         if (speaksForTurn) turn.whitespace.observeText(params.delta);
       }
       return;
@@ -1074,6 +1077,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       const itemType = itemTypeFromItem(item);
       if (itemType === "agentMessage" && typeof item?.text === "string") {
         turn.itemText = item.text;
+        turn.written.complete(item.id, item.text);
         if (speaksForTurn) turn.whitespace.observeText(item.text);
       }
       // Codex emits the prompt as a userMessage item once it has written it
@@ -1321,8 +1325,6 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * with the turn state.
    */
   #rejectTurn(threadId: string, turn: TurnState, error: Error): void {
-    // itemText first, mirroring #completeTurn: a worker whose text arrived
-    // as a completed item rather than deltas has still said it.
     this.#turns.delete(threadId);
     // thread/start confirms configuration before the provider accepts the
     // model. An explicit rejection invalidates that tentative served identity,
@@ -1372,8 +1374,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         // terminal cause and replacement attempts must still be able to run.
       });
     }
-    turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaTexts.all.length > 0
-      ? turn.deltaTexts.all : turn.itemText ?? turn.deltaTexts.all));
+    turn.reject(attachPartialWorkerText(error, turn.written.all));
   }
 
   #completeTurn(threadId: string, turn: TurnState): void {
@@ -1384,7 +1385,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
-    const text = turn.itemText ?? turn.deltaTexts.all;
+    const text = turn.itemText ?? turn.written.latest;
     const transcript = this.#transcripts.get(threadId);
     const result: TurnResult = {
       text,
@@ -1477,6 +1478,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       onTranscriptEvent: undefined,
       completedAt: null,
       deltaTexts: new MessageTexts(),
+      written: new MessageTexts(),
       items: new Map<string, number>(),
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,

@@ -990,7 +990,7 @@ The fields present throughout a record's lifetime are:
   means no output was produced; `""` means the worker answered with empty
   text. Attempt records use the same convention. An opencode attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration; an agy or zcode attempt whose turn
+  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
   failed or was cut short holds all of it too. One whose answer failed its
   schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.

@@ -1,4 +1,4 @@
-import { failureEvidenceMarker, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
+import { declareFailureEvidence, failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
 import { reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
@@ -148,6 +148,9 @@ let cleaning = false;
 async function finish(code, signal) {
   if (cleaning) return;
   cleaning = true;
+  // The tests alone decide the exit code, before any step that can fail.
+  const failed = code !== 0 || signal !== null;
+  process.exitCode = failed ? code || 1 : 0;
   await setupComplete;
   if (signal !== null && child.exitCode === null && child.signalCode === null) {
     try {
@@ -159,13 +162,32 @@ async function finish(code, signal) {
   if (child.exitCode === null && child.signalCode === null) {
     await childClosed.catch(() => undefined);
   }
-  const failed = code !== 0 || signal !== null;
-  if (failed) await reportFailureEvidence(temporaryRoot, evidenceDirectory);
-  await removeTestDirectory(temporaryRoot, failed);
+  if (failed) {
+    try {
+      await reportFailureEvidence(temporaryRoot, evidenceDirectory);
+    } catch (error) {
+      sayFault("could not finish reporting the failed tests' evidence", error);
+      // Unreported, it is kept whole wherever evidence is kept at all.
+      declareFailureEvidence(evidenceDirectory);
+    }
+  }
+  try {
+    await removeTestDirectory(temporaryRoot, failed);
+  } catch (error) {
+    sayFault(`could not finish clearing ${temporaryRoot}`, error);
+    // The marker keeps a later suite from clearing what this one was to keep.
+    if (failed && keepsFailureEvidence()) {
+      await writeFile(path.join(temporaryRoot, failureEvidenceMarker), "Evidence retained after a test failure. Remove this directory after inspection.\n")
+        .catch((fault) => sayFault(`could not mark ${temporaryRoot} as kept`, fault));
+    }
+  }
   if (signal !== null) {
     process.kill(process.pid, signal);
   }
-  process.exitCode = code ?? 1;
+}
+
+function sayFault(what, error) {
+  process.stderr.write(`Suite runner ${what}: ${error?.stack ?? error}\n`);
 }
 
 childExited.then(async ([code, signal]) => {

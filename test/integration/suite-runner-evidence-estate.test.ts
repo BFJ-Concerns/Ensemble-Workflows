@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { assertNotInsideSuiteSpawningTest, runNode, SUITE_SPAWNING_TEST_MARKER, type ProcessResult } from "./estate-process.js";
+import { assertNotInsideSuiteSpawningTest, runNode, runProcess, SUITE_SPAWNING_TEST_MARKER, type ProcessResult } from "./estate-process.js";
+import { failureEvidenceMarker } from "../failure-evidence.js";
 
 const runnerPath = path.resolve("scripts/run-test-suite.mjs");
 const failureEvidence = path.resolve("dist/test/failure-evidence.js");
@@ -259,3 +260,36 @@ test("a file that dies mid-test is reported with what its unfinished test left",
     assert.ok(report.left.some((left) => path.basename(left) === "dying-run"), result.stderr);
   });
 });
+
+for (const { fault, breakEvidence, env } of [
+  { fault: "an unreadable directory under the suite root", env: { ENSEMBLE_LIVE_FAILURE_EVIDENCE: "1" } as NodeJS.ProcessEnv,
+    breakEvidence: `mkdirSync(path.join(process.env.TMPDIR, "unreadable"), { mode: 0 });` },
+  { fault: "a list of results that does not parse", env: {},
+    breakEvidence: `appendFileSync(path.join(process.env.ENSEMBLE_SUITE_EVIDENCE_DIRECTORY, "outcomes.jsonl"), "not a result\\n");` }
+]) {
+  test(`a failed suite exits 1 and says so when ${fault} stops the pass over its evidence`, { timeout: 30_000 }, async () => {
+    await runSuite({ "failing.test.js": `
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+test("fails", () => { ${breakEvidence} throw new Error("the tested fault"); });
+` }, env, async (result, _directory, temporary) => {
+      await runProcess("chmod", ["-R", "u+rwX", temporary]);
+      assert.match(result.stdout, /^not ok 1 - fails/m);
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /Suite runner could not finish reporting the failed tests' evidence: /);
+      const [root, ...others] = await readdir(temporary);
+      assert.deepEqual(others, []);
+      if (env.ENSEMBLE_LIVE_FAILURE_EVIDENCE === undefined) {
+        assert.equal(root, undefined, "a suite asked to keep no evidence left some");
+        return;
+      }
+      const kept = await readdir(path.join(temporary, root!), { recursive: true });
+      assert.ok(kept.includes(failureEvidenceMarker), "a later suite would clear what this one kept");
+      const errors = kept.filter((entry) => path.basename(path.dirname(entry)) === "failures");
+      assert.equal(errors.length, 1, kept.join("\n"));
+      assert.match(await readFile(path.join(temporary, root!, errors[0]!), "utf8"), /the tested fault/);
+    });
+  });
+}

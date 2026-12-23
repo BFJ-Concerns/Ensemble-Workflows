@@ -277,9 +277,9 @@ neither throws before any worker spawns.
 |---|---|---|---|---|---|---|
 | `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
 | `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
-| `opencode` | The opencode CLI | `opencode`; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
+| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
 | `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | No | No |
-| `zcode` | The ZCode CLI | A `zcode` that accepts a run's provider, model and reasoning level and prints its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
+| `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
 
 All five honour the same contract: the answer text, or with a `schema` a
 value that validates against it, or `null` when the worker failed. An option
@@ -314,10 +314,14 @@ family. Cross-family checking is judged on families.
 `medium`, `high`, `xhigh`, `max`, in rising order. Each dispatch converts the
 level to what its model serves and takes the nearest served level when the
 model lacks the one asked for, so a script moves between engines unchanged.
-The machine configuration can set a floor and a ceiling, and the level is
-held within them first. A call with no effort is refused before it spawns
-on a machine that sets bounds, and elsewhere falls to the engine's default.
-The run record shows the level requested and the level served.
+The machine configuration can set a floor and a ceiling, for every call,
+for one engine, or for one model on an engine, and the level is held within
+them first. A call with no effort is refused before it spawns only where a
+bound applies to it, one set for its model, for its engine, or for every
+call: a ceiling set for `codex` alone refuses no `claude` call. Where no
+bound applies, the call runs at the engine's own default, except on `zcode`,
+where it runs at the model's highest listed level. The run record shows the
+level requested and the level served.
 
 Effort buys search. Set it by how much the prompt leaves the worker to
 decide, not by how important or long the task is: a low level for work whose

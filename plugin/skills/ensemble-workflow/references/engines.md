@@ -168,11 +168,12 @@ Each worker is one session of Google's Antigravity CLI.
 
 Each turn is one headless run of the ZCode CLI.
 
-- **Needs:** a `zcode` that can be told one run's provider, model and
-  reasoning level, and that prints its model listing with `zcode models`. A
-  ZCode lacking either ability is refused before any worker spawns, and the
-  refusal names what it lacks. Provider credentials are configured in ZCode
-  itself.
+- **Needs:** the `zcode` CLI, able to reach the provider of each model it
+  is asked for, however that provider is configured; provider credentials
+  are configured in ZCode itself. It must also be a `zcode` that can be told
+  one run's provider, model and reasoning level, and that prints its model
+  listing with `zcode models`. A ZCode lacking either ability is refused
+  before any worker spawns, and the refusal names what it lacks.
 - **Model:** required, written `provider/model` with the names
   `zcode models` prints, split at the first `/`. ZCode, not Ensemble,
   refuses a name it does not list.

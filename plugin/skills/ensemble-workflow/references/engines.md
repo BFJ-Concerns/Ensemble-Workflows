@@ -110,9 +110,11 @@ Workers are Claude Code background sessions.
   the prompt in an editor the runtime supplies. Claude Code uses the editor
   of the terminal that attached to the session last. A terminal that
   attaches while a message is being delivered therefore takes the prompt to
-  an editor of its own, and the message is never submitted. Claude Code can
-  also find no editor to open at all. The runtime sees either, closes the
-  other editor and attaches once more, which normally delivers the message.
+  an editor of its own, and the message is never submitted. That editor can
+  stay open, exit at once or fail to start, and Claude Code can also find
+  no editor to open at all. When the runtime sees any of these, it closes
+  an editor that is still open and attaches once more, which normally
+  delivers the message.
   When the second attachment fails as well, an opening prompt fails as
   `claude-prompt-editor`, an availability failure: nothing was submitted,
   and the session has been stopped. A later message into a live session
@@ -120,20 +122,31 @@ Workers are Claude Code background sessions.
   covers a follow-up turn, the correction a retry sends, and the runtime's
   own nudge to a worker blocked on input. It is unclassified, and is
   retried in the same session.
-  The message names the command Claude Code ran, or says that it found no
-  editor. What to do turns on whether anything attaches terminals to
-  workers' sessions. Where something does, whether a watcher, a script or a
-  terminal of the user's or of yours, stop it for the length of the run and
-  follow the workers through the live status file
+  The message gives one of three accounts. For an editor that was still
+  open, it names the command Claude Code ran. For one that had already
+  exited or could not be started, it says that Claude Code came back from
+  its prompt editor without the one Ensemble set having run, and quotes the
+  reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`, or says
+  that it gave none. Otherwise it says that Claude Code found no editor to
+  open. A quoted reason is about the editor of the terminal that attached
+  last, which would have taken the prompt just the same had it started, so
+  it does not change what to do, which turns on whether anything attaches
+  terminals to workers' sessions. Where something does, whether a watcher,
+  a script or a terminal of the user's or of yours, stop it for the length
+  of the run and follow the workers through the live status file
   ([run-evidence.md](run-evidence.md)). Where nothing does, restarting
   Claude Code's daemon cleared the trouble when it was last seen. A restart
   ends every background session that daemon serves, which can include the
   session you are running in, so it is the user's to do or to approve: ask,
   and say what it would end.
-  The runtime sees another editor by reading `/proc`. Where it cannot,
-  another editor goes unseen: the delivery waits thirty seconds, and an
-  opening then fails as `claude-registration-timeout` with a message
-  saying that the prompt editor did not finish copying. Look for the same
+  The runtime knows an editor that has gone by what Claude Code shows, and
+  one that stays open by reading `/proc`. Two kinds that stay open go
+  unseen: any other editor where `/proc` cannot be read, and one that
+  neither reads the session's terminal nor names the prompt file on its
+  command line. The delivery then waits thirty seconds, and an opening
+  fails as `claude-registration-timeout` with a message saying that the
+  prompt editor did not finish copying, and that another editor left open
+  where the runtime cannot see it ends this way too. Look for the same
   cause there.
 - **Budget:** Claude spend counts cache reads, and every call re-reads
   Claude Code's own system prompt and tool definitions. A short answer from
@@ -288,7 +301,7 @@ Each turn is one headless run of the ZCode CLI.
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |
-| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already closed the other editor and attached again, and that failed too. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
+| `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again, closing another editor that was still open, and that failed too. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
 
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.

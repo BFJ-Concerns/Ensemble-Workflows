@@ -17,6 +17,7 @@ import { EnsembleRuntime } from "../../src/runtime.js";
 import { waitForCondition } from "../wait-for-condition.js";
 import { TYPED_FOLLOW_UP_OPENING_PROMPT } from "./claude-follow-up-typed-prompts.js";
 import { suiteClaudeDaemon, suiteClaudeEnvironment } from "./suite-claude-daemon.js";
+import { assertAgentHadCredentials } from "./worker-credentials.js";
 import type { ClaudeDispatchOptions, ClaudeSessionHandle } from "../../src/claude-control-plane.js";
 
 const exec = promisify(execFile);
@@ -67,7 +68,9 @@ test("native held Claude retains its attachment and context through idle, then r
   try {
     // Reuse the existing input-test instructions unchanged: its later plain
     // data message must receive OK from the same native conversation.
-    assert.equal(await held.send(TYPED_FOLLOW_UP_OPENING_PROMPT), "OK");
+    const opening = await held.send(TYPED_FOLLOW_UP_OPENING_PROMPT);
+    assertAgentHadCredentials(runtime.lastAgentRecord());
+    assert.equal(opening, "OK");
     const handle = plane.handle;
     assert.ok(handle);
     const first = (await attachments())[0];

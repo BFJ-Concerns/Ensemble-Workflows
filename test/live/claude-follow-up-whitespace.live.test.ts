@@ -6,7 +6,8 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { parseTranscriptText } from "../../src/claude-transcript.js";
-import { findOnlyFile, runNode } from "../integration/estate-process.js";
+import { findOnlyFile } from "../integration/estate-process.js";
+import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
@@ -29,7 +30,7 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
       } finally { await held.close(); }
     `);
     const store = path.join(dir, "records");
-    const result = await runNode([bundle, "--timeout", "300000", workflow], {
+    const result = await runNodeWithMachineConfiguration([bundle, "--timeout", "300000", workflow], {
       NODE_TEST_CONTEXT: undefined, ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0"
     }, 330_000);
     assert.equal(result.code, 0, result.stderr);

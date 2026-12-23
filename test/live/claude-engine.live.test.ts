@@ -6,6 +6,7 @@ import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import { validateJsonSchema } from "../../src/schema.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
+import { assertAgentHadCredentials } from "./worker-credentials.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 
@@ -48,6 +49,7 @@ test(
         { engine: "claude", schema: liveSchema }
       );
 
+      assertAgentHadCredentials(runtime.lastAgentRecord());
       assert.ok(result !== null, "expected a validated object, got null after retries");
       assert.equal(validateJsonSchema(result, liveSchema).ok, true);
       // Best-effort transcript-derived usage feeds Claude's own budget ledger.

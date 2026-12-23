@@ -10,6 +10,7 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { inlineCredentialEntries } from "../../src/worker-variables.js";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { liveCodexModel, liveCodexScriptOptions } from "./live-models.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 const archiveReaderPath = path.resolve("test/consumers/read-run-record.mjs");
@@ -106,6 +107,7 @@ test(
       delete env.ENSEMBLE_RUN_RECORD;
       delete env.ENSEMBLE_RUN_RECORD_DIR;
       const result = await runNode([bundledCliPath, script], env);
+      assertWorkersHadCredentials(result.stderr);
 
       assert.equal(result.code, 1, result.stderr);
       assert.equal(

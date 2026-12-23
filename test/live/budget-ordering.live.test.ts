@@ -10,6 +10,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { isStatusFileName } from "../../src/status-file.js";
 import { assertEach } from "./launcher.js";
 import { liveCodexScriptOptions } from "./live-models.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
@@ -67,6 +68,7 @@ test(
         snapshots
       );
 
+      assertWorkersHadCredentials(result.stderr);
       assert.equal(result.code, 0, result.stderr);
       const output = JSON.parse(result.stdout) as {
         admitted: string;

@@ -11,6 +11,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { findClaudeTranscript } from "./claude-transcript-path.js";
 import { liveOpenCodeModel } from "./live-models.js";
 import { partialOutputProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
 // These destructive legs are separate from the ordinary live estate: each
 // observes text from the real worker transport before terminating that worker.
@@ -280,6 +281,7 @@ async function runNode(
     observer.abort();
     const observed = await observation;
     signal.throwIfAborted();
+    assertWorkersHadCredentials(stderr);
     if (observerError !== undefined) {
       throw new Error(`Live worker observation failed: ${String(observerError)}\n${stderr}`, { cause: observerError });
     }

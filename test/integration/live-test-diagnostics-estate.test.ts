@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { credentialRefusal, runNodeWithMachineConfiguration } from "../live/worker-credentials.js";
 import { runNode } from "./estate-process.js";
 
 test("the disabled live suite publishes a reason for every TAP skip", async () => {
@@ -56,3 +57,29 @@ for (const model of [undefined, "   "]) {
     assert.doesNotMatch(result.stdout, /UNPROVEN|not ok/);
   });
 }
+
+test("a live launcher reads the caller's machine configuration, which other estate launchers never see", async () => {
+  const printConfigHome = ["-e", "process.stdout.write(process.env.XDG_CONFIG_HOME ?? '<default>')"];
+  const live = await runNodeWithMachineConfiguration(printConfigHome, {}, 10_000);
+  assert.equal(live.stdout, process.env.XDG_CONFIG_HOME ?? "<default>");
+  const estate = await runNode(printConfigHome, {}, 10_000);
+  assert.equal(estate.stdout, "/definitely/absent");
+});
+
+test("a live test whose worker had no credential fails saying so, with the worker's own failure", async () => {
+  for (const refusal of [
+    "[claude] agent 1 failed after 1 attempt — authentication-failure: claude authentication failed. Not logged in",
+    "  attempt 1 (authentication-failure): claude authentication failed. Not logged in",
+    "[codex] agent 2 (held) failed after 1 attempt — AppServerRequestError: turn notification failed (other): Missing environment variable: `GATEWAY_KEY`."
+  ]) {
+    await assert.rejects(
+      runNodeWithMachineConfiguration(["-e", `process.stderr.write(${JSON.stringify(`[phase] draft\n${refusal}\n`)})`], {}, 10_000),
+      (error: Error) => {
+        assert.match(error.message, /stopped for want of a credential.*worker_environment in \/.*config\.json/);
+        assert.ok(error.message.endsWith(refusal.trim()), error.message);
+        return true;
+      }
+    );
+  }
+  assert.equal(credentialRefusal("[claude] agent 1 failed after 1 attempt — claude-worker-lost: worker left the roster"), null);
+});

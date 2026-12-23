@@ -9,6 +9,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { assertAgentHadCredentials } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
 
@@ -66,6 +67,7 @@ for (const engine of ["claude", "codex"] as const) {
       } catch (error) {
         testFailed = true;
         t.diagnostic(JSON.stringify(runtime.lastAgentRecord()?.attempts.map(({ failure }) => failure)));
+        assertAgentHadCredentials(runtime.lastAgentRecord());
         throw error;
       } finally {
         // Release both probes whatever happened above, so a failed

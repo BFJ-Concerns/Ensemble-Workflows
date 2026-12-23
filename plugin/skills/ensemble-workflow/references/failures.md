@@ -112,7 +112,10 @@ handle the `null`.
 
 ## Deadlines
 
-Nothing has a deadline unless one is set.
+No call and no run has a deadline unless one is set; only git's work on an
+isolated worktree is limited by itself, to an hour for writing out the
+checkout and two minutes for each other step, and a step that passes its
+limit counts as a git failure.
 
 - `timeoutMs` on a call bounds each attempt. An expired attempt is a failed
   attempt like any other, and is retried. A call whose deadline should end

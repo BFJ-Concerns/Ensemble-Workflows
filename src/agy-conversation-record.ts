@@ -116,11 +116,12 @@ export interface AgyModelCalls {
   /** The conversation's own responses, without those it holds a copy of. */
   responses: AgyModelResponse[];
   /**
-   * The step after which the call for a response still due began, or null where
-   * none is due. One is due where the last response called a tool or a message
-   * follows it: agy ends a turn on a response that called none.
+   * The step of the response that ended the last turn, or null where that turn
+   * has not ended: agy ends one on a response that called no tool.
    */
-  due: number | null;
+  ended: number | null;
+  /** Whether a message of agy's own follows that response, so another turn has started. */
+  followedUp: boolean;
   /** The conversations of those agents. */
   started: string[];
 }
@@ -131,9 +132,8 @@ const AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the followi
 const WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 /** What agy tells a `swarm` worker started from another's conversation, after the copy of that conversation's steps. */
 const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-const WORKFLOW_AGENT = /^- \[agent:.*/gm;
-/** The conversation such a line names. Its label or answer can read the same, so each match may be the one; a name that is no conversation has no record. */
-const WORKFLOW_CONVERSATION = /: \w+ \(([\w-]+)\)/g;
+/** Such a line: the first line of the agent's prompt, how it ended, its conversation, and the start of its answer, which can read like any of them. */
+const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)/gm;
 
 /**
  * Reads every model call a conversation's record shows, whether or not agy
@@ -151,7 +151,7 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  const calls: AgyModelCalls = { responses: [], due: null, started: [] };
+  const calls: AgyModelCalls = { responses: [], ended: null, followedUp: false, started: [] };
   let after = -1;
   // A line still being written is left for a later read.
   for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
@@ -164,19 +164,21 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
     if (typeof step !== "object" || step === null) continue;
     const { type, content, step_index: at, tool_calls: tools } = step as { type?: unknown; content?: unknown; step_index?: unknown; tool_calls?: unknown };
     // agy counts a sent message before it asks the hook, and one of its own after: a call begun before a sent message was for an earlier one.
-    if (type === "USER_INPUT" && typeof at === "number") after = at;
-    if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") calls.due = after;
+    if (type === "USER_INPUT" && typeof at === "number") {
+      after = at;
+      calls.ended = null;
+    }
+    if (type === "SYSTEM_MESSAGE") calls.followedUp = true;
     if (type === "PLANNER_RESPONSE" && typeof at === "number") {
       calls.responses.push({ step: at, after });
       after = at;
-      calls.due = Array.isArray(tools) && tools.length > 0 ? at : null;
+      calls.ended = Array.isArray(tools) && tools.length > 0 ? null : at;
+      calls.followedUp = false;
     } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]!);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) {
-        for (const [line] of content.matchAll(WORKFLOW_AGENT)) calls.started.push(...[...line.matchAll(WORKFLOW_CONVERSATION)].map((match) => match[1]!));
-      }
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]!));
     }
   }
   return calls;

@@ -14610,7 +14610,7 @@ var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
     );
   }
 };
-var CapabilityStripUnsupportedError = class _CapabilityStripUnsupportedError extends AgentOptionRejectedError {
+var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
   constructor(engine, capability, detail, found = "before-dispatch") {
     super(
       `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` + (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") + "Remove the strip request, or use an engine that can enforce it."
@@ -14622,10 +14622,6 @@ var CapabilityStripUnsupportedError = class _CapabilityStripUnsupportedError ext
   engine;
   capability;
   detail;
-  /** The same refusal, met for a worker that had started. */
-  whileRunning() {
-    return new _CapabilityStripUnsupportedError(this.engine, this.capability, this.detail, "while-running");
-  }
 };
 var RemovedAgentOptionError = class extends AgentOptionRejectedError {
   constructor(option) {
@@ -26162,8 +26158,7 @@ async function readAgyConversationRecord(record, judged) {
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 var COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-var WORKFLOW_AGENT = /^- \[agent:.*/gm;
-var WORKFLOW_CONVERSATION = /: \w+ \(([\w-]+)\)/g;
+var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)/gm;
 async function readAgyModelCalls(record) {
   let text;
   try {
@@ -26172,7 +26167,7 @@ async function readAgyModelCalls(record) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
-  const calls = { responses: [], due: null, started: [] };
+  const calls = { responses: [], ended: null, followedUp: false, started: [] };
   let after = -1;
   for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
     let step;
@@ -26183,19 +26178,21 @@ async function readAgyModelCalls(record) {
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content, step_index: at2, tool_calls: tools } = step;
-    if (type === "USER_INPUT" && typeof at2 === "number") after = at2;
-    if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") calls.due = after;
+    if (type === "USER_INPUT" && typeof at2 === "number") {
+      after = at2;
+      calls.ended = null;
+    }
+    if (type === "SYSTEM_MESSAGE") calls.followedUp = true;
     if (type === "PLANNER_RESPONSE" && typeof at2 === "number") {
       calls.responses.push({ step: at2, after });
       after = at2;
-      calls.due = Array.isArray(tools) && tools.length > 0 ? at2 : null;
+      calls.ended = Array.isArray(tools) && tools.length > 0 ? null : at2;
+      calls.followedUp = false;
     } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) {
-        for (const [line2] of content.matchAll(WORKFLOW_AGENT)) calls.started.push(...[...line2.matchAll(WORKFLOW_CONVERSATION)].map((match) => match[1]));
-      }
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]));
     }
   }
   return calls;
@@ -26408,7 +26405,7 @@ var AgyStripGuard = class {
       this.#broken = true;
       return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
     };
-    if (lastTurn === "none" && (answered || metered)) return unchecked();
+    if (this.#broken || lastTurn === "none" && (answered || metered)) return unchecked();
     let own;
     try {
       own = await this.#ownCalls(recordOf(conversation), answered);
@@ -26416,7 +26413,9 @@ var AgyStripGuard = class {
       return unreadable(recordOf(conversation), error);
     }
     const last = own?.responses.at(-1)?.step ?? -1;
-    if (answered && !this.#showsAnswer(own) && !this.#dueLetThrough(conversation, own)) {
+    const ended = this.#answerEnd(own);
+    const nextLetThrough = (after) => this.#passed.get(conversation)?.some((steps) => steps > after) === true;
+    if (answered && (ended === null || own?.followedUp === true && !nextLetThrough(ended))) {
       return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = /* @__PURE__ */ new Set([conversation, ...this.#passed.keys()]);
@@ -26440,22 +26439,14 @@ var AgyStripGuard = class {
     const until = Date.now() + RECORD_MS;
     for (; ; ) {
       const calls = await readAgyModelCalls(record);
-      if (!answered || this.#showsAnswer(calls) || Date.now() >= until) return calls;
+      if (!answered || this.#answerEnd(calls) !== null && calls?.followedUp === false || Date.now() >= until) return calls;
       await delay3(20);
     }
   }
-  /** Whether a record of the worker's own conversation reaches the end of the turn that answered its last message. */
-  #showsAnswer(own) {
-    return own !== null && own.due === null && (own.responses.at(-1)?.step ?? -1) > this.#provenStep;
-  }
-  /**
-   * Whether the guard let through the call for the response a record still
-   * lacks: a `swarm` worker, which agy's reply does not wait for, can start a
-   * turn that is still running once agy has replied.
-   */
-  #dueLetThrough(conversation, own) {
-    const due = own?.due ?? null;
-    return due !== null && this.#passed.get(conversation)?.some((steps) => steps > due) === true;
+  /** The step of the response that ended the turn answering the last message, or null where a record of the worker's own conversation does not reach it. */
+  #answerEnd(own) {
+    const ended = own?.ended ?? null;
+    return ended !== null && ended > this.#provenStep ? ended : null;
   }
   async #judge({ conversation, invocation, steps, workspaces }, gone) {
     if (invocation > 0) return this.#letThrough(conversation, steps);
@@ -26608,7 +26599,9 @@ var AgyStripPreparer = class {
       await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
-      if (error instanceof CapabilityStripUnsupportedError) throw found === "while-running" ? error.whileRunning() : error;
+      if (error instanceof CapabilityStripUnsupportedError) {
+        throw found === "while-running" ? new CapabilityStripUnsupportedError(error.engine, error.capability, error.detail, found) : error;
+      }
       if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
       throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : void 0);

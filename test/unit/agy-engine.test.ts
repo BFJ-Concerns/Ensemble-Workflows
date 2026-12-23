@@ -556,6 +556,16 @@ const untilPrompted = (agent: ReturnType<typeof inProcessAgent>): Promise<void> 
   return agent.prompts.length === 1;
 });
 
+/** Waits until nothing holds the named pipe open to read: a writer can open one only while something does. */
+const untilUnread = (pipe: string): Promise<void> => until(() => {
+  try {
+    closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
+    return false;
+  } catch {
+    return true;
+  }
+});
+
 const command = (toolCallId: string): Record<string, unknown> => ({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
 const ended = (toolCallId: string): Record<string, unknown> => ({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
 const OCCUPANCY = { sessionUpdate: "usage_update", used: 500, size: 1000 };
@@ -687,7 +697,7 @@ test("a notice whose words are still being looked up when its turn ends does not
   await until(() => agent.prompts.length === 2);
   agent.update(command("another"));
   closeSync(writer!);
-  await readFile(record);
+  await untilUnread(pipe);
   for (let turns = 0; turns < 20; turns += 1) await flush();
   assert.equal(agent.cancels(), 0);
   agent.update(ended("another"));
@@ -726,7 +736,7 @@ test("a notice still being looked up when its wait ends does not cancel the mess
   t.mock.timers.tick(2_000);
   await until(() => agent.prompts.length === 2);
   closeSync(writer!);
-  await readFile(record);
+  await untilUnread(pipe);
   for (let turns = 0; turns < 20; turns += 1) await flush();
   assert.equal(agent.cancels(), 0);
   agent.update(say("Done.").update);

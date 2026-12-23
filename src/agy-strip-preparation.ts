@@ -248,7 +248,7 @@ export class AgyStripGuard {
       this.#broken = true;
       return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
     };
-    if (lastTurn === "none" && (answered || metered)) return unchecked();
+    if (this.#broken || (lastTurn === "none" && (answered || metered))) return unchecked();
     let own: AgyModelCalls | null;
     try {
       own = await this.#ownCalls(recordOf(conversation), answered);
@@ -256,7 +256,10 @@ export class AgyStripGuard {
       return unreadable(recordOf(conversation), error);
     }
     const last = own?.responses.at(-1)?.step ?? -1;
-    if (answered && !this.#showsAnswer(own) && !this.#dueLetThrough(conversation, own)) {
+    const ended = this.#answerEnd(own);
+    // A `swarm` worker, which agy's reply does not wait for, can start a turn that is still running once agy has replied.
+    const nextLetThrough = (after: number): boolean => this.#passed.get(conversation)?.some((steps) => steps > after) === true;
+    if (answered && (ended === null || (own?.followedUp === true && !nextLetThrough(ended)))) {
       return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = new Set([conversation, ...this.#passed.keys()]);
@@ -283,24 +286,15 @@ export class AgyStripGuard {
     const until = Date.now() + RECORD_MS;
     for (;;) {
       const calls = await readAgyModelCalls(record);
-      if (!answered || this.#showsAnswer(calls) || Date.now() >= until) return calls;
+      if (!answered || (this.#answerEnd(calls) !== null && calls?.followedUp === false) || Date.now() >= until) return calls;
       await delay(20);
     }
   }
 
-  /** Whether a record of the worker's own conversation reaches the end of the turn that answered its last message. */
-  #showsAnswer(own: AgyModelCalls | null): boolean {
-    return own !== null && own.due === null && (own.responses.at(-1)?.step ?? -1) > this.#provenStep;
-  }
-
-  /**
-   * Whether the guard let through the call for the response a record still
-   * lacks: a `swarm` worker, which agy's reply does not wait for, can start a
-   * turn that is still running once agy has replied.
-   */
-  #dueLetThrough(conversation: string, own: AgyModelCalls | null): boolean {
-    const due = own?.due ?? null;
-    return due !== null && this.#passed.get(conversation)?.some((steps) => steps > due) === true;
+  /** The step of the response that ended the turn answering the last message, or null where a record of the worker's own conversation does not reach it. */
+  #answerEnd(own: AgyModelCalls | null): number | null {
+    const ended = own?.ended ?? null;
+    return ended !== null && ended > this.#provenStep ? ended : null;
   }
 
   async #judge({ conversation, invocation, steps, workspaces }: AgyModelCall, gone: AbortSignal): Promise<boolean> {
@@ -497,7 +491,9 @@ export class AgyStripPreparer {
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       // The look's own process speaks of itself as a worker that never started.
-      if (error instanceof CapabilityStripUnsupportedError) throw found === "while-running" ? error.whileRunning() : error;
+      if (error instanceof CapabilityStripUnsupportedError) {
+        throw found === "while-running" ? new CapabilityStripUnsupportedError(error.engine, error.capability, error.detail, found) : error;
+      }
       if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
       throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : undefined);

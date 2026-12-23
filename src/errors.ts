@@ -913,11 +913,6 @@ export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
         "Remove the strip request, or use an engine that can enforce it."
     );
   }
-
-  /** The same refusal, met for a worker that had started. */
-  whileRunning(): CapabilityStripUnsupportedError {
-    return new CapabilityStripUnsupportedError(this.engine, this.capability, this.detail, "while-running");
-  }
 }
 
 export class RemovedAgentOptionError extends AgentOptionRejectedError {

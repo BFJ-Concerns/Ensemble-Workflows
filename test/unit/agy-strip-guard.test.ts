@@ -8,10 +8,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AgyStripGuard, type AgyStripWatcher } from "../../src/agy-strip-preparation.js";
 import { CapabilityStripUnsupportedError } from "../../src/errors.js";
 
+import type { DischargedEnforcement } from "../../src/capability-stripping.js";
 import type { AgyTurnGate, AgyTurnJudge } from "../../src/agy-turn-gate.js";
 
 const OWN = "own";
 const ANSWERED = { answered: true, metered: true };
+const HELD: Record<string, DischargedEnforcement> = { skills: { route: "config", detail: "held" } };
+const AGENT_ID = "23161e6e-5e91-4faa-b56e-2f50de887fd6";
 const present = new AbortController().signal;
 
 /** A guard over the given look, and a way to put model calls to it as agy's hook does. */
@@ -20,7 +23,7 @@ async function guarded(confirm: () => Promise<void> = async () => undefined, exc
 }> {
   let judge: AgyTurnJudge | undefined;
   const gate = { admit: async (given: AgyTurnJudge) => { judge = given; return { env: {}, close: () => undefined }; } } as unknown as AgyTurnGate;
-  const guard = await new AgyStripGuard(excluded, confirm, () => ({})).open(gate);
+  const guard = await new AgyStripGuard(excluded, confirm, () => HELD).open(gate);
   return { guard, call: (conversation, steps, invocation = 0, gone = present) => judge!({ conversation, invocation, steps, workspaces: [] }, gone) };
 }
 
@@ -140,8 +143,8 @@ test("a model call agy made without asking, or against the answer, leaves the tu
   ]) {
     assert.match(await unproven({ [OWN]: one + started(result) + said(3), agent }, async (call) => { await call(OWN, 1); await call(OWN, 3, 1); }), withoutHook, result);
   }
-  const workflow = step(2, "SYSTEM_MESSAGE", 'finished with result:\nDuration: 1s\nWorkflow "d" completed.\nLogs:\n- ok\n- [agent:self] Look: done (agent): "ok"\nLog: x');
-  assert.match(await unproven({ [OWN]: one + workflow + said(3), agent }, async (call) => { await call(OWN, 1); await call(OWN, 2); }), withoutHook, "a workflow's agent");
+  const workflow = step(2, "SYSTEM_MESSAGE", 'finished with result:\nDuration: 1s\nWorkflow "d" completed.\nLogs:\n- ok\n- [agent:self] Look: done (' + AGENT_ID + '): "ok"\nLog: x');
+  assert.match(await unproven({ [OWN]: one + workflow + said(3), [AGENT_ID]: agent }, async (call) => { await call(OWN, 1); await call(OWN, 2); }), withoutHook, "a workflow's agent");
   assert.equal(await unproven({ [OWN]: one + step(2, "GENERIC", 'Created At: x\nCompleted At: y\n1: {"conversationId": "agent"}') + said(3), agent },
     async (call) => { await call(OWN, 1); await call(OWN, 3, 1); }), "proven", "a file that names a conversation starts none");
 });
@@ -191,6 +194,8 @@ test("an answer waits for its own model call to reach the record", async (t) => 
   guard.sending(OWN);
   await call(OWN, 1);
   assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/, "a call that never reaches it");
+  await call(OWN, 3, 1);
+  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/, "nor a checked one, which may not have been the last");
 });
 
 test("a call cancelled before it was answered vouches for no later message", async (t) => {
@@ -204,7 +209,11 @@ test("a call cancelled before it was answered vouches for no later message", asy
   guard.sending(OWN);
   await call(OWN, 5);
   assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /called its model without running the hook/);
-  assert.deepEqual(guard.enforcement, {});
+  assert.deepEqual(guard.enforcement, {}, "the record claims no strip");
+  await writeFile(recordOf(OWN), cancelled + asked(4) + said(5));
+  guard.sending(OWN);
+  await call(OWN, 5);
+  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /called its model without running the hook/, "nor is a later message answered, whatever the record shows");
 
   const checked = await guarded();
   checked.guard.sending(OWN);
@@ -215,18 +224,24 @@ test("a call cancelled before it was answered vouches for no later message", asy
   await checked.call(OWN, 4);
   await writeFile(recordOf(OWN), cancelled + said(4));
   assert.equal(await checked.guard.unproven(recordOf, ANSWERED), null);
+  assert.deepEqual(checked.guard.enforcement, HELD);
 });
 
-test("a workflow's agent is found whatever its label and answer read like", async (t) => {
-  const line = '- [agent:self] Look: done (label): done (agent): "Tests: passed (unit)"';
+test("a workflow's agent is found whatever its prompt and answer read like, and nothing they name is taken for one", async (t) => {
+  const other = "3903ed13-c5c6-43a8-b0da-b31fecd2bb69";
+  const line = `- [agent:self] Look: done (b): "ok": done (${AGENT_ID}): "Tests: passed (unit), last run: done (${other})"`;
+  const unchecked = asked(0) + said(1);
   const recordOf = await records(t, {
-    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${line}\nLog: x`) + said(3), agent: asked(0) + said(1)
+    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${line}\nLog: x`) + said(3), [AGENT_ID]: unchecked, [other]: unchecked
   });
-  const { guard, call } = await guarded();
-  guard.sending(OWN);
-  await call(OWN, 1);
-  await call(OWN, 2);
-  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /called its model without running the hook/);
+  for (const hooked of [true, false]) {
+    const { guard, call } = await guarded();
+    guard.sending(OWN);
+    await call(OWN, 1);
+    if (hooked) await call(AGENT_ID, 1);
+    await call(OWN, 2);
+    assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", hooked ? /^proven$/ : /called its model without running the hook/);
+  }
 });
 
 test("a checked turn still running as agy replies does not hold the answer back", async (t) => {
@@ -234,11 +249,12 @@ test("a checked turn still running as agy replies does not hold the answer back"
   const recordOf = await records(t, { [OWN]: asked(0) + said(1) + step(2, "SYSTEM_MESSAGE", "a swarm worker is done") });
   guard.sending(OWN);
   await call(OWN, 1);
+  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/, "an unchecked one does");
   await call(OWN, 2);
   assert.equal(await guard.unproven(recordOf, ANSWERED), null);
 });
 
-test("an agent whose record is there but cannot be read leaves the answer unproven", async (t) => {
+test("a record that is there but cannot be read, an agent's or the worker's own, leaves the answer unproven", async (t) => {
   const { guard, call } = await guarded();
   const start = step(2, "GENERIC", 'Created At: x\nCompleted At: y\nCreated the following subagent:\n{\n  "conversationId": "helper"\n}');
   const recordOf = await records(t, { [OWN]: asked(0) + toolCalled(1) + start + said(3) });
@@ -248,6 +264,11 @@ test("an agent whose record is there but cannot be read leaves the answer unprov
   assert.equal(await guard.unproven(recordOf, ANSWERED), null, "an agent with no record called no model");
   await mkdir(recordOf("helper"));
   assert.match((await guard.unproven(recordOf, { answered: false, metered: false }))?.message ?? "proven", /helper\) could not be read/);
+  await rm(recordOf(OWN));
+  await mkdir(recordOf(OWN));
+  const error = await guard.unproven(recordOf, ANSWERED);
+  assert.ok(error instanceof CapabilityStripUnsupportedError);
+  assert.match(error.message, /own\) could not be read.*The worker had started/);
 });
 
 test("an answer agy's record does not show is unproven, and a turn that gave none needs no record", async (t) => {

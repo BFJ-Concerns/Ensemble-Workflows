@@ -62,3 +62,9 @@ test("an install carries the skill and nothing else a tool would load", () => {
   assert.deepEqual(readdirSync(path.join(pluginRoot, ".claude-plugin")), ["plugin.json"]);
   assert.deepEqual(readdirSync(path.join(pluginRoot, ".codex-plugin")), ["plugin.json"]);
 });
+
+test("the launcher's error classes keep the names a run record gives them", () => {
+  // An error takes its recorded name from its class, which the bundler renames where the class refers to itself.
+  const launcher = readFileSync(path.join(pluginRoot, "skills", skillName, "scripts/ensemble.mjs"), "utf8");
+  assert.deepEqual(launcher.match(/\bclass _\w+ extends \w*Error\b/g), null);
+});

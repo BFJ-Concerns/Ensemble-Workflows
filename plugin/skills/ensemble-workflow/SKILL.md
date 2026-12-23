@@ -339,7 +339,8 @@ whatever this would have chosen.
 
 ## When a call fails
 
-Once a worker has spawned, a failed call is a value, not an exception. After
+Once a worker has spawned, a failed call is a value, not an exception, save
+for an `agy` `skills` strip found not to hold, which throws. After
 its attempts are spent (three by default, each retry told what was wrong
 with the last) the call resolves `null`, and stderr reports
 `[<engine>] agent <id> (<label>) failed after N attempts` with the cause.

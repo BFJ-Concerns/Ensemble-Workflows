@@ -700,7 +700,8 @@ is an availability failure, so a remaining fallback entry runs instead.
 - zcode prints its listing and exits 1 when one provider's listing fails (a
   NanoGPT listing that timed out, say); that listing still serves, and serves
   the rest of the run: Ensemble reads the listing once per run, so a provider
-  that did not answer costs that wait once.
+  that did not answer costs that wait once. It is read again only to learn why
+  zcode called a run's provider or model unknown.
 - A `zcode` or `opencode` command that cannot be started (its executable
   gone or not executable, or the system refusing the spawn), or an `opencode`
   whose `--version` fails, is refused as its substrate
@@ -1408,7 +1409,8 @@ which fails the run if uncaught, and one that has had a worker resolves
 `null`. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
-to sign in through `agy`. A credential the model provider refuses is
+to sign in through `agy`. A sign-in that agy could not renew in an outage
+is a provider [out of reach](#agy-workers) instead. A credential the model provider refuses is
 recorded on every engine as `authentication-failure`, with the engine's
 diagnostic and a recovery step: `codex login` or checking the credentials
 configured for the model provider on Codex, `claude auth login`,
@@ -1429,7 +1431,10 @@ failure even when a retry-promise bound ends the turn. A dead or unstartable sub
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
 listing lacks, record `model-not-found` with a hint to choose an available
-model and retain the normal attempt bound. zcode's refusal of a reasoning
+model and retain the normal attempt bound. zcode lists nothing for a provider
+that refuses its key, and so calls it unknown: when zcode refuses a run in that
+way, Ensemble reads `zcode models` again, and a listing refused with an HTTP
+401 makes the failure an `authentication-failure`. zcode's refusal of a reasoning
 level it does not hold for the model settles the call like any provider
 refusal of a level.
 
@@ -1868,7 +1873,13 @@ signed in to, and the `agy` binary is found on the worker environment's
   its model list. A call that names a model or an effort is then refused in
   the same way, as an `AgyProviderUnreachableError` under
   `agy.provider-unreachable`. A call that names neither is sent, and agy
-  ends its turn in a notice, below.
+  ends its turn in a notice, below. agy also says that a sign-in is required
+  where its own has expired and agy could not renew it because the provider
+  was out of reach or answered with an error. Where nothing answers at all,
+  agy can take longer than Ensemble waits for a session. Its log tells these
+  from a sign-in the provider refused, and the refusal is an
+  `AgyProviderUnreachableError` too, whatever the call names: signing in
+  again is not what mends it.
 - **Effort:** when agy's listing supplies the model's canonical levels
   for [effort resolution](#per-engine-behaviour), Ensemble clamps the
   request to the nearest listed level within the machine bounds. It
@@ -1915,7 +1926,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   is lost. A deadline records `agy.deadline` (unclassified). A whitespace
   stop records `WhitespaceStreamError` with class and rule `output`.
 - **Failures agy returns:** a prompt refused for want of a sign-in
-  (`agy-sign-in-required`, `agy.sign-in-required`) and a worker process
+  (`agy-sign-in-required`, `agy.sign-in-required`), or for one an
+  outage kept agy from renewing (`agy-provider-unreachable`,
+  `agy.provider-unreachable`), and a worker process
   that ended mid-turn (`agy-worker-lost`, `agy.worker-lost`) are
   availability; a turn agy itself ended other than normally — a refusal, a
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is

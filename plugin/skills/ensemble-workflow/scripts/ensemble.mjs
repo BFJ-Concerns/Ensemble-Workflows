@@ -20753,7 +20753,7 @@ function diagnosedCause(evidence) {
   if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(failure.message, diagnostics)) {
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
@@ -20788,7 +20788,7 @@ function diagnosedCause(evidence) {
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && /^zcode run failed: Unknown (?:model|provider) "/.test(failure.message)) {
+  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeUnlistedRefusal(failure.message)) {
     return { kind: "model-not-found", message: `ZCode does not list the model: name a provider and model as \`zcode models\` prints them, spelt provider/model. Engine diagnostic: ${failure.message}` };
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic" && (status == null || status === 400 || status === 404) && /\bunknown provider for model\s+\S+/i.test(failure.message)) {
@@ -20946,7 +20946,13 @@ var ZCODE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["provider_not_configured", "zcode.provider-not-configured"],
   ["insufficient_quota", "zcode.quota"]
 ]);
-function isZCodeCredentialFailure(diagnostics) {
+function isZCodeUnlistedRefusal(message) {
+  return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
+}
+function isZCodeCredentialFailure(message, diagnostics) {
+  if (isZCodeUnlistedRefusal(message)) {
+    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
   const code = objectField(turnError, "code");
@@ -21002,7 +21008,7 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
-  // agy could not fetch its model list, so nothing the call asked for could be set.
+  // An outage kept agy from renewing its sign-in, or agy could not fetch its model list, so nothing the call asked for could be set.
   ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
@@ -21017,7 +21023,7 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
   // agy reported its provider's server error, past its own retries.
   ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
-  // agy lost its connection past its own retries, or had no model to run on because it could not fetch its list.
+  // agy lost its connection past its own retries, could not renew its sign-in for an outage, or had no model to run on because it could not fetch its list.
   ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
@@ -28841,6 +28847,8 @@ function readError(form, words) {
   return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
 }
 var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
+var RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
+var UNJUDGED_RENEWAL = /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
 var AgyServerLog = class {
   #directory;
   #pid;
@@ -28862,16 +28870,32 @@ var AgyServerLog = class {
   }
   /** The provider's error that last failed the turn, or null where the log shows none. */
   async turnError() {
-    let log;
+    const words = [...(await this.#read()).matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
+  }
+  /**
+   * agy's words for its last failed renewal of its sign-in, where the
+   * provider was out of reach or answered with an error; null where the
+   * provider refused the sign-in or the log shows no renewal. Read from the
+   * server's start where no turn has begun.
+   */
+  async renewalOutage() {
+    let expired = false;
+    let failed = null;
+    for (const [, loadedExpired, words] of (await this.#read()).matchAll(RENEWAL)) {
+      if (loadedExpired !== void 0) expired = loadedExpired === "true";
+      else if (words !== void 0 && (expired || words.startsWith("token refresh"))) failed = words;
+    }
+    return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
+  }
+  /** What the log holds since the turn began; empty where it cannot be read. */
+  async #read() {
     try {
       const file = await this.#file();
-      if (file === null) return null;
-      log = (await readFile12(file)).subarray(this.#turnStart).toString("utf8");
+      return file === null ? "" : (await readFile12(file)).subarray(this.#turnStart).toString("utf8");
     } catch {
-      return null;
+      return "";
     }
-    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
   async #file() {
@@ -29110,7 +29134,8 @@ var AgyWorker = class _AgyWorker {
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, with its `AgyProviderUnreachableError`
-   * where a setting was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
+   * where an outage kept agy from renewing its sign-in, or where a setting
+   * was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
@@ -29157,7 +29182,12 @@ var AgyWorker = class _AgyWorker {
       settings.guard?.close();
       await client.close();
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
-      if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
+      const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
+      if (signInRefused || error instanceof AcpRequestTimeoutError) {
+        const outage = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalOutage();
+        if (outage !== null) throw new AgyProviderUnreachableError(signInNotRenewed(error, outage), error);
+      }
+      if (signInRefused) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
       throw refusal(`${AGY_ACP} opened no session in ${settings.cwd}`, error);
@@ -29398,6 +29428,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     finalText: "",
     notice: null,
     loggedError: null,
+    renewalOutage: null,
     written: new MessageTexts(),
     startedAt,
     firstDeltaAt: null,
@@ -29589,6 +29620,9 @@ async function runTurn(worker, sent, timeoutMs, context) {
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
+  if (ending.kind === "rejected" && ending.error.code === AGY_AUTHENTICATION_REQUIRED) {
+    turn.renewalOutage = await worker.log.renewalOutage();
+  }
   return turn;
 }
 function safely(observe2) {
@@ -29738,6 +29772,10 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       return evidence;
     }
     case "rejected":
+      if (turn.renewalOutage !== null) {
+        evidence.attemptFailure = { kind: "agy-provider-unreachable", message: signInNotRenewed(ending.error, turn.renewalOutage) };
+        return evidence;
+      }
       evidence.attemptFailure = ending.error.code === AGY_AUTHENTICATION_REQUIRED ? { kind: "agy-sign-in-required", message: `agy refused the prompt for want of a sign-in (run \`agy\` and sign in): ${ending.error.message}` } : { kind: "agy-prompt-error", message: ending.error.message };
       return evidence;
     case "invalid-reply":
@@ -29758,6 +29796,10 @@ var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i
 var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
 var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
 var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+function signInNotRenewed(failed, outage) {
+  const why = outage.startsWith("token refresh failed: oauth2: ") ? "answered with an error" : "could not be reached";
+  return `agy could not renew its sign-in because its provider ${why}: ${failed.message} (in agy's log: ${outage})`;
+}
 function isProviderOutage(error, words) {
   return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
 }
@@ -32135,17 +32177,21 @@ function zcodeRunArguments(options) {
 }
 var ZCodeListing = class {
   #levels = /* @__PURE__ */ new Map();
+  #failures;
   /**
-   * Whether zcode read every provider's listing. A provider whose listing
-   * failed (zcode reports `"status": "failed"`, as a NanoGPT listing that
-   * timed out does, and exits 1) has no models here.
+   * `failures` gives, by provider, zcode's reason for each listing it could
+   * not read (`"status": "failed"`, as for a NanoGPT listing that timed
+   * out). Such a provider has no models here beyond those configured by name.
    */
-  complete;
-  constructor(models, complete = true) {
+  constructor(models, failures) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.complete = complete;
+    this.#failures = failures;
+  }
+  /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
+  failure(provider) {
+    return this.#failures.get(provider);
   }
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
@@ -32176,8 +32222,8 @@ function parseZCodeListing(stdout) {
       reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : []
     }] : []
   );
-  const complete = !Array.isArray(parsed2.listings) || parsed2.listings.every((listing) => !isRecord3(listing) || listing.status === void 0 || listing.status === "read");
-  return new ZCodeListing(models, complete);
+  const failures = (Array.isArray(parsed2.listings) ? parsed2.listings : []).flatMap((listing) => isRecord3(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string" ? [[listing.provider, listing.reason]] : []);
+  return new ZCodeListing(models, new Map(failures));
 }
 function defaultZCodeReasoningLevel(levels2) {
   if (levels2 === void 0 || levels2.length === 0) return void 0;
@@ -32528,6 +32574,14 @@ function supportedLevelsOfRefusal(message) {
   const levels2 = match[1].split(",").map((level) => level.trim()).filter((level) => level.length > 0);
   return levels2.length === 0 ? null : levels2;
 }
+async function listingFailureBehind(refusal2, settings, signal) {
+  if (refusal2 === null || !isZCodeUnlistedRefusal(refusal2.message) || signal.aborted) return null;
+  try {
+    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+  } catch {
+    return null;
+  }
+}
 async function runZCodeAttempt(settings, request) {
   const stops = [];
   const startedAt = Date.now();
@@ -32590,6 +32644,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   }
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
+  const failure = evidence.failure(run);
+  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,
@@ -32601,7 +32657,11 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     transcripts: evidence.transcripts,
     ...evidence.resolvedModel !== null ? { resolvedModel: evidence.resolvedModel } : {},
     ...evidence.resolvedEffort !== null ? { resolvedEffort: evidence.resolvedEffort } : {},
-    diagnostics: { zcode: { ...evidence.diagnostics(run), ...taskFileDiagnostics(request.taskFile) } }
+    diagnostics: { zcode: {
+      ...evidence.diagnostics(run),
+      ...listingFailure !== null ? { listing_failure: { provider: selection.provider, reason: listingFailure } } : {},
+      ...taskFileDiagnostics(request.taskFile)
+    } }
   };
   if (request.signal.aborted) {
     throw attachWorkerExitStatus(attachPartialWorkerText(new EngineShutdownError("zcode"), text), workerExit);
@@ -32616,7 +32676,9 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
     throw attachWorkerExitStatus(attachPartialWorkerText(error, text), workerExit);
   }
-  const failure = evidence.failure(run);
+  if (failure !== null && listingFailure !== null) {
+    failure.message += ` (\`zcode models\` could not list provider ${JSON.stringify(selection.provider)}: ${listingFailure})`;
+  }
   return {
     result: failure === null ? { ...base, text: evidence.answer } : { ...base, attemptFailure: failure, workerExit },
     sessionId: evidence.sessionId,

@@ -47,8 +47,27 @@ function readError(form: RegExp, words: string): AgyReportedError | null {
 const FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
 
 /**
- * The log agy's server keeps, read for the error behind a notice. The notice
- * can leave out the provider's status and name: agy 1.6.3 gives only the
+ * What agy 1.6.3 logs of renewing its stored sign-in: the sign-in it loaded,
+ * and whether that has expired, then how each attempt to renew it failed. It
+ * gives an attempt 15 seconds and moves on, and may log that attempt's own
+ * failure only after it has answered the client, or never.
+ */
+const RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
+
+/**
+ * The failed renewals that leave the sign-in unjudged: a request that got no
+ * answer (`due to network error`, or a bare `Post "…"` for a timeout, a proxy
+ * that cannot get through or a certificate agy does not trust), one agy
+ * stopped waiting for, and an answer that is not the token service's word on
+ * the sign-in, such as a 5xx or a portal's page. The service refuses a
+ * sign-in by an OAuth error code (`oauth2: "invalid_grant" …`).
+ */
+const UNJUDGED_RENEWAL =
+  /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
+
+/**
+ * The log agy's server keeps, read for the error behind a notice and for
+ * why a sign-in was not renewed. The notice can leave out the provider's status and name: agy 1.6.3 gives only the
  * message of a JSON error that reaches it through a model gateway
  * (`AGY_LLM_GATEWAY_URL`), so a 500 and a 400 can read the same, and puts
  * words of its own in place of any 504. It logs both for every failed turn.
@@ -80,16 +99,35 @@ export class AgyServerLog {
 
   /** The provider's error that last failed the turn, or null where the log shows none. */
   async turnError(): Promise<AgyReportedError | null> {
-    let log: string;
+    const words = [...(await this.#read()).matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
+  }
+
+  /**
+   * agy's words for its last failed renewal of its sign-in, where the
+   * provider was out of reach or answered with an error; null where the
+   * provider refused the sign-in or the log shows no renewal. Read from the
+   * server's start where no turn has begun.
+   */
+  async renewalOutage(): Promise<string | null> {
+    let expired = false;
+    let failed: string | null = null;
+    for (const [, loadedExpired, words] of (await this.#read()).matchAll(RENEWAL)) {
+      if (loadedExpired !== undefined) expired = loadedExpired === "true";
+      // agy gives up in the same words on a keyring that will not open, where it loaded no sign-in.
+      else if (words !== undefined && (expired || words.startsWith("token refresh"))) failed = words;
+    }
+    return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
+  }
+
+  /** What the log holds since the turn began; empty where it cannot be read. */
+  async #read(): Promise<string> {
     try {
       const file = await this.#file();
-      if (file === null) return null;
-      log = (await readFile(file)).subarray(this.#turnStart).toString("utf8");
+      return file === null ? "" : (await readFile(file)).subarray(this.#turnStart).toString("utf8");
     } catch {
-      return null;
+      return "";
     }
-    const words = [...log.matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === undefined ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
   }
 
   /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */

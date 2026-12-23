@@ -1462,7 +1462,9 @@ signed in to, and the `agy` binary is found on the worker environment's
   calls alike, and the notice is never the call's answer. A worker that
   writes a line of the same form has answered: after a worker's message agy
   reports the model's usage or records the message as the model's, and it
-  does neither for a notice of its own.
+  does neither for a notice of its own. agy sends the notice at once even
+  while the worker's shell commands still run. The attempt fails then too,
+  without waiting for them or for a follow-up, and Ensemble cancels them.
   - A quota or prepaid balance used up (`agy-quota-reached`,
     `agy.quota-reached`) is availability, so the call moves to its next
     chain entry. With none left it retries within the attempt bound and

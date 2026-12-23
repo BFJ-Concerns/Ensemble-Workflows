@@ -39,6 +39,8 @@ interface AgentScript {
   agentsFail?: true | "signed-in";
   hooks?: "never" | "unheeded" | "signed-out";
   addsFirst?: string;
+  afterReply?: Record<string, unknown>[];
+  onCancel?: Record<string, unknown>[];
   launches?: string;
 }
 
@@ -844,6 +846,86 @@ test("agy's notice in the automatic follow-up ends the attempt, though no usage 
   await flush();
   t.mock.timers.tick(1_000);
   assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
+});
+
+for (const after of ["the message", "a follow-up"]) {
+  for (const text of [QUOTA_NOTICES[1]!, "Our servers are experiencing high traffic right now, please try again in a minute.", "bad"]) {
+    test(`agy's notice ${JSON.stringify(text.slice(0, 12))} in place of ${after} fails a held turn at once while a command still runs, and the command is cancelled`, async (t) => {
+      const agent = inProcessAgent(t, { ignoreCancel: true });
+      const adapter = new AgyEngineAdapter({ commands: agent.commands });
+      t.after(() => adapter.close());
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const session = adapter.createSession({ cwd: process.cwd(), timeoutMs: 8_000 }, { onLost: () => assert.fail("the held session was lost") });
+      const pending = session.beginTurn("run commands", {}).runAttempt({ attempt: 1 });
+      await until(() => agent.prompts.length === 1);
+      for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
+      if (after === "the message") {
+        agent.update(notice(text).update);
+        agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+      } else {
+        agent.prompts[0]?.answer("end_turn", { totalTokens: 42 });
+        await flush();
+        agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+        agent.update(notice(text).update);
+        await flush();
+        t.mock.timers.tick(250);
+      }
+      await until(() => agent.cancels() === 1);
+      for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+      const result = await pending;
+      const kind = text === "bad" ? "agy-turn-error" : text === QUOTA_NOTICES[1] ? "agy-quota-reached" : "agy-overloaded";
+      assert.equal(result.attemptFailure?.kind, kind);
+      assert.ok(result.attemptFailure?.message.includes(text));
+      assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
+      assert.equal(result.transcripts?.[0]?.partial, undefined, "agy ended the turn itself");
+
+      const next = session.beginTurn("next", {}).runAttempt({ attempt: 1 });
+      await until(() => agent.prompts.length === 2);
+      agent.update(say("Still here.").update);
+      agent.prompts[1]?.answer("end_turn");
+      assert.equal((await next).text, "Still here.");
+      assert.equal(agent.started(), 1);
+    });
+  }
+}
+
+test("a notice keeps standing when a command ends before agy's reply", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[
+    tool("t1"), notice(QUOTA_NOTICES[1]!), { update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" } }, UNMETERED
+  ]] }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+  assert.equal(runtime.lastAgentRecord()?.attempts?.[0]?.failure?.kind, "agy-quota-reached");
+});
+
+test("a worker's own warning line does not end the wait for its running command", async (t) => {
+  const command = { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" };
+  const { runtime } = await scriptedRuntime(t, {
+    record: { bound: 192_000, modelMessage: "\n⚠ Still running.\n" },
+    turns: [[
+      { update: command }, notice("Still running."), UNMETERED
+    ]],
+    afterReply: [
+      { update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed" } },
+      say("All done."), { update: { sessionUpdate: "usage_update", used: 109, size: 1000 } }
+    ]
+  }, 1);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "All done.");
+});
+
+test("a quota agy reaches while a command runs steps a text and a schema call to the next chain entry", async (t) => {
+  const command = { update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "long", status: "in_progress" } };
+  const { adapter } = await scriptedAdapter(t, {
+    turns: [1, 2].map(() => [command, notice(QUOTA_NOTICES[1]!), UNMETERED]),
+    onCancel: [{ update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "failed" } }], counter: await turnCounter(t)
+  });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, answeringCodex]) });
+  t.after(() => runtime.close());
+  const fallback = [{ engine: "codex" as const, model: "m" }];
+  assert.equal(await runtime.agent("go", { engine: "agy", fallback }), "from codex");
+  await runtime.agent("go", { engine: "agy", fallback, schema: { type: "string" } }).catch(() => undefined);
+  const attempts = runtime.lastAgentRecord()?.attempts;
+  assert.equal(attempts?.[0]?.failure?.kind, "agy-quota-reached");
+  assert.equal(attempts?.length, 2, "the schema call reached its next entry");
 });
 
 test("command completion resets the silence bound before a missing automatic follow-up", async (t) => {

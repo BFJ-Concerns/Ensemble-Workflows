@@ -10,7 +10,9 @@
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
 //     agentsFail?: true | "signed-in", hooks?: "never" | "unheeded" | "signed-out",
-//     addsFirst?: path, launches?: path }
+//     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
+// `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
+// custom `result` and at each session/cancel: a background command's end.
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
@@ -219,6 +221,8 @@ function recordUserInput(sessionId, prompt, bound) {
   ].map((step) => `${JSON.stringify(step)}\n`).join(""));
 }
 
+const sendUpdates = (sessionId, steps) => steps.forEach((step) => process.stdout.write(update(sessionId, step.update)));
+
 async function playTurn(id, sessionId, prompt, steps) {
   const session = sessions.get(sessionId);
   let stopReason = "end_turn";
@@ -249,7 +253,11 @@ async function playTurn(id, sessionId, prompt, steps) {
     if (step.exit !== undefined) process.exit(step.exit);
     if (step.stop !== undefined) stopReason = step.stop;
     if (step.error !== undefined) return send({ id, error: step.error });
-    if (step.result !== undefined) return send({ id, result: step.result });
+    if (step.result !== undefined) {
+      send({ id, result: step.result });
+      if (script.afterReply !== undefined) setTimeout(() => sendUpdates(sessionId, script.afterReply), 50);
+      return;
+    }
     if (step.permission !== undefined) {
       const requestId = String(++nextRequestId);
       const answered = new Promise((resolve) => awaitingClient.set(requestId, resolve));
@@ -318,6 +326,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (method === "session/cancel") {
     if (session !== undefined) session.cancelRequested = true;
+    sendUpdates(params.sessionId, script.onCancel ?? []);
     return session?.cancelled?.();
   }
   send({ id, error: { code: -32601, message: `Method not found: ${method}` } });

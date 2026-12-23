@@ -389,6 +389,12 @@ class AgyWorker {
     return reading;
   }
 
+  /** Whether agy's record gives these words as the model's last message in the turn being played. */
+  async wroteLast(message: string): Promise<boolean> {
+    const { modelMessage } = await readAgyConversationRecord(this.#record, this.#judgedSteps);
+    return modelMessage?.trim() === message;
+  }
+
   /** Notes a turn that ended without a reply to judge. */
   leaveUnjudged(): void {
     this.#unjudged = true;
@@ -551,7 +557,9 @@ type AgyTurnStop =
   | { kind: "deadline" }
   | { kind: "whitespace" }
   | { kind: "background-silence"; commands: string[] }
-  | { kind: "strip-refused"; error: Error };
+  | { kind: "strip-refused"; error: Error }
+  /** agy's own notice ended the turn while its shell commands still ran. */
+  | { kind: "notice"; notice: string };
 
 /** How one turn ended, with everything it showed on the way. */
 interface AgyTurn {
@@ -637,6 +645,15 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   };
   let followUp = Promise.withResolvers<AcpExit | null>();
   let waiting = false;
+  /**
+   * Ends the turn on a notice that came while shell commands still ran,
+   * unless the words are the worker's own. agy may follow up on the commands
+   * later, but the request the notice stands for has failed; cancelling ends
+   * them, so a held session does not answer its next message with them.
+   */
+  const failOn = async (notice: string): Promise<void> => {
+    if (!await worker.wroteLast(notice)) stop({ kind: "notice", notice });
+  };
   let seen = false;
   let messageId: unknown;
   worker.listen((update) => {
@@ -657,8 +674,12 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       messageId = update.body.messageId;
       turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
       // agy sends no usage after a notice that ends the automatic follow-up.
-      if (turn.notice !== null && waiting && stopping === null && commands.size === 0) {
-        settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
+      const { notice } = turn;
+      if (notice !== null && waiting && stopping === null) {
+        settleFollowUp = setTimeout(() => {
+          if (commands.size === 0) followUp.resolve(null);
+          else void failOn(notice);
+        }, FOLLOW_UP_SETTLE_MS);
       }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       clearTimeout(settleFollowUp);
@@ -672,13 +693,15 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
         followUp.resolve(null);
       }
       turn.finalText = "";
-      turn.notice = null;
+      // A command that ends after a notice is no word from the model.
+      if (update.kind === "tool_call") turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
       clearTimeout(settleFollowUp);
       whitespace.observeActivity();
     } else if (update.kind === "usage_update") {
       // The model spoke last, so its words are not a notice.
+      clearTimeout(settleFollowUp);
       turn.notice = null;
     }
     if (waiting && stopping === null && update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
@@ -699,16 +722,19 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const converse = async (text: string): Promise<AcpPromptResult> => {
     turn.transcript.push(JSON.stringify({ type: "prompt", at: new Date().toISOString(), text }));
     guard?.sending(worker.session.id);
+    let left: string | null = null;
     const reply = await worker.session.prompt(text, (reply) => {
       turn.replies.push(reply);
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
       if (stopping === null && reply.stopReason === "end_turn" && commands.size > 0) {
+        left = turn.notice;
         turn.finalText = "";
         turn.notice = null;
         waiting = true;
         resetSilence();
       }
     });
+    if (left !== null) await failOn(left);
     if (waiting) {
       const exit = await followUp.promise;
       if (exit !== null) {
@@ -755,13 +781,17 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
     guard?.watch(null);
     turn.endedAt = Date.now();
   }
+  const ending = turn.ending as AgyTurn["ending"];
   // Only a reply can pass for an answer, so only a replied turn is judged.
-  if (turn.ending.kind === "replied") {
+  if (ending.kind === "replied") {
     const { cut, modelMessage } = await worker.judgeTurn();
     turn.promptCut = cut;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
+    // A timer or subagent the failed turn left would wake the session during its next message.
+    if (turn.notice !== null) worker.session.cancel();
   } else {
     worker.leaveUnjudged();
+    if (ending.kind === "notice") turn.notice = ending.notice;
   }
   return turn;
 }
@@ -849,7 +879,7 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
     source: "agy acp session/update stream",
     content: `${turn.transcript.join("\n")}\n`,
     sessionId: worker.session.id,
-    ...(ending.kind === "replied" ? {} : { partial: true })
+    ...(ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true })
   };
   const model = worker.model;
   return {
@@ -901,6 +931,9 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     }
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
+    case "notice":
+      evidence.attemptFailure = noticeFailure(ending.notice);
+      return evidence;
     case "strip-refused":
       throw attachPartialWorkerText(attachFailedTurnResult(ending.error, evidence), turn.allText);
     case "background-silence": {
@@ -966,7 +999,7 @@ function delivered(turn: AgyTurn): boolean {
 }
 
 function harnessStopped(ending: AgyTurn["ending"]): ending is AgyTurnStop {
-  return ending.kind === "deadline" || ending.kind === "whitespace" || ending.kind === "background-silence" || ending.kind === "strip-refused";
+  return ["deadline", "whitespace", "background-silence", "strip-refused", "notice"].includes(ending.kind);
 }
 
 interface AgyInvocationOptions {

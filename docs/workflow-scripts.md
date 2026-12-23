@@ -124,8 +124,8 @@ binding without a model takes the script's `defaults` model for that engine,
 else the engine's own default where it has one. An opencode entry must
 resolve to a registered model, and its effort may name a variant that model
 declares. Ensemble moves the call to the next target on an **availability**
-failure: the allowance is exhausted, the provider is overloaded past
-its own retries, the engine refused the call for want of a valid sign-in,
+failure: the allowance is exhausted, the provider is overloaded, answering
+with server errors or out of reach past the engine's own retries, the engine refused the call for want of a valid sign-in,
 the engine's process died or never started, or the launch environment denied
 a resource the engine needs. Output failures (empty, unparseable, or off-schema
 answers) are retried on the same target. Only availability failures advance
@@ -1103,7 +1103,8 @@ cannot pass silently:
   could not be opened (`WorktreeCreationError` for a worktree that could not
   be made), an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
-   `AgySubstrateRefusedError`, `ZCodeSubstrateRefusedError`), a strip that cannot
+   `AgySubstrateRefusedError`, `AgyProviderUnreachableError`,
+   `ZCodeSubstrateRefusedError`), a strip that cannot
   be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
@@ -1634,17 +1635,19 @@ engine's own diagnostic:
   answered: Codex's `usageLimitExceeded`, `rateLimitExceeded`, or
   `serverOverloaded`, a refused connection, Codex running out of its own
   retries (`responseTooManyFailedAttempts`) on a 429 or 5xx, or an app-server
-  that died or never started; a Claude API refusal carrying a 429, 503, or 529, a dispatch
+  that died or never started; a Claude API refusal carrying a 429
+  or a 5xx that does not say the request itself is at fault, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
   before answering (`claude.worker-lost`), or an opencode worker whose process
   was ended by a signal before its turn completed, or whose private opencode 2
   server died under it, whatever text it had written (`opencode.worker-lost`).
-  So is a provider still out of reach once Codex, Claude Code, opencode 2 or
-  zcode has spent its own retries (`<engine>.provider-unreachable`), and a
+  So is a provider that answers with a server error, or is still out of
+  reach, once the engine has spent its own retries
+  (`<engine>.provider-internal-error`, `<engine>.provider-unreachable`), and a
   configuration file that keeps opencode from the worker's model
-  (`opencode.configuration-error`). opencode 1 reports no such failure: it goes
-  on trying a provider it cannot reach, and only the call's `timeoutMs` ends
+  (`opencode.configuration-error`). opencode 1 never reports a provider out of
+  reach: it goes on trying, and only the call's `timeoutMs` ends
   that wait.
   A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
@@ -1791,7 +1794,11 @@ signed in to, and the `agy` binary is found on the worker environment's
   not open is an `AgySubstrateRefusedError`, a substrate refusal recorded
   as `agy.substrate-refused` (availability), which advances a remaining
   chain entry without spending an attempt. With none, it throws where the
-  call has had no worker.
+  call has had no worker. agy opens a session even where it could not fetch
+  its model list. A call that names a model or an effort is then refused in
+  the same way, as an `AgyProviderUnreachableError` under
+  `agy.provider-unreachable`. A call that names neither is sent, and agy
+  ends its turn in a notice, below.
 - **Effort:** when agy's listing supplies the model's canonical levels
   for [effort resolution](#per-engine-behaviour), Ensemble clamps the
   request to the nearest listed level within the machine bounds. It
@@ -1858,7 +1865,10 @@ signed in to, and the `agy` binary is found on the worker environment's
     `agy.quota-reached`) is availability, so the call moves to its next
     chain entry. With none left it retries within the attempt bound and
     resolves its failure value.
-  - An overloaded provider (`agy-overloaded`, `agy.overloaded`) is
+  - An overloaded provider (`agy-overloaded`, `agy.overloaded`), one that
+    answers with a server error (`agy-provider-error`,
+    `agy.provider-internal-error`) and one agy cannot reach
+    (`agy-provider-unreachable`, `agy.provider-unreachable`) are
     availability too.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure

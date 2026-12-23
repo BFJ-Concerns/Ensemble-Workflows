@@ -144,6 +144,8 @@ export interface EngineAttemptFailure {
     | "agy-prompt-error"
     | "agy-quota-reached"
     | "agy-overloaded"
+    | "agy-provider-error"
+    | "agy-provider-unreachable"
     | "agy-turn-error"
     | "agy-invalid-prompt-reply"
     | "agy-worker-lost"

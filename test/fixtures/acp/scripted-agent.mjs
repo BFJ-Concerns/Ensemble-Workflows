@@ -5,7 +5,7 @@
 // value it does not offer and -32000 for a missing sign-in.
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
-//   { signedOut?: true, signInAfterFirstRefusal?: path,
+//   { signedOut?: true, modelListOnce?: path, signInAfterFirstRefusal?: path,
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
@@ -16,6 +16,9 @@
 // custom `result` and at each session/cancel: a background command's end.
 // With signInAfterFirstRefusal, the first session/new across processes
 // records its refusal in that file and subsequent opens succeed.
+// With modelListOnce, a session opened before that file exists offers neither
+// a model nor a level, as agy 1.6.3's does where it could not fetch its model
+// list.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
 // has no steps. With `counter`, the count is kept in that file, so an agent
 // started after another one exited plays on from where it stopped. A turn
@@ -197,6 +200,7 @@ function configOptions(session) {
   const select = (id, currentValue, values) => ({
     id, name: id, category: id, type: "select", currentValue, options: values.map((value) => ({ value, name: value }))
   });
+  if (script.modelListOnce !== undefined && !existsSync(script.modelListOnce)) return [select("mode", "default", ["default", "plan"])];
   const levels = LEVELS[session.model];
   return [
     select("model", session.model, Object.keys(LEVELS)),

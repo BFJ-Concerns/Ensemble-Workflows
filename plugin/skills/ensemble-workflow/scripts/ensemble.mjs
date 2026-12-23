@@ -14218,6 +14218,7 @@ __export(errors_exports, {
   AgentCwdRejectedError: () => AgentCwdRejectedError,
   AgentOptionRejectedError: () => AgentOptionRejectedError,
   AgentPromptRejectedError: () => AgentPromptRejectedError,
+  AgyProviderUnreachableError: () => AgyProviderUnreachableError,
   AgySubstrateRefusedError: () => AgySubstrateRefusedError,
   AppServerBackpressureError: () => AppServerBackpressureError,
   AppServerExitedError: () => AppServerExitedError,
@@ -14623,6 +14624,8 @@ var AgySubstrateRefusedError = class extends SubstrateRefusedError {
   constructor(message, cause) {
     super(message, cause === void 0 ? void 0 : { cause });
   }
+};
+var AgyProviderUnreachableError = class extends AgySubstrateRefusedError {
 };
 var CodexSubstrateRefusedError = class extends SubstrateRefusedError {
   /**
@@ -20805,7 +20808,7 @@ function codexRuleForHttpStatus(status) {
   if (status === 429) {
     return "codex.rate-limit";
   }
-  if (typeof status === "number" && status >= 500 && status <= 599) {
+  if (isServerErrorStatus(status)) {
     return "codex.provider-internal-error";
   }
   return void 0;
@@ -20829,6 +20832,13 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
+function isServerErrorStatus(status) {
+  return typeof status === "number" && status >= 500 && status <= 599;
+}
+var REQUEST_AT_FAULT = /\b(?:invalid_request(?:_error)?|not_found_error|request_too_large|INVALID_ARGUMENT|unknown provider for model)\b/i;
+function blamesRequest(...said) {
+  return said.some((words) => words !== null && REQUEST_AT_FAULT.test(words));
+}
 var CLAUDE_AVAILABILITY_STATUSES = /* @__PURE__ */ new Map([
   [429, "claude.rate-limit"],
   [503, "claude.service-unavailable"],
@@ -20839,7 +20849,7 @@ var CLAUDE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["rate_limit_error", "claude.rate-limit"],
   ["overloaded_error", "claude.overloaded"]
 ]);
-var CLAUDE_CONNECTION_FAULT = /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
+var CLAUDE_CONNECTION_FAULT = /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -20937,6 +20947,8 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
+  // agy could not fetch its model list, so nothing the call asked for could be set.
+  ["AgyProviderUnreachableError", { class: "availability", rule: "agy.provider-unreachable" }],
   // The prompt was refused for want of a sign-in: the session never held it.
   ["agy-sign-in-required", { class: "availability", rule: "agy.sign-in-required" }],
   // The worker's process ended mid-turn: the substrate lost it before it answered.
@@ -20946,6 +20958,10 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
   // agy reported its provider overloaded, past its own retries.
   ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+  // agy reported its provider's server error, past its own retries.
+  ["agy-provider-error", { class: "availability", rule: "agy.provider-internal-error" }],
+  // agy lost its connection past its own retries, or had no model to run on because it could not fetch its list.
+  ["agy-provider-unreachable", { class: "availability", rule: "agy.provider-unreachable" }],
   // agy reported some other failure of its own in place of an answer.
   ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
@@ -21015,7 +21031,7 @@ function openCodeProviderRule(evidence) {
   if (status === 401 || status === void 0 && type === "provider.auth") return "opencode.authentication-failure";
   if (status === 402) return "opencode.usage-limit";
   if (status === 429) return "opencode.rate-limit";
-  if (status !== void 0 && status >= 500 && status <= 599) return "opencode.provider-internal-error";
+  if (isServerErrorStatus(status)) return "opencode.provider-internal-error";
   return void 0;
 }
 var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
@@ -21098,7 +21114,8 @@ function classifyClaudeFailure({ kind, message }, diagnostics) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
       const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
-      const rule = byStatus ?? byCode ?? unreachable;
+      const serverError = isServerErrorStatus(apiError.status) && !blamesRequest(apiError.type, message) ? "claude.provider-internal-error" : void 0;
+      const rule = byStatus ?? byCode ?? unreachable ?? serverError;
       if (rule !== void 0) {
         return { class: "availability", rule };
       }
@@ -28687,7 +28704,8 @@ var AgyWorker = class _AgyWorker {
   /**
    * Start the server, open the session and apply the model and level.
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
-   * no sign-in or opened no session, and with `InvalidAgentOptionValueError`
+   * no sign-in or opened no session, with its `AgyProviderUnreachableError`
+   * where a setting was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
    * for a model agy does not list or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
@@ -28733,7 +28751,7 @@ var AgyWorker = class _AgyWorker {
     } catch (error) {
       settings.guard?.close();
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError) throw error;
+      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       if (error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED) {
         throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
@@ -28857,6 +28875,9 @@ async function readPromptSurface(launch, { cwd, customisation, workspaces, env, 
   }
 }
 async function applySettings(session, settings) {
+  if (session.model === null && (settings.model !== void 0 || settings.effort !== void 0)) {
+    throw new AgyProviderUnreachableError(`${AGY_ACP} opened a session with no models to choose from: ${NO_MODEL_LIST}`);
+  }
   if (settings.model !== void 0) {
     const offered = session.model?.values ?? [];
     if (!offered.includes(settings.model)) {
@@ -28914,6 +28935,7 @@ function soleLevelOf(model) {
 async function readCatalogue(launch, cwd) {
   const worker = await AgyWorker.open(launch, { cwd });
   try {
+    if (worker.session.model === null) throw new AgyProviderUnreachableError(`${AGY_ACP} listed no models: ${NO_MODEL_LIST}`);
     const defaultModel = worker.model;
     const levels2 = /* @__PURE__ */ new Map();
     for (const model of worker.session.model?.values ?? []) {
@@ -29266,10 +29288,11 @@ function turnEvidence(worker, turn, context) {
 }
 function settleTurn(evidence, turn, sessionId, timeoutMs) {
   const ending = turn.ending;
+  const modelless = evidence.resolvedModel === void 0;
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
-        evidence.attemptFailure = noticeFailure(turn.notice);
+        evidence.attemptFailure = noticeFailure(turn.notice, modelless);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
@@ -29292,7 +29315,7 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.written.all);
     case "notice":
-      evidence.attemptFailure = noticeFailure(ending.notice);
+      evidence.attemptFailure = noticeFailure(ending.notice, modelless);
       return evidence;
     case "strip-refused":
       evidence.attemptFailure = ending.failure;
@@ -29321,10 +29344,19 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
 }
 var QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
 var PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
-function noticeFailure(notice) {
+var PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
+var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
+var NOTICE_STATUS = /^\s*(?:⚠\s*)?(?:[A-Z_]+|request failed) \(code (\d{3})\)/;
+var NO_MODEL_TO_RUN = /\bplan model not specified\b/i;
+var NO_MODEL_LIST = "agy could not fetch its model list, so its provider is out of reach or is answering with errors";
+function noticeFailure(notice, modelless) {
   const message = `agy reported a failure in place of an answer: ${notice}`;
   if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   if (PROVIDER_OVERLOADED.test(notice)) return { kind: "agy-overloaded", message };
+  if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
+  if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
+  const status = Number(NOTICE_STATUS.exec(notice)?.[1]);
+  if (PROVIDER_TIMED_OUT.test(notice) || isServerErrorStatus(status) && !blamesRequest(notice)) return { kind: "agy-provider-error", message };
   return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {

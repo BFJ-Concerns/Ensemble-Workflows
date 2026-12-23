@@ -13,7 +13,7 @@ import { AGY_MESSAGE_BYTES, AgyEngineAdapter, assertAgyPromptFits } from "../../
 import { CommandContainment, type CommandStop } from "../../src/contained-command.js";
 import { DispatchRemap } from "../../src/dispatch-remap.js";
 import { EngineRegistry, type EngineAdapter, type EngineAttemptResult } from "../../src/engines.js";
-import { AgentPromptRejectedError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
+import { AgentPromptRejectedError, AgyProviderUnreachableError, AgySubstrateRefusedError, CapabilityStripUnsupportedError, EngineShutdownError, InvalidAgentOptionValueError, TurnTimeoutError, WhitespaceStreamError, failedTurnResultOf } from "../../src/errors.js";
 import { assertValidFallbackOption } from "../../src/engine-option-validation.js";
 import { parallel } from "../../src/hooks.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -32,6 +32,7 @@ const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 /** What the scripted agent is told to do (`test/fixtures/acp/scripted-agent.mjs` lists the steps). */
 interface AgentScript {
   signedOut?: boolean;
+  modelListOnce?: string;
   signInAfterFirstRefusal?: string;
   turns?: Record<string, unknown>[][];
   counter?: string;
@@ -284,6 +285,37 @@ test("an agy session-opening refusal advances to the next fallback entry without
   assert.deepEqual(record?.answeredBy, { entry: 0, ...target });
 });
 
+/** What agy 1.6.3 says in a session that has no model to run on. */
+const NO_MODEL_NOTICE = "failed to construct executor: plan model not specified; you must specify a valid model";
+
+test("agy without its model list is a provider out of reach, whatever the call asks for, and the chain moves on", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { modelListOnce: "/nonexistent/listed", turns: [[notice(NO_MODEL_NOTICE), UNMETERED]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  for (const [asked, kind] of [
+    [{ model: "tiered-model" }, "AgyProviderUnreachableError"],
+    [{ effort: "low" }, "AgyProviderUnreachableError"],
+    [{}, "agy-provider-unreachable"]
+  ] as const) {
+    assert.equal(await runtime.agent("go", { engine: "agy", ...asked, fallback: [{ engine: "codex", model: "m" }] }), "from codex");
+    const refused = runtime.lastAgentRecord()?.attempts[0];
+    assert.equal(refused?.failure?.kind, kind);
+    assert.match(refused?.failure?.message ?? "", /could not fetch its model list/);
+    assert.deepEqual(refused?.classification, { class: "availability", rule: "agy.provider-unreachable" });
+    assert.equal(runtime.lastAgentRecord()?.attempts.length, 2, "nothing is retried on agy");
+  }
+  await assert.rejects(runtime.agent("go", { engine: "agy", model: "tiered-model" }), AgyProviderUnreachableError, "with no chain, no worker ran");
+});
+
+test("agy's model list is read again after a reading that found none", async (t) => {
+  const listed = path.join((await scriptedAgy(t)).dir, "listed");
+  const { adapter } = await scriptedAdapter(t, { modelListOnce: listed });
+  const read = () => adapter.effortReport("tiered-model");
+  assert.equal(await read(), null);
+  await writeFile(listed, "");
+  assert.equal((await read())?.identity, "tiered-model");
+});
+
 test("a one-shot schema answer that fails the check is retried on a fresh worker told of the failure", async (t) => {
   const { dir } = await scriptedAgy(t);
   const { runtime } = await scriptedRuntime(t, { counter: path.join(dir, "turns"), turns: [[say("not json")], [ECHO, say('\n{"ok": true}')]] });
@@ -497,6 +529,31 @@ test("agy's other notices fail the turn under rules of their own, and a worker's
   }
   assert.equal(await runtime.agent("go", { engine: "agy" }), "⚠ The quota table is empty.");
   assert.equal(await runtime.agent("go", { engine: "agy" }), "Checked.\n⚠ The quota table is empty.\nNothing else.");
+});
+
+test("agy's notice of a provider's server error, or of one out of reach, is availability", async (t) => {
+  const outage = { class: "availability", rule: "agy.provider-internal-error" };
+  const unreachable = { class: "availability", rule: "agy.provider-unreachable" };
+  const other = { class: "unclassified", rule: "agy.turn-error" };
+  // As agy 1.6.3 words a failed model request once its retries are spent.
+  const cases = [
+    ["INTERNAL (code 500): Internal error encountered.", outage],
+    ["UNKNOWN (code 502): Bad gateway", outage],
+    ["request failed (code 502): <html>502 Bad Gateway</html>", outage],
+    ["The request timed out waiting for a response from the server. Please try again.", outage],
+    ["There was a network issue connecting to the server, please try again.", unreachable],
+    ["INTERNAL (code 500): {\"type\":\"invalid_request_error\"}", other],
+    ["INVALID_ARGUMENT (code 400): the tool answered INTERNAL (code 500)", other],
+    // The session has a model here, so the words are not a missing list's.
+    [NO_MODEL_NOTICE, other]
+  ] as const;
+  const { runtime } = await scriptedRuntime(t, { counter: await turnCounter(t), turns: cases.map(([text]) => [notice(text), UNMETERED]) }, 1);
+  for (const [text, expected] of cases) {
+    assert.equal(await runtime.agent("go", { engine: "agy" }), null);
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    assert.deepEqual(attempt?.classification, expected, text);
+    assert.ok(attempt?.failure?.message.includes(text));
+  }
 });
 
 test("a worker's message in the form of agy's notice is its answer where agy reports or records the model's words", async (t) => {

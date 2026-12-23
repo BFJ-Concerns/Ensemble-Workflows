@@ -1194,10 +1194,10 @@ The fields present throughout a record's lifetime are:
     session); empty for engines without background tasks.
 - `classification` on a failed attempt holds `{ class, rule }`. The
   `"availability"` class includes missing or rejected credentials, an
-  exhausted allowance, a provider overloaded or out of reach past the engine's
-  own retries, a configuration file that keeps opencode from the worker's
-  model, and an engine process that died or never started. Only this class advances a fallback
-  chain, consuming no attempt when it does. The `"output"` class covers
+  exhausted allowance, a provider overloaded, answering with server errors or
+  out of reach past the engine's own retries, a configuration file that keeps
+  opencode from the worker's model, and an engine process that died or never
+  started. Only this class advances a fallback chain, consuming no attempt when it does. The `"output"` class covers
   empty, unparseable or off-schema answers and streams stopped by the
   whitespace bound. Output failures retry in place except when the bound
   stops a held Claude worker. The `"unclassified"` class includes a Codex
@@ -1329,7 +1329,8 @@ on the same target.
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |
 | `claude.service-unavailable` | `availability` | The API refused the turn with status 503 |
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
-| `claude.provider-unreachable` | `availability` | The connection to the API failed past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED` in the message |
+| `claude.provider-internal-error` | `availability` | The API answered with any other 5xx status past Claude Code's own retries, and did not say the request is at fault (as a type `invalid_request_error` or `not_found_error`, or the words `unknown provider for model`, does) |
+| `claude.provider-unreachable` | `availability` | The connection to the API failed, or the API never replied, past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED`, or `Request timed out`, in the message |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
 | `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
@@ -1370,6 +1371,8 @@ on the same target.
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
+| `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx, or of a provider that timed out, past its own retries (kind `agy-provider-error`). A 5xx that says the request is at fault, as with `INVALID_ARGUMENT` or `invalid_request_error`, is `agy.turn-error` |
+| `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where the call names a model or an effort, which is *pre-spawn* |
 | `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |

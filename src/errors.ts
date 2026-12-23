@@ -667,6 +667,14 @@ export class AgySubstrateRefusedError extends SubstrateRefusedError {
 }
 
 /**
+ * agy opened a session with no model to run on, having failed to fetch its
+ * model list: its provider is out of reach, or answers with an error. agy
+ * does not say which. The call asked for a model or a level, which cannot
+ * be set or judged without the list, so no prompt was sent.
+ */
+export class AgyProviderUnreachableError extends AgySubstrateRefusedError {}
+
+/**
  * The Codex app-server could not serve a thread for this attempt because
  * the substrate itself never started or is already gone — the handshake
  * timed out, the process exited or failed to spawn — so no worker existed

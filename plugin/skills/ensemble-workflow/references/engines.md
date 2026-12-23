@@ -132,7 +132,9 @@ Workers are Claude Code background sessions.
   message. That covers a follow-up turn, the correction a retry sends, and
   the runtime's own nudge to a worker blocked on input. It is
   unclassified. The retry sends the refused message again in the same
-  session while that session and `tmux` remain available. Without them a
+  session while that session and `tmux` remain available, save a nudge
+  whose turn has settled in the meantime: the retry then takes that
+  turn's answer or failure and sends nothing. Without them a
   one-shot call dispatches its task afresh, and a held session, which is
   never restarted, fails the turn.
   The message gives one of three accounts. For an editor that was still

@@ -8,7 +8,9 @@ import test from "node:test";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { createRuntime } from "../../src/index.js";
-import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { RunRecordWriter } from "../../src/run-record.js";
+import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
+import { explainDepartures, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
@@ -26,7 +28,7 @@ for (const engine of ["claude", "codex"] as const) {
   test(
     `live ${engine} held probe writes its shell's cgroup, holds until released, and repeats on a follow-up turn`,
     { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 1_200_000 },
-    async (t) => {
+    (t) => untilProcedureFollowed(t, async () => {
       const directory = await mkdtemp(path.join(tmpdir(), `ensemble-held-probe-${engine}-`));
       const runtime = await createRuntime({
         cwd: directory,
@@ -35,6 +37,11 @@ for (const engine of ["claude", "codex"] as const) {
         defaultTurnTimeoutMs: 600_000,
         defaultMaxAttempts: 1
       });
+      const recordStore = path.join(directory, "records");
+      runtime.setRunRecorder(await RunRecordWriter.start({
+        storeDir: recordStore, cwd: directory, runUuid: randomUUID(),
+        workflowPath: path.join(directory, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false }
+      }));
       const explain = explainMissingCredentials(runtime);
       const session = runtime.createWorkerSession({ engine, cwd: directory, label: `held-probe-${engine}` });
       const first: HeldProbe = {
@@ -53,14 +60,14 @@ for (const engine of ["claude", "codex"] as const) {
 
       let testFailed = false;
       try {
-        const firstReply = await observeHeldTurn(session.send(heldProbePrompt(first)), first, async () => {
+        const firstReply = await observeHeldTurn(session.send(heldProbePrompt(first)), first, recordStore, async () => {
           const evidence = await readFile(first.paths.evidence, "utf8");
           // cgroup v2: one line, `0::<path>`; the path is where the worker's shell ran.
           assert.match(evidence, /^0::\/\S*$/m, `${engine} wrote no cgroup line to its evidence file: ${JSON.stringify(evidence)}`);
         });
         assert.match(firstReply ?? "", new RegExp(first.token), `${engine} did not reply with its first token`);
 
-        const secondReply = await observeHeldTurn(session.send(heldProbeFollowUpPrompt(second)), second, async () => {
+        const secondReply = await observeHeldTurn(session.send(heldProbeFollowUpPrompt(second)), second, recordStore, async () => {
           const evidence = await readFile(second.paths.evidence, "utf8");
           assert.equal(evidence.trimEnd(), marker, `${engine} did not write the marker on its follow-up turn`);
         });
@@ -68,7 +75,7 @@ for (const engine of ["claude", "codex"] as const) {
       } catch (error) {
         testFailed = true;
         t.diagnostic(JSON.stringify(runtime.lastAgentRecord()?.attempts.map(({ failure }) => failure)));
-        throw explain(error);
+        throw await explainDepartures(explain(error), recordStore, [first, second]);
       } finally {
         // Release both probes whatever happened above, so a failed
         // observation never leaves a worker polling out its hold limit.
@@ -77,7 +84,7 @@ for (const engine of ["claude", "codex"] as const) {
         await runtime.close();
         await removeTestDirectory(directory, testFailed);
       }
-    }
+    })
   );
 }
 
@@ -90,6 +97,7 @@ for (const engine of ["claude", "codex"] as const) {
 async function observeHeldTurn(
   turn: Promise<string | null>,
   probe: HeldProbe,
+  recordStore: string,
   observe: () => Promise<void>
 ): Promise<string | null> {
   let settled = false;
@@ -101,7 +109,7 @@ async function observeHeldTurn(
   // Handle a rejection while observing readiness, then propagate it below.
   void tracked.catch(() => undefined);
   try {
-    await waitForPath(probe.paths.ready, 420_000, observation.signal);
+    await waitUntilHeld(probe, recordStore, 420_000, observation.signal);
   } catch (error) {
     // A failed turn cannot create its ready file. Preserve thrown failures;
     // null and early answers fail the handshake rather than waiting it out.

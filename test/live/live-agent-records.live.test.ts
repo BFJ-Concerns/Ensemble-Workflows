@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { removeTestDirectory } from "../failure-evidence.js";
 import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
-import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath } from "./held-worker-probes.js";
+import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
+import { explainDepartures, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
@@ -20,7 +21,7 @@ const consumer = path.resolve("test/consumers/read-live-agent-records.mjs");
 for (const engine of ["claude", "codex"] as const) {
   test(`live ${engine} archive reader follows running, queued and held turns through settlement`, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 1_200_000
-  }, async () => {
+  }, (t) => untilProcedureFollowed(t, async () => {
     const directory = await mkdtemp(path.join(tmpdir(), `live-agent-records-${engine}-`));
     const processes: Array<Promise<unknown>> = [];
     const acknowledgements = path.join(directory, "observed");
@@ -30,9 +31,9 @@ for (const engine of ["claude", "codex"] as const) {
       token: `RELEASED_${randomUUID()}`,
       holdLimitSeconds: 120
     }));
+    const store = path.join(directory, "records");
     let testFailed = false;
     try {
-      const store = path.join(directory, "records");
       const workflow = path.join(directory, "workflow.mjs");
       await mkdir(store);
       await writeFile(acknowledgements, "");
@@ -64,7 +65,7 @@ for (const engine of ["claude", "codex"] as const) {
       const readProcess = runNode([consumer, store, "4", "1100000", acknowledgements], {}, 1_110_000);
       processes.push(runProcess, readProcess);
       for (const [index, probe] of probes.entries()) {
-        await waitForPath(probe.paths.ready, 210_000, observation.signal);
+        await waitUntilHeld(probe, store, 210_000, observation.signal);
         assert.equal(settled, false, "workflow settled while its probe was held");
         assert.equal((await readFile(probe.paths.evidence, "utf8")).trimEnd(),
           probe.evidence.kind === "marker" ? probe.evidence.content : "");
@@ -109,7 +110,7 @@ for (const engine of ["claude", "codex"] as const) {
       }
     } catch (error) {
       testFailed = true;
-      throw error;
+      throw await explainDepartures(error, store, probes);
     } finally {
       try {
         // Release every possible hold even when an observation fails.
@@ -124,7 +125,7 @@ for (const engine of ["claude", "codex"] as const) {
         }
       }
     }
-  });
+  }));
 }
 
 async function waitForAcknowledgement(file: string, marker: string, reader: Promise<ProcessResult>, signal: AbortSignal): Promise<void> {

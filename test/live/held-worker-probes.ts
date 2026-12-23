@@ -26,6 +26,9 @@ import { setTimeout as delay } from "node:timers/promises";
  * later turns use the follow-up form, which names the procedure as the one
  * the worker already ran and restates only what changes.
  *
+ * A model may still decline the procedure or leave it early.
+ * `probe-departures.ts` tells that from a fault of Ensemble's.
+ *
  * The assertions belong to the test: a probe proves nothing about model
  * wording. The reply is a token the test chose, so a settled turn is matched
  * to its probe by that token alone, and the files carry the evidence.
@@ -220,10 +223,14 @@ export async function waitForPath(target: string, timeoutMs: number, signal?: Ab
   }
 }
 
+/** How long `probe`'s worker is told to wait for its release, in seconds. */
+export function holdLimitSeconds(probe: Pick<HeldProbe, "holdLimitSeconds">): number {
+  return probe.holdLimitSeconds ?? DEFAULT_HOLD_LIMIT_SECONDS;
+}
+
 /** The waiting step, numbered `step` in the procedure that holds it. */
 function waitingSteps(probe: { paths: Pick<ProbePaths, "release">; holdLimitSeconds?: number }, step: number): string[] {
-  const limitSeconds = probe.holdLimitSeconds ?? DEFAULT_HOLD_LIMIT_SECONDS;
-  const limitMinutes = Math.max(1, Math.round(limitSeconds / 60));
+  const limitMinutes = Math.max(1, Math.round(holdLimitSeconds(probe) / 60));
   return [
     `${step}. Wait to be released. Until the file ${probe.paths.release} exists, repeat this one command as its own tool call: ${shell(`sleep ${POLL_INTERVAL_SECONDS}; test -e ${quote(probe.paths.release)} && echo released || echo waiting`)}`,
     `   Each repetition is a separate tool call; never combine them into a loop or a single longer wait, and do no other work between them. If the file has still not appeared after about ${limitMinutes} ${limitMinutes === 1 ? "minute" : "minutes"} of waiting, stop waiting.`

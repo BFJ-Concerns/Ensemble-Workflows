@@ -16,7 +16,8 @@ import { readProcessStartTicks } from "../../src/process-owner-evidence.js";
 import { SystemdWorkerScopes, containingSlice, processTree } from "../../src/worker-scopes.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths, waitForPath, type HeldProbe } from "./held-worker-probes.js";
 import { liveCodexModel } from "./live-models.js";
-import { assertWorkersHadCredentials } from "./worker-credentials.js";
+import { explainDepartures, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { credentialRefusal } from "./worker-credentials.js";
 
 const exec = promisify(execFile);
 const launcher = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
@@ -66,7 +67,7 @@ for (const scenario of scenarios) {
     skip: !live ? "ENSEMBLE_LIVE must be 1"
       : scenario.direct !== "claude" && liveCodexModel === undefined ? "ENSEMBLE_LIVE_CODEX_MODEL is unset" : false,
     timeout: 3_600_000
-  }, async (t) => {
+  }, (t) => untilProcedureFollowed(t, async () => {
     await exec("systemctl", ["--user", "show-environment"]).catch((error: unknown) => {
       throw new Error("UNPROVEN: a reachable systemd user manager is required", { cause: error });
     });
@@ -74,6 +75,7 @@ for (const scenario of scenarios) {
     const claude = scenario.direct === "codex" ? undefined : await selectClaudeExecutable("claude", tmpdir());
     t.after(async () => { await claude?.dispose(); });
     const root = await mkdtemp(path.join(tmpdir(), "ensemble-worker-scopes-live-"));
+    const recordStore = path.join(root, "records");
     const config = path.join(root, "claude");
     const xdg = path.join(root, "config");
     const id = randomUUID().replaceAll("-", "");
@@ -98,7 +100,7 @@ for (const scenario of scenarios) {
     let siblingHandle: ClaudeSessionHandle | undefined;
     const env: NodeJS.ProcessEnv = {
       ...(claude?.env ?? process.env), CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SANDBOXED: "1",
-      XDG_CONFIG_HOME: xdg, ENSEMBLE_RUN_RECORD: "on", ENSEMBLE_CONCURRENCY_CLAUDE: "2", ENSEMBLE_CONCURRENCY_CODEX: "2", ENSEMBLE_RUN_RECORD_DIR: path.join(root, "records"),
+      XDG_CONFIG_HOME: xdg, ENSEMBLE_RUN_RECORD: "on", ENSEMBLE_CONCURRENCY_CLAUDE: "2", ENSEMBLE_CONCURRENCY_CODEX: "2", ENSEMBLE_RUN_RECORD_DIR: recordStore,
       ENSEMBLE_STATUS_DIR: path.join(root, "status")
     };
     delete env.ENSEMBLE_WORKER_SCOPE;
@@ -137,7 +139,7 @@ for (const scenario of scenarios) {
       // its descendants receive the unreachable address in fallback scenarios.
       const childEnv = scenario.fallback ? ["env", `DBUS_SESSION_BUS_ADDRESS=unix:path=${root}/missing-bus`, `XDG_RUNTIME_DIR=${root}/missing-runtime`] : [];
       run = launch(["--user", "--scope", "--quiet", "--collect", `--unit=${box}`, `--slice=${slice}`, "--", ...childEnv, process.execPath, launcher, ...args], env);
-      const firstPaths = await observe(probes, run, engines, env, slice, box, scenario.fallback === true, units);
+      const firstPaths = await observe(probes, run, recordStore, engines, env, slice, box, scenario.fallback === true, units);
       observations.first = firstPaths;
       if (claude && engines.includes("claude") && !scenario.fallback) {
         supervisorState = await supervisorSnapshot(claude.executable, env);
@@ -189,7 +191,7 @@ for (const scenario of scenarios) {
       } else {
         await Promise.all(probes.map((probe) => writeFile(probe.paths.release, "")));
         if (scenario.followUp) {
-          const next = await observe(follow, run, engines, env, slice, box, false, units);
+          const next = await observe(follow, run, recordStore, engines, env, slice, box, false, units);
           observations.followUp = next;
           assert.deepEqual(next, firstPaths, "held sessions changed scope between turns");
           await Promise.all(follow.map((probe) => writeFile(probe.paths.release, "")));
@@ -202,7 +204,6 @@ for (const scenario of scenarios) {
         assert.equal(result.code, 0, JSON.stringify(result));
         for (const probe of [...probes, ...(scenario.followUp ? follow : [])]) assert.ok(result.stdout.includes(probe.token), JSON.stringify(result));
       }
-      const recordStore = path.join(root, "records");
       const manifests = (await readdir(recordStore, { recursive: true })).filter(entry => path.basename(entry) === "manifest.json");
       assert.equal(manifests.length, 1, "the launcher must write one real run manifest");
       const manifest = JSON.parse(await readFile(path.join(recordStore, manifests[0]!), "utf8")) as {
@@ -241,7 +242,7 @@ for (const scenario of scenarios) {
       }
     } catch (error) {
       testFailed = true;
-      throw error;
+      throw await explainDepartures(error, recordStore, [...probes, ...follow]);
     } finally {
       // Capture before releasing held workers or stopping proof-owned units:
       // teardown would otherwise hide why the original supervisor ended.
@@ -261,26 +262,15 @@ for (const scenario of scenarios) {
       t.diagnostic(JSON.stringify(observations));
       await removeTestDirectory(root, testFailed);
     }
-  });
+  }));
 }
 
-async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, engines: readonly string[], env: NodeJS.ProcessEnv, slice: string, box: string, fallback: boolean, units: Set<string>): Promise<string[]> {
-  await Promise.all(probes.map(async (probe) => {
-    const deadline = Date.now() + PROBE_START_MS;
-    for (;;) {
-      if (run.settled) {
-        const result = await run.result;
-        assertWorkersHadCredentials(result.stderr);
-        throw new Error(`launcher settled before handshake: ${JSON.stringify(result)}`);
-      }
-      try {
-        await waitForPath(probe.paths.ready, 250);
-        return;
-      } catch (error) {
-        if (Date.now() >= deadline) throw error;
-      }
-    }
-  }));
+async function observe(probes: HeldProbe[], run: ReturnType<typeof launch>, recordStore: string, engines: readonly string[], env: NodeJS.ProcessEnv, slice: string, box: string, fallback: boolean, units: Set<string>): Promise<string[]> {
+  const ended = new AbortController();
+  void run.result.then((result) => {
+    ended.abort(credentialRefusal(result.stderr) ?? new Error(`launcher settled before handshake: ${JSON.stringify(result)}`));
+  });
+  await Promise.all(probes.map((probe) => waitUntilHeld(probe, recordStore, PROBE_START_MS, ended.signal)));
   assert.equal(run.settled, false, "worker settled before release");
   const raw = await Promise.all(probes.map((probe) => readFile(probe.paths.evidence, "utf8")));
   const groups = raw.map((value) => {

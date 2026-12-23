@@ -134,7 +134,7 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
 }
 
 function authenticationFailure(engine: AttemptFailureEvidence["engine"], diagnostic: string): AttemptFailureEvidence["failure"] {
-  const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude"
+  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
       : engine === "agy" ? "Run `agy` and sign in."

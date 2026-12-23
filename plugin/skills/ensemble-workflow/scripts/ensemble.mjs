@@ -19877,7 +19877,7 @@ function diagnoseAttemptFailure(evidence) {
   return failure;
 }
 function authenticationFailure(engine, diagnostic) {
-  const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
+  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
 var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([

@@ -910,9 +910,15 @@ function fallbackText(events: unknown[]): string {
   return "";
 }
 
+/**
+ * opencode's own total for the session covers calls that leave no assistant
+ * message, such as a compaction's on opencode 2, so it stands unless the
+ * messages show more.
+ */
 function usageFromExport(exportData: OpenCodeExport): TokenUsageBreakdown | null {
-  return aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens)) ??
-    aggregateOpenCodeUsage([exportData.info?.tokens]);
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
+  return (session?.totalTokens ?? 0) >= (messages?.totalTokens ?? 0) ? session ?? messages : messages;
 }
 
 function usageFromStream(events: unknown[]): OpenCodeUsage {
@@ -975,6 +981,7 @@ function openCodeTokenSnapshot(tokens: unknown): OpenCodeTokenSnapshot | null {
   };
 }
 
+/** Every step is a call to the provider, charged for its own input as well as for what it generated. */
 function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown | null {
   let sawUsage = false;
   let cachedInputTokens = 0;
@@ -989,13 +996,11 @@ function aggregateOpenCodeUsage(tokenSnapshots: unknown[]): TokenUsageBreakdown 
       continue;
     }
     sawUsage = true;
-    // opencode 1.18.5's captured multi-step stream restates input/cache for
-    // each model step while output/reasoning are new deltas. Charge the final
-    // input/cache snapshot once and every generated delta, matching Claude's
-    // convention. See test/fixtures/opencode/multi-step-tool-calls.jsonl.
-    cachedInputTokens = snapshot.cachedInputTokens;
-    cacheCreationInputTokens = snapshot.cacheCreationInputTokens;
-    inputTokens = snapshot.inputTokens;
+    cachedInputTokens += snapshot.cachedInputTokens;
+    if (snapshot.cacheCreationInputTokens !== undefined) {
+      cacheCreationInputTokens = (cacheCreationInputTokens ?? 0) + snapshot.cacheCreationInputTokens;
+    }
+    inputTokens += snapshot.inputTokens;
     outputTokens += snapshot.outputTokens;
     reasoningOutputTokens += snapshot.reasoningOutputTokens;
     if (!snapshot.hasCategorisedTokens && snapshot.reportedTotal !== null) {

@@ -882,7 +882,9 @@ The fields present throughout a record's lifetime are:
   effort: its configured model was not served. That attempt books under
   `unresolved` in the cost roll-up.
   opencode reports no served identity, so its `resolved_model` is the
-  configured `provider_model` the worker was launched with. zcode reports the
+  configured `provider_model` the worker was launched with, and its
+  `resolved_effort` is `null`: the model and variant in an opencode session's
+  export are the ones it was asked for. zcode reports the
   provider and model each model request went to, recorded as
   `provider/model`, and the reasoning level a request reports as effective,
   which stands until a request of the same model reports another; it is
@@ -1340,13 +1342,14 @@ as the baseline. For example, consecutive turns with cumulative totals of
 
 The Claude adapter deduplicates transcript rows by assistant message id
 before aggregating API calls. When a session export is available, the
-opencode adapter uses its assistant-message token snapshots, falling back
-to `info.tokens` if those contain no usable usage. Only when no export is
-available does it use streamed `step_finish` events' `part.tokens`. Across
-those snapshots it takes input/cache once from the last usable snapshot
-and sums output/reasoning increments. A
-snapshot carrying only `total` contributes that figure as unclassified
-spend. In an opencode breakdown, `cacheCreationInputTokens` is the write
+opencode adapter uses opencode's own total for the session, `info.tokens`,
+or the sum of its assistant messages' `tokens` where that is more. Only when
+no export is available does it sum the streamed `step_finish` events'
+`part.tokens`. Each step is one call to the provider and is charged for its
+own input, so input, cached input, output and reasoning are each summed over
+every step. A step carrying only `total` contributes that figure as
+unclassified spend. opencode keeps a subagent's calls on the subagent's own
+session, and they are not in the attempt's usage. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
 unclassified spend. The opencode adapter fills an omitted native reasoning
 count with `0`.

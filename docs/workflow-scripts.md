@@ -473,7 +473,9 @@ ceiling, counts every token class an engine reports, cached input included:
   one-line answer from a fresh worker spends tens of thousands of budget
   tokens.
 - **opencode** counts input, cache reads and writes, output and reasoning,
-  plus any total a step reports without a breakdown.
+  summed over the worker's steps, each of which is a call to the provider
+  charged for its own input, plus any total a step reports without a
+  breakdown. The calls of a worker's own subagents are not counted.
 - **agy** uses the `totalTokens` reported in each turn's
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
@@ -577,8 +579,8 @@ fallback advance and no claim that the rejected level was served.
 The run record shows what each engine actually served: `resolved_model` and
 `resolved_effort` come from the engine's own report — Codex's answer when the
 thread starts, Claude Code's transcript — and are `null` when it reports none.
-opencode reports no served model, so its `resolved_model` is the configured
-`provider_model`. agy reports the model and thought level its session is set
+opencode reports no served model or effort, so its `resolved_model` is the
+configured `provider_model` and its `resolved_effort` is `null`. agy reports the model and thought level its session is set
 to; a model with a single level offers no level setting, and its
 `resolved_effort` is that level where the model's name spells it
 (`gpt-oss-120b-medium`) and `null` otherwise. zcode names the provider and

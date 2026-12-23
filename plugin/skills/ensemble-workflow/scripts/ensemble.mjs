@@ -29118,7 +29118,9 @@ function fallbackText(events) {
   return "";
 }
 function usageFromExport(exportData) {
-  return aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens)) ?? aggregateOpenCodeUsage([exportData.info?.tokens]);
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
+  return (session?.totalTokens ?? 0) >= (messages?.totalTokens ?? 0) ? session ?? messages : messages;
 }
 function usageFromStream(events) {
   const stepTokens = [];
@@ -29174,9 +29176,11 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
       continue;
     }
     sawUsage = true;
-    cachedInputTokens = snapshot.cachedInputTokens;
-    cacheCreationInputTokens = snapshot.cacheCreationInputTokens;
-    inputTokens = snapshot.inputTokens;
+    cachedInputTokens += snapshot.cachedInputTokens;
+    if (snapshot.cacheCreationInputTokens !== void 0) {
+      cacheCreationInputTokens = (cacheCreationInputTokens ?? 0) + snapshot.cacheCreationInputTokens;
+    }
+    inputTokens += snapshot.inputTokens;
     outputTokens += snapshot.outputTokens;
     reasoningOutputTokens += snapshot.reasoningOutputTokens;
     if (!snapshot.hasCategorisedTokens && snapshot.reportedTotal !== null) {

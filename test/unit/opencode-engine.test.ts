@@ -1539,7 +1539,7 @@ test("opencode fallback usage below the ceiling admits the next call", async () 
   assert.equal(runtime.budget.spent("opencode"), 83_656);
 });
 
-test("opencode stream and export share snapshot-input and delta-output accounting", async () => {
+test("opencode stream and export both count the input and output of every step", async () => {
   const stream = await readFile("test/fixtures/opencode/multi-step-tool-calls.jsonl", "utf8");
   const fallbackRunner = new FakeOpenCodeRunner({
     runResult: { stdout: stream },
@@ -1553,17 +1553,17 @@ test("opencode stream and export share snapshot-input and delta-output accountin
   });
   fallbackRuntime = new EnsembleRuntime({
     engines: new EngineRegistry([fallbackAdapter]),
-    budgetCeilings: { opencode: 16_095 },
+    budgetCeilings: { opencode: 30_907 },
     defaultMaxAttempts: 1
   });
 
   assert.equal(await fallbackRuntime.agent("multi-step turn", { engine: "opencode", model: "glm-5.2" }), "DONE");
   assert.deepEqual(fallbackRuntime.budget.events[0]?.event.last, {
     cachedInputTokens: 12_268,
-    inputTokens: 3_244,
+    inputTokens: 18_056,
     outputTokens: 45,
     reasoningOutputTokens: 538,
-    totalTokens: 16_095
+    totalTokens: 30_907
   });
   await assert.rejects(
     fallbackRuntime.agent("blocked after fallback usage", { engine: "opencode", model: "glm-5.2" }),
@@ -1583,7 +1583,7 @@ test("opencode stream and export share snapshot-input and delta-output accountin
   });
   exportRuntime = new EnsembleRuntime({
     engines: new EngineRegistry([exportAdapter]),
-    budgetCeilings: { opencode: 16_095 },
+    budgetCeilings: { opencode: 30_907 },
     defaultMaxAttempts: 1
   });
 

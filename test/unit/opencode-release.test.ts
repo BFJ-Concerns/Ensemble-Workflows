@@ -179,8 +179,18 @@ test("an opencode 2 session gives the same answer and usage from its stream and 
     assert.equal(result.attemptFailure, undefined);
     assert.equal(result.text, "```text\n/work\nMARK-9316\n```");
     assert.deepEqual(result.tokenUsageEvents[0]?.last, {
-      cachedInputTokens: 5_292, cacheCreationInputTokens: 0, inputTokens: 53, outputTokens: 48, reasoningOutputTokens: 0, totalTokens: 5_393
+      cachedInputTokens: 5_292, cacheCreationInputTokens: 0, inputTokens: 5_348, outputTokens: 48, reasoningOutputTokens: 0, totalTokens: 10_688
     });
+  }
+});
+
+test("an opencode attempt's spend is opencode's own total for the session, unless its messages show more", async () => {
+  const stdout = lines({ type: "step_start", sessionID: "ses_a", part: { type: "step-start" } });
+  const tokens = (input: number) => ({ input, output: 10, reasoning: 0, cache: { read: 0, write: 0 } });
+  const messages = [100, 200].map((input) => ({ type: "assistant", content: [{ type: "text", text: "answer" }], tokens: tokens(input) }));
+  for (const [info, total] of [[{ tokens: tokens(900) }, 910], [{ tokens: tokens(0) }, 320], [{}, 320]] as const) {
+    const result = await attempt({ stdout }, JSON.stringify({ info, messages }));
+    assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, total);
   }
 });
 

@@ -21,8 +21,8 @@ import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { object } from "./opencode-json.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
-import type { SubagentSessions } from "./opencode-subagent-sessions.js";
-import { addUsage, subtractUsage } from "./usage-summary.js";
+import type { SubagentSessions, SubagentUsageDiagnostic } from "./opencode-subagent-sessions.js";
+import { subtractUsage } from "./usage-summary.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
 import { commandEnding, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
 import { openingPrompt } from "./worker-instructions.js";
@@ -138,10 +138,11 @@ type OpenCodeExportDiagnostic =
   | { status: "parse-failed"; error: string }
   | { status: "unusable"; error: string };
 
-/** Whether an attempt's usage takes in its subagents' sessions; absent where opencode shows it started none. */
-type SubagentUsageDiagnostic =
-  | { status: "counted"; sessions: number }
-  | { status: "unavailable"; error: string };
+/** What a worker's subagents spent: one usage event for each session that spent anything. */
+interface SubagentSpend {
+  events: TokenUsageEvent[];
+  diagnostic?: SubagentUsageDiagnostic;
+}
 
 type ParsedExport = { ok: true; data: OpenCodeExport } | { ok: false; error: string };
 
@@ -526,10 +527,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     // A stopped worker's stream may not show a subagent that was still at
     // work, and deleting its session deletes its subagents' too.
-    const stoppedUsage = stopped
-      ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop)
-      : { usage: streamUsage };
-    reportUsage(sessionId, stoppedUsage.usage);
+    let subagents: SubagentSpend = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
     // Cancellation can also land once the run has failed by itself. Nothing
     // is exported then to show that its turn ended.
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
@@ -557,7 +555,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           threadId: sessionId,
           ...(advice === undefined ? {} : { advice })
         });
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -567,7 +565,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         firstDeltaMs: null,
         items: {},
         ...evidence,
-        ...(stoppedUsage.diagnostic === undefined ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } })
+        ...(subagents.diagnostic === undefined ? {} : { diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } } })
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -588,11 +586,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
-        ...(retried === null && stoppedUsage.diagnostic === undefined ? {} : {
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents),
+        ...(retried === null && subagents.diagnostic === undefined ? {} : {
           diagnostics: {
             opencode: {
-              ...(stoppedUsage.diagnostic === undefined ? {} : { subagent_sessions: stoppedUsage.diagnostic }),
+              ...(subagents.diagnostic === undefined ? {} : { subagent_sessions: subagents.diagnostic }),
               ...(retried === null ? {} : conditionDiagnostics(retried))
             }
           }
@@ -601,9 +599,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     let exportData: OpenCodeExport | null = null;
     let exportDiagnostic: OpenCodeExportDiagnostic;
-    let subagents: { usage: OpenCodeUsage; diagnostic?: SubagentUsageDiagnostic } = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
@@ -627,7 +625,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         // Without an export to show every tool call, the worker may have started a
         // subagent unseen. Deleting the worker's session deletes its subagents' too.
         if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
-          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
+          subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
         }
       } catch (error) {
         if (error instanceof Error) {
@@ -669,12 +667,12 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage = addOpenCodeUsage(exportData === null
+    const usage = exportData === null
       ? streamUsage
-      : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+      : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
     const subagentDiagnostic = subagents.diagnostic === undefined ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage);
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage, subagents);
 
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
     const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
@@ -738,20 +736,48 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   }
 
   /**
-   * A worker's usage with its subagents' added. opencode runs each subagent in
-   * a session of its own, whose calls the worker's stream and export leave out.
+   * What the worker's subagents spent, announced as it is learnt. opencode
+   * runs each subagent in a session of its own, whose calls the worker's
+   * stream and export leave out and which can be on another model.
    */
-  async #withSubagents(
-    usage: OpenCodeUsage, sessionId: string | null, onCommandStop: (stop: CommandStop) => void
-  ): Promise<{ usage: OpenCodeUsage; diagnostic?: SubagentUsageDiagnostic }> {
-    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage };
+  async #subagentSpend(
+    { events, sessionId }: ParsedRunEvents, context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void
+  ): Promise<SubagentSpend> {
+    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+    if (sessionId === null) {
+      // A run that failed before its worker did anything had no subagent to miss.
+      if (!events.some(isProgressEvent)) return { events: [] };
+      return { events: [], diagnostic: {
+        status: "unavailable", error: "opencode did not name the worker's session, so its subagents could not be looked for"
+      } };
+    }
     const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    if ("failure" in read) return { usage, diagnostic: { status: "unavailable", error: read.failure } };
+    if ("failure" in read) return { events: [], diagnostic: { status: "unavailable", error: read.failure } };
+    if (read.sessions.length === 0) return { events: [] };
+    const subagents = read.sessions.map((session) => ({
+      session_id: typeof session.id === "string" ? session.id : null,
+      model: sessionModel(session),
+      tokens: session.tokens,
+      cost: session.cost
+    }));
+    const spent = subagents.flatMap(({ session_id, model, tokens, cost }) => {
+      const breakdown = aggregateOpenCodeUsage([tokens]);
+      const event = breakdown === null ? null
+        : this.#usageEvent(session_id ?? this.#syntheticSessionId(), breakdown, breakdown, cost ?? null, { model });
+      return event === null ? [] : [event];
+    });
+    for (const event of spent) {
+      this.#announceUsage(event);
+      context.onUsage?.(event);
+    }
+    const unread = subagents
+      .filter(({ session_id, tokens }) => session_id === null || !isWholeTokenAccount(tokens))
+      .map(({ session_id, model }) => ({ session_id, model }));
     return {
-      usage: read.sessions
-        .map(({ tokens, cost }): OpenCodeUsage => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost }))
-        .reduce(addOpenCodeUsage, usage),
-      ...(read.sessions.length === 0 ? {} : { diagnostic: { status: "counted" as const, sessions: read.sessions.length } })
+      events: spent,
+      diagnostic: unread.length === 0
+        ? { status: "counted", sessions: subagents.length }
+        : { status: "incomplete", sessions: subagents.length, unread }
     };
   }
 
@@ -790,14 +816,15 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     parsedRun: ParsedRunEvents,
     exportEvent: { type: string; data: OpenCodeExport } | null,
     sessionId: string,
-    usage: OpenCodeUsage
+    usage: OpenCodeUsage,
+    subagents: SubagentSpend
   ): { tokenUsageEvents: TokenUsageEvent[]; transcripts: EngineTranscriptArtifact[] } {
     const usageEvent = usage.breakdown === null
       ? null
       : this.#usageEvent(sessionId, usage.breakdown, usage.breakdown, usage.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
-      tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
+      tokenUsageEvents: [...(usageEvent === null ? [] : [usageEvent]), ...subagents.events],
       transcripts: events.length === 0 ? [] : [{
         filename: OPENCODE_TRANSCRIPT.filename,
         format: "jsonl",
@@ -836,22 +863,24 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     this.#reportedUsage = total;
     const event = this.#usageEvent(sessionId, last, total, cost);
-    if (event === null) {
-      return null;
-    }
+    if (event !== null) this.#announceUsage(event);
+    return event;
+  }
+
+  #announceUsage(event: TokenUsageEvent): void {
     this.#onEvent?.({
       method: "thread/tokenUsage/updated",
       params: event.raw,
       receivedAt: Date.now()
     });
-    return event;
   }
 
   #usageEvent(
     sessionId: string,
     last: TokenUsageBreakdown,
     total: TokenUsageBreakdown,
-    cost: unknown
+    cost: unknown,
+    subagent?: { model: string | null }
   ): TokenUsageEvent | null {
     if (total.totalTokens === 0) {
       return null;
@@ -866,11 +895,13 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       raw: {
         threadId: sessionId,
         turnId,
-        model: this.#modelKey,
-        providerModel: this.#providerModel,
+        // A subagent's model is opencode's choice, which no registry key names.
+        model: subagent === undefined ? this.#modelKey : null,
+        providerModel: subagent === undefined ? this.#providerModel : subagent.model,
         tokenUsage: { last, total },
         cost
-      }
+      },
+      ...(subagent === undefined ? {} : { subagent })
     };
     return event;
   }
@@ -1074,12 +1105,18 @@ function usageFromStream(events: unknown[]): OpenCodeUsage {
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
 
-function addOpenCodeUsage(left: OpenCodeUsage, right: OpenCodeUsage): OpenCodeUsage {
-  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
-  return {
-    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
-    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
-  };
+/** The `provider/model` a session ran on, as opencode names it. */
+function sessionModel({ model }: Record<string, unknown>): string | null {
+  return isRecord(model) && typeof model.id === "string" && typeof model.providerID === "string"
+    ? `${model.providerID}/${model.id}`
+    : null;
+}
+
+/** Whether a session's `tokens` can be read whole: both releases give every session all five counts. */
+function isWholeTokenAccount(tokens: unknown): boolean {
+  if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
+  return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write]
+    .every((count) => numberValue(count) !== null);
 }
 
 /**

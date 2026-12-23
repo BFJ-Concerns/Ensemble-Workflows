@@ -4,9 +4,36 @@ import type { JsonObject } from "./types.js";
 
 /**
  * The sessions of a worker's subagents, and of theirs, as opencode describes
- * them (each with its `tokens` and `cost`), or why they could not be read.
+ * them (each with its `model`, `tokens` and `cost`), or why they could not be
+ * read. One listed in a form that names no session is kept as it stands, so
+ * that a subagent nothing can be read of is still known to have run.
  */
 export type SubagentSessions = { sessions: JsonObject[] } | { failure: string };
+
+/**
+ * What an attempt records, as `diagnostics.opencode.subagent_sessions`, of
+ * whether its usage takes in its subagents' sessions; absent where opencode
+ * shows it started none. `sessions` is how many there were, and `unread`
+ * those whose spend is missing from the usage, in whole or in part.
+ */
+export type SubagentUsageDiagnostic =
+  | { status: "counted"; sessions: number }
+  | { status: "incomplete"; sessions: number; unread: { session_id: string | null; model: string | null }[] }
+  | { status: "unavailable"; error: string };
+
+/**
+ * The served model of each subagent whose spend an attempt's diagnostics say
+ * was not read: null where opencode did not name it, and a single null where
+ * the subagents could not be listed.
+ */
+export function unreadSubagentModels(diagnostics: unknown): (string | null)[] {
+  const opencode = isObject(diagnostics) ? diagnostics.opencode : undefined;
+  const account = isObject(opencode) ? opencode.subagent_sessions : undefined;
+  if (!isObject(account)) return [];
+  if (account.status === "unavailable") return [null];
+  if (account.status !== "incomplete" || !Array.isArray(account.unread)) return [];
+  return account.unread.map((session) => isObject(session) && typeof session.model === "string" ? session.model : null);
+}
 
 /** Asks opencode's API for one path. */
 type OpenCodeRequest = (path: string) => Promise<OpenCodeAnswer>;
@@ -14,6 +41,7 @@ type OpenCodeRequest = (path: string) => Promise<OpenCodeAnswer>;
 /** opencode 1 lists the children of one session at a time. */
 export async function openCode1SubagentSessions(sessionId: string, get: OpenCodeRequest): Promise<SubagentSessions> {
   const sessions = new Map<string, JsonObject>();
+  const unnamed: JsonObject[] = [];
   const parents = [sessionId];
   for (let parent = parents.shift(); parent !== undefined; parent = parents.shift()) {
     const request = `/session/${encodeURIComponent(parent)}/children`;
@@ -21,13 +49,17 @@ export async function openCode1SubagentSessions(sessionId: string, get: OpenCode
     if ("failure" in answer) return answer;
     const children = parseList(answer.stdout);
     if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
-    for (const child of children.filter(isObject)) {
-      if (typeof child.id !== "string" || child.id === sessionId || sessions.has(child.id)) continue;
+    for (const child of children) {
+      if (!isObject(child) || typeof child.id !== "string") {
+        unnamed.push(isObject(child) ? child : {});
+        continue;
+      }
+      if (child.id === sessionId || sessions.has(child.id)) continue;
       sessions.set(child.id, child);
       parents.push(child.id);
     }
   }
-  return { sessions: [...sessions.values()] };
+  return { sessions: [...sessions.values(), ...unnamed] };
 }
 
 const SESSIONS_PER_PAGE = 1_000;
@@ -64,9 +96,9 @@ export async function openCode2SubagentSessions(sessionId: string, get: OpenCode
   for (const parent of family) {
     for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
   }
-  family.delete(sessionId);
+  const descendants = sessions.filter(({ id, parentID }) => id !== sessionId && family.has(parentID as string));
   // A session updated between two pages is listed on both.
-  return { sessions: [...new Map(sessions.map((session) => [session.id, session])).values()].filter(({ id }) => family.has(id as string)) };
+  return { sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()] };
 }
 
 function timeOf(session: JsonObject | undefined, moment: "created" | "updated"): number | null {

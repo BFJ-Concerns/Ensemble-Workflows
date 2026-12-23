@@ -1077,9 +1077,12 @@ The fields present throughout a record's lifetime are:
     the provider's `http_status` and opencode 2's `error_type` (such
     as `provider.quota`) where the error carried them. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
-    subagents: `{ status: "counted", sessions }`, with how many there were, or
-    `{ status: "unavailable", error }` where opencode could not be asked and
-    the usage is the worker's own alone. It is absent where no subagent was
+    subagents: `{ status: "counted", sessions }`, with how many there were;
+    `{ status: "incomplete", sessions, unread }` where some of them could not
+    be read whole, with the `session_id` and `model` of each of those, `null`
+    where opencode gave none; or `{ status: "unavailable", error }` where
+    opencode could not be asked, or never named the worker's session, and the
+    usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace
     supplies `subagent_sessions` alone, and a cancelled one none of these: its
     subagents are not counted. One stopped for a broken
@@ -1348,7 +1351,7 @@ the disjoint summary vocabulary above.
 |---|---|---|
 | Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
-| opencode | At most one derived event, with `last` equal to `total`, aggregated for that attempt. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
+| opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
 | zcode | One derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result, or the sum of its completed model requests where the run ended without one. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 
@@ -1370,10 +1373,9 @@ no export is available does it sum the streamed `step_finish` events'
 own input, so input, cached input, output and reasoning are each summed over
 every step. A step carrying only `total` contributes that figure as
 unclassified spend. opencode keeps a subagent's calls on the subagent's own
-session. When the attempt ends, the adapter adds each such session's
-`tokens` and `cost`, those of a subagent's own subagents included, so they
-are in the attempt's last usage event and book under the worker's served
-model, whichever model the subagent ran on. In an opencode breakdown, `cacheCreationInputTokens` is the write
+session. When the attempt ends, the adapter adds a usage event for each such
+session from its `tokens` and `cost`, those of a subagent's own subagents
+included. In an opencode breakdown, `cacheCreationInputTokens` is the write
 share when reported, and `totalTokens` sums the disjoint classes plus any
 unclassified spend. The opencode adapter fills an omitted native reasoning
 count with `0`.
@@ -1382,21 +1384,22 @@ count with `0`.
 fallback chain crossed engines books each attempt under the engine that ran
 it. The literal `"unresolved"` is used when no served model was ever learned,
 never the requested model; for opencode the served model is the configured
-`provider_model`, and for zcode the `provider/model` its requests went to. A run whose agents started no attempt has an empty roll-up.
+`provider_model`, and for zcode the `provider/model` its requests went to. A subagent's spend books under the
+model its own session ran on, so one attempt can book under several leaves. A run whose agents started no attempt has an empty roll-up.
 Figures are never summed across engines.
 
 A live or abandoned attempt with no served identity of its own books under
 its engine's `"unresolved"` leaf, even when an earlier attempt reported a
 model. A held turn keeps its session's known identity, including on retries.
 
-Each leaf has four fields:
+Each leaf has four fields, and a fifth where it applies:
 
 - `tokens`: a usage summary, or `{ "unavailable": <reason> }` when nothing
   booked under the leaf reported usage. It is never a zero summary. The reason
-  is a word of the agent record's `usage.unavailable`, taken from the leaf's
+  is taken from the leaf's
   `unobserved` entries: the first of `record-unsettled`, `worker-interrupted`,
-  `worker-timed-out`, `worker-lost`, `whitespace-stream-stopped` and
-  `engine-reported-no-usage` that any entry names, so spend that may exist
+  `worker-timed-out`, `worker-lost`, `whitespace-stream-stopped`,
+  `subagents-unread` and `engine-reported-no-usage` that any entry names, so spend that may exist
   outranks an engine's account of none. A leaf with no
   `unobserved` entries holds only refused attempts and reads
   `substrate-never-started`. Read `unobserved` for each attempt's own reason.
@@ -1412,7 +1415,7 @@ Each leaf has four fields:
   `{ "unavailable": "unlike-currencies" }` when attempts under one served model
   reported usable prices in different currencies; this reason takes precedence.
 - `complete`: `true` only when the figures contain all the spend of every
-  attempt booked under the leaf. Read `tokens` and `cost` as totals only when
+  attempt booked under the leaf, its subagents' included. Read `tokens` and `cost` as totals only when
   it is `true`; otherwise they are a lower bound.
 - `unobserved`: one entry for each attempt whose spend the figures leave out,
   ordered by agent and then attempt. It is empty exactly when `complete` is
@@ -1422,9 +1425,10 @@ Each leaf has four fields:
   `current_attempt`. `attempt` is `null` for an attempt that nothing
   numbered, which an abandoned record may have had without listing it (see
   below). `measured`
-  is `"partial"` when the figures include usage the attempt reported before
-  it ended, and `"none"` when they include nothing of it. `reason` uses the
-  words of the agent record's `usage.unavailable`:
+  is `"partial"` when the figures include usage the attempt reported, and
+  `"none"` when they include nothing of it. `reason` uses the
+  words of the agent record's `usage.unavailable`, and one of its own,
+  `subagents-unread`:
 
   | `reason` | The attempt |
   |---|---|
@@ -1433,7 +1437,18 @@ Each leaf has four fields:
   | `worker-timed-out` | was cut short by a run or turn deadline the runtime enforced, including a timed-out attempt the runtime then retried, so an agent whose record reads `complete` can still name one here |
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
+  | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
+
+  An attempt that was cut short has an entry on every leaf it booked under,
+  since a subagent may have been cut off with it. An unread subagent has its
+  entry under its own model where opencode named that, and otherwise under
+  the worker's.
+- `unnamed_subagent_models`: one `{ agent, attempt }` for each attempt whose
+  subagents' spend is in these figures although opencode did not name the
+  model that spent it. It books under the worker's model, so the figures may
+  hold another model's spend. The field is absent where there is no such
+  attempt.
 
 Each attempt is judged by its own entry, never by the agent's status. The run
 records an attempt as cut short when its `failure.kind` names a run ending

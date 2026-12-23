@@ -16868,6 +16868,97 @@ function transcriptContent(events) {
   return events.map(transcriptLine).join("");
 }
 
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject2(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject2(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-subagent-sessions.ts
+function unreadSubagentModels(diagnostics) {
+  const opencode = isObject2(diagnostics) ? diagnostics.opencode : void 0;
+  const account = isObject2(opencode) ? opencode.subagent_sessions : void 0;
+  if (!isObject2(account)) return [];
+  if (account.status === "unavailable") return [null];
+  if (account.status !== "incomplete" || !Array.isArray(account.unread)) return [];
+  return account.unread.map((session) => isObject2(session) && typeof session.model === "string" ? session.model : null);
+}
+async function openCode1SubagentSessions(sessionId, get) {
+  const sessions = /* @__PURE__ */ new Map();
+  const unnamed = [];
+  const parents = [sessionId];
+  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
+    const request = `/session/${encodeURIComponent(parent)}/children`;
+    const answer = await get(request);
+    if ("failure" in answer) return answer;
+    const children = parseList(answer.stdout);
+    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
+    for (const child of children) {
+      if (!isObject2(child) || typeof child.id !== "string") {
+        unnamed.push(isObject2(child) ? child : {});
+        continue;
+      }
+      if (child.id === sessionId || sessions.has(child.id)) continue;
+      sessions.set(child.id, child);
+      parents.push(child.id);
+    }
+  }
+  return { sessions: [...sessions.values(), ...unnamed] };
+}
+var SESSIONS_PER_PAGE = 1e3;
+async function openCode2SubagentSessions(sessionId, get) {
+  const sessions = [];
+  let query = { order: "desc" };
+  while (true) {
+    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
+    if ("failure" in answer) return answer;
+    const page = parseObject(answer.stdout);
+    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
+    const listed = page.data.filter(isObject2);
+    sessions.push(...listed);
+    const worker = sessions.find(({ id }) => id === sessionId);
+    const started = timeOf(worker, "created");
+    const oldest = timeOf(listed.at(-1), "updated");
+    if (started !== null && oldest !== null && oldest < started) break;
+    const next = isObject2(page.cursor) ? page.cursor.next : void 0;
+    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
+      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
+      break;
+    }
+    query = { cursor: next };
+  }
+  const family = /* @__PURE__ */ new Set([sessionId]);
+  for (const parent of family) {
+    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
+  }
+  const descendants = sessions.filter(({ id, parentID }) => id !== sessionId && family.has(parentID));
+  return { sessions: [...new Map(descendants.map((session) => [session.id ?? session, session])).values()] };
+}
+function timeOf(session, moment) {
+  const time = isObject2(session?.time) ? session.time[moment] : void 0;
+  return typeof time === "number" ? time : null;
+}
+
 // src/usage-summary.ts
 function addUsage(total, last) {
   if (total === null) return last;
@@ -16980,6 +17071,7 @@ var TOKEN_ABSENCE_PRECEDENCE = [
   "worker-timed-out",
   "worker-lost",
   "whitespace-stream-stopped",
+  "subagents-unread",
   "engine-reported-no-usage"
 ];
 function leafTokenAbsence(unobserved) {
@@ -17053,7 +17145,7 @@ function buildCostRollup(agents) {
     const key = `${engine}\0${model}`;
     let bucket = buckets.get(key);
     if (bucket === void 0) {
-      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [] };
+      bucket = { engine, model, tokens: null, cost: { amount: 0, currency: null, unpriced: false, unlike: false }, unobserved: [], unnamedSubagentModels: [] };
       buckets.set(key, bucket);
     }
     return bucket;
@@ -17063,24 +17155,41 @@ function buildCostRollup(agents) {
     for (const attempt of agent.attempts) {
       const borrowed = attempt.settled && attempt.engine === lastReporter ? agent.resolvedModel : null;
       const model = attempt.engine === "codex" && attempt.failureKind === "model-not-found" ? null : attempt.resolvedModel ?? borrowed;
-      const bucket = bucketFor(attempt.engine, model ?? "unresolved");
-      const summary = summariseUsage(attempt.engine, attempt.tokenUsageEvents);
-      if (summary !== null) {
-        bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
-        for (const event of attempt.tokenUsageEvents) {
-          addProviderCost(bucket.cost, event);
-        }
+      const workerBucket = bucketFor(attempt.engine, model ?? "unresolved");
+      const subagentBucket = (named) => named === null ? workerBucket : bucketFor(attempt.engine, named);
+      const measured = /* @__PURE__ */ new Set();
+      let workerReported = false;
+      let unnamedSubagentModel = false;
+      for (const event of attempt.tokenUsageEvents) {
+        const bucket = event.subagent === void 0 ? workerBucket : subagentBucket(event.subagent.model);
+        bookUsage(bucket, event);
+        measured.add(bucket);
+        workerReported ||= event.subagent === void 0;
+        unnamedSubagentModel ||= event.subagent?.model === null;
+      }
+      if (unnamedSubagentModel) {
+        workerBucket.unnamedSubagentModels.push({ agent: agent.id, attempt: attempt.attempt });
       }
       const ending = attemptEnding(attempt);
-      if (ending === "refused" || ending === "settled" && summary !== null) {
+      if (ending === "refused") {
         continue;
       }
-      bucket.unobserved.push({
-        agent: agent.id,
-        attempt: attempt.attempt,
-        reason: ending === "settled" ? "engine-reported-no-usage" : UNOBSERVED_REASON[ending],
-        measured: summary === null ? "none" : "partial"
-      });
+      const gaps = /* @__PURE__ */ new Map();
+      const unread = attempt.unreadSubagents.map(subagentBucket);
+      if (ending === "settled") {
+        for (const bucket of unread) gaps.set(bucket, "subagents-unread");
+        if (!workerReported) gaps.set(workerBucket, "engine-reported-no-usage");
+      } else {
+        for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
+      }
+      for (const [bucket, reason] of gaps) {
+        bucket.unobserved.push({
+          agent: agent.id,
+          attempt: attempt.attempt,
+          reason,
+          measured: measured.has(bucket) ? "partial" : "none"
+        });
+      }
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");
@@ -17094,10 +17203,17 @@ function buildCostRollup(agents) {
       tokens: bucket.tokens ?? { unavailable: leafTokenAbsence(bucket.unobserved) },
       cost: publishedCost(bucket.cost),
       complete: bucket.unobserved.length === 0,
-      unobserved: bucket.unobserved
+      unobserved: bucket.unobserved,
+      ...bucket.unnamedSubagentModels.length === 0 ? {} : { unnamed_subagent_models: bucket.unnamedSubagentModels }
     };
   }
   return rollup;
+}
+function bookUsage(bucket, event) {
+  const summary = summariseUsage(bucket.engine, [event]);
+  if (summary === null) return;
+  bucket.tokens = bucket.tokens === null ? summary : addUsageSummary(bucket.tokens, summary);
+  addProviderCost(bucket.cost, event);
 }
 function publishedCost(accumulator) {
   if (accumulator.unlike) {
@@ -17611,7 +17727,8 @@ var RunRecordWriter = class _RunRecordWriter {
         resolvedModel: attempt.resolvedModel,
         settled: true,
         failureKind: attempt.failure?.kind ?? null,
-        tokenUsageEvents: attempt.tokenUsageEvents
+        tokenUsageEvents: attempt.tokenUsageEvents,
+        unreadSubagents: unreadSubagentModels(attempt.diagnostics)
       }));
       const live = this.#currentAttempts.get(record.id);
       if (live !== void 0 && !attempts.some((attempt) => attempt.attempt === live.attempt)) {
@@ -17621,7 +17738,8 @@ var RunRecordWriter = class _RunRecordWriter {
           resolvedModel: live.resolved_model,
           settled: false,
           failureKind: null,
-          tokenUsageEvents: []
+          tokenUsageEvents: [],
+          unreadSubagents: []
         });
       }
       return { id: record.id, engine: record.engine, resolvedModel: record.resolvedModel, attempts, mayHaveUnlistedAttempt: false };
@@ -18039,7 +18157,7 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
     try {
       const agentJsonPath = path8.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
-      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject2(agentRecord.abandonment))) {
+      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject3(agentRecord.abandonment))) {
         continue;
       }
       if (agentRecord.schema_version === SCHEMA_VERSION) {
@@ -18117,7 +18235,7 @@ async function abandonedCostRollup(runDir) {
       if (!entry.isDirectory()) continue;
       const record = JSON.parse(await readFile4(path8.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
       const view = rollupViewOfArchivedRecord(record);
-      if (view === null || !isObject2(record) || record.status === "in-progress") return null;
+      if (view === null || !isObject3(record) || record.status === "in-progress") return null;
       views.push(view);
     }
     return buildCostRollup(views);
@@ -18126,7 +18244,7 @@ async function abandonedCostRollup(runDir) {
   }
 }
 function rollupViewOfArchivedRecord(value) {
-  if (!isObject2(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject3(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -18135,7 +18253,7 @@ function rollupViewOfArchivedRecord(value) {
   }
   const views = [];
   for (const attempt of attempts) {
-    if (!isObject2(attempt) || typeof attempt.attempt !== "number" || !isObject2(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
+    if (!isObject3(attempt) || typeof attempt.attempt !== "number" || !isObject3(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
       return null;
     }
     const failure = attempt.failure;
@@ -18144,11 +18262,12 @@ function rollupViewOfArchivedRecord(value) {
       engine: attempt.target.engine,
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
-      failureKind: isObject2(failure) && typeof failure.kind === "string" ? failure.kind : null,
-      tokenUsageEvents: attempt.token_usage_events
+      failureKind: isObject3(failure) && typeof failure.kind === "string" ? failure.kind : null,
+      tokenUsageEvents: attempt.token_usage_events,
+      unreadSubagents: unreadSubagentModels(attempt.diagnostics)
     });
   }
-  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject2(value.abandonment));
+  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject3(value.abandonment));
   return {
     id,
     engine,
@@ -18157,7 +18276,7 @@ function rollupViewOfArchivedRecord(value) {
     mayHaveUnlistedAttempt: !writerSettled && views.every((attempt) => attempt.settled)
   };
 }
-function isObject2(value) {
+function isObject3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isEngineName(value) {
@@ -28828,34 +28947,6 @@ import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path23 from "node:path";
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
-}
-
-// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -28910,7 +29001,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     configFile,
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
       unnamed = await writeUnnamed(path23.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
@@ -29131,9 +29222,9 @@ async function prepareOpenCode2Launch(options) {
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
-  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject2).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
-    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject2).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
     return agents2.length > 0 ? agents2 : refuse("opencode was asked for its agents and named none");
   };
   const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
@@ -29227,13 +29318,13 @@ function overlay(base, over) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
-    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+    merged[key] = isObject2(existing) && isObject2(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }
 function overlayVariants(base, over) {
   const merged = [...base];
-  for (const variant of over.filter(isObject3)) {
+  for (const variant of over.filter(isObject2)) {
     const index = merged.findIndex((entry) => object(entry).id === variant.id);
     if (index < 0) merged.push(variant);
     else merged[index] = overlay(object(merged[index]), variant);
@@ -29264,58 +29355,6 @@ function verifyStrips2(agents, strip) {
       );
     }
   }
-}
-
-// src/opencode-subagent-sessions.ts
-async function openCode1SubagentSessions(sessionId, get) {
-  const sessions = /* @__PURE__ */ new Map();
-  const parents = [sessionId];
-  for (let parent = parents.shift(); parent !== void 0; parent = parents.shift()) {
-    const request = `/session/${encodeURIComponent(parent)}/children`;
-    const answer = await get(request);
-    if ("failure" in answer) return answer;
-    const children = parseList(answer.stdout);
-    if (children === null) return { failure: `opencode's answer to ${request} is not a JSON list` };
-    for (const child of children.filter(isObject3)) {
-      if (typeof child.id !== "string" || child.id === sessionId || sessions.has(child.id)) continue;
-      sessions.set(child.id, child);
-      parents.push(child.id);
-    }
-  }
-  return { sessions: [...sessions.values()] };
-}
-var SESSIONS_PER_PAGE = 1e3;
-async function openCode2SubagentSessions(sessionId, get) {
-  const sessions = [];
-  let query = { order: "desc" };
-  while (true) {
-    const answer = await get(`/api/session?${new URLSearchParams({ limit: String(SESSIONS_PER_PAGE), ...query })}`);
-    if ("failure" in answer) return answer;
-    const page = parseObject(answer.stdout);
-    if (page === null || !Array.isArray(page.data)) return { failure: "opencode's answer to /api/session holds no list of sessions" };
-    const listed = page.data.filter(isObject3);
-    sessions.push(...listed);
-    const worker = sessions.find(({ id }) => id === sessionId);
-    const started = timeOf(worker, "created");
-    const oldest = timeOf(listed.at(-1), "updated");
-    if (started !== null && oldest !== null && oldest < started) break;
-    const next = isObject3(page.cursor) ? page.cursor.next : void 0;
-    if (listed.length < SESSIONS_PER_PAGE || typeof next !== "string") {
-      if (worker === void 0) return { failure: `opencode does not list the worker's session ${sessionId}` };
-      break;
-    }
-    query = { cursor: next };
-  }
-  const family = /* @__PURE__ */ new Set([sessionId]);
-  for (const parent of family) {
-    for (const { id, parentID } of sessions) if (parentID === parent && typeof id === "string") family.add(id);
-  }
-  family.delete(sessionId);
-  return { sessions: [...new Map(sessions.map((session) => [session.id, session])).values()].filter(({ id }) => family.has(id)) };
-}
-function timeOf(session, moment) {
-  const time = isObject3(session?.time) ? session.time[moment] : void 0;
-  return typeof time === "number" ? time : null;
 }
 
 // src/opencode-release.ts
@@ -29709,8 +29748,7 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    const stoppedUsage = stopped ? await this.#withSubagents(streamUsage, parsedRun.sessionId, onCommandStop) : { usage: streamUsage };
-    reportUsage(sessionId, stoppedUsage.usage);
+    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
@@ -29731,7 +29769,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents);
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -29741,7 +29779,7 @@ var OpenCodeEngineInvocation = class {
         firstDeltaMs: null,
         items: {},
         ...evidence,
-        ...stoppedUsage.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: stoppedUsage.diagnostic } } }
+        ...subagents.diagnostic === void 0 ? {} : { diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } } }
       });
       throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
@@ -29759,11 +29797,11 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, stoppedUsage.usage),
-        ...retried === null && stoppedUsage.diagnostic === void 0 ? {} : {
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents),
+        ...retried === null && subagents.diagnostic === void 0 ? {} : {
           diagnostics: {
             opencode: {
-              ...stoppedUsage.diagnostic === void 0 ? {} : { subagent_sessions: stoppedUsage.diagnostic },
+              ...subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic },
               ...retried === null ? {} : conditionDiagnostics(retried)
             }
           }
@@ -29772,9 +29810,9 @@ var OpenCodeEngineInvocation = class {
     }
     let exportData = null;
     let exportDiagnostic;
-    let subagents = { usage: { breakdown: null, cost: null } };
     if (parsedRun.sessionId === null) {
       exportDiagnostic = { status: "no-session-id" };
+      subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
@@ -29796,7 +29834,7 @@ var OpenCodeEngineInvocation = class {
           }
         }
         if (exportData === null || startedSubagent(parsedRun.events, exportData)) {
-          subagents = await this.#withSubagents(subagents.usage, parsedRun.sessionId, onCommandStop);
+          subagents = await this.#subagentSpend(parsedRun, context, onCommandStop);
         }
       } catch (error) {
         if (error instanceof Error) {
@@ -29831,10 +29869,10 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = exportData === null ? null : { type: "session/export", data: exportData };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const usage2 = addOpenCodeUsage(exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null }, subagents.usage);
+    const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents);
     const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
     const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
@@ -29881,16 +29919,41 @@ var OpenCodeEngineInvocation = class {
     };
   }
   /**
-   * A worker's usage with its subagents' added. opencode runs each subagent in
-   * a session of its own, whose calls the worker's stream and export leave out.
+   * What the worker's subagents spent, announced as it is learnt. opencode
+   * runs each subagent in a session of its own, whose calls the worker's
+   * stream and export leave out and which can be on another model.
    */
-  async #withSubagents(usage2, sessionId, onCommandStop) {
-    if (sessionId === null || this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { usage: usage2 };
+  async #subagentSpend({ events, sessionId }, context, onCommandStop) {
+    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+    if (sessionId === null) {
+      if (!events.some(isProgressEvent)) return { events: [] };
+      return { events: [], diagnostic: {
+        status: "unavailable",
+        error: "opencode did not name the worker's session, so its subagents could not be looked for"
+      } };
+    }
     const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    if ("failure" in read) return { usage: usage2, diagnostic: { status: "unavailable", error: read.failure } };
+    if ("failure" in read) return { events: [], diagnostic: { status: "unavailable", error: read.failure } };
+    if (read.sessions.length === 0) return { events: [] };
+    const subagents = read.sessions.map((session) => ({
+      session_id: typeof session.id === "string" ? session.id : null,
+      model: sessionModel(session),
+      tokens: session.tokens,
+      cost: session.cost
+    }));
+    const spent = subagents.flatMap(({ session_id, model, tokens, cost }) => {
+      const breakdown = aggregateOpenCodeUsage([tokens]);
+      const event = breakdown === null ? null : this.#usageEvent(session_id ?? this.#syntheticSessionId(), breakdown, breakdown, cost ?? null, { model });
+      return event === null ? [] : [event];
+    });
+    for (const event of spent) {
+      this.#announceUsage(event);
+      context.onUsage?.(event);
+    }
+    const unread = subagents.filter(({ session_id, tokens }) => session_id === null || !isWholeTokenAccount(tokens)).map(({ session_id, model }) => ({ session_id, model }));
     return {
-      usage: read.sessions.map(({ tokens, cost }) => ({ breakdown: aggregateOpenCodeUsage([tokens]), cost })).reduce(addOpenCodeUsage, usage2),
-      ...read.sessions.length === 0 ? {} : { diagnostic: { status: "counted", sessions: read.sessions.length } }
+      events: spent,
+      diagnostic: unread.length === 0 ? { status: "counted", sessions: subagents.length } : { status: "incomplete", sessions: subagents.length, unread }
     };
   }
   /**
@@ -29917,11 +29980,11 @@ var OpenCodeEngineInvocation = class {
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
-  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2) {
+  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
-      tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
+      tokenUsageEvents: [...usageEvent === null ? [] : [usageEvent], ...subagents.events],
       transcripts: events.length === 0 ? [] : [{
         filename: OPENCODE_TRANSCRIPT.filename,
         format: "jsonl",
@@ -29957,17 +30020,17 @@ var OpenCodeEngineInvocation = class {
     }
     this.#reportedUsage = total;
     const event = this.#usageEvent(sessionId, last, total, cost);
-    if (event === null) {
-      return null;
-    }
+    if (event !== null) this.#announceUsage(event);
+    return event;
+  }
+  #announceUsage(event) {
     this.#onEvent?.({
       method: "thread/tokenUsage/updated",
       params: event.raw,
       receivedAt: Date.now()
     });
-    return event;
   }
-  #usageEvent(sessionId, last, total, cost) {
+  #usageEvent(sessionId, last, total, cost, subagent) {
     if (total.totalTokens === 0) {
       return null;
     }
@@ -29981,11 +30044,13 @@ var OpenCodeEngineInvocation = class {
       raw: {
         threadId: sessionId,
         turnId,
-        model: this.#modelKey,
-        providerModel: this.#providerModel,
+        // A subagent's model is opencode's choice, which no registry key names.
+        model: subagent === void 0 ? this.#modelKey : null,
+        providerModel: subagent === void 0 ? this.#providerModel : subagent.model,
         tokenUsage: { last, total },
         cost
-      }
+      },
+      ...subagent === void 0 ? {} : { subagent }
     };
     return event;
   }
@@ -30131,12 +30196,12 @@ function usageFromStream(events) {
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
-function addOpenCodeUsage(left, right) {
-  const costs = [left.cost, right.cost].map(numberValue).filter((cost) => cost !== null);
-  return {
-    breakdown: right.breakdown === null ? left.breakdown : addUsage(left.breakdown, right.breakdown),
-    cost: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0)
-  };
+function sessionModel({ model }) {
+  return isRecord(model) && typeof model.id === "string" && typeof model.providerID === "string" ? `${model.providerID}/${model.id}` : null;
+}
+function isWholeTokenAccount(tokens) {
+  if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
+  return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every((count) => numberValue(count) !== null);
 }
 var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
 function startedSubagent(events, exportData) {

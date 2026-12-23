@@ -431,6 +431,12 @@ export interface TokenUsageEvent {
   last: TokenUsageBreakdown;
   total: TokenUsageBreakdown;
   raw: JsonObject;
+  /**
+   * Set where one of the worker's subagents spent this, on a session of its
+   * own. `model` is the served model that session ran on, null where the
+   * engine did not name it. Absent, the spend is the worker's own.
+   */
+  subagent?: { model: string | null };
 }
 
 export interface EngineTranscriptArtifact {

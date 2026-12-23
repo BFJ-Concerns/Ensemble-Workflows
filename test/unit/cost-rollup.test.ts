@@ -30,6 +30,7 @@ function attempt(number: number, overrides: Partial<RollupAttemptView> = {}): Ro
     settled: true,
     failureKind: null,
     tokenUsageEvents: [usage],
+    unreadSubagents: [],
     ...overrides
   };
 }
@@ -426,4 +427,78 @@ test("an attempt the record may not list books under the call's engine, leaving 
   assert.deepEqual(rollup.codex?.unresolved?.unobserved, [
     { agent: 3, attempt: null, reason: "record-unsettled", measured: "none" }
   ]);
+});
+
+const spentBy = (model: string | null): TokenUsageEvent => ({ ...usage, subagent: { model } });
+const totalOf = (leaf: { tokens: object } | undefined) => leaf !== undefined && "totalTokens" in leaf.tokens ? leaf.tokens.totalTokens : null;
+
+test("a subagent's spend books under the model that spent it, and beside its worker's where that is the same", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [usage, spentBy("claude-haiku-5-5"), spentBy("gpt-6-luna")] })
+  ])]).codex;
+  assert.deepEqual(Object.keys(leaves ?? {}).sort(), ["claude-haiku-5-5", "gpt-6-luna"]);
+  assert.equal(totalOf(leaves?.["gpt-6-luna"]), 28);
+  assert.equal(totalOf(leaves?.["claude-haiku-5-5"]), 14);
+  for (const leaf of Object.values(leaves ?? {})) {
+    assert.equal(leaf.complete, true);
+    assert.equal("unnamed_subagent_models" in leaf, false);
+  }
+});
+
+test("a subagent whose model is not named books under its worker's, and the leaf says so", () => {
+  const leaf = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [usage, spentBy(null), spentBy(null)] })
+  ])]).codex?.["gpt-6-luna"];
+  assert.equal(totalOf(leaf), 42);
+  assert.equal(leaf?.complete, true);
+  assert.deepEqual(leaf?.unnamed_subagent_models, [{ agent: 1, attempt: 1 }]);
+});
+
+test("a settled attempt with an unread subagent leaves the leaf that lacks its spend incomplete", () => {
+  const unlisted = buildCostRollup([agent(1, [attempt(1, { unreadSubagents: [null] })])]).codex;
+  assert.equal(unlisted?.["gpt-6-luna"]?.complete, false);
+  assert.deepEqual(unlisted?.["gpt-6-luna"]?.unobserved, [
+    { agent: 1, attempt: 1, reason: "subagents-unread", measured: "partial" }
+  ]);
+
+  const named = buildCostRollup([agent(1, [attempt(1, { unreadSubagents: ["claude-haiku-5-5"] })])]).codex;
+  assert.equal(named?.["gpt-6-luna"]?.complete, true);
+  assert.deepEqual(named?.["claude-haiku-5-5"], {
+    tokens: { unavailable: "subagents-unread" }, cost: { unavailable: "no-provider-cost-reported" }, complete: false,
+    unobserved: [{ agent: 1, attempt: 1, reason: "subagents-unread", measured: "none" }]
+  });
+});
+
+test("a worker that reported nothing is not covered by what its subagents reported", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { tokenUsageEvents: [spentBy("claude-haiku-5-5")], unreadSubagents: [null] })
+  ])]).codex;
+  assert.equal(leaves?.["claude-haiku-5-5"]?.complete, true);
+  assert.deepEqual(leaves?.["gpt-6-luna"]?.unobserved, [
+    { agent: 1, attempt: 1, reason: "engine-reported-no-usage", measured: "none" }
+  ]);
+});
+
+test("an attempt cut short leaves its subagents' leaves incomplete with its own", () => {
+  const leaves = buildCostRollup([agent(1, [
+    attempt(1, { failureKind: "TurnTimeoutError", tokenUsageEvents: [usage, spentBy("claude-haiku-5-5")] })
+  ])]).codex;
+  for (const model of ["gpt-6-luna", "claude-haiku-5-5"]) {
+    assert.deepEqual(leaves?.[model]?.unobserved, [
+      { agent: 1, attempt: 1, reason: "worker-timed-out", measured: "partial" }
+    ], model);
+  }
+});
+
+test("an archived attempt's subagents are read from its usage events and diagnostics", () => {
+  const read = (subagent_sessions: unknown) => rollupViewOfArchivedRecord(archivedRecord("complete", [{
+    ...archivedAttempt("complete"), token_usage_events: [usage, spentBy("claude-haiku-5-5")],
+    diagnostics: { opencode: { subagent_sessions } }
+  }]))?.attempts[0];
+  assert.deepEqual(read({ status: "counted", sessions: 1 })?.unreadSubagents, []);
+  assert.deepEqual(read({ status: "unavailable", error: "no answer" })?.unreadSubagents, [null]);
+  assert.deepEqual(read({
+    status: "incomplete", sessions: 2, unread: [{ session_id: "ses_b", model: "gateway/a" }, { session_id: null, model: null }]
+  })?.unreadSubagents, ["gateway/a", null]);
+  assert.deepEqual(read(undefined)?.tokenUsageEvents[1]?.subagent, { model: "claude-haiku-5-5" });
 });

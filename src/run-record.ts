@@ -20,6 +20,7 @@ import { harnessVersion } from "./harness-version.js";
 import { runLauncherCommand } from "./launcher-command.js";
 import { LIVE_TRANSCRIPTS, transcriptLine } from "./live-transcript.js";
 import { captureProcessOwner, judgeOwnerGone } from "./process-owner-evidence.js";
+import { unreadSubagentModels } from "./opencode-subagent-sessions.js";
 import { addUsageSummary, summariseUsage } from "./usage-summary.js";
 import {
   buildCostRollup,
@@ -1310,7 +1311,8 @@ export class RunRecordWriter {
         resolvedModel: attempt.resolvedModel,
         settled: true,
         failureKind: attempt.failure?.kind ?? null,
-        tokenUsageEvents: attempt.tokenUsageEvents
+        tokenUsageEvents: attempt.tokenUsageEvents,
+        unreadSubagents: unreadSubagentModels(attempt.diagnostics)
       }));
       const live = this.#currentAttempts.get(record.id);
       if (live !== undefined && !attempts.some((attempt) => attempt.attempt === live.attempt)) {
@@ -1320,7 +1322,8 @@ export class RunRecordWriter {
           resolvedModel: live.resolved_model,
           settled: false,
           failureKind: null,
-          tokenUsageEvents: []
+          tokenUsageEvents: [],
+          unreadSubagents: []
         });
       }
       // Every start the runtime announced is in #currentAttempts before any
@@ -2112,7 +2115,8 @@ export function rollupViewOfArchivedRecord(value: unknown): RollupAgentView | nu
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
       failureKind: isObject(failure) && typeof failure.kind === "string" ? failure.kind : null,
-      tokenUsageEvents: attempt.token_usage_events as TokenUsageEvent[]
+      tokenUsageEvents: attempt.token_usage_events as TokenUsageEvent[],
+      unreadSubagents: unreadSubagentModels(attempt.diagnostics)
     });
   }
   const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject(value.abandonment));

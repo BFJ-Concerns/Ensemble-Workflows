@@ -1,6 +1,6 @@
 {
   "name": "ensemble-workflows",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "private": true,
   "description": "Deterministic workflow runtime for orchestrating and cross-checking AI coding agents.",
   "license": "AGPL-3.0-or-later",

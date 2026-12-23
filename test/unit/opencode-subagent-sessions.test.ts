@@ -266,6 +266,75 @@ test("a stopped opencode worker's subagents are counted before its session is de
   assert.deepEqual(diagnostic, { status: "counted", sessions: 2 });
 });
 
+/** A run cancelled once its worker has written, with what its runner was asked and what the archive's roll-up reads. */
+async function cancelled(
+  read: OpenCodeRunner["subagentSessions"], onReading: () => void = () => undefined
+) {
+  const deletions: (number | undefined)[] = [];
+  let working!: () => void;
+  const ready = new Promise<void>((resolve) => { working = resolve; });
+  const runner: OpenCodeRunner = {
+    run: async ({ signal, onData }) => {
+      onData?.(answered);
+      working();
+      await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+      return { exitCode: null, signal: "SIGKILL", stdout: answered, stderr: "", durationMs: 1, turnLeftOpen: true };
+    },
+    exportSession: async () => assert.fail("a cancelled run must not export"),
+    subagentSessions: (...asked) => { const reading = read(...asked); onReading(); return reading; },
+    deleteSession: async (_sessionId, _cwd, _onCommandStop, timeoutMs) => { deletions.push(timeoutMs); return null; }
+  };
+  const runtime = new EnsembleRuntime({
+    engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]), defaultMaxAttempts: 1
+  });
+  const call = runtime.agent("work", { engine: "opencode", model: testOpenCodeModels[0]!.key }).catch(() => undefined);
+  await ready;
+  await runtime.close("interrupted");
+  await call;
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "run-interrupted");
+  assert.equal(attempt?.rawOutput, "answer");
+  assert.equal(attempt?.workerExit?.signal, "SIGKILL");
+  return {
+    deletions, resolvedModel: attempt?.resolvedModel,
+    spent: attempt?.tokenUsageEvents.map(({ last, subagent }) => [last.totalTokens, subagent?.model]),
+    diagnostic: (attempt?.diagnostics?.opencode as { subagent_sessions?: unknown } | undefined)?.subagent_sessions
+  };
+}
+
+const haiku = { id: "ses_b", model: { providerID: "gateway", id: "haiku" }, tokens: tokens(100, 20) };
+
+test("a cancelled opencode worker's subagents are read before its session is deleted, and booked under their own model", async () => {
+  const { deletions, spent, diagnostic, resolvedModel } = await cancelled(async (_sessionId, _cwd, signal) => {
+    assert.equal(signal?.aborted, false, "the cancellation that stopped the worker must not stop the reading");
+    return { sessions: [haiku] };
+  });
+  assert.deepEqual(spent, [[15, undefined], [120, "gateway/haiku"]]);
+  assert.deepEqual(diagnostic, { status: "counted", sessions: 1 });
+  assert.equal(resolvedModel, testOpenCodeModels[0]!.providerModel);
+  assert.equal(deletions.length, 1);
+});
+
+test("a cancelled worker with no subagent keeps its own usage and says nothing of subagents", async () => {
+  const { spent, diagnostic } = await cancelled(async () => ({ sessions: [] }));
+  assert.deepEqual(spent, [[15, undefined]]);
+  assert.equal(diagnostic, undefined);
+});
+
+test("reading a cancelled worker's subagents ends after five seconds, disclosed, and leaves the deletion the rest of ten", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const sessions of [[], [haiku]]) {
+    const { deletions, spent, diagnostic } = await cancelled((_sessionId, _cwd, signal) => new Promise((resolve) => {
+      signal!.addEventListener("abort", () => resolve({ sessions, failure: "ended by SIGTERM" }), { once: true });
+    }), () => context.mock.timers.tick(5_000));
+    assert.deepEqual(deletions, [5_000]);
+    assert.deepEqual(spent, [[15, undefined], ...sessions.map(() => [120, "gateway/haiku"])]);
+    const { status, error } = diagnostic as { status: string; error: string };
+    assert.equal(status, sessions.length === 0 ? "unavailable" : "incomplete");
+    assert.match(error, /being stopped.*within 5 seconds/);
+  }
+});
+
 test("subagents opencode cannot report leave the worker's answer and own usage, and are disclosed", async () => {
   const { usage, diagnostic } = await call({ tool: "task", subagents: { sessions: [], failure: "no answer" } });
   assert.deepEqual(usage.map(({ last }) => last.totalTokens), [15]);

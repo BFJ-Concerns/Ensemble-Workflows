@@ -48,10 +48,10 @@ import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, Token
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
   exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult>;
-  /** Reads the sessions a worker's subagents ran in, and theirs. */
+  /** Reads the sessions a worker's subagents ran in, and theirs. Aborting ends the reading with what it has. */
   subagentSessions(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<SubagentSessions>;
   /** Deletes a session from opencode's own store. Resolves to what prevented it, or null once it is gone. */
-  deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null>;
+  deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void, timeoutMs?: number): Promise<string | null>;
 }
 
 export type OpenCodeSessionExportResult =
@@ -172,6 +172,14 @@ const MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 
 /** Bounds each of opencode's short commands, and the server that answers one request. */
 const OPENCODE_COMMAND_TIMEOUT_MS = 30_000;
+
+/**
+ * How long opencode may hold up a stop once the worker's own process has
+ * ended. Reading what a cancelled worker's subagents spent gets the first
+ * part at most, and deleting a turn left open gets whatever the reading left.
+ */
+const STOP_HOLD_MS = 10_000;
+const STOPPED_SUBAGENT_READ_MS = 5_000;
 
 /** What a caller of one opencode command can stop it with, and hears about its stop. */
 type CommandSupervision = Pick<OpenCodeRunOptions, "signal" | "onCommandStop">;
@@ -326,13 +334,13 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     }
   }
 
-  async deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void): Promise<string | null> {
+  async deleteSession(sessionId: string, cwd: string, onCommandStop?: (stop: CommandStop) => void, timeoutMs = STOP_HOLD_MS): Promise<string | null> {
     try {
       const supervision = onCommandStop === undefined ? {} : { onCommandStop };
       const { openTurns } = await this.#installedRelease(cwd, supervision);
       if (openTurns === undefined) return null;
       // It holds up a stop, so it is given less time than a worker's other commands.
-      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 10_000);
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", timeoutMs);
       return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
     } catch (error) {
       return messageOf(error);
@@ -450,6 +458,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   #reportedUsage: TokenUsageBreakdown | null = null;
   #budgetEventCounter = 0;
   #abortController = new AbortController();
+  /** How much of `STOP_HOLD_MS` reading a cancelled worker's subagents has used. */
+  #stopHeldMs = 0;
   #closePromise: Promise<void> | null = null;
   #settlement: Promise<EngineAttemptResult> | null = null;
   #onClose: ((invocation: OpenCodeEngineInvocation) => void) | undefined;
@@ -497,6 +507,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
 
   async #runAttempt(context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void): Promise<EngineAttemptResult> {
     this.#reportedUsage = null;
+    this.#stopHeldMs = 0;
     let streamBuffer = "";
     const streamEvents: unknown[] = [];
     let streamSessionId: string | null = null;
@@ -563,10 +574,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // A cancelled worker is a shutdown, not an opencode failure — and a
       // cancelled invocation must not fork a fresh export subprocess just
       // to learn what its killed run had said.
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const timeoutMs = run.deadlineExpired ? this.#options.timeoutMs : undefined;
     if (run.whitespaceLimitReached || timeoutMs !== undefined) {
@@ -672,10 +680,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // cancelled attempt must terminalise as a shutdown here too, never be
       // classified as a run failure the loop would redispatch or dressed up
       // as a success from the text it had streamed.
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const exported = assistantMessages(exportData);
     const exportedText = writtenText(exportData);
@@ -776,6 +781,58 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   }
 
   /**
+   * A cancelled worker's shutdown, with what it had written and, where its
+   * subagents were asked after, what they spent. Without them the runtime's
+   * own account of the attempt's streamed usage is whole.
+   */
+  #cancellation(
+    run: OpenCodeRunResult, parsedRun: ParsedRunEvents, sessionId: string, usage: OpenCodeUsage, subagents: SubagentSpend
+  ): EngineShutdownError {
+    const text = streamedMessageText(parsedRun.events);
+    const error = new EngineShutdownError("opencode");
+    if (subagents.diagnostic !== undefined) {
+      const { tokenUsageEvents } = this.#attemptEvidence(parsedRun, null, sessionId, usage, subagents, false);
+      attachFailedTurnResult(error, {
+        text,
+        resolvedModel: this.#providerModel,
+        deltaText: text,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        tokenUsageEvents,
+        diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } }
+      });
+    }
+    return attachWorkerExitStatus(attachPartialWorkerText(error, text), { exitCode: run.exitCode, signal: run.signal });
+  }
+
+  /**
+   * What `read` learns from opencode, under a signal that cancelling the
+   * worker does not raise at once: the reading then has
+   * `STOPPED_SUBAGENT_READ_MS` left, from the cancellation or from its own
+   * start where that is later. `cutShort` says it used them up.
+   */
+  async #readWithinStop<T>(read: (signal: AbortSignal) => Promise<T>): Promise<{ value: T; cutShort: boolean }> {
+    const cancelled = this.#abortController.signal;
+    const limit = new AbortController();
+    let heldFrom: number | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const hold = (): void => {
+      heldFrom = Date.now();
+      timer = setTimeout(() => limit.abort(), STOPPED_SUBAGENT_READ_MS);
+    };
+    if (cancelled.aborted) hold();
+    else cancelled.addEventListener("abort", hold, { once: true });
+    try {
+      return { value: await read(limit.signal), cutShort: limit.signal.aborted };
+    } finally {
+      cancelled.removeEventListener("abort", hold);
+      clearTimeout(timer);
+      if (heldFrom !== undefined) this.#stopHeldMs = Math.min(Date.now() - heldFrom, STOPPED_SUBAGENT_READ_MS);
+    }
+  }
+
+  /**
    * What the worker's subagents spent, announced as it is learnt. opencode
    * runs each subagent in a session of its own, whose calls the worker's
    * stream and export leave out and which can be on another model.
@@ -783,7 +840,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   async #subagentSpend(
     { events, sessionId }: ParsedRunEvents, context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void
   ): Promise<SubagentSpend> {
-    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+    if (this.#options.strip?.includes("agents") === true) return { events: [] };
     if (sessionId === null) {
       // A run that failed before its worker did anything had no subagent to miss.
       if (!events.some(isProgressEvent)) return { events: [] };
@@ -791,8 +848,11 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         status: "unavailable", error: "opencode did not name the worker's session, so its subagents could not be looked for"
       } };
     }
-    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    const { failure } = read;
+    const { value: read, cutShort } = await this.#readWithinStop((signal) =>
+      this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
+    const failure = read.failure !== undefined && cutShort
+      ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1_000} seconds`
+      : read.failure;
     if (read.sessions.length === 0) {
       return { events: [], ...(failure === undefined ? {} : { diagnostic: { status: "unavailable", error: failure } }) };
     }
@@ -842,7 +902,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         `when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, ` +
         "and clear it with `opencode --standalone session delete <id>`";
     } else {
-      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop, STOP_HOLD_MS - this.#stopHeldMs);
       if (prevented === null) return;
       owner = `opencode session ${sessionId}`;
       const [state, resumption] = run.turnLeftOpen === true

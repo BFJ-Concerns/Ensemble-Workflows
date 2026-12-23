@@ -206,6 +206,7 @@ export type { DischargedLeanStart, LeanStartSupport } from "./lean-start.js";
 export type { CapabilityEnforcement, EngineCapabilityTable, StrippableCapability } from "./capability-stripping.js";
 export { classifyAttemptFailure } from "./failure-classification.js";
 export type { AttemptFailureEvidence, FailureClass, FailureClassification } from "./failure-classification.js";
+export type { DeclaredCredential } from "./worker-variables.js";
 export { summariseUsage } from "./usage-summary.js";
 export type { UsageSummary } from "./usage-summary.js";
 export type {

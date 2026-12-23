@@ -746,6 +746,8 @@ test("apiErrorSince reads the synthetic reply's structured refusal, and nothing 
     ].join("\n")
   );
   assert.deepEqual(apiErrorSince(refused), { status: 429, code: "rate_limit" });
+  assert.deepEqual(apiErrorSince(refused.map((entry) => ({ ...entry, apiErrorType: "rate_limit_error" }))),
+    { status: 429, code: "rate_limit", type: "rate_limit_error" }, "the provider's own type");
 
   // A synthetic reply with no annotation (an unknown model name) is not an
   // API refusal the classifier can read a status from.

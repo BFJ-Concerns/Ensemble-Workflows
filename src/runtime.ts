@@ -12,6 +12,7 @@ import { LIVE_TRANSCRIPTS } from "./live-transcript.js";
 import type { DischargedLeanStart } from "./lean-start.js";
 import { unestablishedStopsOf } from "./contained-command.js";
 import { isTimeoutFailureKind, runEndingFailureKind } from "./cost-rollup.js";
+import { tallyAttempts } from "./attempt-tally.js";
 import { classifyAttemptFailure, diagnoseAttemptFailure, settlesWithoutRetry } from "./failure-classification.js";
 import { remapFallbackFor } from "./dispatch-remap.js";
 import type { DispatchRemap, RemapMatch } from "./dispatch-remap.js";
@@ -93,6 +94,7 @@ import type {
   EngineBudgetCeilings,
   EngineConcurrencyCaps,
   EngineName,
+  EngineWorkerEnvironment,
   FallbackTarget,
   IdentifiedAgentResult,
   JsonObject,
@@ -131,6 +133,7 @@ import type {
 import { unknownWorktreeRecord } from "./worktree-isolation.js";
 import { assertAgyPromptFits } from "./agy-engine.js";
 import { assertZCodePromptFits } from "./zcode-engine.js";
+import { declaredCredentials } from "./worker-variables.js";
 import { parseZCodeModel } from "./zcode-model.js";
 import type { IsolatedWorktreeRecord, WorktreeIsolationManager } from "./worktree-isolation.js";
 
@@ -596,6 +599,7 @@ export class EnsembleRuntime {
   #effortPolicy: EffortPolicy | null;
   /** The machine's model family assignments, outranking the harness's grouping of model names. */
   #modelFamilies: ModelFamilyAssignments;
+  #workerEnvironment: EngineWorkerEnvironment;
   /** Every agent record the run has opened, in dispatch order, for the single-family judgement at its end. */
   #openedAgentRecords: RuntimeAgentRecord[] = [];
   #eventListeners = new Set<RuntimeEventListener>();
@@ -672,6 +676,8 @@ export class EnsembleRuntime {
     dispatchRemap?: DispatchRemap;
     effortPolicy?: EffortPolicy;
     modelFamilies?: ModelFamilyAssignments;
+    /** What the injected engines were built with, read here only to name a declared credential in a failure. */
+    workerEnvironment?: EngineWorkerEnvironment;
     claudeSessionStaleAfterMs?: number;
     codexSessionStaleAfterMs?: number;
     agySessionStaleAfterMs?: number;
@@ -704,6 +710,7 @@ export class EnsembleRuntime {
     this.#dispatchRemap = options.dispatchRemap;
     this.#effortPolicy = options.effortPolicy ?? null;
     this.#modelFamilies = options.modelFamilies ?? {};
+    this.#workerEnvironment = options.workerEnvironment ?? {};
     if (this.#effortPolicy !== null) {
       assertEffortSection(this.#effortPolicy.section, (key, detail) => {
         throw new InvalidAgentOptionValueError(`effort.${key}`, null, detail);
@@ -843,6 +850,7 @@ export class EnsembleRuntime {
       ...(options.dispatchRemap !== undefined ? { dispatchRemap: options.dispatchRemap } : {}),
       ...(options.effortPolicy !== undefined ? { effortPolicy: options.effortPolicy } : {}),
       ...(options.modelFamilies !== undefined ? { modelFamilies: options.modelFamilies } : {}),
+      ...(options.workerEnvironment !== undefined ? { workerEnvironment: options.workerEnvironment } : {}),
       ...(options.claudeSessionStaleAfterMs !== undefined
         ? { claudeSessionStaleAfterMs: options.claudeSessionStaleAfterMs }
         : {}),
@@ -2067,10 +2075,13 @@ export class EnsembleRuntime {
       // account, which the record now states in full — so the call
       // resolves it as a value.
       if (this.#crossesSpawnBoundary(error, worker) || (agentRecord.attempts.length === 0 && !worker.spawned)) {
-        // A chain whose last target refused before any worker existed
-        // leaves as that refusal, thrown and whole; the notice still
-        // tells the operator the chain behind it was spent.
-        if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
+        // A chain whose last target refused before any worker existed, or
+        // could not be given one, leaves as that refusal, thrown and whole;
+        // the notice still tells the operator how the targets before it
+        // were lost. A budget refusal carries that account itself.
+        const decision = agentRecord.attempts.at(-1)?.chainDecision;
+        if (decision === "exhausted" || (decision === "advanced" && this.#runSettlementCause(error) === null &&
+          !(error instanceof BudgetExceededError) && !(error instanceof SessionClosedError))) {
           this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         // The run's own ending leaves marked, so the combinators rethrow
@@ -2143,11 +2154,13 @@ export class EnsembleRuntime {
   /**
    * The failure notice. Under a declared chain it also carries how many
    * targets the call reached — the call's own target and one more per
-   * advance, read from the attempts' own decisions — so an exhausted chain
-   * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared. `unanswered`
-   * marks a call leaving as the refusal of its last target, which spent no
-   * attempt.
+   * advance, read from the attempts' own decisions — and, once the chain
+   * advanced, how the call's own target was lost, so an exhausted chain
+   * reads as its first and last targets' failures beside the count, never
+   * as a new failure of its own. Both are null where no chain was declared.
+   * `leaves` says the call throws `thrown` rather than resolving a value:
+   * its last target may then have failed before any attempt was numbered,
+   * and `thrown` alone says how.
    */
   #announceFailure(
     engine: EngineName,
@@ -2155,13 +2168,12 @@ export class EnsembleRuntime {
     agentId: number,
     agentRecord: RuntimeAgentRecord,
     thrown?: unknown,
-    unanswered = false
+    leaves = false
   ): void {
-    const failure = settledFailureAccount(agentRecord);
+    const unattempted = leaves && agentRecord.attempts.at(-1)?.chainDecision === "advanced";
+    const failure = unattempted ? failureFromError(thrown) : settledFailureAccount(agentRecord);
     const diagnosis = thrown === undefined ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
-    // Advancing spends no attempt, and nor does the refusal a call with no
-    // worker leaves as.
-    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const [declared] = advancesOf(agentRecord);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -2170,9 +2182,10 @@ export class EnsembleRuntime {
         phase: identity.phase,
         status: agentRecord.status,
         attempts: agentRecord.attempts.length,
-        answeredAttempts: agentRecord.attempts.length - refusedTargets,
-        refusedTargets,
-        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord),
+        attemptEndings: tallyAttempts(agentRecord.attempts),
+        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord) + (unattempted ? 1 : 0),
+        leaves,
+        firstTarget: declared === undefined ? null : { target: declared.target, failure: declared.failure },
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
@@ -3222,7 +3235,8 @@ export class EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -3277,7 +3291,8 @@ export class EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {

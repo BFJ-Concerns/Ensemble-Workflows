@@ -151,11 +151,29 @@ test("agy text without a message id continues the message before it", async (t) 
 });
 
 test("an agy turn that completes with nothing written after its last tool call gives no answer", async (t) => {
-  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "Looking."), tool("t1")]] }, 1);
+  const turn = [write("m1", "Looking."), tool("t1"), write("m2", "Found it."), tool("t2"), write("m3", "\n")];
+  for (const schema of [undefined, { type: "string" }]) {
+    const { runtime } = await scriptedRuntime(t, { turns: [turn] }, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy", ...(schema === undefined ? {} : { schema }) }), null);
+    const attempt = runtime.lastAgentRecord()?.attempts[0];
+    assert.equal(attempt?.failure?.kind, "empty-output");
+    assert.deepEqual(attempt.classification, { class: "output", rule: "output" });
+    assert.equal(attempt.rawOutput?.trimEnd(), "Looking.\nFound it.", "what it wrote before is kept");
+  }
+  const { runtime } = await scriptedRuntime(t, { turns: [[tool("t1")]] }, 1);
   assert.equal(await runtime.agent("go", { engine: "agy" }), null);
-  const attempt = runtime.lastAgentRecord()?.attempts[0];
-  assert.equal(attempt?.failure?.kind, "empty-output");
-  assert.equal(attempt.rawOutput, "");
+  const silent = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(silent?.failure?.kind, "empty-output");
+  assert.equal(silent.rawOutput, "", "a worker that wrote nothing keeps nothing");
+});
+
+test("a held agy worker that ended a turn without an answer is asked for one in the same session", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[write("m1", "Looking."), tool("t1")], [say("Found it.")]] }, 2);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  assert.equal(await session.send("go"), "Found it.");
+  await session.close();
+  const attempts = runtime.lastAgentRecord()!.attempts;
+  assert.deepEqual(attempts.map(({ failure, rawOutput }) => [failure?.kind, rawOutput]), [["empty-output", "Looking."], [undefined, "Found it."]]);
 });
 
 test("agy's notice is not the answer where a blank message follows it", async (t) => {

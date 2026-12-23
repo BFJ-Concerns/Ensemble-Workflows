@@ -1312,6 +1312,44 @@ test("built CLI uses the machine fallback map and honours both opt-outs", async 
   assert.match(optedOut.stderr, /codex login/);
 });
 
+test("built CLI names the entry and the file of a declared key the provider refused, and keeps the provider's words", async (t) => {
+  const fixture = await createProcessFixture("declared-key-refused");
+  t.after(() => fixture.cleanup());
+  const directory = path.dirname(fixture.script);
+  const configHome = path.join(directory, "config");
+  const recordStore = path.join(directory, "records");
+  const keyFile = path.join(directory, "gateway-key");
+  await mkdir(path.join(configHome, "ensemble"), { recursive: true });
+  await writeFile(keyFile, "refused-by-the-provider\n");
+  await writeFile(path.join(configHome, "ensemble", "config.json"), JSON.stringify({
+    schema_version: 1,
+    worker_environment: { codex: { GATEWAY_AUTH: { file: keyFile } } }
+  }));
+  const said = "unexpected status 401 Unauthorized: Invalid API key: refused-by-the-provider";
+  const refusal = { error: { message: said, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } }, willRetry: false };
+  const result = await fixture.runArgsWithEnv(["agent", "--engine=codex", "--max-attempts=2", "hello"], {
+    XDG_CONFIG_HOME: configHome,
+    ENSEMBLE_FAKE_CODEX_ERROR_SEQUENCE: JSON.stringify([refusal, refusal]),
+    ENSEMBLE_RUN_RECORD: "1",
+    ENSEMBLE_RUN_RECORD_DIR: recordStore
+  });
+  assert.equal(result.code, 1, result.stderr);
+  const named = `worker_environment.codex.GATEWAY_AUTH (read from ${keyFile})`;
+  const { error } = JSON.parse(result.stdout);
+  const agent = await loadOnlyAgentRecord(recordStore);
+  assert.equal(error.kind, "authentication-failure");
+  const [ownWords, diagnostic] = error.message.split("Engine diagnostic: ");
+  assert.ok(ownWords.includes(named), error.message);
+  assert.ok(!ownWords.includes("refused-by-the-provider"), error.message);
+  assert.ok(diagnostic.includes(said), error.message);
+  assert.ok(result.stderr.includes(named), result.stderr);
+  assert.equal(agent.attempts.length, 2);
+  assert.deepEqual(agent.attempts.at(-1)?.failure, error);
+  const turns = (await fixture.messages()).filter((message) => message.method === "turn/start");
+  assert.equal(turns.length, 2);
+  assert.ok(JSON.stringify(turns[1]).includes(said), "the retry is told what the provider said");
+});
+
 test("built CLI fails loudly for an unparseable machine config before opening a worker", async () => {
   const fixture = await createProcessFixture("unparseable-machine-config");
   const configHome = path.join(path.dirname(fixture.script), "config");

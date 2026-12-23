@@ -1287,6 +1287,53 @@ test("a provider's 403 advances the chain of a lean opencode worker and not of a
   }
 });
 
+test("a refusal the provider names only in its response's error code is an authentication failure, whoever wrote the response", async () => {
+  const denied = "Request denied";
+  const openAi = { error: { message: denied, type: "invalid_request_error", code: "invalid_api_key" } };
+  const refused: Array<[unknown, string[]]> = [
+    [openAi, ["invalid_api_key", "invalid_request_error"]],
+    [[openAi], ["invalid_api_key", "invalid_request_error"]],
+    [{ type: "error", error: { type: "authentication_error", message: denied } }, ["authentication_error"]],
+    [{ error: { code: 403, status: "UNAUTHENTICATED", message: denied } }, ["UNAUTHENTICATED"]],
+    [{ error: "invalid_token", error_description: denied }, ["invalid_token"]],
+    [{ code: "invalid_token", message: denied }, ["invalid_token"]]
+  ];
+  const others: Array<[unknown, string[] | undefined]> = [
+    [{ error: { code: "model_not_found", message: denied } }, ["model_not_found"]],
+    [{ error: { code: 403, message: `the prompt said "invalid_api_key"` } }, undefined],
+    [{ error: `no invalid_api_key here` }, undefined],
+    [null, undefined], ["invalid_api_key", undefined]
+  ];
+  for (const [responses, kind] of [[refused, "authentication-failure"], [others, "opencode-run-error"]] as const) {
+    for (const [body, codes] of responses) {
+      const runner = new FakeOpenCodeRunner({
+        runResults: [{
+          exitCode: 1,
+          stdout: JSON.stringify({
+            type: "error", sessionID: "ses_refused",
+            error: { name: "APIError", data: { statusCode: 403, message: denied, responseBody: JSON.stringify(body) } }
+          })
+        }],
+        exportText: null
+      });
+      const runtime = new EnsembleRuntime({
+        engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]),
+        defaultMaxAttempts: 1,
+        workerEnvironment: { opencode: { GATEWAY: { file: "/keys/gateway" } } }
+      });
+      try {
+        await runtime.agent("work", { engine: "opencode", model: "glm-5.2" });
+        const attempt = runtime.lastAgentRecord()?.attempts[0];
+        assert.equal(attempt?.failure?.kind, kind, JSON.stringify(body));
+        assert.equal(attempt?.failure?.message.includes("worker_environment.opencode.GATEWAY (read from /keys/gateway)"), kind === "authentication-failure");
+        assert.deepEqual((attempt?.diagnostics?.opencode as Record<string, unknown>).provider_codes, codes);
+      } finally {
+        await runtime.close();
+      }
+    }
+  }
+});
+
 test("opencode run parses final text, usage, transcript, and effort variant", async () => {
   const runner = new FakeOpenCodeRunner();
   const events: string[] = [];

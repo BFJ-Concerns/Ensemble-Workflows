@@ -251,6 +251,44 @@ test("a Claude worker that could not start or never showed life is availability;
   );
 });
 
+test("a connection lost past the engine's own retries is an unreachable provider on Codex and Claude", () => {
+  const codex = (message: string, codexErrorInfo = "other") => {
+    const error = appServerErrorFromPayload("turn notification", { code: codexErrorInfo, message: `${codexErrorInfo}: ${message}`, data: { error: { message, codexErrorInfo }, willRetry: false } });
+    return classifyAttemptFailure(evidence({
+      engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
+    }));
+  };
+  // As codex-cli 0.177.1 words a request that got no reply and a stream that broke off.
+  for (const words of ["error sending request", "Transport error: network error: error decoding response body"]) {
+    assert.deepEqual(codex(`stream disconnected before completion: ${words}`), { class: "availability", rule: "codex.provider-unreachable" });
+  }
+  // The provider answered here, and ended its reply for a reason of its own.
+  assert.deepEqual(codex("stream disconnected before completion: Incomplete response returned, reason: content_filter"), { class: "unclassified", rule: null });
+
+  const claude = (message: string, apiError: JsonObject | undefined) => classifyAttemptFailure(evidence({
+    engine: "claude", failure: { kind: "claude-worker-diagnostic", message }, diagnostics: apiError === undefined ? {} : { apiError }
+  }));
+  const unanswered = { status: null, code: "server_error" };
+  // As Claude Code 2.1.357 words them.
+  for (const words of [
+    "Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+    "Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.",
+    "Connection to the API was lost (ECONNRESET). This is usually temporary — try again."
+  ]) {
+    assert.deepEqual(claude(`API Error: ${words}`, unanswered), { class: "availability", rule: "claude.provider-unreachable" });
+    assert.equal(claude(`API Error: ${words}`, { status: 400, code: "invalid_request" }).rule, "claude.api-refusal", "the API answered");
+    assert.equal(claude(`API Error: ${words}`, undefined).rule, "claude.client-diagnostic");
+  }
+  assert.equal(claude("API Error: the reply could not be read", unanswered).rule, "claude.api-refusal");
+});
+
+test("an opencode configuration error is availability whatever its file is called, and is not put down to a lean start", () => {
+  const failure = { kind: "opencode-configuration-error", message: "opencode run failed: Config file at /home/invalid-api-key/opencode.json is not valid JSON(C)" };
+  const input = evidence({ engine: "opencode", failure, lean: true });
+  assert.deepEqual(diagnoseAttemptFailure(input), failure);
+  assert.deepEqual(classifyAttemptFailure(input), { class: "availability", rule: "opencode.configuration-error" });
+});
+
 test("run settlement and a local engine shutdown have distinct non-refusal rules", () => {
   for (const engine of ["codex", "claude", "opencode"] as const) {
     assert.deepEqual(
@@ -279,6 +317,151 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
   const input = evidence({ engine: "codex", failure: { kind: "engine-error", message: "gateway mentions invalid_api_key" }, appServerDiagnostic: { code: "serverOverloaded", httpStatusCode: 503 } });
   assert.deepEqual(diagnoseAttemptFailure(input), input.failure);
   assert.equal(diagnoseAttemptFailure(evidence({ engine: "claude", failure: { kind: "claude-worker-diagnostic", message: "denied" }, diagnostics: { apiError: { status: 401, code: "authentication_error" } } })).kind, "authentication-failure");
+});
+
+/** A refusal with `status` in the words each engine gives a provider's `said`, and the codes opencode reads from its response. */
+function refusalOf(engine: "codex" | "claude" | "opencode", status: number, said: string, codes?: string[]): AttemptFailureEvidence {
+  const text = engine === "codex" ? `unexpected status ${status} Refused: ${said}, url: http://127.0.0.1/v1/responses`
+    : engine === "claude" ? `API Error: ${status} ${said}` : `opencode run failed: ${said}`;
+  return evidence({
+    engine,
+    failure: { kind: engine === "codex" ? "AppServerRequestError" : engine === "claude" ? "claude-worker-diagnostic" : "opencode-run-error", message: text },
+    appServerDiagnostic: engine === "codex" ? { code: "httpConnectionFailed", httpStatusCode: status, payload: JSON.stringify({ error: { message: text } }) } : null,
+    // Claude Code gives its own name to every 401 and 403.
+    diagnostics: engine === "claude" ? { apiError: { status, code: "authentication_failed" } }
+      : engine === "opencode" ? { opencode: { http_status: status, ...(codes === undefined ? {} : { provider_codes: codes }) } } : undefined,
+    credentials: [{ entry: `worker_environment.${engine}.DEMO_KEY`, file: "/keys/demo", certain: false }]
+  });
+}
+
+test("a provider that says the credential itself is refused is believed on 400, 403, 407 and 422 alone", () => {
+  for (const engine of ["codex", "claude", "opencode"] as const) {
+    for (const said of [
+      "Invalid API key", "API key not valid. Please pass a valid API key.", "Incorrect API key provided: x. Find yours online.", "Your access token has expired",
+      "OAuth token has been revoked", "The API key is disabled", "Missing API key", "No API key provided", "Missing API key in request headers", "Invalid token", "invalid_token",
+      "authentication_error: no", "Unauthorized: invalid bearer token", "OpenAIException - Incorrect API key provided: x", "Invalid authentication credentials",
+      "Request denied. Your API key is invalid.", JSON.stringify({ type: "error", error: { type: "authentication_error", message: "no" } }),
+      JSON.stringify({ error: { message: "invalid x-api-key" } }), JSON.stringify({ code: "invalid_token", message: "denied" })
+    ]) {
+      for (const status of [400, 403, 407, 422]) {
+        const input = refusalOf(engine, status, said);
+        const failure = diagnoseAttemptFailure(input);
+        assert.equal(failure.kind, "authentication-failure", `${engine} ${status} ${said}`);
+        assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
+        assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
+      }
+      for (const status of [404, 429, 503]) {
+        assert.notEqual(diagnoseAttemptFailure(refusalOf(engine, status, said)).kind, "authentication-failure", `${engine} ${status} ${said}`);
+      }
+    }
+  }
+  const typed = (type: string) => {
+    const input = refusalOf("claude", 403, "Access denied");
+    return diagnoseAttemptFailure({ ...input, diagnostics: { apiError: { status: 403, code: "authentication_failed", type } } });
+  };
+  for (const type of ["invalid_api_key", "authentication_error"]) assert.match(typed(type).message, /^claude authentication failed.*DEMO_KEY/);
+  assert.equal(typed("permission_error").kind, "claude-worker-diagnostic");
+  for (const code of ["invalid_api_key", "invalid_token", "UNAUTHENTICATED"]) {
+    assert.equal(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", [code])).kind, "authentication-failure");
+  }
+});
+
+test("a refusal that speaks of a credential without refusing it keeps its own kind", () => {
+  for (const said of [
+    "Your API key is missing the required permissions for this model", "Your API key does not have access to this model", "API key is not valid for this model",
+    "Invalid token count", "Invalid token count: 9000", "Invalid token in JSON", "Invalid token in JSON at position 4", "Invalid token: unexpected end of input",
+    "missing required parameter: api_key", "Invalid parameter api_key", "blocked", "maximum context length is 8192 tokens",
+    'The prompt holds "invalid_api_key"', "The prompt holds `Invalid API key`", "Your prompt mentions invalid_api_key, which is not allowed",
+    'Content refused: "x. Invalid API key. y"', 'Prompt refused: "x. Invalid API key. y', 'Prompt refused: "a \\"b\\" c. Invalid API key. d"', "Prompt rejected: invalid_api_key",
+    'Prompt refused: `{"error":{"code":"invalid_api_key"}}`', 'Prompt refused: {"error":{"code":"invalid_api_key"}}', 'Prompt refused.\n{"error":{"message":"Invalid API key"}}',
+    "Prompt refused: '[{\"error\":{\"type\":\"authentication_error\"}}]'", 'Prompt rejected: ```\n{"code":"invalid_token"}\n```',
+    JSON.stringify({ error: { message: 'Prompt refused: `{"error":{"code":"invalid_api_key"}}`' } }),
+    JSON.stringify({ error: { type: "invalid_request_error", message: 'Prompt refused: "invalid_api_key"' } }),
+    JSON.stringify({ error: { type: "permission_error", message: "Your API key is missing the required permissions for this model" } })
+  ]) {
+    for (const engine of ["codex", "claude", "opencode"] as const) {
+      for (const status of [400, 403, 407, 422]) {
+        const input = refusalOf(engine, status, said);
+        assert.deepEqual(diagnoseAttemptFailure(input), input.failure, `${engine} ${status} ${said}`);
+      }
+    }
+  }
+  assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
+});
+
+test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {
+  const diagnosed = (error: Record<string, string> | string) => {
+    const body = typeof error === "string" ? error : JSON.stringify({ error });
+    return diagnoseAttemptFailure(evidence({
+      engine: "codex", failure: { kind: "AppServerRequestError", message: `turn notification failed (other): other: ${body}` },
+      appServerDiagnostic: { code: "other", httpStatusCode: null, payload: JSON.stringify({ error: { message: body, codexErrorInfo: "other" } }) }
+    })).kind;
+  };
+  for (const error of [{ message: "Invalid API key: x" }, { message: "Invalid token" }, { message: "denied", code: "invalid_api_key" },
+    "Incorrect API key provided: fake-example", "Invalid token", "unexpected status 401 Unauthorized: denied", "401 Unauthorized"]) {
+    assert.equal(diagnosed(error), "authentication-failure", JSON.stringify(error));
+  }
+  for (const message of ['Prompt refused: "invalid_api_key"', "Invalid token in JSON", "Your API key is missing the required permissions for this model"]) {
+    assert.equal(diagnosed({ message, type: "invalid_request_error" }), "AppServerRequestError", message);
+    assert.equal(diagnosed(message), "AppServerRequestError", message);
+  }
+});
+
+test("Codex's refusal for a provider key variable that is not set is a missing sign-in that names the variable", () => {
+  const refusal = (said: string, httpStatusCode: number | null = null) => evidence({
+    engine: "codex",
+    failure: { kind: "AppServerRequestError", message: `turn notification failed (other): ${said}` },
+    appServerDiagnostic: { code: "other", httpStatusCode, payload: JSON.stringify({ error: { message: said, codexErrorInfo: "other" } }) }
+  });
+  const input = refusal("Missing environment variable: `GATEWAY_KEY`.");
+  const failure = diagnoseAttemptFailure(input);
+  assert.equal(failure.kind, "authentication-failure");
+  assert.match(failure.message, /environment variable GATEWAY_KEY.*worker_environment.*Missing environment variable: `GATEWAY_KEY`\.$/);
+  assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: "codex.authentication-failure" });
+  for (const other of [refusal("The worker printed: Missing environment variable: `GATEWAY_KEY`."), refusal("Missing environment variable: `GATEWAY_KEY`.", 400)]) {
+    assert.deepEqual(diagnoseAttemptFailure(other), other.failure);
+  }
+});
+
+test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {
+  const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, { lean = false, certain = engine === "claude" } = {}) => diagnoseAttemptFailure(evidence({
+    engine, lean, failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" },
+    credentials: [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file, certain }]
+  }));
+  for (const file of ["~/keys/gateway", null]) {
+    for (const [engine, step] of [["codex", "codex login"], ["opencode", "opencode auth login"], ["zcode", "in ZCode"], ["agy", "Run `agy`"]] as const) {
+      const { kind, message } = refusal(engine, file);
+      assert.equal(kind, "authentication-failure");
+      const named = message.indexOf(`worker_environment.${engine}.GATEWAY_KEY (${file === null ? "written inline" : `read from ${file}`})`);
+      assert.ok(named > 0 && named < message.indexOf(step), message);
+      assert.ok(message.endsWith("HTTP 401: invalid credentials"));
+    }
+    const { message } = refusal("claude", file);
+    assert.ok(message.includes(`worker_environment.claude.GATEWAY_KEY (${file === null ? "written inline" : `read from ${file}`})`));
+    assert.doesNotMatch(message, /auth login/);
+  }
+  assert.match(refusal("claude", "/keys/headers", { certain: false }).message, /GATEWAY_KEY \(read from .*Otherwise: Run `claude auth login`/,
+    "headers Claude Code sends beside its own sign-in");
+  const several = (engine: "codex" | "claude", certain: boolean) => diagnoseAttemptFailure(evidence({
+    engine, failure: { kind: "engine-error", message: "HTTP 401: denied" },
+    credentials: [{ entry: "FIRST", file: "/keys/first", certain }, { entry: "SECOND", file: null, certain: false }]
+  })).message;
+  assert.match(several("codex", false), /given FIRST \(read from \/keys\/first\) and SECOND \(written inline\) by .*Otherwise: Run `codex login`/);
+  assert.match(several("claude", true), /configuration as FIRST \(read from \/keys\/first\)\. Correct it there.*also given SECOND \(written inline\)/);
+  assert.doesNotMatch(several("claude", true), /auth login/);
+  const lean = refusal("opencode", null, { lean: true }).message;
+  assert.match(lean, /worker_environment\.opencode\.GATEWAY_KEY.*Otherwise: Drop `lean` from the call/);
+  assert.doesNotMatch(lean, /auth login/);
+  for (const [status, said, named] of [
+    [401, "denied", true], [403, "Invalid API key", true], [400, "Missing API key", true],
+    [400, "Your API key is missing the required permissions for this model", false], [422, "Your API key is missing the required permissions for this model", false],
+    [403, "Invalid token count", false], [407, "Invalid token in JSON", false], [403, 'Prompt refused: "invalid_api_key"', false], [403, "blocked", false]
+  ] as const) {
+    const { kind, message } = diagnoseAttemptFailure({ ...refusalOf("opencode", status, said), lean: true });
+    assert.equal(kind, "authentication-failure", said);
+    assert.equal(message.includes("DEMO_KEY"), named, `${status} ${said}`);
+    assert.match(message, /Drop `lean` from the call/);
+  }
 });
 
 test("a lean opencode worker's credential failure names lean, and not a sign-in, as the thing to change", () => {
@@ -507,6 +690,7 @@ test("an opencode run error is classed by the condition opencode names, then by 
     [{ error_type: "provider.go-limit" }, [kept, "opencode.usage-limit"]],
     [{ error_type: "provider.rate-limit" }, [kept, "opencode.rate-limit"]],
     [{ error_type: "provider.internal" }, [kept, "opencode.provider-internal-error"]],
+    [{ error_type: "provider.transport" }, [kept, "opencode.provider-unreachable"]],
     [{ error_type: "provider.auth" }, ["authentication-failure", "opencode.authentication-failure"]],
     [{ error_type: "provider.auth", http_status: 401 }, ["authentication-failure", "opencode.authentication-failure"]],
     [{ error_type: "provider.auth", http_status: 403 }, [kept, "opencode.run-error"]],

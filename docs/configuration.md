@@ -208,6 +208,45 @@ An entry is taken for a credential when its name ends in `KEY`, `TOKEN`,
 `SECRET` or `PASSWORD` and its value is at least 16 characters with no space,
 and does not start like a path.
 
+#### When a declared key is refused
+
+A declared key is given to the worker whatever account the engine is signed in
+to, so signing in does not mend a wrong one. Where the provider refuses a
+worker's credentials and the engine has a credential declared here, the
+`authentication-failure` names the entry first, with the file for a value kept
+in one:
+
+```text
+claude authentication failed. Its workers are given the credential declared in Ensemble's configuration as worker_environment.claude.ANTHROPIC_AUTH_TOKEN (read from ~/.config/ensemble/keys/gateway). Correct it there: signing in does not change it. …
+```
+
+For Claude these variables count as its credential: `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
+`ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. Claude Code sends
+the headers in `ANTHROPIC_CUSTOM_HEADERS` beside whatever it signs with. The
+failure names that entry too, after any of the others, since a gateway can read
+a credential from a header. Where it is the only entry named, the sign-in step
+follows.
+
+On the other engines the model provider's configuration chooses the variable and
+can call it anything. The failure names every entry that could be a credential,
+those named like one or kept in a file first, and the engine's sign-in step
+follows in case the provider reads none of them. Left out are an entry declared
+as an empty string and, unless its name has a credential's word in it or its
+value is kept in a file, one whose value is `true`, `false`, a path that exists
+or starts with `~/`, `./` or `../`, or a URL with no `@` or `?` in it.
+
+For a [lean](workflow-scripts.md#lean-workers) opencode worker the step that
+follows the entries is to drop `lean`, and no sign-in step is named: the lean
+start withholds credentials that signing in would not restore. Such a worker's
+failure can be an `authentication-failure` where the provider did not refuse the
+credential itself, as on any 403. It then names no entry and says only to drop
+`lean`.
+
+Ensemble's own words never hold the value. A provider can quote the key it
+refuses, and its diagnostic is kept as it was written: in the error, in what a
+retry is told and in the [run record](run-records.md), which is unredacted.
+
 #### How the values reach a worker
 
 Claude workers are served by Claude Code's per-user background daemon, whose

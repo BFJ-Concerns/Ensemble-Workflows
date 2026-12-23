@@ -493,7 +493,8 @@ ceiling, counts every token class an engine reports, cached input included:
   summed over the worker's steps, each of which is a call to the provider
   charged for its own input, plus any total a step reports without a
   breakdown. The calls of a worker's own subagents, and of theirs, are added
-  when its attempt ends, one stopped at its deadline included; until then a
+  when its attempt ends, one stopped at its deadline or by the run's ending
+  included; until then a
   worker that delegates has spent more than `spent()` shows. Where some of
   them could not be read, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says
@@ -961,7 +962,9 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   releases the refusal of a lean start, or the failed attempt of any other
   worker, names the file. Correct the file. It is named whether or not it is the
   one that defines the model, so where only the project's configuration supplies
-  the model, a lean start is still refused once the file is mended.
+  the model, a lean start is still refused once the file is mended. A failed
+  attempt moves the call to its next fallback entry
+  (`opencode.configuration-error`).
   Where the command that shows opencode 2's log fails, the refusal or failed
   attempt instead says that whether opencode passed over a file is not known,
   and names the command and how it ended.
@@ -1384,10 +1387,15 @@ to sign in through `agy`. Codex, Claude, opencode and zcode record
 on Codex, `claude auth login`, `opencode auth login`, or configuring
 the provider's credentials in ZCode). For a lean opencode worker the step is
 to drop `lean`, since signing in may not supply what the lean start withheld.
+Where Codex finds the variable its model provider takes a key from unset, the
+message names that variable. Where the machine configuration declares a credential for the engine's workers,
+the message names [that entry](configuration.md#when-a-declared-key-is-refused)
+ahead of any other step.
 Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
-chain entry. An explicit provider HTTP 401 identifies an authentication
+chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
+the credential itself is refused, identifies an authentication
 failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
@@ -1630,6 +1638,12 @@ engine's own diagnostic:
   before answering (`claude.worker-lost`), or an opencode worker whose process
   was ended by a signal before its turn completed, or whose private opencode 2
   server died under it, whatever text it had written (`opencode.worker-lost`).
+  So is a provider still out of reach once Codex, Claude Code, opencode 2 or
+  zcode has spent its own retries (`<engine>.provider-unreachable`), and a
+  configuration file that keeps opencode from the worker's model
+  (`opencode.configuration-error`). opencode 1 reports no such failure: it goes
+  on trying a provider it cannot reach, and only the call's `timeoutMs` ends
+  that wait.
   A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
@@ -1772,8 +1786,8 @@ signed in to, and the `agy` binary is found on the worker environment's
   attempt's delta text includes the interim messages, and an attempt whose
   turn fails or is cut short keeps every message in its `raw_output`, each
   starting on a line of its own. A turn that completes with nothing written
-  after its last tool call fails as `empty-output` with an empty `raw_output`;
-  its transcript holds what came before. If agy sends no
+  after its last tool call fails as `empty-output`, and its `raw_output` keeps
+  what came before in the same way. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

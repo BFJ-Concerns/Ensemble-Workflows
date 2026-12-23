@@ -4059,11 +4059,11 @@ var require_fast_uri = __commonJS({
     var URI_PARSE = /^(?:([^#/:?]+):)?(?:\/\/((?:([^#/?@]*)@)?(\[[^#/?\]]+\]|[^#/:?]*)(?::(\d*))?))?([^#?]*)(?:\?([^#]*))?(?:#((?:.|[\n\r])*))?/u;
     var AUTHORITY_PREFIX = /^(?:[^#/:?]+:)?\/\/([^/?#]*)/;
     var AUTHORITY_INTRODUCER_REGION = /^(?:[^#/:?]+:)?([/\\\t\n\r]*)/;
-    function getParseError(parsed, matches) {
-      if (matches[2] !== void 0 && parsed.path && parsed.path[0] !== "/") {
+    function getParseError(parsed2, matches) {
+      if (matches[2] !== void 0 && parsed2.path && parsed2.path[0] !== "/") {
         return 'URI path must start with "/" when authority is present.';
       }
-      if (typeof parsed.port === "number" && (parsed.port < 0 || parsed.port > 65535)) {
+      if (typeof parsed2.port === "number" && (parsed2.port < 0 || parsed2.port > 65535)) {
         return "URI port is malformed.";
       }
       return void 0;
@@ -4086,30 +4086,30 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
-        parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+    function canonicalizeHost(parsed2, options, schemeHandler, isIP) {
+      if (hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP)) {
+        parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
         return true;
       }
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed2.host && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed2.host)) {
         let url;
         try {
-          url = new URL("http://" + parsed.host);
+          url = new URL("http://" + parsed2.host);
         } catch (e) {
-          parsed.error = parsed.error || "Host's domain name can not be converted to ASCII: " + e;
+          parsed2.error = parsed2.error || "Host's domain name can not be converted to ASCII: " + e;
           return true;
         }
         if (!isHostOnlyURL(url)) {
-          parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+          parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
           return true;
         }
-        parsed.host = url.hostname;
+        parsed2.host = url.hostname;
       }
       return false;
     }
-    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+    function hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP) {
       return Boolean(
-        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+        parsed2.host && isIP === false && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed2.host)
       );
     }
     function isHostOnlyURL(url) {
@@ -4117,7 +4117,7 @@ var require_fast_uri = __commonJS({
     }
     function parseWithStatus(uri, opts) {
       const options = Object.assign({}, opts);
-      const parsed = {
+      const parsed2 = {
         scheme: void 0,
         userinfo: void 0,
         host: "",
@@ -4142,7 +4142,7 @@ var require_fast_uri = __commonJS({
       }
       const authorityMatch = uri.match(AUTHORITY_PREFIX);
       if (authorityMatch !== null && authorityMatch[1].indexOf("\\") !== -1) {
-        parsed.error = "URI authority must not contain a literal backslash.";
+        parsed2.error = "URI authority must not contain a literal backslash.";
         malformedAuthorityOrPort = true;
       }
       const introducerMatch = uri.match(AUTHORITY_INTRODUCER_REGION);
@@ -4151,104 +4151,104 @@ var require_fast_uri = __commonJS({
         const normalizedRegion = region.replace(/[\t\n\r]/g, "");
         if (normalizedRegion.length >= 2) {
           if (normalizedRegion.slice(0, 2) !== "//") {
-            parsed.error = parsed.error || "URI authority must not contain a literal backslash.";
+            parsed2.error = parsed2.error || "URI authority must not contain a literal backslash.";
             malformedAuthorityOrPort = true;
           } else if (region.length !== normalizedRegion.length) {
-            parsed.error = parsed.error || "URI authority introducer must not contain whitespace.";
+            parsed2.error = parsed2.error || "URI authority introducer must not contain whitespace.";
             malformedAuthorityOrPort = true;
           }
         }
       }
       const matches = uri.match(URI_PARSE);
       if (matches) {
-        parsed.scheme = matches[1];
-        parsed.userinfo = matches[3];
-        parsed.host = matches[4];
-        parsed.port = parseInt(matches[5], 10);
-        parsed.path = matches[6] || "";
-        parsed.query = matches[7];
-        parsed.fragment = matches[8];
-        if (parsed.scheme !== void 0) {
-          if (VALID_SCHEME.test(parsed.scheme)) {
-            parsed.scheme = parsed.scheme.toLowerCase();
+        parsed2.scheme = matches[1];
+        parsed2.userinfo = matches[3];
+        parsed2.host = matches[4];
+        parsed2.port = parseInt(matches[5], 10);
+        parsed2.path = matches[6] || "";
+        parsed2.query = matches[7];
+        parsed2.fragment = matches[8];
+        if (parsed2.scheme !== void 0) {
+          if (VALID_SCHEME.test(parsed2.scheme)) {
+            parsed2.scheme = parsed2.scheme.toLowerCase();
           } else {
-            parsed.error = parsed.error || MALFORMED_SCHEME_ERROR;
+            parsed2.error = parsed2.error || MALFORMED_SCHEME_ERROR;
             malformedScheme = true;
           }
         }
         malformedPercentEncoding = hasMalformedComponentPercentEncoding(matches);
         if (malformedPercentEncoding) {
-          parsed.error = parsed.error || "URI contains malformed percent-encoding.";
+          parsed2.error = parsed2.error || "URI contains malformed percent-encoding.";
         }
-        if (isNaN(parsed.port)) {
-          parsed.port = matches[5];
+        if (isNaN(parsed2.port)) {
+          parsed2.port = matches[5];
         }
-        const parseError = getParseError(parsed, matches);
+        const parseError = getParseError(parsed2, matches);
         if (parseError !== void 0) {
-          parsed.error = parsed.error || parseError;
+          parsed2.error = parsed2.error || parseError;
           malformedAuthorityOrPort = true;
         }
-        if (parsed.host) {
-          const ipv4result = isIPv4(parsed.host);
+        if (parsed2.host) {
+          const ipv4result = isIPv4(parsed2.host);
           if (ipv4result === false) {
-            const bracketedIPLiteral = isIPLiteral(parsed.host);
-            const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
-            const ipv6result = normalizeIPv6(parsed.host);
+            const bracketedIPLiteral = isIPLiteral(parsed2.host);
+            const hasIPLiteralBracket = parsed2.host.indexOf("[") !== -1 || parsed2.host.indexOf("]") !== -1;
+            const ipv6result = normalizeIPv6(parsed2.host);
             isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed2.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
-              parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+              parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
             isIP = true;
           }
         }
-        if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
-          parsed.reference = "same-document";
-        } else if (parsed.scheme === void 0) {
-          parsed.reference = "relative";
-        } else if (parsed.fragment === void 0) {
-          parsed.reference = "absolute";
+        if (parsed2.scheme === void 0 && parsed2.userinfo === void 0 && parsed2.host === void 0 && parsed2.port === void 0 && parsed2.query === void 0 && !parsed2.path) {
+          parsed2.reference = "same-document";
+        } else if (parsed2.scheme === void 0) {
+          parsed2.reference = "relative";
+        } else if (parsed2.fragment === void 0) {
+          parsed2.reference = "absolute";
         } else {
-          parsed.reference = "uri";
+          parsed2.reference = "uri";
         }
-        if (options.reference && options.reference !== "suffix" && options.reference !== parsed.reference) {
-          parsed.error = parsed.error || "URI is not a " + options.reference + " reference.";
+        if (options.reference && options.reference !== "suffix" && options.reference !== parsed2.reference) {
+          parsed2.error = parsed2.error || "URI is not a " + options.reference + " reference.";
         }
-        const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
+        const schemeHandler = getSchemeHandler(options.scheme || parsed2.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed2, options, schemeHandler, isIP);
         }
-        if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
+        if (uri.indexOf("%") !== -1 && parsed2.host !== void 0 && !malformedIPLiteral) {
+          let host = isIP ? parsed2.host : normalizePercentEncoding(parsed2.host, true);
           if (!isIP) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed2.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
-          if (parsed.path) {
-            parsed.path = normalizePathEncoding(parsed.path);
+          if (parsed2.path) {
+            parsed2.path = normalizePathEncoding(parsed2.path);
           }
-          if (parsed.query) {
-            parsed.query = normalizeQueryFragmentEncoding(parsed.query);
+          if (parsed2.query) {
+            parsed2.query = normalizeQueryFragmentEncoding(parsed2.query);
           }
-          if (parsed.fragment) {
-            parsed.fragment = normalizeQueryFragmentEncoding(parsed.fragment);
+          if (parsed2.fragment) {
+            parsed2.fragment = normalizeQueryFragmentEncoding(parsed2.fragment);
           }
         }
         if (schemeHandler && schemeHandler.parse) {
-          schemeHandler.parse(parsed, options);
-          if (schemeHandler === SCHEMES.urn && parsed.nid === void 0) {
+          schemeHandler.parse(parsed2, options);
+          if (schemeHandler === SCHEMES.urn && parsed2.nid === void 0) {
             malformedSchemeSpecific = true;
           }
         }
       } else {
-        parsed.error = parsed.error || "URI can not be parsed.";
+        parsed2.error = parsed2.error || "URI can not be parsed.";
       }
-      return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
+      return { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
     function parse4(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
@@ -4257,9 +4257,9 @@ var require_fast_uri = __commonJS({
       return normalizeStringWithStatus(uri, opts).normalized;
     }
     function normalizeStringWithStatus(uri, opts) {
-      const { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
+      const { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
       return {
-        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed, opts),
+        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed2, opts),
         malformedAuthorityOrPort,
         malformedPercentEncoding,
         malformedSchemeSpecific,
@@ -14413,9 +14413,9 @@ function appServerDiagnosticOf(error) {
 }
 var CODEX_SCHEMA_REJECTION_REMEDY = "Use a schema within Codex's outputSchema subset, or run this agent on engine 'claude', 'opencode', 'agy' or 'zcode', which validate the full JSON Schema client-side.";
 function payloadBesideMessage(diagnostic) {
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(diagnostic.payload);
+    parsed2 = JSON.parse(diagnostic.payload);
   } catch {
     return diagnostic.payload;
   }
@@ -14438,7 +14438,7 @@ function payloadBesideMessage(diagnostic) {
     }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, depth + 1)]));
   };
-  const rendered = walk(parsed, 0);
+  const rendered = walk(parsed2, 0);
   if (!replaced) {
     return diagnostic.payload;
   }
@@ -15803,23 +15803,23 @@ var HoldManager = class {
     let rejection = null;
     let decision = null;
     try {
-      const parsed = JSON.parse(raw);
+      const parsed2 = JSON.parse(raw);
       grace.lastUnparseable = null;
-      if (parsed.nonce !== record.nonce) {
-        rejection = rejectedAnswer("stale-nonce", parsed.verdict, this.#now());
-      } else if (typeof parsed.verdict !== "string" || !record.verdicts.includes(parsed.verdict)) {
-        rejection = rejectedAnswer("invalid-verdict", parsed.verdict, this.#now());
+      if (parsed2.nonce !== record.nonce) {
+        rejection = rejectedAnswer("stale-nonce", parsed2.verdict, this.#now());
+      } else if (typeof parsed2.verdict !== "string" || !record.verdicts.includes(parsed2.verdict)) {
+        rejection = rejectedAnswer("invalid-verdict", parsed2.verdict, this.#now());
       } else {
         decision = {
-          verdict: parsed.verdict,
-          note: typeof parsed.note === "string" ? parsed.note : null,
+          verdict: parsed2.verdict,
+          note: typeof parsed2.note === "string" ? parsed2.note : null,
           // Read from the decision file as written: a hand-authored answer
           // that names no answerer records none — never a guess.
-          answeredBy: typeof parsed.answered_by === "string" ? parsed.answered_by : null
+          answeredBy: typeof parsed2.answered_by === "string" ? parsed2.answered_by : null
         };
       }
       if (rejection !== null) {
-        rejection.answered_by = typeof parsed.answered_by === "string" ? parsed.answered_by : null;
+        rejection.answered_by = typeof parsed2.answered_by === "string" ? parsed2.answered_by : null;
       }
     } catch {
       if (grace.lastUnparseable !== raw) {
@@ -16045,7 +16045,7 @@ function assertValidRaiseHoldOptions(options) {
 }
 
 // src/worker-variables.ts
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path4 from "node:path";
 function readWorkerVariables(engine, declared) {
@@ -16054,6 +16054,29 @@ function readWorkerVariables(engine, declared) {
 function valueFilePath(file) {
   if (file.startsWith("~/")) return path4.join(homedir2(), file.slice(2));
   return path4.isAbsolute(file) ? file : null;
+}
+var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)(_|\d|$)/i;
+var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK"
+]);
+var CLAUDE_HEADERS = "ANTHROPIC_CUSTOM_HEADERS";
+function declaredCredentials(engine, declared) {
+  const signedWith = (name) => engine === "claude" && CLAUDE_CREDENTIALS.has(name);
+  const named = (name, value) => typeof value !== "string" || CREDENTIAL_NAME.test(name);
+  const found = Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? signedWith(name) || name === CLAUDE_HEADERS : named(name, value) || !isPlainSetting(value)));
+  return [...found.filter((entry) => named(...entry)), ...found.filter((entry) => !named(...entry))].map(([name, value]) => ({
+    entry: `worker_environment.${engine}.${name}`,
+    file: typeof value === "string" ? null : value.file,
+    certain: signedWith(name)
+  }));
+}
+function isPlainSetting(value) {
+  return /^(?:true|false|(?:~|\.{1,2})\/.*|[a-z][a-z0-9+.-]*:\/\/[^\s@?]+)$/i.test(value) || value.startsWith("/") && existsSync(value);
 }
 function inlineCredentialEntries(environment) {
   return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
@@ -16182,50 +16205,50 @@ function readMachineConfig(configFile) {
     }
     throw new AmbientConfigError(`Cannot read machine configuration ${configFile}: ${errorMessage(error)}`);
   }
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(source);
+    parsed2 = JSON.parse(source);
   } catch (error) {
     throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
-  if (!isObject(parsed) || Array.isArray(parsed)) {
+  if (!isObject(parsed2) || Array.isArray(parsed2)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
   }
-  const newer = typeof parsed.schema_version === "number" && parsed.schema_version > CONFIG_SCHEMA_VERSION;
+  const newer = typeof parsed2.schema_version === "number" && parsed2.schema_version > CONFIG_SCHEMA_VERSION;
   if (!newer) {
     assertKnownKeys(
-      parsed,
+      parsed2,
       ["schema_version", "worker_scope", "agent_ceiling", "concurrency", "run_record", "status", "worker_environment", "opencode_models", "targets", "fallback", "effort", "model_families", "zcode_providers", "single_family_notice"],
       configFile
     );
   }
-  if (parsed.schema_version !== CONFIG_SCHEMA_VERSION) {
+  if (parsed2.schema_version !== CONFIG_SCHEMA_VERSION) {
     throw new AmbientConfigError(
-      `Unsupported schema_version ${JSON.stringify(parsed.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
+      `Unsupported schema_version ${JSON.stringify(parsed2.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
     );
   }
-  if (parsed.worker_scope !== void 0) {
-    parseWorkerScopeGrouping(parsed.worker_scope, `worker_scope in ${configFile}`);
+  if (parsed2.worker_scope !== void 0) {
+    parseWorkerScopeGrouping(parsed2.worker_scope, `worker_scope in ${configFile}`);
   }
-  validateOptionalPositiveInteger(parsed, "agent_ceiling", configFile);
-  validateSection(parsed, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
-  validateSection(parsed, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
-  validateSection(parsed, "status", ["enabled", "dir"], configFile, validateRunSetting);
-  validateWorkerEnvironment(parsed, configFile);
-  validateOpenCodeModels(parsed, configFile);
-  validateModelFamilies(parsed, configFile);
-  validateZCodeProviders(parsed, configFile);
-  if (parsed.single_family_notice !== void 0 && typeof parsed.single_family_notice !== "boolean") {
+  validateOptionalPositiveInteger(parsed2, "agent_ceiling", configFile);
+  validateSection(parsed2, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
+  validateSection(parsed2, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
+  validateSection(parsed2, "status", ["enabled", "dir"], configFile, validateRunSetting);
+  validateWorkerEnvironment(parsed2, configFile);
+  validateOpenCodeModels(parsed2, configFile);
+  validateModelFamilies(parsed2, configFile);
+  validateZCodeProviders(parsed2, configFile);
+  if (parsed2.single_family_notice !== void 0 && typeof parsed2.single_family_notice !== "boolean") {
     throw fileValueError(configFile, "single_family_notice", "must be a boolean");
   }
-  validateNamedTargetBindings(parsed.targets, configFile);
-  validateMachineFallback(parsed.fallback, parsed.targets, configFile);
-  if (parsed.effort !== void 0) {
-    assertEffortSection(parsed.effort, (key, detail) => {
+  validateNamedTargetBindings(parsed2.targets, configFile);
+  validateMachineFallback(parsed2.fallback, parsed2.targets, configFile);
+  if (parsed2.effort !== void 0) {
+    assertEffortSection(parsed2.effort, (key, detail) => {
       throw fileValueError(configFile, `effort${key ? `.${key}` : ""}`, detail);
     });
   }
-  return parsed;
+  return parsed2;
 }
 function validateSection(root, key, knownKeys, configFile, validate) {
   const value = root[key];
@@ -16490,8 +16513,8 @@ function resolveNumber(input) {
     return { value: input.flag, layer: "flag" };
   }
   if (input.env !== void 0) {
-    const parsed = parseEnvironmentInteger(input.env, input.envKey);
-    return { value: parsed, layer: "env" };
+    const parsed2 = parseEnvironmentInteger(input.env, input.envKey);
+    return { value: parsed2, layer: "env" };
   }
   if (input.file !== void 0) {
     return { value: input.file, layer: "config-file" };
@@ -16605,11 +16628,11 @@ function resolveDirectory(envValue, envKey, fileValue, fallback) {
   return { value: fallback, layer: "default" };
 }
 function parseEnvironmentInteger(value, key) {
-  const parsed = Number(value.trim());
-  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed) || parsed < 1) {
+  const parsed2 = Number(value.trim());
+  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed2) || parsed2 < 1) {
     throw new AmbientConfigError(`Invalid value for ${key}: expected an integer of at least 1; got ${JSON.stringify(value)}`);
   }
-  return parsed;
+  return parsed2;
 }
 function assertPositiveInteger(value, key, source) {
   if (!Number.isInteger(value) || value < 1) {
@@ -16761,8 +16784,8 @@ function readHarnessPackageMetadata(fromUrl) {
 
 // src/harness-version.ts
 function harnessVersion(fromUrl = import.meta.url) {
-  if ("0.4.3".trim().length > 0) {
-    return "0.4.3".trim();
+  if ("0.4.4".trim().length > 0) {
+    return "0.4.4".trim();
   }
   const version2 = readHarnessPackageMetadata(fromUrl).version;
   return typeof version2 === "string" && version2.trim().length > 0 ? version2.trim() : "0.0.0";
@@ -16924,12 +16947,12 @@ function transcriptContent(events) {
 
 // src/opencode-json.ts
 function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject2(parsed) ? parsed : null;
+  const parsed2 = parseJson(text);
+  return isObject2(parsed2) ? parsed2 : null;
 }
 function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
+  const parsed2 = parseJson(text);
+  return Array.isArray(parsed2) ? parsed2 : null;
 }
 function parseJson(text) {
   try {
@@ -17294,14 +17317,16 @@ function buildCostRollup(agents) {
       } else {
         for (const bucket of [workerBucket, ...measured, ...unread]) gaps.set(bucket, UNOBSERVED_REASON[ending]);
       }
-      for (const [bucket, reason] of gaps) {
+      const leaveOut = (bucket, reason) => {
         bucket.unobserved.push({
           agent: agent.id,
           attempt: attempt.attempt,
           reason,
           measured: measured.has(bucket) ? "partial" : "none"
         });
-      }
+      };
+      for (const [bucket, reason] of gaps) leaveOut(bucket, reason);
+      if (ending !== "settled") for (const bucket of new Set(unread)) leaveOut(bucket, "subagents-unread");
     }
     if (agent.mayHaveUnlistedAttempt) {
       const bucket = bucketFor(agent.engine, "unresolved");
@@ -18437,10 +18462,10 @@ async function readGitState(cwd, diffPath, archiveDir) {
 async function readPackageInfo(cwd) {
   try {
     const text = await readFile4(path8.join(cwd, "package.json"), "utf8");
-    const parsed = JSON.parse(text);
+    const parsed2 = JSON.parse(text);
     return {
-      name: typeof parsed.name === "string" ? parsed.name : "ensemble-workflows",
-      version: typeof parsed.version === "string" ? parsed.version : harnessVersion()
+      name: typeof parsed2.name === "string" ? parsed2.name : "ensemble-workflows",
+      version: typeof parsed2.version === "string" ? parsed2.version : harnessVersion()
     };
   } catch {
     return { name: "ensemble-workflows", version: harnessVersion() };
@@ -18451,8 +18476,8 @@ async function findHarnessRoot() {
   for (; ; ) {
     try {
       const text = await readFile4(path8.join(current2, "package.json"), "utf8");
-      const parsed = JSON.parse(text);
-      if (parsed.name === "ensemble-workflows") {
+      const parsed2 = JSON.parse(text);
+      if (parsed2.name === "ensemble-workflows") {
         return current2;
       }
     } catch {
@@ -20525,6 +20550,115 @@ function resolveLeanStart(engine, support) {
   return { route: support.route, detail: support.detail };
 }
 
+// src/attempt-tally.ts
+var UNUSABLE_ANSWER_KINDS = /* @__PURE__ */ new Set(["invalid-json", "schema-validation"]);
+var LOST_BEFORE_ANSWERING_KINDS = /* @__PURE__ */ new Set([
+  "AppServerExitedError",
+  "claude-registration-timeout",
+  "claude-first-life-timeout"
+]);
+function tallyAttempts(attempts) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const attempt of attempts) {
+    const word = attemptTallyWord(attempt);
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  return [...counts].map(([ending, count]) => ({ ending, attempts: count }));
+}
+function attemptTallyWord({ status, failure, classification }) {
+  const kind = failure?.kind ?? "";
+  if (status === "complete" || UNUSABLE_ANSWER_KINDS.has(kind)) return "answered";
+  if (isTimeoutFailureKind(kind)) return "timed out";
+  if (isWorkerLossFailureKind(kind) || LOST_BEFORE_ANSWERING_KINDS.has(kind)) return "lost";
+  if (classification?.class === "output") return "ended with no answer";
+  return classification?.class === "availability" ? "refused" : "failed";
+}
+
+// src/credential-refusal.ts
+function refusesCredential(messages, codes = []) {
+  return codes.some(isRefusalCode) || messages.some((message) => {
+    const body = jsonIn(message);
+    if (body === null) return saysRefused(message);
+    return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
+  });
+}
+function isRefusalCode(code) {
+  return typeof code === "string" && REFUSAL_CODE.test(code);
+}
+function saysRefused(text) {
+  return sentencesOf(text).some((sentence) => REFUSAL.test(sentence));
+}
+function providerErrorCodes(responseBody) {
+  const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
+  if (response === null) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  const codes = [error.code, error.type, error.status, response.error].filter((code) => typeof code === "string" && /^[\w.-]{1,64}$/.test(code));
+  return [...new Set(codes)];
+}
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
+var REFUSAL = (() => {
+  const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
+  const end = "(?=$|[.,:!(]|,? or )";
+  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent|found))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
+  const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
+  const determiner = "(?:(?:the|your|this|an?|provided|supplied|given|specified) )*";
+  return new RegExp(`^(?:${[
+    `(?:no|${determiner}(?:invalid|incorrect|expired|revoked|missing|malformed|wrong))(?: or (?:invalid|incorrect|expired|revoked|missing|malformed))? (?:(?!parameter|param|field|argument|property|prompt)[\\w-]+ )?${credential}${sent}${end}`,
+    `${determiner}${credential}(?: (?:you )?(?:provided|supplied))?(?: (?:is|are|was|were|has|have)(?: been)?)? ${refused2}${sent}(?: (?:on|at|since) .*)?${end}`,
+    `${determiner}token (?:is |was |has |has been )?(?:expired|revoked)${end}`,
+    // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
+    `${determiner}invalid token(?: provided| supplied)?\\.?$`,
+    `authentication (?:error|failed|required)${end}`,
+    `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
+  ].join("|")})`, "i");
+})();
+var LABEL = new RegExp("^(?:" + [
+  "opencode was silent for \\d+ms after a promised retry: ",
+  String.raw`Failed to authenticate\. `,
+  String.raw`Reconnecting\.\.\. `,
+  String.raw`\d+/\d+: `,
+  String.raw`unexpected status \d{3}[^:]*: `,
+  String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
+  String.raw`\d{3}:? `,
+  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
+].join("|") + ")", "i");
+function sentencesOf(text) {
+  return text.replace(/, url: \S+.*$/s, "").replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
+}
+function withoutLabels(text) {
+  const readings = [text];
+  for (let rest = text; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
+  return readings;
+}
+function jsonIn(message) {
+  const start = message.search(/[{[]/);
+  if (start === -1 || withoutLabels(`${message.slice(0, start)}{`).at(-1) !== "{") return null;
+  const text = message.slice(start, Math.max(message.lastIndexOf("}"), message.lastIndexOf("]")) + 1);
+  const value = parsed(text);
+  return value === void 0 ? null : { text, value, before: message.slice(0, start) };
+}
+function providerMessages(value) {
+  const response = errorResponse(value);
+  if (response === null) return [];
+  const error = isRecord(response.error) ? response.error : response;
+  return [error.message, response.error_description, response.error, response.detail].filter((text) => typeof text === "string");
+}
+function errorResponse(body) {
+  const response = Array.isArray(body) ? body[0] : body;
+  return isRecord(response) ? response : null;
+}
+function parsed(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
 var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
@@ -20567,15 +20701,26 @@ function diagnosedCause(evidence) {
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
-    return authenticationFailure(evidence);
+    const refused2 = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
+    return authenticationFailure(refused2 ? evidence : { ...evidence, credentials: [] });
   }
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
+    return authenticationFailure(evidence);
+  }
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
+  }
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
+  if (unsetKey !== void 0) {
+    return {
+      kind: "authentication-failure",
+      message: `codex authentication failed. Its model provider takes its key from the environment variable ${unsetKey}, which is unset or empty for the worker. Declare it under \`worker_environment\` in Ensemble's configuration, or set it where Ensemble is launched. Engine diagnostic: ${failure.message}`
+    };
   }
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
@@ -20595,15 +20740,46 @@ function diagnosedCause(evidence) {
   }
   return failure;
 }
-function authenticationFailure({ engine, failure: { message: diagnostic }, lean }) {
+var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
+var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
+function codexBadRequestStatus(evidence) {
+  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return void 0;
+  const said = codexTurnErrorOf(evidence);
+  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : void 0;
+}
+function saysCredentialRefused(evidence) {
+  const { engine, failure, diagnostics } = evidence;
+  return refusesCredential(
+    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
+  );
+}
+function codexTurnErrorOf({ appServerDiagnostic }) {
+  if (appServerDiagnostic?.payload == null) return [];
+  try {
+    const error = objectField(JSON.parse(appServerDiagnostic.payload), "error");
+    return [objectField(error, "message"), objectField(error, "additionalDetails")].filter((said) => typeof said === "string");
+  } catch {
+    return [];
+  }
+}
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
+  if (credentials.length > 0) {
+    const named = (certain) => credentials.filter((credential) => credential.certain === certain).map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    const [signedWith, possible] = [named(true), named(false)];
+    const step = signedWith !== "" ? `Its workers are given the credential declared in Ensemble's configuration as ${signedWith}. Correct it there: signing in does not change it.` + (possible === "" ? "" : ` They are also given ${possible}, which a gateway may read a credential from.`) : `Its workers are given ${possible} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
+    return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
+  }
   if (engine === "opencode" && lean === true) {
     return {
       kind: "authentication-failure",
       message: `opencode authentication failed for a lean worker, which is given no credential that the project's opencode configuration or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
     };
   }
-  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
-  return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
+  return { kind: "authentication-failure", message: `${engine} authentication failed. ${signInStep(engine)} Engine diagnostic: ${diagnostic}` };
+}
+function signInStep(engine) {
+  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
 }
 var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "empty-output",
@@ -20657,6 +20833,7 @@ var CLAUDE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
   ["rate_limit_error", "claude.rate-limit"],
   ["overloaded_error", "claude.overloaded"]
 ]);
+var CLAUDE_CONNECTION_FAULT = /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -20733,6 +20910,9 @@ var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // As on Codex, the broken promise is the failure, whatever condition
   // opencode was retrying on.
   ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
+  // opencode 1 stopped at a configuration file, or opencode 2 passed one over
+  // and has no route to the model: every retry meets the same file.
+  ["opencode-configuration-error", { class: "availability", rule: "opencode.configuration-error" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -20746,7 +20926,8 @@ var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
   ["provider.budget-limit", "opencode.usage-limit"],
   ["provider.model-budget-limit", "opencode.usage-limit"],
   ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"]
+  ["provider.internal", "opencode.provider-internal-error"],
+  ["provider.transport", "opencode.provider-unreachable"]
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -20807,7 +20988,7 @@ function classifyAttemptFailure(evidence) {
     case "codex":
       return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(kind, evidence.diagnostics);
+      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
     case "opencode": {
       const rule = openCodeProviderRule(evidence);
       if (rule !== void 0) return { class: "availability", rule };
@@ -20852,6 +21033,10 @@ function openCodeHttpStatus(evidence) {
   const status = objectField(evidence.diagnostics?.opencode, "http_status");
   return typeof status === "number" ? status : void 0;
 }
+function openCodeProviderCodes(evidence) {
+  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : void 0;
+  return Array.isArray(codes) ? codes : [];
+}
 function classifyCodexFailure(kind, diagnostic) {
   const code = diagnostic?.code;
   if (typeof code === "string") {
@@ -20864,21 +21049,33 @@ function classifyCodexFailure(kind, diagnostic) {
   if (knownFailure !== void 0) {
     return knownFailure;
   }
+  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
   if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
     return { class: "unclassified", rule: "codex.provider-request-rejected" };
   }
   return { class: "unclassified", rule: null };
 }
+function codexNotifiedMessage(payload) {
+  if (payload == null) return void 0;
+  try {
+    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
+    return typeof message === "string" ? message : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
+function codexLostProvider(payload) {
+  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
+}
 function codexProviderRejectedRequest(payload) {
-  if (payload == null) {
+  const message = codexNotifiedMessage(payload);
+  if (message === void 0) {
     return false;
   }
   try {
-    const notification = JSON.parse(payload);
-    const message = objectField(objectField(notification, "error"), "message");
-    if (typeof message !== "string") {
-      return false;
-    }
     const provider = JSON.parse(message);
     return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
   } catch {
@@ -20888,13 +21085,14 @@ function codexProviderRejectedRequest(payload) {
 function objectField(value, key) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value[key] : void 0;
 }
-function classifyClaudeFailure(kind, diagnostics) {
+function classifyClaudeFailure({ kind, message }, diagnostics) {
   if (kind === "claude-worker-diagnostic") {
     const apiError = claudeApiErrorOf(diagnostics);
     if (apiError !== null) {
       const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const rule = byStatus ?? byCode;
+      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
+      const rule = byStatus ?? byCode ?? unreachable;
       if (rule !== void 0) {
         return { class: "availability", rule };
       }
@@ -20912,8 +21110,12 @@ function claudeApiErrorOf(diagnostics) {
   const record = apiError;
   return {
     status: typeof record.status === "number" ? record.status : null,
-    code: typeof record.code === "string" ? record.code : null
+    code: typeof record.code === "string" ? record.code : null,
+    type: typeof record.type === "string" ? record.type : null
   };
+}
+function isOpenCodeVariantRefusal(account) {
+  return account.startsWith("Variant unavailable for ");
 }
 function isEffortRejection(message) {
   return /(?:reasoning[._ -]?effort|model_reasoning_effort|reasoning level|effort level)/i.test(message) && /(?:unsupported|not supported|does not support|not (?:a )?valid|invalid|not allowed|must be one of|supported values|supported (?:efforts|levels))/i.test(message);
@@ -20924,7 +21126,7 @@ function isProviderEffortRejection(evidence) {
     return failure.kind === "zcode-run-error" && /^zcode run failed: Unsupported reasoning level "/.test(failure.message);
   }
   if (engine === "opencode") {
-    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
+    return failure.kind === "opencode-run-error" && isOpenCodeVariantRefusal(failure.message.replace(/^opencode run failed: /, ""));
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);
@@ -21893,7 +22095,8 @@ function apiErrorSince(entries, fromIndex = 0) {
     }
     return {
       status: typeof entry.apiErrorStatus === "number" ? entry.apiErrorStatus : null,
-      code: typeof entry.error === "string" ? entry.error : null
+      code: typeof entry.error === "string" ? entry.error : null,
+      ...typeof entry.apiErrorType === "string" ? { type: entry.apiErrorType } : {}
     };
   }
   return null;
@@ -22136,8 +22339,8 @@ function blockText(content) {
 }
 function parseLine(line) {
   try {
-    const parsed = JSON.parse(line);
-    return asRecord(parsed) === null ? null : parsed;
+    const parsed2 = JSON.parse(line);
+    return asRecord(parsed2) === null ? null : parsed2;
   } catch {
     return null;
   }
@@ -23832,16 +24035,16 @@ var ClaudeCliControlPlane = class {
     if (!result.ok || result.stdout.trim().length === 0) {
       return { ok: false, rows: [] };
     }
-    let parsed;
+    let parsed2;
     try {
-      parsed = JSON.parse(result.stdout);
+      parsed2 = JSON.parse(result.stdout);
     } catch {
       return { ok: false, rows: [] };
     }
-    if (!Array.isArray(parsed)) {
+    if (!Array.isArray(parsed2)) {
       return { ok: false, rows: [] };
     }
-    return { ok: true, rows: parsed.filter((row) => typeof row === "object" && row !== null) };
+    return { ok: true, rows: parsed2.filter((row) => typeof row === "object" && row !== null) };
   }
   #run(file, args, signal) {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
@@ -26076,20 +26279,20 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     if (line.trim().length === 0) {
       return;
     }
-    const parsed = parseRpcMessage(line);
-    if (parsed === null) {
+    const parsed2 = parseRpcMessage(line);
+    if (parsed2 === null) {
       this.#reportDecodeFailure(Buffer.byteLength(line, "utf8"), line.slice(0, DECODE_FAILURE_LINE_PREFIX_CHARACTERS));
       return;
     }
-    const id = typeof parsed.id === "number" ? parsed.id : null;
-    const method = typeof parsed.method === "string" ? parsed.method : null;
+    const id = typeof parsed2.id === "number" ? parsed2.id : null;
+    const method = typeof parsed2.method === "string" ? parsed2.method : null;
     if (id !== null && method !== null) {
       this.#onEvent?.({
         method: "server/request/denied",
         params: { requestId: id, requestMethod: method },
         receivedAt: Date.now()
       });
-      const requestParams = asJsonObject(parsed.params);
+      const requestParams = asJsonObject(parsed2.params);
       if (requestParams !== null) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== void 0) {
@@ -26106,12 +26309,12 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       this.#sendApprovalDenial(id);
       return;
     }
-    if (id !== null && ("result" in parsed || "error" in parsed)) {
-      this.#handleResponse(id, parsed);
+    if (id !== null && ("result" in parsed2 || "error" in parsed2)) {
+      this.#handleResponse(id, parsed2);
       return;
     }
     if (method !== null) {
-      this.#handleNotification(method, asJsonObject(parsed.params) ?? {});
+      this.#handleNotification(method, asJsonObject(parsed2.params) ?? {});
     }
   }
   #reportDecodeFailure(byteLength, linePrefix) {
@@ -26859,8 +27062,8 @@ function payloadContainsInvalidJsonSchema(value, depth = 0) {
 }
 function parseRpcMessage(line) {
   try {
-    const parsed = JSON.parse(line);
-    return asJsonObject(parsed);
+    const parsed2 = JSON.parse(line);
+    return asJsonObject(parsed2);
   } catch {
     return null;
   }
@@ -27415,9 +27618,9 @@ var AcpSession = class {
       if (reply === null || typeof reply.stopReason !== "string") {
         throw new AcpProtocolError(`${this.#channel.name}: session/prompt answered without a stop reason`);
       }
-      const parsed = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
-      onReply?.(parsed);
-      return parsed;
+      const parsed2 = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
+      onReply?.(parsed2);
+      return parsed2;
     }, false);
   }
   /**
@@ -28974,6 +29177,11 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
       } else if (turn.unprovenStrip !== null) {
         evidence.attemptFailure = turn.unprovenStrip;
+      } else if (turn.finalText.trim().length === 0 && turn.written.all.trim().length > 0) {
+        evidence.attemptFailure = {
+          kind: "empty-output",
+          message: "agy's turn ended with no text after its last tool call, so the worker gave no answer"
+        };
       } else {
         evidence.text = turn.finalText;
       }
@@ -30143,6 +30351,8 @@ function replyCutShort(finish) {
 // src/opencode-engine.ts
 var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OPENCODE_COMMAND_TIMEOUT_MS = 3e4;
+var STOP_HOLD_MS = 1e4;
+var STOPPED_SUBAGENT_READ_MS = 5e3;
 var OpenCodeCliRunner = class {
   #bin;
   #killGraceMs;
@@ -30286,12 +30496,12 @@ var OpenCodeCliRunner = class {
       return { ...read, failure: messageOf3(error) };
     }
   }
-  async deleteSession(sessionId, cwd, onCommandStop) {
+  async deleteSession(sessionId, cwd, onCommandStop, timeoutMs = STOP_HOLD_MS) {
     try {
       const supervision = onCommandStop === void 0 ? {} : { onCommandStop };
       const { openTurns } = await this.#installedRelease(cwd, supervision);
       if (openTurns === void 0) return null;
-      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", 1e4);
+      const result = await this.#command(openTurns.deleteArguments(sessionId), cwd, supervision, this.#env, "opencode session delete", timeoutMs);
       return result.exitCode === 0 ? null : result.stderr.trim() || "opencode session delete failed";
     } catch (error) {
       return messageOf3(error);
@@ -30399,6 +30609,8 @@ var OpenCodeEngineInvocation = class {
   #reportedUsage = null;
   #budgetEventCounter = 0;
   #abortController = new AbortController();
+  /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
+  #stopHeldMs = 0;
   #closePromise = null;
   #settlement = null;
   #onClose;
@@ -30443,6 +30655,7 @@ var OpenCodeEngineInvocation = class {
   }
   async #runAttempt(context, onCommandStop) {
     this.#reportedUsage = null;
+    this.#stopHeldMs = 0;
     let streamBuffer = "";
     const streamEvents = [];
     let streamSessionId = null;
@@ -30497,13 +30710,10 @@ var OpenCodeEngineInvocation = class {
     reportUsage(sessionId, streamUsage);
     const streamedText = streamedMessageText(parsedRun.events);
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
-    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop) : { events: [] };
+    let subagents = stopped ? await this.#subagentSpend(parsedRun, context, onCommandStop, true) : { events: [] };
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const timeoutMs = run.deadlineExpired ? this.#options.timeoutMs : void 0;
     if (run.whitespaceLimitReached || timeoutMs !== void 0) {
@@ -30597,10 +30807,7 @@ var OpenCodeEngineInvocation = class {
       }
     }
     if (this.#abortController.signal.aborted) {
-      throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
-        { exitCode: run.exitCode, signal: run.signal }
-      );
+      throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
     const exported = assistantMessages(exportData);
     const exportedText = writtenText(exportData);
@@ -30635,12 +30842,13 @@ var OpenCodeEngineInvocation = class {
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
       const passedOver = run.passedOver === void 0 ? null : passedOverAccount(run.passedOver);
+      const configurationFault = reportedFailure === null ? openCodeConfigurationFault(run.stderr) !== null : passedOver !== null && run.passedOver !== void 0 && "files" in run.passedOver && !isOpenCodeVariantRefusal(reportedFailure.message);
       const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          kind: loss !== null ? "opencode-worker-lost" : configurationFault ? "opencode-configuration-error" : "opencode-run-error",
           message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
@@ -30679,12 +30887,60 @@ var OpenCodeEngineInvocation = class {
     };
   }
   /**
+   * A cancelled worker's shutdown, with what it had written and, where its
+   * subagents were asked after, what they spent. Without them the runtime's
+   * own account of the attempt's streamed usage is whole.
+   */
+  #cancellation(run, parsedRun, sessionId, usage2, subagents) {
+    const text = streamedMessageText(parsedRun.events);
+    const error = new EngineShutdownError("opencode");
+    if (subagents.diagnostic !== void 0) {
+      const { tokenUsageEvents } = this.#attemptEvidence(parsedRun, null, sessionId, usage2, subagents, false);
+      attachFailedTurnResult(error, {
+        text,
+        resolvedModel: this.#providerModel,
+        deltaText: text,
+        durationMs: run.durationMs,
+        firstDeltaMs: null,
+        items: {},
+        tokenUsageEvents,
+        diagnostics: { opencode: { subagent_sessions: subagents.diagnostic } }
+      });
+    }
+    return attachWorkerExitStatus(attachPartialWorkerText(error, text), { exitCode: run.exitCode, signal: run.signal });
+  }
+  /**
+   * What `read` learns from opencode. Where the worker was `stopped`, by
+   * cancellation or by a bound of its own, the reading has
+   * `STOPPED_SUBAGENT_READ_MS`; a cancellation that lands while it runs gives
+   * it that long from then. `cutShort` says it used them up.
+   */
+  async #readWithinStop(stopped, read) {
+    const cancelled = this.#abortController.signal;
+    const limit = new AbortController();
+    let heldFrom;
+    let timer;
+    const hold = () => {
+      heldFrom = Date.now();
+      timer = setTimeout(() => limit.abort(), STOPPED_SUBAGENT_READ_MS);
+    };
+    if (stopped || cancelled.aborted) hold();
+    else cancelled.addEventListener("abort", hold, { once: true });
+    try {
+      return { value: await read(limit.signal), cutShort: limit.signal.aborted };
+    } finally {
+      cancelled.removeEventListener("abort", hold);
+      clearTimeout(timer);
+      if (heldFrom !== void 0) this.#stopHeldMs = Math.min(Date.now() - heldFrom, STOPPED_SUBAGENT_READ_MS);
+    }
+  }
+  /**
    * What the worker's subagents spent, announced as it is learnt. opencode
    * runs each subagent in a session of its own, whose calls the worker's
    * stream and export leave out and which can be on another model.
    */
-  async #subagentSpend({ events, sessionId }, context, onCommandStop) {
-    if (this.#abortController.signal.aborted || this.#options.strip?.includes("agents") === true) return { events: [] };
+  async #subagentSpend({ events, sessionId }, context, onCommandStop, stopped = false) {
+    if (this.#options.strip?.includes("agents") === true) return { events: [] };
     if (sessionId === null) {
       if (!events.some(isProgressEvent)) return { events: [] };
       return { events: [], diagnostic: {
@@ -30692,8 +30948,8 @@ var OpenCodeEngineInvocation = class {
         error: "opencode did not name the worker's session, so its subagents could not be looked for"
       } };
     }
-    const read = await this.#runner.subagentSessions(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-    const { failure } = read;
+    const { value: read, cutShort } = await this.#readWithinStop(stopped, (signal) => this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
+    const failure = read.failure !== void 0 && cutShort ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1e3} seconds` : read.failure;
     if (read.sessions.length === 0) {
       return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };
     }
@@ -30734,7 +30990,7 @@ var OpenCodeEngineInvocation = class {
       owner = "opencode session of unknown id";
       reason = `its turn was cut off before opencode named the session. If it is there, opencode's background service will resume it when it next starts: look in ${this.#cwd} with \`opencode --standalone session list\` for one titled ensemble-worker, and clear it with \`opencode --standalone session delete <id>\``;
     } else {
-      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop);
+      const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop, STOP_HOLD_MS - this.#stopHeldMs);
       if (prevented === null) return;
       owner = `opencode session ${sessionId}`;
       const [state, resumption] = run.turnLeftOpen === true ? ["its turn was cut off", "will resume it"] : ["opencode did not record that its turn ended", "may resume it"];
@@ -30853,7 +31109,7 @@ function parseRunEvent(line) {
   }
 }
 function sessionIdFromEvent(event) {
-  if (!isRecord(event)) {
+  if (!isRecord2(event)) {
     return null;
   }
   const direct = event.sessionID ?? event.sessionId;
@@ -30861,7 +31117,7 @@ function sessionIdFromEvent(event) {
     return direct;
   }
   const nested = event.session;
-  if (isRecord(nested) && typeof nested.id === "string") {
+  if (isRecord2(nested) && typeof nested.id === "string") {
     return nested.id;
   }
   return null;
@@ -30873,18 +31129,18 @@ function parseExport(output) {
   }
   try {
     const value = JSON.parse(output.slice(start));
-    return isRecord(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
+    return isRecord2(value) ? { ok: true, data: value } : { ok: false, error: "export JSON root was not an object" };
   } catch (error) {
     return { ok: false, error: messageOf3(error) };
   }
 }
 function assistantMessages(exportData) {
-  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord) : [];
+  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2) : [];
   return messages.flatMap((message) => {
-    const fields = isRecord(message.info) ? message.info : message;
+    const fields = isRecord2(message.info) ? message.info : message;
     if ((fields.role ?? fields.type) !== "assistant") return [];
     const content = message.parts ?? message.content;
-    const parts = Array.isArray(content) ? content.filter(isRecord) : [];
+    const parts = Array.isArray(content) ? content.filter(isRecord2) : [];
     const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
     return [{ id: fields.id, fields, parts, text, finish: fields.finish }];
   });
@@ -30910,7 +31166,7 @@ function answerText(messages) {
   return last === messages.at(-1) || last.finish === "stop" ? last.text : "";
 }
 function runTextPart(event) {
-  if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
+  if (!isRecord2(event) || event.type !== "text" || !isRecord2(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
 }
 function streamedMessageText(events) {
@@ -30918,7 +31174,7 @@ function streamedMessageText(events) {
   for (const event of events) {
     const text = runTextPart(event);
     if (text !== null) messages.add(void 0, text);
-    else if (isRecord(event) && (event.type === "step_start" || event.type === "step_finish")) messages.end();
+    else if (isRecord2(event) && (event.type === "step_start" || event.type === "step_finish")) messages.end();
   }
   return messages.all;
 }
@@ -30931,7 +31187,7 @@ function streamedMessages(events) {
     return message;
   };
   for (const event of events) {
-    if (!isRecord(event) || !isRecord(event.part)) continue;
+    if (!isRecord2(event) || !isRecord2(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
       open2 = begin(event.part.messageID);
@@ -30951,7 +31207,7 @@ function streamedAnswer(events) {
   if (messages.length > 0) return answerText(messages);
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
-    if (!isRecord(event)) {
+    if (!isRecord2(event)) {
       continue;
     }
     if (typeof event.text === "string") {
@@ -30977,7 +31233,7 @@ function usageFromStream(events) {
   const stepTokens = [];
   let cost = null;
   for (const event of events) {
-    if (!isRecord(event) || event.type !== "step_finish") {
+    if (!isRecord2(event) || event.type !== "step_finish") {
       continue;
     }
     const part = object(event.part);
@@ -30995,14 +31251,14 @@ function writtenText(exportData) {
 }
 function sessionModel({ model }) {
   const names = (name) => typeof name === "string" && name.trim().length > 0;
-  return isRecord(model) && names(model.id) && names(model.providerID) ? `${model.providerID}/${model.id}` : null;
+  return isRecord2(model) && names(model.id) && names(model.providerID) ? `${model.providerID}/${model.id}` : null;
 }
 function isWholeTokenAccount(tokens) {
-  if (!isRecord(tokens) || !isRecord(tokens.cache)) return false;
+  if (!isRecord2(tokens) || !isRecord2(tokens.cache)) return false;
   return [tokens.input, tokens.output, tokens.reasoning, tokens.cache.read, tokens.cache.write].every(isTokenCount);
 }
 function isTotalAlone(tokens) {
-  return isRecord(tokens) && isTokenCount(tokens.total) && [tokens.input, tokens.output, tokens.reasoning, tokens.cache].every((count) => count === void 0);
+  return isRecord2(tokens) && isTokenCount(tokens.total) && [tokens.input, tokens.output, tokens.reasoning, tokens.cache].every((count) => count === void 0);
 }
 var SUBAGENT_TOOLS = /* @__PURE__ */ new Set(["task", "subagent", "execute"]);
 function startedSubagent(events, exportData) {
@@ -31012,7 +31268,7 @@ function startedSubagent(events, exportData) {
   ].some((part) => part.type === "tool" && SUBAGENT_TOOLS.has(part.tool ?? part.name));
 }
 function openCodeTokenSnapshot(tokens) {
-  if (!isRecord(tokens)) {
+  if (!isRecord2(tokens)) {
     return null;
   }
   const count = (source, key) => isTokenCount(source[key]) ? source[key] : null;
@@ -31020,8 +31276,8 @@ function openCodeTokenSnapshot(tokens) {
   const outputTokens = count(tokens, "output");
   const reasoningOutputTokens = count(tokens, "reasoning");
   const cache = tokens.cache;
-  const cacheReadTokens = isRecord(cache) ? count(cache, "read") : null;
-  const cacheCreationInputTokens = isRecord(cache) ? count(cache, "write") : null;
+  const cacheReadTokens = isRecord2(cache) ? count(cache, "read") : null;
+  const cacheCreationInputTokens = isRecord2(cache) ? count(cache, "write") : null;
   const cachedInputTokens = cacheReadTokens === null && cacheCreationInputTokens === null ? null : (cacheReadTokens ?? 0) + (cacheCreationInputTokens ?? 0);
   const reportedTotal = count(tokens, "total");
   if (inputTokens === null && outputTokens === null && reasoningOutputTokens === null && cachedInputTokens === null && reportedTotal === null) {
@@ -31088,9 +31344,9 @@ function streamShowsCompletion(events) {
 }
 function workerTurnOver(events, messages, exportData) {
   if (outstandingRetryError(events, messages) !== null) return false;
-  const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord).at(-1) : void 0;
+  const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2).at(-1) : void 0;
   if (last?.type === "idle") return last.outcome === "succeeded";
-  if (last !== void 0 && (isRecord(last.info) ? last.info.role : last.type) !== "assistant") return false;
+  if (last !== void 0 && (isRecord2(last.info) ? last.info.role : last.type) !== "assistant") return false;
   return modelEndedTurn(messages) === true;
 }
 function endingSignal({ exitCode, signal }) {
@@ -31102,7 +31358,7 @@ var SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
 function privateServerLoss(events, exportData) {
   const printed = lastPrintedError(events);
   if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
-  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  const account = printed.message.replace(SERVER_LOST, "");
   if (SERVER_LOST.test(printed.message)) {
     return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
   }
@@ -31115,28 +31371,32 @@ function workerProcessLoss(run, events, messages) {
   const signal = endingSignal(run);
   if (signal === null) return null;
   const retried = outstandingRetryError(events, messages);
-  const stderr = run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
+function standardErrorAccount({ stderr }) {
+  return openCodeConfigurationFault(stderr) ?? stderr.trim();
 }
 function openCodeFailureMessage(run, events, messages) {
   const reported = streamedFailure(events) ?? outstandingRetryError(events, messages);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
+  const stderr = standardErrorAccount(run);
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
   return `opencode run ${commandEnding(run)}`;
 }
-function conditionDiagnostics({ status, type }) {
+function conditionDiagnostics({ status, type, providerCodes }) {
   return {
     ...status === void 0 ? {} : { http_status: status },
-    ...type === void 0 ? {} : { error_type: type }
+    ...type === void 0 ? {} : { error_type: type },
+    ...providerCodes === void 0 ? {} : { provider_codes: providerCodes }
   };
 }
 function isRetryEvent(event) {
-  return isRecord(event) && event.type === "retry";
+  return isRecord2(event) && event.type === "retry";
 }
 function streamedFailure(events) {
   return events.filter((event) => !isRetryEvent(event)).map(errorFromEvent).find((failure) => failure !== null) ?? null;
@@ -31145,7 +31405,7 @@ function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
 }
 function lastPrintedError(events) {
-  return errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  return errorFromEvent(events.findLast((event) => isRecord2(event) && event.type === "error"));
 }
 function modelUnavailable(stdout) {
   return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
@@ -31154,7 +31414,7 @@ function turnFailureRecorded(events, exportData) {
   const printed = lastPrintedError(events);
   if (printed === null || !Array.isArray(exportData?.messages)) return false;
   return exportData.messages.some((message) => {
-    if (!isRecord(message) || message.type !== "idle") return false;
+    if (!isRecord2(message) || message.type !== "idle") return false;
     const recorded = errorFromEvent(message);
     return recorded !== null && recorded.type === printed.type && recorded.message === printed.message;
   });
@@ -31163,7 +31423,7 @@ function outstandingRetryError(events, messages) {
   const last = events.findLastIndex(isRetryEvent);
   if (events.slice(last + 1).some(isProgressEvent)) return null;
   const retry = events[last];
-  const retried = isRecord(retry) && typeof retry.messageID === "string" ? messages.find(({ id }) => id === retry.messageID) : void 0;
+  const retried = isRecord2(retry) && typeof retry.messageID === "string" ? messages.find(({ id }) => id === retry.messageID) : void 0;
   return typeof retried?.finish === "string" && retried.finish !== "error" ? null : lastRetriedError(events);
 }
 function reportedRunFailure(run, events, messages, text) {
@@ -31180,9 +31440,9 @@ function reportedRunFailure(run, events, messages, text) {
     return null;
   }
   const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");
-  const streamedTools = events.flatMap((event) => isRecord(event) && isRecord(event.part) && event.part.type === "tool" ? [event.part] : []);
+  const streamedTools = events.flatMap((event) => isRecord2(event) && isRecord2(event.part) && event.part.type === "tool" ? [event.part] : []);
   const lastTool = exportedTools.at(-1) ?? streamedTools.at(-1);
-  if (lastTool === void 0 || !isRecord(lastTool.state) || lastTool.state.status !== "error") {
+  if (lastTool === void 0 || !isRecord2(lastTool.state) || lastTool.state.status !== "error") {
     return null;
   }
   const error = errorFromEvent(lastTool.state);
@@ -31192,20 +31452,27 @@ function reportedRunFailure(run, events, messages, text) {
   const tool = lastTool.tool ?? lastTool.name;
   return { message: `tool ${typeof tool === "string" ? tool : "unknown"} failed: ${error?.message ?? "no diagnostic reported"}` };
 }
+var FETCH_ADVICE = / For more information, pass `verbose: true` in the second argument to fetch\(\)\.?/;
 function errorFromEvent(event) {
-  if (!isRecord(event)) {
+  const failure = carriedError(event);
+  return failure === null ? null : { ...failure, message: failure.message.replace(FETCH_ADVICE, "") };
+}
+function carriedError(event) {
+  if (!isRecord2(event)) {
     return null;
   }
   const error = event.error;
   if (typeof error === "string") {
     return { message: error };
   }
-  if (isRecord(error)) {
+  if (isRecord2(error)) {
     const data2 = error.data;
-    if (isRecord(data2) && typeof data2.message === "string") {
+    if (isRecord2(data2) && typeof data2.message === "string") {
+      const providerCodes = error.name === "APIError" ? providerErrorCodes(data2.responseBody) : [];
       return {
         message: data2.message,
-        ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {}
+        ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {},
+        ...providerCodes.length === 0 ? {} : { providerCodes }
       };
     }
     if (typeof error.message === "string") {
@@ -31227,7 +31494,7 @@ function messageOf3(error) {
 function numberValue(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
-function isRecord(value) {
+function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function watchOpenCodeLine(line, whitespace) {
@@ -31235,13 +31502,13 @@ function watchOpenCodeLine(line, whitespace) {
   const text = runTextPart(event);
   if (text !== null) {
     whitespace.observeText(text);
-  } else if (isRecord(event) && (event.type === "tool_use" || event.type === "reasoning")) {
+  } else if (isRecord2(event) && (event.type === "tool_use" || event.type === "reasoning")) {
     whitespace.observeActivity();
   }
 }
 var OPENCODE_PROGRESS_EVENTS = /* @__PURE__ */ new Set(["text", "reasoning", "tool_use", "step_finish"]);
 function isProgressEvent(event) {
-  return isRecord(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
+  return isRecord2(event) && OPENCODE_PROGRESS_EVENTS.has(event.type);
 }
 function openCodeRetrySign(line) {
   const event = parseRunEvent(line);
@@ -31344,21 +31611,21 @@ var ZCodeListing = class {
   }
 };
 function parseZCodeListing(stdout) {
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(stdout);
+    parsed2 = JSON.parse(stdout);
   } catch {
     return null;
   }
-  if (!isRecord2(parsed) || !Array.isArray(parsed.models)) return null;
-  const models = parsed.models.flatMap(
-    (entry) => isRecord2(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
+  if (!isRecord3(parsed2) || !Array.isArray(parsed2.models)) return null;
+  const models = parsed2.models.flatMap(
+    (entry) => isRecord3(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
       provider: entry.provider,
       model: entry.model,
       reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : []
     }] : []
   );
-  const complete = !Array.isArray(parsed.listings) || parsed.listings.every((listing) => !isRecord2(listing) || listing.status === void 0 || listing.status === "read");
+  const complete = !Array.isArray(parsed2.listings) || parsed2.listings.every((listing) => !isRecord3(listing) || listing.status === void 0 || listing.status === "read");
   return new ZCodeListing(models, complete);
 }
 function defaultZCodeReasoningLevel(levels2) {
@@ -31806,8 +32073,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
 }
 function watchZCodeLine(line, whitespace) {
   const event = parseLine2(line);
-  if (!isRecord2(event)) return;
-  const payload = isRecord2(event.payload) ? event.payload : {};
+  if (!isRecord3(event)) return;
+  const payload = isRecord3(event.payload) ? event.payload : {};
   if (event.type === "model.streaming") {
     if (payload.kind === "text_delta" && typeof payload.delta === "string") {
       whitespace.observeText(payload.delta);
@@ -31882,7 +32149,7 @@ var ZCodeStream = class {
     this.#events.push(event);
     observe(() => this.#context.onTranscriptEvent?.(event));
     observe(() => this.#context.onOutput?.());
-    if (!isRecord2(event)) return;
+    if (!isRecord3(event)) return;
     if (typeof event.sessionId === "string") this.#sessionId = event.sessionId;
     if (event.type === "result") {
       this.#result = event;
@@ -31890,7 +32157,7 @@ var ZCodeStream = class {
       this.#report();
       return;
     }
-    const payload = isRecord2(event.payload) ? event.payload : null;
+    const payload = isRecord3(event.payload) ? event.payload : null;
     if (payload === null) return;
     if (event.type === "turn.started") this.#turnSession ??= event.sessionId;
     if ((event.type === "turn.started" || event.type === "turn.completed") && event.sessionId === this.#turnSession) {
@@ -31900,7 +32167,7 @@ var ZCodeStream = class {
       this.#messages.add(payload.assistantMessageId, payload.delta);
       this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
-    } else if (event.type === "turn.failed" && isRecord2(payload.error)) {
+    } else if (event.type === "turn.failed" && isRecord3(payload.error)) {
       this.#turnError = payload.error;
     } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
       this.#lastReplyFinish = payload.stopReason;
@@ -31921,7 +32188,7 @@ var ZCodeStream = class {
     this.#onPromptDelivered?.();
     this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
-    const reasoning = isRecord2(payload.modelCall) && isRecord2(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
+    const reasoning = isRecord3(payload.modelCall) && isRecord3(payload.modelCall.reasoning) ? payload.modelCall.reasoning : null;
     const reported = typeof reasoning?.effectiveLevel === "string" && reasoning.effectiveLevel !== "unknown" ? reasoning.effectiveLevel : null;
     const effective = reported ?? (model === this.#resolvedModel ? this.#resolvedEffort : null);
     if (model !== null && (model !== this.#resolvedModel || effective !== this.#resolvedEffort)) {
@@ -32000,8 +32267,8 @@ var ZCodeStream = class {
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),
-          reason: isRecord2(turnError.attribution) ? stringOrNull(turnError.attribution.reason) : null,
-          source: isRecord2(turnError.attribution) ? stringOrNull(turnError.attribution.source) : null
+          reason: isRecord3(turnError.attribution) ? stringOrNull(turnError.attribution.reason) : null,
+          source: isRecord3(turnError.attribution) ? stringOrNull(turnError.attribution.source) : null
         },
         session_id: this.#sessionId,
         exit_code: run.exitCode,
@@ -32043,7 +32310,7 @@ var ZCodeStream = class {
   }
 };
 function usageBreakdown(reported) {
-  const usage2 = isRecord2(reported) ? reported : {};
+  const usage2 = isRecord3(reported) ? reported : {};
   const counts = new TokenCountReader();
   const reportedTotal = counts.optional(usage2.totalTokens);
   const share = (value) => (reportedTotal === void 0 ? counts.required(value) : counts.optional(value)) ?? 0;
@@ -32093,7 +32360,7 @@ function parseLine2(line) {
 function stringOrNull(value) {
   return typeof value === "string" ? value : null;
 }
-function isRecord2(value) {
+function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -32385,10 +32652,10 @@ function parseJsonCandidates(source) {
       continue;
     }
     const alreadyClassified = region.parsed !== void 0;
-    const parsed = parseRegion(trimmed, region);
-    if (parsed.ok) {
+    const parsed2 = parseRegion(trimmed, region);
+    if (parsed2.ok) {
       structures.push({
-        value: parsed.value,
+        value: parsed2.value,
         source: open2 === "{" ? "object-fallback" : "array-fallback",
         start: region.start,
         end: region.end
@@ -32426,9 +32693,9 @@ function scalarLineCandidates(trimmed, structures) {
       while (contentEnd > contentStart && isJsonWhitespace(trimmed[contentEnd - 1])) {
         contentEnd -= 1;
       }
-      const parsed = tryParse(trimmed.slice(contentStart, contentEnd));
-      if (parsed.ok && (parsed.value === null || typeof parsed.value !== "object")) {
-        candidates.push({ value: parsed.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
+      const parsed2 = tryParse(trimmed.slice(contentStart, contentEnd));
+      if (parsed2.ok && (parsed2.value === null || typeof parsed2.value !== "object")) {
+        candidates.push({ value: parsed2.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
       }
     }
     lineStart = lineEnd + 1;
@@ -33288,6 +33555,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
   #effortPolicy;
   /** The machine's model family assignments, outranking the harness's grouping of model names. */
   #modelFamilies;
+  #workerEnvironment;
   /** Every agent record the run has opened, in dispatch order, for the single-family judgement at its end. */
   #openedAgentRecords = [];
   #eventListeners = /* @__PURE__ */ new Set();
@@ -33367,6 +33635,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#dispatchRemap = options.dispatchRemap;
     this.#effortPolicy = options.effortPolicy ?? null;
     this.#modelFamilies = options.modelFamilies ?? {};
+    this.#workerEnvironment = options.workerEnvironment ?? {};
     if (this.#effortPolicy !== null) {
       assertEffortSection(this.#effortPolicy.section, (key, detail) => {
         throw new InvalidAgentOptionValueError(`effort.${key}`, null, detail);
@@ -33488,6 +33757,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.dispatchRemap !== void 0 ? { dispatchRemap: options.dispatchRemap } : {},
       ...options.effortPolicy !== void 0 ? { effortPolicy: options.effortPolicy } : {},
       ...options.modelFamilies !== void 0 ? { modelFamilies: options.modelFamilies } : {},
+      ...options.workerEnvironment !== void 0 ? { workerEnvironment: options.workerEnvironment } : {},
       ...options.claudeSessionStaleAfterMs !== void 0 ? { claudeSessionStaleAfterMs: options.claudeSessionStaleAfterMs } : {},
       ...options.codexSessionStaleAfterMs !== void 0 ? { codexSessionStaleAfterMs: options.codexSessionStaleAfterMs } : {},
       ...options.agySessionStaleAfterMs !== void 0 ? { agySessionStaleAfterMs: options.agySessionStaleAfterMs } : {},
@@ -34433,7 +34703,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.validatedOutput = null;
       await this.#recordSettlementSafely(agentId, agentRecord);
       if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
-        if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
+        const decision = agentRecord.attempts.at(-1)?.chainDecision;
+        if (decision === "exhausted" || decision === "advanced" && this.#runSettlementCause(error) === null && !(error instanceof BudgetExceededError) && !(error instanceof SessionClosedError)) {
           this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
@@ -34490,16 +34761,19 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /**
    * The failure notice. Under a declared chain it also carries how many
    * targets the call reached — the call's own target and one more per
-   * advance, read from the attempts' own decisions — so an exhausted chain
-   * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared. `unanswered`
-   * marks a call leaving as the refusal of its last target, which spent no
-   * attempt.
+   * advance, read from the attempts' own decisions — and, once the chain
+   * advanced, how the call's own target was lost, so an exhausted chain
+   * reads as its first and last targets' failures beside the count, never
+   * as a new failure of its own. Both are null where no chain was declared.
+   * `leaves` says the call throws `thrown` rather than resolving a value:
+   * its last target may then have failed before any attempt was numbered,
+   * and `thrown` alone says how.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown, unanswered = false) {
-    const failure = settledFailureAccount(agentRecord);
+  #announceFailure(engine, identity, agentId, agentRecord, thrown, leaves = false) {
+    const unattempted = leaves && agentRecord.attempts.at(-1)?.chainDecision === "advanced";
+    const failure = unattempted ? failureFromError(thrown) : settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
-    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const [declared] = advancesOf(agentRecord);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -34508,9 +34782,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
         phase: identity.phase,
         status: agentRecord.status,
         attempts: agentRecord.attempts.length,
-        answeredAttempts: agentRecord.attempts.length - refusedTargets,
-        refusedTargets,
-        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord),
+        attemptEndings: tallyAttempts(agentRecord.attempts),
+        targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord) + (unattempted ? 1 : 0),
+        leaves,
+        firstTarget: declared === void 0 ? null : { target: declared.target, failure: declared.failure },
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
@@ -35370,7 +35645,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -35418,7 +35694,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null
+      lean: record.lean !== null,
+      credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
@@ -43538,7 +43815,7 @@ async function runEnsembleCli(argv, options = {}) {
         return;
       }
       if (event.method.endsWith("/agentFailed")) {
-        if (invocation.kind === "agent") {
+        if (invocation.kind === "agent" && event.params.leaves !== true) {
           return;
         }
         const engine = event.method.slice(0, -"/agentFailed".length);
@@ -43552,10 +43829,11 @@ async function runEnsembleCli(argv, options = {}) {
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
         const account = diagnosis ?? `${kind}: ${message}`;
-        const answered = typeof event.params.answeredAttempts === "number" ? event.params.answeredAttempts : attempts;
-        const refused2 = typeof event.params.refusedTargets === "number" ? event.params.refusedTargets : 0;
-        const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused2} refused target${refused2 === 1 ? "" : "s"}`;
-        const outcome = targetsTried !== null && targetsTried > 1 ? `${chainCount} across ${targetsTried} chain targets \u2014 the last target's failure: ${account}` : `${count} \u2014 ${account}`;
+        const endings = (Array.isArray(event.params.attemptEndings) ? event.params.attemptEndings : []).map(({ attempts: ended, ending: ending2 }) => `${ended} ${ending2}`).join(", ");
+        const first = event.params.firstTarget;
+        const firstKind = typeof first?.failure?.kind === "string" ? boundedEvidence(first.failure.kind) : "unknown";
+        const firstMessage = typeof first?.failure?.message === "string" ? boundedFailure(first.failure.message, recordFileOf(event)) : "";
+        const outcome = targetsTried !== null && targetsTried > 1 ? `${count} (${endings}) across ${targetsTried} chain targets \u2014 the first target's failure, on ${targetName(first?.target)}: ${firstKind}: ${firstMessage}; the last target's failure: ${account}` : `${count} \u2014 ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}
 `);
         return;
@@ -44031,7 +44309,7 @@ function reportSingleFamily(runtime, stderr) {
   const judgement = runtime?.singleFamily?.() ?? null;
   if (judgement !== null) {
     const workers = judgement.workers === 1 ? "1 worker" : `all ${judgement.workers} workers`;
-    stderr.write(`[single-family] ${workers} resolved onto one model family: ${judgement.family}
+    stderr.write(`[single-family] ${workers} resolved onto one model family at dispatch: ${judgement.family}
 `);
   }
   return judgement;
@@ -44170,9 +44448,9 @@ async function parseWorkflowInvocation(argv, cwd, program) {
   }
   const split = splitTuningFlags(argv, program);
   rejectDuplicateScalarFlags(split.tuningArgs);
-  let parsed;
+  let parsed2;
   try {
-    parsed = parseArgs({
+    parsed2 = parseArgs({
       args: split.tuningArgs,
       options: WORKFLOW_TUNING_OPTIONS,
       strict: true,
@@ -44182,17 +44460,17 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     const message = error instanceof Error ? error.message : String(error);
     throw new CliUsageError(message);
   }
-  const jsonArgs = parsed.values["json-args"];
+  const jsonArgs = parsed2.values["json-args"];
   const positionalArgs = split.scriptArg === void 0 ? [] : split.scriptArgs;
   const args = jsonArgs === void 0 ? positionalArgs : await parseJsonArgs(jsonArgs, cwd);
-  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
-  const strip = parseStripList(parsed.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
-  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
+  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
+  const strip = parseStripList(parsed2.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
+  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
   return {
     kind: "workflow",
     scriptArg: split.scriptArg,
@@ -44206,8 +44484,8 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
-    ...parsed.values.lean === true ? { lean: true } : {}
+    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
+    ...parsed2.values.lean === true ? { lean: true } : {}
   };
 }
 async function parseAgentInvocation(argv, cwd, stdin, program) {
@@ -44223,9 +44501,9 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
   }
   rejectMisplacedAgentTuningFlags(argv, program);
   rejectDuplicateScalarFlags(argv);
-  let parsed;
+  let parsed2;
   try {
-    parsed = parseArgs({
+    parsed2 = parseArgs({
       args: argv,
       options: AGENT_INVOCATION_OPTIONS,
       strict: true,
@@ -44237,56 +44515,56 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     const missing = error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" ? missingAgentOptionValue(argv) : void 0;
     throw new CliUsageError(unknown !== void 0 ? `${program} agent: ${unknownAgentOptionMessage(unknown)}` : missing !== void 0 ? `${program} agent: ${missing} requires a value; put a value immediately after ${missing}, or omit the option` : message);
   }
-  if (parsed.positionals.length > 1) {
+  if (parsed2.positionals.length > 1) {
     throw new CliUsageError(`${program} agent accepts exactly one prompt argument, or reads the prompt from stdin`);
   }
-  const prompt = parsed.positionals[0] ?? await readPrompt(stdin);
+  const prompt = parsed2.positionals[0] ?? await readPrompt(stdin);
   if (prompt.trim().length === 0) {
     throw new CliUsageError(`${program} agent requires a prompt argument or a non-empty prompt on stdin`);
   }
-  const rawEngine = parsed.values.engine;
-  const target = parsed.values.target;
+  const rawEngine = parsed2.values.engine;
+  const target = parsed2.values.target;
   if (rawEngine === void 0 && target === void 0) {
     throw new CliUsageError(`${program} agent requires --engine or --target`);
   }
   const engine = rawEngine === void 0 ? void 0 : parseEngineName(rawEngine, "--engine");
-  const isolation = parseIsolation(parsed.values.isolation);
-  const schema = parsed.values.schema === void 0 ? void 0 : await parseJsonValue(parsed.values.schema, cwd, "--schema");
+  const isolation = parseIsolation(parsed2.values.isolation);
+  const schema = parsed2.values.schema === void 0 ? void 0 : await parseJsonValue(parsed2.values.schema, cwd, "--schema");
   if (schema !== void 0) {
     try {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path28.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path28.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
-  const fallback = parsed.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed.values.fallback, cwd, "--fallback");
+  const fallback = parsed2.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed2.values.fallback, cwd, "--fallback");
   try {
     assertValidFallbackOption(fallback);
   } catch (error) {
     throw new CliUsageError(`--fallback: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const agentTimeoutMs = parseTimeoutMs(parsed.values["timeout-ms"], "--timeout-ms");
-  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
-  const maxAttempts = parseMaxAttempts(parsed.values["max-attempts"]);
-  const strip = parseStripList(parsed.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
-  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
+  const agentTimeoutMs = parseTimeoutMs(parsed2.values["timeout-ms"], "--timeout-ms");
+  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
+  const maxAttempts = parseMaxAttempts(parsed2.values["max-attempts"]);
+  const strip = parseStripList(parsed2.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
+  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
   const agentOptions = {
     ...engine !== void 0 ? { engine } : {},
     ...target !== void 0 ? { target } : {},
-    ...parsed.values.model !== void 0 ? { model: parsed.values.model } : {},
-    ...parsed.values.effort !== void 0 ? { effort: parsed.values.effort } : {},
-    ...parsed.values.label !== void 0 ? { label: parsed.values.label } : {},
-    ...parsed.values.phase !== void 0 ? { phase: parsed.values.phase } : {},
-    ...parsed.values.cwd !== void 0 ? { cwd: parsed.values.cwd } : {},
+    ...parsed2.values.model !== void 0 ? { model: parsed2.values.model } : {},
+    ...parsed2.values.effort !== void 0 ? { effort: parsed2.values.effort } : {},
+    ...parsed2.values.label !== void 0 ? { label: parsed2.values.label } : {},
+    ...parsed2.values.phase !== void 0 ? { phase: parsed2.values.phase } : {},
+    ...parsed2.values.cwd !== void 0 ? { cwd: parsed2.values.cwd } : {},
     ...isolation !== void 0 ? { isolation } : {},
-    ...parsed.values.identity === true ? { identity: true } : {},
+    ...parsed2.values.identity === true ? { identity: true } : {},
     ...schema !== void 0 ? { schema } : {},
     ...fallback !== void 0 ? { fallback } : {},
     ...agentTimeoutMs !== void 0 ? { timeoutMs: agentTimeoutMs } : {},
@@ -44297,7 +44575,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     kind: "agent",
     prompt,
     agentOptions,
-    ...parsed.values.task !== void 0 ? { task: parsed.values.task } : {},
+    ...parsed2.values.task !== void 0 ? { task: parsed2.values.task } : {},
     ...budgetCeilings !== void 0 ? { budgetCeilings } : {},
     ...agentCeiling !== void 0 ? { agentCeiling } : {},
     ...concurrencyCaps !== void 0 ? { concurrencyCaps } : {},
@@ -44305,8 +44583,8 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
-    ...parsed.values.lean === true ? { lean: true } : {}
+    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
+    ...parsed2.values.lean === true ? { lean: true } : {}
   };
 }
 function missingAgentOptionValue(argv) {
@@ -44555,18 +44833,18 @@ async function parseJsonValue(value, cwd, flagName) {
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
     }
   }
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(source);
+    parsed2 = JSON.parse(source);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const diagnosticPrefix = flagName === "--json-args" ? `${flagName}: ` : `${flagName} `;
     throw new CliUsageError(`${diagnosticPrefix}${sourceDescription} must contain valid JSON: ${message}`);
   }
   if (flagName === "--json-args") {
-    assertJsonArgsDepth(parsed);
+    assertJsonArgsDepth(parsed2);
   }
-  return parsed;
+  return parsed2;
 }
 function assertJsonArgsDepth(value) {
   const pending = [{ value, depth: 0 }];

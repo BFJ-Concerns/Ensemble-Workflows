@@ -1,4 +1,6 @@
 import type { EngineName, JsonObject } from "./types.js";
+import type { DeclaredCredential } from "./worker-variables.js";
+import { refusesCredential } from "./credential-refusal.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -40,6 +42,8 @@ export interface AttemptFailureEvidence {
   diagnostics: JsonObject | undefined;
   /** The worker was started lean. */
   lean?: boolean;
+  /** The credentials the machine declares for this engine's workers (`declaredCredentials`). */
+  credentials?: readonly DeclaredCredential[];
 }
 
 /**
@@ -122,19 +126,35 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   if (isLeanCredentialRefusal(evidence)) {
-    return authenticationFailure(evidence);
+    // The lean start may have withheld a credential whatever the words, but a declared one was sent: it is at fault only where it was refused.
+    const refused = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
+    return authenticationFailure(refused ? evidence : { ...evidence, credentials: [] });
   }
   // opencode 2 names one too, where no request went out to be refused.
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? codexBadRequestStatus(evidence);
+  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
+      saysCredentialRefused(evidence)) {
+    return authenticationFailure(evidence);
+  }
   // Substrate failures may quote credential errors from recent stderr.
   // Words alone must not override availability. An explicit provider 401
   // identifies authentication even when retry-promise bounds wrap the error.
   if (status !== 401 && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
+  }
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
+    ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
+    : undefined;
+  if (unsetKey !== undefined) {
+    return {
+      kind: "authentication-failure",
+      message: `codex authentication failed. Its model provider takes its key from the environment variable ${unsetKey}, which is unset or empty for the worker. ` +
+        `Declare it under \`worker_environment\` in Ensemble's configuration, or set it where Ensemble is launched. Engine diagnostic: ${failure.message}`
+    };
   }
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
@@ -161,7 +181,69 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   return failure;
 }
 
-function authenticationFailure({ engine, failure: { message: diagnostic }, lean }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+/**
+ * The statuses a provider gives a refused credential other than 401, and
+ * gives other refusals too: a bad request, a model the account may not use.
+ */
+const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 422]);
+
+/**
+ * Codex's refusal of a turn whose model provider names a variable (`env_key`)
+ * that holds nothing. It comes from Codex itself, before any request.
+ */
+const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
+
+/**
+ * Codex hands on the body of a provider's 400, JSON or plain text, as the
+ * turn's error, with neither its status nor a word of its own to say so. An
+ * error it names no condition for is therefore read as a 400, unless it opens
+ * with a 401.
+ */
+function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefined {
+  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return undefined;
+  const said = codexTurnErrorOf(evidence);
+  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : undefined;
+}
+
+/** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
+function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
+  const { engine, failure, diagnostics } = evidence;
+  return refusesCredential(
+    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
+  );
+}
+
+/** What Codex's own error for the turn says, apart from what Ensemble's account of it adds. */
+function codexTurnErrorOf({ appServerDiagnostic }: AttemptFailureEvidence): string[] {
+  if (appServerDiagnostic?.payload == null) return [];
+  try {
+    const error = objectField(JSON.parse(appServerDiagnostic.payload), "error");
+    return [objectField(error, "message"), objectField(error, "additionalDetails")].filter((said) => typeof said === "string");
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * An authentication failure with the step that mends it. A credential the
+ * machine declares is put in the worker's environment whatever account the
+ * engine is signed in to, so where there is one it is named first.
+ */
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+  if (credentials.length > 0) {
+    const named = (certain: boolean) => credentials.filter((credential) => credential.certain === certain)
+      .map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    const [signedWith, possible] = [named(true), named(false)];
+    const step = signedWith !== ""
+      ? `Its workers are given the credential declared in Ensemble's configuration as ${signedWith}. Correct it there: signing in does not change it.` +
+        (possible === "" ? "" : ` They are also given ${possible}, which a gateway may read a credential from.`)
+      : `Its workers are given ${possible} by Ensemble's configuration. If your model provider reads a credential from there, ` +
+        `correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true
+          ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies."
+          : signInStep(engine)}`;
+    return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
+  }
   if (engine === "opencode" && lean === true) {
     // A good key can be missing here, so signing in is not the first remedy.
     return {
@@ -170,12 +252,16 @@ function authenticationFailure({ engine, failure: { message: diagnostic }, lean 
         `or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
     };
   }
-  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
+  return { kind: "authentication-failure", message: `${engine} authentication failed. ${signInStep(engine)} Engine diagnostic: ${diagnostic}` };
+}
+
+/** How the operator gives an engine a credential of its own. */
+function signInStep(engine: EngineName): string {
+  return engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
       : engine === "agy" ? "Run `agy` and sign in."
       : "Run `opencode auth login` for the provider you selected.";
-  return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
 
 const OUTPUT_FAILURE_KINDS = new Set([
@@ -253,6 +339,15 @@ const CLAUDE_AVAILABILITY_CODES = new Map<string, string>([
   ["rate_limit_error", "claude.rate-limit"],
   ["overloaded_error", "claude.overloaded"]
 ]);
+
+/**
+ * How a lost connection to the API reads once Claude Code's own retries are
+ * spent: the code `server_error` with no status, since nothing answered, and
+ * the system's name for the fault in the words, as in "API Error: Connection
+ * refused … (ECONNREFUSED)" (driven on 2.1.357).
+ */
+const CLAUDE_CONNECTION_FAULT =
+  /\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 
 /**
  * The availability class moves a call down its fallback chain, where the
@@ -359,6 +454,9 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   // As on Codex, the broken promise is the failure, whatever condition
   // opencode was retrying on.
   ["opencode-retry-promise-broken", { class: "availability", rule: "opencode.retry-promise-broken" }],
+  // opencode 1 stopped at a configuration file, or opencode 2 passed one over
+  // and has no route to the model: every retry meets the same file.
+  ["opencode-configuration-error", { class: "availability", rule: "opencode.configuration-error" }],
   ["opencode-run-error", { class: "unclassified", rule: "opencode.run-error" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
@@ -366,8 +464,8 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
 /**
  * The provider conditions opencode 2 names in a run's error (read from
  * v2.6.7), which the engine records as `diagnostics.opencode.error_type`.
- * opencode has already spent its own request retries on a rate limit or an
- * internal error before the run fails on it.
+ * opencode has already spent its own request retries on a rate limit, an
+ * internal error or a lost connection before the run fails on it.
  */
 const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
   ["provider.quota", "opencode.usage-limit"],
@@ -379,7 +477,8 @@ const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
   ["provider.budget-limit", "opencode.usage-limit"],
   ["provider.model-budget-limit", "opencode.usage-limit"],
   ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"]
+  ["provider.internal", "opencode.provider-internal-error"],
+  ["provider.transport", "opencode.provider-unreachable"]
 ]);
 
 /**
@@ -473,7 +572,7 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "codex":
       return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(kind, evidence.diagnostics);
+      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
     case "opencode": {
       const rule = openCodeProviderRule(evidence);
       if (rule !== undefined) return { class: "availability", rule };
@@ -539,6 +638,12 @@ function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefine
   return typeof status === "number" ? status : undefined;
 }
 
+/** The error codes in the provider's response to opencode, which its message can leave out. */
+function openCodeProviderCodes(evidence: AttemptFailureEvidence): unknown[] {
+  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : undefined;
+  return Array.isArray(codes) ? codes : [];
+}
+
 function classifyCodexFailure(
   kind: string,
   diagnostic: AttemptFailureEvidence["appServerDiagnostic"]
@@ -561,10 +666,36 @@ function classifyCodexFailure(
   if (knownFailure !== undefined) {
     return knownFailure;
   }
+  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
   if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
     return { class: "unclassified", rule: "codex.provider-request-rejected" };
   }
   return { class: "unclassified", rule: null };
+}
+
+/** The message of the error a Codex notification carries, or undefined where the payload holds none. */
+function codexNotifiedMessage(payload: string | null | undefined): string | undefined {
+  if (payload == null) return undefined;
+  try {
+    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
+    return typeof message === "string" ? message : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How Codex words a connection to its provider that failed or broke off, once
+ * its own retries are spent. It names the condition only `other` by then
+ * (driven on codex-cli 0.177.1). A reply the provider itself ended early
+ * opens with the same words and goes on in others.
+ */
+const CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
+
+function codexLostProvider(payload: string | null | undefined): boolean {
+  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
 }
 
 /**
@@ -573,15 +704,11 @@ function classifyCodexFailure(
  * not incidental words in the diagnostic or the catch-all `other` alone.
  */
 function codexProviderRejectedRequest(payload: string | null | undefined): boolean {
-  if (payload == null) {
+  const message = codexNotifiedMessage(payload);
+  if (message === undefined) {
     return false;
   }
   try {
-    const notification: unknown = JSON.parse(payload);
-    const message = objectField(objectField(notification, "error"), "message");
-    if (typeof message !== "string") {
-      return false;
-    }
     const provider: unknown = JSON.parse(message);
     return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
   } catch {
@@ -595,13 +722,15 @@ function objectField(value: unknown, key: string): unknown {
     ? (value as Record<string, unknown>)[key] : undefined;
 }
 
-function classifyClaudeFailure(kind: string, diagnostics: JsonObject | undefined): FailureClassification {
+function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
   if (kind === "claude-worker-diagnostic") {
     const apiError = claudeApiErrorOf(diagnostics);
     if (apiError !== null) {
       const byStatus = apiError.status === null ? undefined : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
       const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const rule = byStatus ?? byCode;
+      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
+        ? "claude.provider-unreachable" : undefined;
+      const rule = byStatus ?? byCode ?? unreachable;
       if (rule !== undefined) {
         return { class: "availability", rule };
       }
@@ -616,7 +745,7 @@ function classifyClaudeFailure(kind: string, diagnostics: JsonObject | undefined
 }
 
 /** The `{ status, code }` the Claude engine records under `diagnostics.apiError`, when the transcript carried one. */
-function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number | null; code: string | null } | null {
+function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number | null; code: string | null; type: string | null } | null {
   const apiError = diagnostics?.apiError;
   if (typeof apiError !== "object" || apiError === null || Array.isArray(apiError)) {
     return null;
@@ -624,8 +753,14 @@ function claudeApiErrorOf(diagnostics: JsonObject | undefined): { status: number
   const record = apiError as Record<string, unknown>;
   return {
     status: typeof record.status === "number" ? record.status : null,
-    code: typeof record.code === "string" ? record.code : null
+    code: typeof record.code === "string" ? record.code : null,
+    type: typeof record.type === "string" ? record.type : null
   };
+}
+
+/** Whether opencode 2's own account of a failure says the model lacks the variant asked for. */
+export function isOpenCodeVariantRefusal(account: string): boolean {
+  return account.startsWith("Variant unavailable for ");
 }
 
 /** A provider's explicit refusal of the selected reasoning level is permanent for this dispatch. */
@@ -644,7 +779,7 @@ function isProviderEffortRejection(evidence: AttemptFailureEvidence): boolean {
   }
   // opencode 2 refuses a variant the model does not offer in the same way.
   if (engine === "opencode") {
-    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
+    return failure.kind === "opencode-run-error" && isOpenCodeVariantRefusal(failure.message.replace(/^opencode run failed: /, ""));
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);

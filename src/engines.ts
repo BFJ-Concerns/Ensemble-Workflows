@@ -135,6 +135,7 @@ export interface EngineAttemptFailure {
     | "claude-collection-error"
     | "claude-worker-diagnostic"
     | "opencode-run-error"
+    | "opencode-configuration-error"
     | "opencode-worker-lost"
     | "opencode-retry-promise-broken"
     | "agy-stop-reason"

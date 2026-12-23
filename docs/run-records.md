@@ -1001,9 +1001,9 @@ The fields present throughout a record's lifetime are:
 - `raw_output`: final raw model text, or the latest raw failed output, in which
   text kept from several messages has a line break between them. `null`
   means no output was produced; `""` means the worker answered with empty
-  text. Attempt records use the same convention. An opencode attempt that
+  text. Attempt records use the same convention. An opencode or agy attempt that
   failed holds all the text its worker had written, so an `empty-output`
-  there can carry the worker's narration; a Codex, agy or zcode attempt whose turn
+  there can carry the worker's narration; a Codex or zcode attempt whose turn
   failed or was cut short holds all of it too. One whose answer failed its
   schema holds that answer alone.
 - `validated_output`: the validated object or text, or `null` on failure.
@@ -1103,8 +1103,10 @@ The fields present throughout a record's lifetime are:
     started, `stderr` is Ensemble's own sentence about the command, and the
     first two are `null` where opencode could not be started),
     `parse-failed` or `unusable` (each with an `error`), and on a failure
-    the provider's `http_status` and opencode 2's `error_type` (such
-    as `provider.quota`) where the error carried them. `subagent_sessions`
+    the provider's `http_status`, opencode 2's `error_type` (such
+    as `provider.quota`) and `provider_codes`, the names the provider's own
+    response gives the error (such as `invalid_api_key`), where the error
+    carried them. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1115,10 +1117,12 @@ The fields present throughout a record's lifetime are:
     opencode could not be asked, or never named the worker's session, and the
     usage is the worker's own alone. It is absent where no subagent was
     found. An attempt stopped by its deadline or for streaming only whitespace
-    supplies `subagent_sessions` alone, and a cancelled one none of these: its
-    subagents are not counted. One stopped for a broken
+    supplies `subagent_sessions` alone, and so does one the run's ending cut
+    short. opencode is given five seconds to tell of the subagents of an
+    attempt stopped in any of these ways, or for a broken retry promise; what
+    it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
-    `session_export`; its `http_status` and `error_type` are those of the
+    `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
     error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
@@ -1181,8 +1185,9 @@ The fields present throughout a record's lifetime are:
     session); empty for engines without background tasks.
 - `classification` on a failed attempt holds `{ class, rule }`. The
   `"availability"` class includes missing or rejected credentials, an
-  exhausted allowance, provider overload past its own retry, and an engine
-  process that died or never started. Only this class advances a fallback
+  exhausted allowance, a provider overloaded or out of reach past the engine's
+  own retries, a configuration file that keeps opencode from the worker's
+  model, and an engine process that died or never started. Only this class advances a fallback
   chain, consuming no attempt when it does. The `"output"` class covers
   empty, unparseable or off-schema answers and streams stopped by the
   whitespace bound. Output failures retry in place except when the bound
@@ -1199,8 +1204,16 @@ The fields present throughout a record's lifetime are:
   `unknown provider for model` and zcode's `Unknown model` or `Unknown
   provider` diagnostics use kind `model-not-found` and rule
   `<engine>.model-not-found`. Both keep the engine's
-  diagnostic and add a recovery step to `failure.message`. An explicit
-  provider HTTP 401 remains `authentication-failure` when the
+  diagnostic and add a recovery step to `failure.message`, which for a
+  refused credential names any
+  [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
+  first. An explicit
+  provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
+  422 is one where the provider's words or error code say that the credential
+  itself is refused, as in `Invalid API key`. A credential that lacks a
+  permission, and a refusal that quotes such words from the prompt, are not.
+  Codex hands on a 400's body, JSON or plain text, without its status, and it
+  is read the same way. An authentication failure is still one when the
   retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407
   is one too, and so is any other refusal that speaks of a credential, save an
@@ -1292,7 +1305,7 @@ on the same target.
 | `codex.usage-limit` | `availability` | Codex reported `usageLimitExceeded` |
 | `codex.rate-limit` | `availability` | Codex reported `rateLimitExceeded`, or `responseTooManyFailedAttempts` with a last status of 429 |
 | `codex.server-overloaded` | `availability` | Codex reported `serverOverloaded` |
-| `codex.provider-unreachable` | `availability` | Codex reported `httpConnectionFailed` or `responseStreamConnectionFailed` |
+| `codex.provider-unreachable` | `availability` | Codex reported `httpConnectionFailed` or `responseStreamConnectionFailed`, or, once its own retries were spent, a request it could not send or a reply whose connection broke off (`other`, worded `stream disconnected before completion: …`) |
 | `codex.provider-internal-error` | `availability` | Codex reported `internalServerError`, or `responseTooManyFailedAttempts` with a last status in the 5xx range |
 | `codex.substrate-dead` | `availability` | The app-server exited |
 | `codex.substrate-unstartable` | `availability` | The app-server did not start within its bound |
@@ -1306,6 +1319,7 @@ on the same target.
 | `claude.rate-limit` | `availability` | The API refused the turn with status 429, or code `rate_limit` or `rate_limit_error` |
 | `claude.service-unavailable` | `availability` | The API refused the turn with status 503 |
 | `claude.overloaded` | `availability` | The API refused the turn with status 529, or code `overloaded_error` |
+| `claude.provider-unreachable` | `availability` | The connection to the API failed past Claude Code's own retries: code `server_error` with no status, and a system error such as `ECONNREFUSED` in the message |
 | `claude.dispatch-refused` | `availability` | The dispatch command failed before a session registered |
 | `claude.no-registration` | `availability` | The daemon took the dispatch, but no session registered within the bound |
 | `claude.prompt-editor` | `availability` | The session registered, but Claude Code opened an editor other than Ensemble's for the opening, could not start one, or found none to open. A second attachment went the same way, or Ensemble could not close the other editor and made none, so the opening was never submitted (kind `claude-prompt-editor`) |
@@ -1324,8 +1338,10 @@ on the same target.
 | `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
+| `opencode.provider-unreachable` | `availability` | opencode 2 lost its connection to the provider (`provider.transport`), after its own retries |
+| `opencode.configuration-error` | `availability` | A configuration file stopped opencode 1, or opencode 2 could not parse one and has no route to the worker's model (kind `opencode-configuration-error`). The message names the file |
 | `opencode.retry-promise-broken` | `availability` | opencode 2 promised a retry and then stayed silent past the bound, or promised more in a row than the bound allows |
-| `opencode.run-error` | `unclassified` | `opencode run` exited in error, a provider's lost connection (`provider.transport`) included |
+| `opencode.run-error` | `unclassified` | `opencode run` exited in error for any other reason |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |
 | `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries |
@@ -1473,7 +1489,7 @@ Each leaf has four fields, and a fifth where it applies:
 - `complete`: `true` only when the figures contain all the spend of every
   attempt booked under the leaf, its subagents' included. Read `tokens` and `cost` as totals only when
   it is `true`; otherwise they are a lower bound.
-- `unobserved`: one entry for each attempt whose spend the figures leave out,
+- `unobserved`: an entry for each attempt whose spend the figures leave out,
   ordered by agent and then attempt. It is empty exactly when `complete` is
   `true`. Each entry is `{ agent, attempt, reason, measured }`. `agent` is the
   agent record's `id` and `attempt` the attempt's number: in its `attempts`,
@@ -1493,12 +1509,14 @@ Each leaf has four fields, and a fifth where it applies:
   | `worker-timed-out` | was cut short by a run or turn deadline the runtime enforced, including a timed-out attempt the runtime then retried, so an agent whose record reads `complete` can still name one here |
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |
-  | `subagents-unread` | settled with its worker's own usage reported, while the spend of a subagent, or whether it had any, could not be read. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
+  | `subagents-unread` | has a subagent whose spend could not be read, or may have one opencode did not tell of. It settled with its worker's own usage reported, or was cut short, in which case this entry stands beside the one that says so. The attempt's `diagnostics.opencode.subagent_sessions` says what was not read and why |
   | `usage-unreadable` | settled with usage reported for its worker, while the spend of a model call or turn was missing from it or could not be read whole, so only the rest is in the figures. The breakdown on the usage event has `unreadable` |
   | `engine-reported-no-usage` | settled on its engine's own account, which carried no usage |
 
   An attempt that was cut short has an entry on every leaf it booked under,
-  since a subagent may have been cut off with it. An unread subagent has its
+  since a subagent may have been cut off with it. Where its subagents could
+  not be read either, a second entry with `subagents-unread` follows on the
+  leaf that lacks their spend. An unread subagent has its
   entry under its own model where opencode named that, and otherwise under
   the worker's.
 - `unnamed_subagent_models`: one `{ agent, attempt }` for each attempt whose

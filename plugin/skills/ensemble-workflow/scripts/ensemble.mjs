@@ -18357,7 +18357,8 @@ function diagnose(error, context) {
   if (error instanceof TurnTimeoutError) {
     const deadline = error.deadline;
     const lines = deadline.kind === "turn" ? [
-      `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms \u2014 the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`
+      `Worker exceeded its per-agent turn deadline of ${deadline.timeoutMs}ms \u2014 the worker was stopped, not the run: raise or remove timeoutMs on this agent() call, or narrow the work it asks for`,
+      ...deadline.advice === void 0 ? [] : [stripControl(deadline.advice)]
     ] : [
       `Codex app-server did not answer ${bounded(deadline.method)} within the transport's ${deadline.timeoutMs}ms request deadline \u2014 the server stopped responding; this is not the agent's timeoutMs and raising it will not help`,
       "Check that the codex binary is healthy and the machine is not saturated, then re-run."
@@ -19859,12 +19860,10 @@ function settlesWithoutRetry(failure) {
 function diagnoseAttemptFailure(evidence) {
   const { failure } = evidence;
   const diagnosed = diagnosedCause(evidence);
-  if (diagnosed !== failure || !isLeanOpenCodeCondition(evidence) || isOpenCodeToolFailure(evidence)) return diagnosed;
-  return {
-    kind: failure.kind,
-    message: `${failure.message} (The worker was lean. If its provider needs a credential that only the project's opencode configuration or an external plugin supplies, drop \`lean\` from the call.)`
-  };
+  if (diagnosed !== failure || isOpenCodeToolFailure(evidence) || !(isLeanOpenCodeCondition(evidence) || evidence.lean === true && failure.kind === "opencode-worker-lost")) return diagnosed;
+  return { kind: failure.kind, message: `${failure.message} (${LEAN_OPENCODE_ADVICE})` };
 }
+var LEAN_OPENCODE_ADVICE = "The worker was lean. If its provider needs a credential that only the project's opencode configuration or an external plugin supplies, drop `lean` from the call.";
 function diagnosedCause(evidence) {
   const { engine, failure, appServerDiagnostic, diagnostics } = evidence;
   if (failure.kind === SESSION_LOST_KIND) {
@@ -28679,12 +28678,14 @@ var OpenCodeEngineInvocation = class {
     const timeoutMs = run.deadlineExpired ? this.#options.timeoutMs : void 0;
     if (run.whitespaceLimitReached || timeoutMs !== void 0) {
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
+      const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : void 0;
       const error = timeoutMs === void 0 ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}`,
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` + (advice === void 0 ? "" : ` (${advice})`),
         {
           kind: "turn",
           timeoutMs,
-          threadId: sessionId
+          threadId: sessionId,
+          ...advice === void 0 ? {} : { advice }
         }
       );
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { launchEnvironment } from "./engine-environment.js";
+import { LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
   EngineShutdownError,
   SubstrateRefusedError,
@@ -464,11 +465,15 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       // A stopped run has no export. Keep the spend and transcript already
       // observed in the stream on the attempt's failure.
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
+      // opencode retries some refusals of a missing credential until the deadline.
+      const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : undefined;
       const error = timeoutMs === undefined ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}`, {
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` +
+          (advice === undefined ? "" : ` (${advice})`), {
           kind: "turn",
           timeoutMs,
-          threadId: sessionId
+          threadId: sessionId,
+          ...(advice === undefined ? {} : { advice })
         });
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
       attachFailedTurnResult(error, {

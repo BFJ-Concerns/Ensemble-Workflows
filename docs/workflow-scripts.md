@@ -880,9 +880,11 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   credential that only the project's opencode configuration or an external
   plugin supplies does not reach it. Any answer that reads as that, a
   403 or a 400 that speaks of a key as well as a 401, is then recorded
-  as `authentication-failure` with advice to drop `lean`. Every other failure
-  of a lean run but a failed tool's keeps its kind and ends with the same
-  advice, since a provider can word a missing credential in any way.
+  as `authentication-failure` with advice to drop `lean`. Every other failed
+  lean run, one stopped at its deadline included, keeps its kind and ends with
+  the same advice, since a provider can word a missing credential in any way
+  and opencode retries some refusals until the deadline. A failed tool's
+  message, and an answer that is empty or fails its schema, carry none.
   opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
   yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
   behind a password made for that one read, and ends straight after.

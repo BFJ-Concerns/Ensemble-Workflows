@@ -1152,8 +1152,8 @@ The fields present throughout a record's lifetime are:
   opencode worker, whose credential may have been withheld, an HTTP 403 or 407
   is one too, and so is any other refusal that speaks of a credential, save an
   exhausted allowance or a rate limit. Every other failure of a lean opencode run,
-  save a failed tool's, keeps its kind and rule and ends with the advice to
-  drop `lean`. `rule` names
+  its deadline included and a failed tool's apart, keeps its kind and rule and
+  ends with the advice to drop `lean`. `rule` names
   the classifier rule that matched (see
   [Failure classification rules](#failure-classification-rules)) and is `null`
   only when no rule recognised the diagnostic — a sign that an engine's error wording is not

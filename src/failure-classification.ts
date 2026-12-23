@@ -84,14 +84,16 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   const diagnosed = diagnosedCause(evidence);
   // A provider can answer a request that carries no credential with any
   // status and any words, so a lean opencode worker's failure with no other
-  // diagnosis says what the lean start may have withheld.
-  if (diagnosed !== failure || !isLeanOpenCodeCondition(evidence) || isOpenCodeToolFailure(evidence)) return diagnosed;
-  return {
-    kind: failure.kind,
-    message: `${failure.message} (The worker was lean. If its provider needs a credential that only the project's opencode configuration ` +
-      "or an external plugin supplies, drop `lean` from the call.)"
-  };
+  // diagnosis says what the lean start may have withheld. One that met its
+  // deadline carries this already (`TurnTimeoutDeadline.advice`).
+  if (diagnosed !== failure || isOpenCodeToolFailure(evidence) ||
+      !(isLeanOpenCodeCondition(evidence) || (evidence.lean === true && failure.kind === "opencode-worker-lost"))) return diagnosed;
+  return { kind: failure.kind, message: `${failure.message} (${LEAN_OPENCODE_ADVICE})` };
 }
+
+/** What to change where a lean opencode worker's provider may have wanted a credential it was not given. */
+export const LEAN_OPENCODE_ADVICE = "The worker was lean. If its provider needs a credential that only the project's opencode configuration " +
+  "or an external plugin supplies, drop `lean` from the call.";
 
 /** The failure under the cause its evidence establishes, or the failure itself where it establishes none. */
 function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {

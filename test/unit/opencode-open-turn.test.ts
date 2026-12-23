@@ -7,6 +7,7 @@ import test from "node:test";
 import { unestablishedStopsOf } from "../../src/contained-command.js";
 import { failedTurnResultOf } from "../../src/errors.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
+import { presentOperationalError } from "../../src/operator-diagnosis.js";
 import { OPENCODE_1, OPENCODE_2, type OpenCodeRelease } from "../../src/opencode-release.js";
 import { waitForCondition } from "../wait-for-condition.js";
 
@@ -122,6 +123,25 @@ test("only a stopped or killed opencode 2 run that did not cancel its turn leave
     assert.equal(await leftOpen("kill -9 $$", OPENCODE_1), false, "opencode 1 resumes nothing");
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a lean opencode worker's deadline says to drop lean beside the deadline, and an ordinary one's does not", async () => {
+  for (const lean of [true, false]) {
+    const invocation = new OpenCodeEngineInvocation({
+      prompt: "work", cwd: "/work", providerModel: "fixture/model", modelKey: "fixture", options: { timeoutMs: 10, lean },
+      runner: {
+        run: async () => ({ exitCode: 143, signal: null, stdout: "", stderr: "", durationMs: 1, deadlineExpired: true }),
+        exportSession: async () => assert.fail("a stopped run is not exported"),
+        deleteSession: async () => assert.fail("its turn was cancelled")
+      }
+    });
+    const error = await invocation.runAttempt({ attempt: 1 }).catch((failure: unknown) => failure);
+    const notice = presentOperationalError(error) ?? "";
+    assert.match(notice, /raise or remove timeoutMs/);
+    for (const account of [(error as Error).message, notice]) {
+      assert.equal(/drop `lean` from the call/.test(account), lean, account);
+    }
   }
 });
 

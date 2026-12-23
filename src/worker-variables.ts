@@ -169,7 +169,7 @@ function entryOf(engine: EngineName, name: string): string {
 export interface CredentialReading {
   engine: EngineName;
   entry: string;
-  /** The value, then each part of it that a provider could quote as the key. */
+  /** The value, the same without the spaces around it, and each part of it that a provider could quote as the key. */
   values: string[];
   /** False where the declaration may well be an ordinary setting, by its name and its length. */
   likely: boolean;
@@ -198,13 +198,15 @@ function rememberCredential(engine: EngineName, name: string, declaration: Worke
   const key = `${entry}\0${value}`;
   const known = readings.get(key);
   const named = isLikelyCredential(name, declaration);
-  if (known?.likely === true || value === "" || /^(true|false)$/i.test(value) || isPath(value)) return;
-  const within = [...headerCredentials(value), ...jsonCredentials(value), ...(isUrl(value) ? urlCredentials(value) : [])];
-  if (within.length === 0 && (isUrl(value) || (!named && isPlainSetting(value)))) return;
-  const likely = named || within.length > 0 || value.length >= KEY_LENGTH;
-  const values = [value, ...within];
+  // A provider quotes a key without the spaces around it, which a key file can easily end in.
+  const trimmed = value.trim();
+  if (known?.likely === true || trimmed === "" || /^(true|false)$/i.test(trimmed) || isPath(trimmed)) return;
+  const within = [...headerCredentials(trimmed), ...jsonCredentials(trimmed), ...(isUrl(trimmed) ? urlCredentials(trimmed) : [])];
+  if (within.length === 0 && (isUrl(trimmed) || (!named && isPlainSetting(trimmed)))) return;
+  const likely = named || within.length > 0 || trimmed.length >= KEY_LENGTH;
+  const values = [value, trimmed, ...within];
   // Several words under a credential's name can be a key and what goes with it; under any other name they are text.
-  const words = named && within.length === 0 && /\s/.test(value) ? value.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  const words = named && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
   readings.set(key, { engine, entry, values: [...new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 

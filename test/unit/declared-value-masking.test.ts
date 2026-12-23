@@ -85,6 +85,30 @@ test("a key is masked inside a header, inside JSON and after its file is replace
   assert.ok(![error.message, error.stack, (error.cause as Error).message, JSON.stringify(appServerDiagnosticOf(error))].join().includes(first));
 });
 
+test("a key declared with spaces around it is masked as the provider quotes it, without them", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-masking-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "key");
+  for (const engine of ["codex", "claude", "opencode", "agy", "zcode"] as const) {
+    for (const [index, around] of [["", "   "], ["", "\r"], ["  ", "\t"], ["", " \r\n"]].entries()) {
+      for (const kept of ["inline", "file"] as const) {
+        const [before, after] = around as [string, string];
+        const key = `spaced-${engine}-${index}-${kept}`;
+        const written = `${before}${key}${after}`;
+        if (kept === "file") await writeFile(file, written);
+        const name = `SPACED_${index}_${kept}`;
+        const given = readWorkerVariables(engine, { [name]: kept === "file" ? { file } : written });
+        assert.equal(given[name], kept === "file" ? written.replace(/[\r\n]+$/, "") : written, "the worker is given the value as declared");
+        for (const evidence of ["failed", "transcript"] as const) {
+          assert.equal(maskDeclaredValues(engine, `Invalid API key: ${key}.`, evidence), `Invalid API key: <worker_environment.${engine}.${name}>.`);
+        }
+      }
+    }
+  }
+  readWorkerVariables("codex", { SPACED_SWITCH: "false  ", SPACED_BLANK_KEY: "   " });
+  assert.equal(maskDeclaredValues("codex", "false,    indented", "failed"), "false,    indented");
+});
+
 test("a credential inside a header or an address is masked by itself", () => {
   readWorkerVariables("claude", { ANTHROPIC_CUSTOM_HEADERS: "X-Trace-Id: test\nX-Gateway: staging-demo\nX-Api-Key:demo-long-key-123456789\nAuthorization: Bearer brief77" });
   readWorkerVariables("opencode", { BASE_URL: "https://user:pass-word9@gateway.example/v1?api_key=in-the-query" });

@@ -16009,12 +16009,13 @@ function rememberCredential(engine, name, declaration, value) {
   const key = `${entry}\0${value}`;
   const known = readings.get(key);
   const named = isLikelyCredential(name, declaration);
-  if (known?.likely === true || value === "" || /^(true|false)$/i.test(value) || isPath(value)) return;
-  const within = [...headerCredentials(value), ...jsonCredentials(value), ...isUrl(value) ? urlCredentials(value) : []];
-  if (within.length === 0 && (isUrl(value) || !named && isPlainSetting(value))) return;
-  const likely = named || within.length > 0 || value.length >= KEY_LENGTH;
-  const values = [value, ...within];
-  const words = named && within.length === 0 && /\s/.test(value) ? value.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  const trimmed = value.trim();
+  if (known?.likely === true || trimmed === "" || /^(true|false)$/i.test(trimmed) || isPath(trimmed)) return;
+  const within = [...headerCredentials(trimmed), ...jsonCredentials(trimmed), ...isUrl(trimmed) ? urlCredentials(trimmed) : []];
+  if (within.length === 0 && (isUrl(trimmed) || !named && isPlainSetting(trimmed))) return;
+  const likely = named || within.length > 0 || trimmed.length >= KEY_LENGTH;
+  const values = [value, trimmed, ...within];
+  const words = named && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
   readings.set(key, { engine, entry, values: [.../* @__PURE__ */ new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 function inlineCredentialEntries(environment) {

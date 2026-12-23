@@ -1319,9 +1319,10 @@ test("built CLI names the entry and the file of a declared key the provider refu
   const configHome = path.join(directory, "config");
   const recordStore = path.join(directory, "records");
   const keyFile = path.join(directory, "gateway-key");
-  const key = "refused by the provider";
+  // The run record archives the working tree's diff, so the key is not written whole in this file.
+  const key = ["refused", "by", "the", "provider"].join(" ");
   await mkdir(path.join(configHome, "ensemble"), { recursive: true });
-  await writeFile(keyFile, `${key}\n`);
+  await writeFile(keyFile, `${key}  \r\n`);
   await writeFile(path.join(configHome, "ensemble", "config.json"), JSON.stringify({
     schema_version: 1,
     worker_environment: { codex: { GATEWAY_AUTH: { file: keyFile } } }

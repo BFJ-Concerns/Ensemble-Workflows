@@ -238,7 +238,11 @@ A provider can quote the key it refuses. In a failed attempt's error, evidence
 and retry, Ensemble replaces the value of any entry that could be a credential
 with the entry's name, as in
 `Invalid API key: <worker_environment.codex.GATEWAY_AUTH>`. A credential inside a
-header, a URL or JSON is replaced by itself too. The transcripts Ensemble archives
+header, a URL or JSON is replaced by itself too. This is a best effort: it covers
+the declared value, that value without the spaces around it, and a key found
+inside a header, a URL or JSON, while the words `true` and `false` are never
+treated as keys, nor is a short value under a name that says nothing outside a
+failed attempt. The transcripts Ensemble archives
 from other attempts lose the values of entries that are named like a credential,
 kept in a file or at least 16 characters long, save values shorter than 4
 characters. A worker's answer is never altered, and an engine's own files, such as

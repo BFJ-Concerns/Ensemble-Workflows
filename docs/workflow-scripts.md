@@ -59,8 +59,10 @@ The runtime declares the hooks below, `meta` and `require` in the body's own
 scope, so the body cannot declare any of those names again at its top level:
 `const log = …` there fails at load, before any worker spawns, with an error
 at the author's line saying the name is one the runtime provides and listing
-them all. A function or block nested in the body may still declare one, and
-shadows the runtime's within it.
+them all. A `var` fails the same way wherever it is written outside a nested
+function, because it belongs to the whole body. A `let`, `const`, `function`
+or `class` in a nested block, or any declaration inside a nested function, may
+still take one of those names and shadows the runtime's within it.
 
 A free identifier that is neither a Node global, a hook, nor a binding in the
 script fails at load, before any worker spawns, and the error names it. A
@@ -726,12 +728,12 @@ agy asks its client to approve every tool call, and Ensemble grants each one,
 once where agy offers that, so no turn waits on an approval nobody will give.
 
 `strip` is the one opt-in restriction. It removes a named tool-surface
-capability — `"skills"` (skill loading: the skill tool on engines that have
-one, or the skill listing and `$name` loading on Codex) or `"agents"`
-(subagent and agent-messaging tools) — and nothing else: stripping `agents`
-does not stop a worker running processes from a shell. A run-wide `--strip`
-and a call's own `strip` combine; a call can add strips but never lift a
-run-wide one.
+capability — `"skills"` (skill loading: the skill tool on Claude, opencode and
+zcode; the skill listing on Codex and agy, plus `$name` loading on Codex) or
+`"agents"` (subagent and agent-messaging tools) — and nothing else: stripping
+`agents` does not stop a worker running processes from a shell. A run-wide
+`--strip` and a call's own `strip` combine; a call can add strips but never
+lift a run-wide one.
 
 - **Codex** applies both through a per-thread configuration overlay when the
   thread starts. For `agents`, the overlay sets `agents.enabled` to `false`

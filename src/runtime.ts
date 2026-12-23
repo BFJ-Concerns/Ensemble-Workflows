@@ -63,10 +63,11 @@ import {
   TurnTimeoutError,
   UnknownEngineError,
   wasUndispatched,
-  workerExitStatusOf
+  workerExitStatusOf,
+  WorktreeCreationError
 } from "./errors.js";
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
-import { boundedEvidence, presentOperationalError } from "./operator-diagnosis.js";
+import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
@@ -341,11 +342,12 @@ export interface ShutdownTally {
 export type RunCloseOccasion = "run-ended" | "body-returned";
 
 /** How far a leg had got when the run's close settled it. */
-type CloseStage = "in-flight" | "queued" | "dispatching";
+type CloseStage = "in-flight" | "placing" | "queued" | "dispatching";
 
 /** The cause message's account of the leg, by how far it got, when the run itself ended. */
 const RUN_ENDED_LEG: Record<CloseStage, string> = {
   "in-flight": "while this worker's turn was in flight",
+  placing: "while this worker's worktree was being made, so its turn never started",
   queued: "before this worker's queued turn was dispatched",
   dispatching: "before this worker's dispatch record landed, so no outcome was observed"
 };
@@ -353,6 +355,7 @@ const RUN_ENDED_LEG: Record<CloseStage, string> = {
 /** The same account when the body returned without awaiting the leg. */
 const BODY_RETURNED_LEG: Record<CloseStage, string> = {
   "in-flight": "its turn was cut short in flight",
+  placing: "its worktree was still being made, so its turn never started",
   queued: "its queued turn was never dispatched",
   dispatching: "its dispatch record was still landing, so no outcome was observed"
 };
@@ -585,6 +588,8 @@ export class EnsembleRuntime {
   #eventListeners = new Set<RuntimeEventListener>();
   #completed: CompletedAgentOutput[] = [];
   #runRecorder: RunRecordWriter | null = null;
+  /** The agents whose record, as last written, reached the archive. */
+  readonly #writtenAgentRecords = new Set<number>();
   #executingAgentRecords = new Map<EngineName, Set<RuntimeAgentRecord>>();
   // Every dispatched record remains here until its own agent() call settles.
   // close() uses this to terminalise work a run ended before
@@ -620,6 +625,8 @@ export class EnsembleRuntime {
   /** The first close() call's run, latched so later calls join it. */
   #closeRun: Promise<void> | null = null;
   #closed = false;
+  /** Aborts as the run closes, for work of the harness's own that no engine's teardown reaches. */
+  readonly #runEnded = new AbortController();
   #workerSessions = new Set<WorkerSession>();
   #sessionCounter = 0;
   /** Injectable clock (tests): drives the staleness mark's idle reading. */
@@ -1557,19 +1564,15 @@ export class EnsembleRuntime {
     }
     // Placement is the session's, opened once at its first turn and closed
     // with the session — a worktree session works one tree for its life.
-    state.placement ??= await this.#placement.open({
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.isolation !== undefined ? { isolation: options.isolation } : {})
-    });
+    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
     if (state.closed || this.#closed) {
       // close() ran while placement was opening: it saw nothing to
-      // finalise, so the placement just created is this path's to close —
+      // finalise, so the placement just created is this path's to close,
+      // and to report if anything of it is kept —
       // and no engine session may be created for a session already closed
       // (an explicit close must never spawn the worker it promised to
       // stop).
-      const placement = state.placement;
-      state.placement = null;
-      await this.#placement.close(placement).catch(() => undefined);
+      await this.#closeSessionPlacement(state);
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
     agentRecord.resolvedCwd = state.placement.cwd;
@@ -1742,6 +1745,11 @@ export class EnsembleRuntime {
     // change-detecting a worktree a worker is still writing to would
     // misreport it.
     await state.pendingTurn?.catch(() => undefined);
+    await this.#closeSessionPlacement(state);
+  }
+
+  /** Finalise the worktree a session holds, if any, and publish what became of it on every turn's record. */
+  async #closeSessionPlacement(state: WorkerSessionState): Promise<void> {
     const placement = state.placement;
     state.placement = null;
     if (placement !== null) {
@@ -1942,7 +1950,7 @@ export class EnsembleRuntime {
           const target = boundedEvidence(`${engine}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedEvidence((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"), this.agentRecordFile(agentId));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -2129,7 +2137,7 @@ export class EnsembleRuntime {
     thrown?: unknown
   ): void {
     const failure = settledFailureAccount(agentRecord);
-    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown);
+    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
     // Advancing spends no answered attempt. A terminal substrate refusal
     // also has no answer, even when no later chain entry exists.
     const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
@@ -2147,6 +2155,23 @@ export class EnsembleRuntime {
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
+      receivedAt: Date.now()
+    });
+  }
+
+  /**
+   * An attempt that failed and is being tried again on the same target,
+   * announced as the next attempt starts. The answer that may follow hides
+   * what the failed attempt spent and any change it made. Its account is on
+   * the record by now, and persisted. A run that is ending tries nothing
+   * again.
+   */
+  #announceRetry(engine: EngineName, record: RuntimeAgentRecord): void {
+    const failed = record.attempts.at(-1);
+    if (this.#closed || failed?.failure == null) return;
+    this.#emitEvent({
+      method: `${engine}/attemptRetried`,
+      params: { agentId: record.id, label: record.label, phase: record.phase, attempt: failed.attempt, failure: failed.failure },
       receivedAt: Date.now()
     });
   }
@@ -2228,9 +2253,17 @@ export class EnsembleRuntime {
       this.progress.settleAgent(record.id, disposition,
         record.terminationCause ?? attemptedFailureAccount(record));
     }
+    this.#writtenAgentRecords.delete(record.id);
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
+      this.#writtenAgentRecords.add(record.id);
     });
+  }
+
+  /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
+  agentRecordFile(agentId: number): string | null {
+    const archiveDir = this.#runRecorder?.archiveDir;
+    return archiveDir === undefined || !this.#writtenAgentRecords.has(agentId) ? null : agentRecordFile(archiveDir, agentId);
   }
 
   /** Archive writes share one best-effort error-reporting contract. */
@@ -2464,6 +2497,7 @@ export class EnsembleRuntime {
     this.#shutdownAgentStatus = status;
     this.#closeOccasion = occasion;
     this.#closed = true;
+    this.#runEnded.abort();
     // Said before anything below cancels a worker, so every stop the
     // teardown causes is known as the run's and none is taken for an
     // attempt's own (`StopOccasion`).
@@ -2628,6 +2662,12 @@ export class EnsembleRuntime {
     ) {
       return this.#closeCause(dispatch);
     }
+    // Ctrl-C reaches git in the terminal's foreground group as well as the
+    // launcher, so a checkout it stopped fails like any other. What git says
+    // of that is the interrupt's symptom.
+    if (this.#closed && error instanceof WorktreeCreationError) {
+      return this.#closeCause("placing");
+    }
     return null;
   }
 
@@ -2712,7 +2752,7 @@ export class EnsembleRuntime {
     ledger: AttemptLedger,
     chainRemains: boolean
   ): Promise<AgentExecutionOutcome> {
-    const placement = await this.#placement.open(options);
+    const placement = await this.#openPlacement(options, agentId, agentRecord);
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -2812,6 +2852,32 @@ export class EnsembleRuntime {
     return completion.execution;
   }
 
+  /**
+   * Open a call's or session's placement. A worktree that could not be made
+   * and could not all be taken away again, or may be written back, is
+   * published as one left behind.
+   */
+  async #openPlacement(options: Partial<AgentOptions>, agentId: number, agentRecord: RuntimeAgentRecord): Promise<AgentPlacement> {
+    try {
+      return await this.#placement.open({
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.isolation !== undefined ? { isolation: options.isolation } : {})
+      }, this.#runEnded.signal);
+    } catch (error) {
+      if (error instanceof WorktreeCreationError && error.left !== null) {
+        agentRecord.resolvedCwd = error.left.path;
+        const worktree = unknownWorktreeRecord(error.left);
+        this.#publishWorktree(agentRecord, worktree);
+        this.#emitEvent({
+          method: "worktree/leftBehind",
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
+          receivedAt: Date.now()
+        });
+      }
+      throw error;
+    }
+  }
+
   async #publishSessionWorktree(state: WorkerSessionState, worktree: IsolatedWorktreeRecord): Promise<void> {
     this.worktrees.push(worktree);
     for (const record of state.records) {
@@ -2879,6 +2945,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -2967,6 +3034,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);

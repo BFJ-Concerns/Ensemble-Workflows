@@ -203,7 +203,7 @@ count of the same name (`cut-short` counts under `cutShort`):
 - `done` — the worker settled on its own account, successfully.
 - `failed` — the worker settled on its own account, with a failure.
 - `cut-short` — the run's ending tore the worker down, whether its turn was at
-  an engine or still waiting for admission. Its agent record carries the
+  an engine, its worktree was being made, or it was still waiting for admission. Its agent record carries the
   `run-failed`, `run-timed-out` or `run-interrupted` termination cause.
   Workers cut short because the script returned without awaiting them carry
   `run-interrupted` even when the run completed normally; the cause's message

@@ -518,7 +518,7 @@ and a `state` saying where its work is:
 | `"uncommitted"` | The work is only in the worktree's files (staged, unstaged, or untracked); the branch still points at `baseCommit` |
 | `"committed"` | `tipCommit` holds all of the work |
 | `"committed-and-uncommitted"` | `tipCommit` holds commits, and the worktree also has uncommitted files |
-| `"unknown"` | Clean-up failed, so nothing is claimed about the worktree's contents; it is kept |
+| `"unknown"` | Clean-up failed, after the worker or after the worktree's making did, so nothing is claimed about the worktree's contents; what is there is kept |
 
 `tipCommit` is the commit the worktree ended on, or `null` when the state is
 `"unknown"`. `branch` names the branch checked out at finalisation, or is
@@ -1029,7 +1029,11 @@ and the branch is kept and recorded as changed with the state `"unknown"`,
 since it was not proven unchanged. Git has two minutes for each step of
 opening or cleaning up a worktree, and an hour to write out the checkout; a
 step that takes longer is stopped and counts as failed. One that outlives even
-SIGKILL is left behind, and the step fails without waiting for it. A linked
+SIGKILL is left behind, and the step fails without waiting for it. A worktree that could not
+be made, whether git or a `post-checkout` hook failed or the run ended first,
+is removed whatever a hook put in it, with its branch. Where part of it cannot
+be removed, a hook committed to the branch, or a process a hook started may
+still write it back, stderr says so, and the worktree is recorded with the state `"unknown"`. A linked
 worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
@@ -1047,6 +1051,19 @@ stderr shows a line for each failed worker:
 ```text
 [codex] agent 3 (scan) failed after 3 attempts — <cause>
 ```
+
+An attempt that failed and is tried again on the same target has a line of its
+own, whether or not a later attempt answers, since what it spent and any change
+it made stand:
+
+```text
+[codex] agent 3 (scan) attempt 1 failed and is being tried again — <kind>: <message>
+```
+
+A message too long for its line is cut in the middle, at ` […] `, and the line
+then ends with the path of the agent record that holds the whole message. Where
+no record holds it, as with `ENSEMBLE_RUN_RECORD=0`, the line carries the
+message whole, however long.
 
 A script that wants a failed call to stop the run checks for `null`.
 

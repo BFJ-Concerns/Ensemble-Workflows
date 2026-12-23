@@ -7,6 +7,7 @@ import path from "node:path";
 import type { Writable } from "node:stream";
 
 import { EnsembleError, StopUnconfirmedError, type UnestablishedStop } from "./errors.js";
+import { START_GATE } from "./launcher-command.js";
 import { enterScopeSubgroup } from "./scope-subgroup.js";
 import type { JsonObject } from "./types.js";
 import {
@@ -361,7 +362,7 @@ export class CommandContainment {
 }
 
 /** Why a placement left a command without a scope. */
-function withoutScope(placement: Exclude<ScopePlacement, { kind: "placed" }>): string {
+export function withoutScope(placement: Exclude<ScopePlacement, { kind: "placed" }>): string {
   return placement.kind === "unavailable" ? "no systemd user manager is reachable" : `the manager gave the command no scope: ${placement.reason}`;
 }
 
@@ -511,15 +512,6 @@ async function windUp(child: ChildProcess, boundMs: number): Promise<void> {
   });
   clearTimeout(bound);
 }
-
-/**
- * The start gate a contained command passes through: a shell that waits on
- * descriptor 3 for one line, closes it, and execs the command in place, so
- * the command keeps the shell's pid and nothing of the gate survives into
- * it. A gate that closes without that line ends the shell (status 125)
- * before the command ever runs.
- */
-const START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
 
 /** A command spawned and waiting at its gate; `open()` lets it run. */
 interface GatedSpawn {

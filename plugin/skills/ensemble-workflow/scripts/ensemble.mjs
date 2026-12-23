@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path29) {
-      let input = path29;
+    function removeDotSegments(path30) {
+      let input = path30;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path29) {
-      if (path29 === "" || path29[0] === "/") {
-        return removeDotSegments(path29);
+    function removeDotSegmentsRelative(path30) {
+      if (path30 === "" || path30[0] === "/") {
+        return removeDotSegments(path30);
       }
-      const segments = path29.split("/");
+      const segments = path30.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path29 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path29 && path29 !== "/" ? path29 : void 0;
+        const path30 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path30 && path30 !== "/" ? path30 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path28 from "node:path";
+import path29 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile14, stat as stat9 } from "node:fs/promises";
+import { readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path27 from "node:path";
+import path28 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -14278,6 +14278,7 @@ __export(errors_exports, {
   UnrecognisedAgentOptionError: () => UnrecognisedAgentOptionError,
   WhitespaceStreamError: () => WhitespaceStreamError,
   WorkflowScriptReadError: () => WorkflowScriptReadError,
+  WorktreeCreationError: () => WorktreeCreationError,
   WorktreeGitUnavailableError: () => WorktreeGitUnavailableError,
   WorktreePlacementRejectedError: () => WorktreePlacementRejectedError,
   ZCodeModelRequiredError: () => ZCodeModelRequiredError,
@@ -14694,6 +14695,21 @@ var WorktreeGitUnavailableError = class extends AgentOptionRejectedError {
 var WorktreePlacementRejectedError = class extends AgentOptionRejectedError {
   constructor(cwd, options) {
     super(`isolation:'worktree' requires cwd to be inside a git repository: ${cwd}`, options);
+  }
+};
+var WorktreeCreationError = class extends EnsembleError {
+  left;
+  remains;
+  unseen;
+  constructor(account, leftover, options) {
+    super([
+      account,
+      ...leftover?.remains == null ? [] : [`left behind: ${leftover.remains}`],
+      ...leftover?.unseen == null ? [] : [leftover.unseen]
+    ].join("; "), options);
+    this.left = leftover?.worktree ?? null;
+    this.remains = leftover?.remains ?? null;
+    this.unseen = leftover?.unseen ?? null;
   }
 };
 var TurnTimeoutError = class extends EnsembleError {
@@ -16757,13 +16773,16 @@ function harnessVersion(fromUrl = import.meta.url) {
 // src/launcher-command.ts
 import { spawn } from "node:child_process";
 import path7 from "node:path";
+var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
+var INHERITED_MARK = 4;
 var LauncherCommandError = class extends Error {
   /** The spawn failure's code (`ENOENT`), where the command never started. */
   code;
   stderr;
   /**
-   * The command passed its time or output bound and was ended for it. It
-   * never gave its answer, so what it asked for may have been done.
+   * The command passed its time or output bound, or its caller's signal
+   * aborted, and it was ended for that. It never gave its answer, so what it
+   * asked for may have been done.
    */
   cutShort;
   /**
@@ -16788,22 +16807,36 @@ var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var STOP_GRACE_MS = 2e3;
 var KILL_CONFIRM_MS = 1e3;
 function runLauncherCommand(file, args, options) {
-  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false } = options;
+  const { cwd, env, timeoutMs, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, endsWithTerminalInterrupt = false, signal, beforeStart } = options;
   return new Promise((resolve, reject) => {
-    const child = spawn(file, [...args], {
+    const spawnOptions = {
       ...cwd !== void 0 ? { cwd } : {},
       ...env !== void 0 ? { env } : {},
-      stdio: ["ignore", "pipe", "pipe"],
       detached: !endsWithTerminalInterrupt
+    };
+    const child = beforeStart === void 0 ? spawn(file, [...args], { ...spawnOptions, stdio: ["ignore", "pipe", "pipe"] }) : spawn("/bin/sh", ["-c", START_GATE, "ensemble-gate", file, ...args], {
+      ...spawnOptions,
+      stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"]
     });
+    if (beforeStart !== void 0 && child.pid !== void 0) {
+      const gate = child.stdio[3];
+      child.stdio[INHERITED_MARK]?.destroy();
+      gate.on("error", () => void 0);
+      void beforeStart(child.pid).then(() => gate.end("go\n"));
+    }
     const stdout = [];
     const stderr = [];
     let cutShort = null;
     const errorText = () => Buffer.concat(stderr).toString("utf8");
     const command = [file, ...args].join(" ");
     let timer;
-    const fail = (ending) => {
+    const onAbort = () => cut("was stopped before it finished");
+    const settled = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (ending) => {
+      settled();
       reject(new LauncherCommandError(`${command} ${ending}`, errorText(), {
         cutShort: cutShort !== null,
         summary: `${path7.basename(file)} ${ending}`
@@ -16825,6 +16858,8 @@ function runLauncherCommand(file, args, options) {
       child.stderr.destroy();
     };
     timer = setTimeout(() => cut(`did not finish within ${timeoutMs}ms`), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     const collect = (into) => {
       let bytes = 0;
       return (chunk) => {
@@ -16840,16 +16875,16 @@ function runLauncherCommand(file, args, options) {
     child.stderr.on("data", collect(stderr));
     child.on("error", (error) => {
       if (child.pid !== void 0) return;
-      clearTimeout(timer);
+      settled();
       reject(new LauncherCommandError(error.message, errorText(), { cause: error }));
     });
-    child.once("close", (code, signal) => {
+    child.once("close", (code, signal2) => {
       if (cutShort === null && code === 0) {
-        clearTimeout(timer);
+        settled();
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText() });
         return;
       }
-      fail(cutShort ?? (signal !== null ? `was ended by ${signal}` : `exited with status ${code}`));
+      fail(cutShort ?? (signal2 !== null ? `was ended by ${signal2}` : `exited with status ${code}`));
     });
   });
 }
@@ -18742,8 +18777,8 @@ function presentTerminalError(error, context) {
   const [first, ...detail] = lines;
   return [first, ...detail.map((line) => `  ${line}`)].join("\n");
 }
-function presentOperationalError(error) {
-  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null });
+function presentOperationalError(error, recordFile = null) {
+  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null, agentRecordFile: recordFile });
 }
 function diagnose(error, context) {
   if (isInterrupt(error)) {
@@ -18763,18 +18798,17 @@ function diagnose(error, context) {
   if (error instanceof Error && error.name === "SingleAgentFailedError") {
     const attempts = context.lastAgentRecord?.attempts ?? [];
     const repeatsAttempt = attempts.some((attempt) => attempt.failure?.message === error.message);
-    const lines = [repeatsAttempt ? "Agent failed without producing a result" : bounded(error.message)];
+    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message, context.agentRecordFile)];
     for (const attempt of attempts) {
       if (attempt.failure !== null) {
         const diagnosis = attempt.rawOutput === null ? "" : bounded(attempt.rawOutput);
         const workerDiagnosis = diagnosis === "" ? "" : `; worker diagnosis: ${diagnosis}`;
         const kind = INTERNAL_CLASS_NAME.test(attempt.failure.kind) ? "" : ` (${attempt.failure.kind})`;
-        lines.push(`attempt ${attempt.attempt}${kind}: ${bounded(attempt.failure.message)}${workerDiagnosis}`);
+        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message, context.agentRecordFile)}${workerDiagnosis}`);
       }
     }
-    const record = context.lastAgentRecord;
-    if (context.archiveDir !== null && record !== null) {
-      lines.push(`full attempt evidence: ${context.archiveDir}/agents/${String(record.id).padStart(6, "0")}/agent.json`);
+    if (context.agentRecordFile !== null) {
+      lines.push(`full attempt evidence: ${context.agentRecordFile}`);
     }
     return lines;
   }
@@ -18795,8 +18829,8 @@ function diagnose(error, context) {
     const diagnostic = appServerDiagnosticOf(error);
     if (diagnostic !== null) {
       const rest = payloadBesideMessage(diagnostic);
-      const payload = rest.trim().length === 0 ? "" : `; data: ${bounded(rest)}`;
-      lines.push(`server diagnostic (${String(diagnostic.code)}): ${bounded(diagnostic.message)}${payload}`);
+      const payload = rest.trim().length === 0 ? "" : `; data: ${rest}`;
+      lines.push(`server diagnostic (${String(diagnostic.code)}): ${boundedFailure(`${diagnostic.message}${payload}`, context.agentRecordFile)}`);
     }
     return lines;
   }
@@ -18865,6 +18899,16 @@ function bounded(text, limit = 400) {
 function boundedEvidence(text, limit = 400) {
   return bounded(text, limit);
 }
+var FAILURE_HEAD = 400;
+var FAILURE_TAIL = 400;
+function boundedFailure(text, recordFile) {
+  const flat = bounded(text, Infinity);
+  if (recordFile === null || flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
+  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} [\u2026] ${flat.slice(-FAILURE_TAIL).trimStart()} (whole message: ${recordFile})`;
+}
+function agentRecordFile(archiveDir, agentId) {
+  return `${archiveDir}/agents/${String(agentId).padStart(6, "0")}/agent.json`;
+}
 function isInterrupt(error) {
   return error instanceof Error && error.name === "WorkflowInterruptedError" && typeof error.signal === "string";
 }
@@ -18890,13 +18934,1095 @@ import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
-import { stat as stat4 } from "node:fs/promises";
-import path11 from "node:path";
+import { stat as stat5 } from "node:fs/promises";
+import path15 from "node:path";
 
 // src/worktree-isolation.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { lstat, mkdir as mkdir6, realpath as realpath2, rm as rm4, rmdir as rmdir2, stat as stat4 } from "node:fs/promises";
+import path14 from "node:path";
+
+// src/checkout-processes.ts
+import { readdir as readdir7, readFile as readFile8, readlink } from "node:fs/promises";
+import path13 from "node:path";
+
+// src/contained-command.ts
+import { spawn as spawn3 } from "node:child_process";
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdir as mkdir5, rmdir, stat as stat3 } from "node:fs/promises";
+import { constants as constants2 } from "node:fs";
+import { access, readFile as readFile7, readdir as readdir6, stat as stat3 } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
+import path12 from "node:path";
+
+// src/scope-subgroup.ts
+import { mkdir as mkdir5, readFile as readFile6, readdir as readdir5, rmdir, writeFile as writeFile5 } from "node:fs/promises";
+import path11 from "node:path";
+
+// src/worker-scopes.ts
+import { spawn as spawn2 } from "node:child_process";
+import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
 import path10 from "node:path";
+var PLACEMENT_ATTEMPTS = 3;
+var RUN_SCOPE_GROUP = "run";
+var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
+var SystemdWorkerScopes = class {
+  slice;
+  #label;
+  #busctlBin;
+  #systemdRunBin;
+  #systemctlBin;
+  #env;
+  #procDir;
+  #moveTimeoutMs;
+  #cgroupRoot;
+  #stopBounds;
+  /** The unit each group's processes are placed in now, by group. */
+  #units = /* @__PURE__ */ new Map();
+  /**
+   * Units of each group that no placement joins again: ones the manager
+   * failed, and ones it was asked to create without answering in time. They
+   * stay owned — stopped by `stop()` and `close()` with the group's current
+   * unit — because a process may still be in one, or be moved into one by a
+   * request the manager acts on late.
+   */
+  #abandonedUnits = /* @__PURE__ */ new Map();
+  /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
+  #generations = /* @__PURE__ */ new Map();
+  /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
+  #groupTurns = /* @__PURE__ */ new Map();
+  #closed = false;
+  #closing = null;
+  constructor(options = {}) {
+    this.slice = options.slice ?? null;
+    this.#label = options.label ?? String(process.pid);
+    this.#busctlBin = options.busctlBin ?? "busctl";
+    this.#systemdRunBin = options.systemdRunBin ?? "systemd-run";
+    this.#systemctlBin = options.systemctlBin ?? "systemctl";
+    this.#env = options.env ?? process.env;
+    this.#procDir = options.procDir ?? "/proc";
+    this.#moveTimeoutMs = options.moveTimeoutMs ?? 5e3;
+    this.#cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
+  }
+  /** The unit a group's processes are placed in: `ensemble-<label>-<group>.scope`, the group made unit-name safe. */
+  unitFor(group) {
+    return `ensemble-${unitSafe(this.#label)}-${unitSafe(group)}.scope`;
+  }
+  async place(group, pids) {
+    if (this.#closed) {
+      return { kind: "refused", reason: "the scope manager is closed" };
+    }
+    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#placeInTurn(group, pids));
+    this.#groupTurns.set(group, turn.catch(() => void 0));
+    return turn;
+  }
+  async #placeInTurn(group, requested) {
+    if (this.#closed) {
+      return { kind: "refused", reason: "the scope manager is closed" };
+    }
+    let unplaced = "the processes to place exited while being placed";
+    for (let attempt = 0; attempt < PLACEMENT_ATTEMPTS; attempt += 1) {
+      const pids = requested.filter(isLive);
+      if (pids.length === 0) {
+        return { kind: "refused", reason: "every process to place had already exited" };
+      }
+      const held = this.#units.get(group);
+      const unit = held ?? this.#nextUnit(group);
+      const outcome = held !== void 0 ? await this.#attach(unit, pids, true) : await this.#start(unit, pids, true);
+      if (outcome === null) {
+        this.#units.set(group, unit);
+        if (!await this.#moved(unit, pids)) {
+          return { kind: "refused", reason: `the manager accepted ${unit} but its processes had not moved within ${this.#moveTimeoutMs}ms` };
+        }
+        const state = await this.#activeState(unit);
+        if (state.kind === "unreadable") {
+          return { kind: "refused", reason: `the processes moved into ${unit} but its state could not be read: ${state.reason}` };
+        }
+        if (state.state === "active") {
+          return { kind: "placed", unit, pids };
+        }
+        this.#units.delete(group);
+        this.#abandon(group, unit);
+        unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
+        continue;
+      }
+      if (held === void 0 && outcome.unanswered) {
+        this.#abandon(group, unit);
+      }
+      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
+        unplaced = "the processes to place exited while being placed";
+        continue;
+      }
+      return { kind: "refused", reason: outcome.reason };
+    }
+    return { kind: "refused", reason: unplaced };
+  }
+  /** Keep owning a unit that no later placement joins. */
+  #abandon(group, unit) {
+    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
+  }
+  /**
+   * The unit a group's next scope is created as: `unitFor(group)` the first
+   * time, then that name with `:<generation>` before `.scope`. A scope the
+   * manager failed keeps its name while processes remain in it, so its
+   * replacement cannot take the same one; the colon is never part of a
+   * group the launcher names, so a generation never meets another group.
+   */
+  #nextUnit(group) {
+    const generation = this.#generations.get(group) ?? 0;
+    this.#generations.set(group, generation + 1);
+    const unit = this.unitFor(group);
+    return generation === 0 ? unit : `${unit.slice(0, -".scope".length)}:${generation}.scope`;
+  }
+  /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
+  async #activeState(unit) {
+    try {
+      const { stdout, stderr } = await runLauncherCommand(
+        this.#busctlBin,
+        ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
+        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
+      );
+      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
+      return state !== void 0 ? { kind: "read", state } : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
+  }
+  /**
+   * Create the group's scope around these processes. A unit of that name
+   * already loaded — a leftover of an earlier launcher with this label, or
+   * a concurrent creation — is joined instead. Null on success; otherwise
+   * the manager's refusal. Each route falls back to the other once: the
+   * unit's state can change between the two calls, and a second flip is
+   * reported rather than chased.
+   */
+  async #start(unit, pids, joinExisting) {
+    const properties = [
+      ["PIDs", "au", String(pids.length), ...pids.map(String)],
+      ["Delegate", "b", "true"],
+      ["CollectMode", "s", "inactive-or-failed"],
+      ...this.slice !== null ? [["Slice", "s", this.slice]] : []
+    ];
+    const started = await this.#manager("StartTransientUnit", "ssa(sv)a(sa(sv))", [
+      unit,
+      "fail",
+      String(properties.length),
+      ...properties.flat(),
+      "0"
+    ], this.#moveTimeoutMs);
+    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
+      return started;
+    }
+    return this.#attach(unit, pids, false);
+  }
+  /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
+  async #attach(unit, pids, recreateGone) {
+    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
+    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
+      return attached;
+    }
+    return this.#start(unit, pids, false);
+  }
+  /** Whether every listed process that is still alive sits in the unit, waited for up to the move timeout. */
+  async #moved(unit, pids) {
+    const deadline = Date.now() + this.#moveTimeoutMs;
+    for (; ; ) {
+      const lines = await Promise.all(
+        pids.map((pid) => readFile5(path10.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
+      );
+      if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  /**
+   * The slice a launched command's scope goes in: the parent of the
+   * launcher's own slice, so the command — and a supervisor it starts —
+   * sits outside the box the launcher's slice draws, whether that box is
+   * the slice itself or a scope inside it. A launcher in `agents-run1.slice`
+   * launches into `agents.slice`; one in `agents.slice` or `app.slice`
+   * launches into the user manager's root slice. A root-slice launcher also
+   * launches into the root slice, in a scope separate from its own. Null
+   * where the launcher's slice is unknown: the manager's default applies.
+   */
+  get launchSlice() {
+    return this.slice === null ? null : parentSlice(this.slice);
+  }
+  async launch(file, args, options) {
+    const slice = this.launchSlice;
+    return spawn2(
+      this.#systemdRunBin,
+      [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        ...slice !== null ? [`--slice=${slice}`] : [],
+        `--description=ensemble: ${file} ${args[0] ?? ""}`.trimEnd(),
+        "--",
+        file,
+        ...args
+      ],
+      { ...options, detached: true }
+    );
+  }
+  stop(group, bounds = DEFAULT_STOP_BOUNDS) {
+    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#stopInTurn(group, bounds));
+    this.#groupTurns.set(group, turn);
+    void turn.then(() => {
+      if (this.#groupTurns.get(group) === turn && this.#ownedUnits(group).length === 0) {
+        this.#groupTurns.delete(group);
+      }
+    });
+    return turn;
+  }
+  async #stopInTurn(group, bounds) {
+    const stops = await Promise.all(this.#ownedUnits(group).map(async (unit) => ({ unit, outcome: await this.#stopUnit(unit, bounds) })));
+    const reasons = [];
+    for (const { unit, outcome } of stops) {
+      if (outcome.kind === "stopped") {
+        this.#release(group, unit);
+      } else {
+        reasons.push(outcome.reason);
+      }
+    }
+    return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
+  }
+  /** Every unit the manager owns for a group: the current one and any abandoned since. */
+  #ownedUnits(group) {
+    const current2 = this.#units.get(group);
+    return [...current2 !== void 0 ? [current2] : [], ...this.#abandonedUnits.get(group) ?? []];
+  }
+  /** Give up ownership of a unit confirmed empty. */
+  #release(group, unit) {
+    if (this.#units.get(group) === unit) {
+      this.#units.delete(group);
+    }
+    const abandoned = this.#abandonedUnits.get(group);
+    abandoned?.delete(unit);
+    if (abandoned?.size === 0) {
+      this.#abandonedUnits.delete(group);
+    }
+  }
+  /**
+   * Signal every process in a unit and wait, within the bounds, until its
+   * cgroup reports nothing left. Emptiness is read from the cgroup itself —
+   * `populated 0`, or the cgroup gone because the manager collected the
+   * unit — never inferred from a signal having been sent or a job having
+   * been queued. A unit the manager no longer has loaded holds no process;
+   * a manager that cannot be asked leaves the stop unconfirmed. Never
+   * rejects.
+   */
+  async #stopUnit(unit, bounds) {
+    const cgroup = await this.#controlGroup(unit, bounds.confirmMs);
+    if (cgroup.kind === "unreadable") {
+      return { kind: "unconfirmed", reason: `the manager did not report the processes of ${unit}: ${cgroup.reason}` };
+    }
+    if (cgroup.kind === "unloaded") {
+      return { kind: "stopped" };
+    }
+    const directory = path10.join(this.#cgroupRoot, cgroup.path);
+    if (await cgroupEmpty(directory)) {
+      return { kind: "stopped" };
+    }
+    await this.#manager("KillUnit", "ssi", [unit, "all", "15"], bounds.stopGraceMs);
+    if (await waitUntil(() => cgroupEmpty(directory), bounds.stopGraceMs)) {
+      return { kind: "stopped" };
+    }
+    await this.#manager("KillUnit", "ssi", [unit, "all", "9"], bounds.confirmMs);
+    if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
+      return { kind: "stopped" };
+    }
+    const procs = await readFile5(path10.join(directory, "cgroup.procs"), "utf8").catch(() => "");
+    const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
+    return {
+      kind: "unconfirmed",
+      reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
+    };
+  }
+  /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
+  async #controlGroup(unit, timeoutMs) {
+    try {
+      const { stdout } = await runLauncherCommand(
+        this.#systemctlBin,
+        ["--user", "show", "--property=ControlGroup", "--value", unit],
+        { env: this.#env, timeoutMs }
+      );
+      const reported = stdout.trim();
+      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
+    } catch (error) {
+      return { kind: "unreadable", reason: commandRefusal(error) };
+    }
+  }
+  close() {
+    this.#closing ??= this.#closeOnce();
+    return this.#closing;
+  }
+  async #closeOnce() {
+    this.#closed = true;
+    await Promise.all([...this.#groupTurns.values()]);
+    this.#groupTurns.clear();
+    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap(
+      (group) => this.#ownedUnits(group).map((unit) => ({ group, unit }))
+    );
+    const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
+    const unconfirmed = [];
+    for (const { group, unit, outcome } of stops) {
+      if (outcome.kind === "stopped") {
+        this.#release(group, unit);
+      } else {
+        unconfirmed.push({ owner: unit, reason: outcome.reason });
+      }
+    }
+    if (unconfirmed.length > 0) {
+      throw new StopUnconfirmedError(unconfirmed);
+    }
+  }
+  /**
+   * One call on the manager object. Null when it succeeded; otherwise the
+   * bounded text of its refusal. A call that outlives `timeoutMs` is
+   * reported as refused and unanswered.
+   */
+  async #manager(method, signature, args, timeoutMs) {
+    try {
+      await runLauncherCommand(
+        this.#busctlBin,
+        [
+          "--user",
+          "--",
+          "call",
+          "org.freedesktop.systemd1",
+          "/org/freedesktop/systemd1",
+          "org.freedesktop.systemd1.Manager",
+          method,
+          signature,
+          ...args
+        ],
+        { env: this.#env, timeoutMs }
+      );
+      return null;
+    } catch (error) {
+      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
+    }
+  }
+};
+var NoWorkerScopes = class {
+  slice = null;
+  async place() {
+    return { kind: "unavailable" };
+  }
+  async launch(file, args, options) {
+    return spawn2(file, [...args], { ...options, detached: true });
+  }
+  async stop() {
+    return { kind: "stopped" };
+  }
+  async close() {
+  }
+};
+async function createWorkerScopes(options = {}) {
+  const { procDir = "/proc", ...systemd } = options;
+  const env = systemd.env ?? process.env;
+  if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
+    return new NoWorkerScopes();
+  }
+  const cgroup = await readFile5(path10.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
+  return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
+}
+function containingSlice(cgroupFile) {
+  const line = cgroupFile.split("\n").find((entry) => entry.startsWith("0::"));
+  if (line === void 0) {
+    return null;
+  }
+  const segments = line.slice("0::".length).split("/").filter((segment) => segment.length > 0);
+  const userManager = segments.findIndex((segment) => /^user@\d+\.service$/.test(segment));
+  if (userManager === -1) {
+    return null;
+  }
+  for (let index = segments.length - 1; index > userManager; index -= 1) {
+    const segment = segments[index];
+    if (segment.endsWith(".slice")) {
+      return segment;
+    }
+  }
+  return "-.slice";
+}
+function parentSlice(slice) {
+  if (slice === "-.slice") return slice;
+  const name = slice.slice(0, -".slice".length);
+  const dash = name.lastIndexOf("-");
+  return dash === -1 ? "-.slice" : `${name.slice(0, dash)}.slice`;
+}
+async function processTree(pid, procDir = "/proc") {
+  const seen = /* @__PURE__ */ new Set([pid]);
+  const queue = [pid];
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    const taskDir = path10.join(procDir, String(parent), "task");
+    const tasks = await readdir4(taskDir).catch(() => []);
+    for (const task of tasks) {
+      const children = await readFile5(path10.join(taskDir, task, "children"), "utf8").catch(() => "");
+      for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
+        if (!seen.has(child)) {
+          seen.add(child);
+          queue.push(child);
+        }
+      }
+    }
+  }
+  return [...seen];
+}
+function userManagerAnswers(busctlBin, env) {
+  return runLauncherCommand(
+    busctlBin,
+    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
+    { env, timeoutMs: 5e3 }
+  ).then(() => true, () => false);
+}
+function commandRefusal(error) {
+  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
+  return boundedEvidence(error instanceof Error ? error.message : String(error));
+}
+async function cgroupEmpty(directory) {
+  try {
+    return /^populated 0$/m.test(await readFile5(path10.join(directory, "cgroup.events"), "utf8"));
+  } catch (error) {
+    return error.code === "ENOENT";
+  }
+}
+async function waitUntil(condition, boundMs) {
+  const deadline = Date.now() + boundMs;
+  for (; ; ) {
+    if (await condition()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+function isLive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function unitObjectPath(unit) {
+  const escaped = [...Buffer.from(unit, "utf8")].map((byte, index) => {
+    const char = String.fromCharCode(byte);
+    return /[A-Za-z]/.test(char) || index > 0 && /[0-9]/.test(char) ? char : `_${byte.toString(16).padStart(2, "0")}`;
+  }).join("");
+  return `/org/freedesktop/systemd1/unit/${escaped}`;
+}
+function unitSafe(text) {
+  return text.replace(/[^A-Za-z0-9:_.-]/g, "_").slice(0, 64);
+}
+
+// src/scope-subgroup.ts
+async function enterScopeSubgroup(unit, name, pid, options = {}) {
+  const procDir = options.procDir ?? "/proc";
+  const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+  const scope = await cgroupOf(pid, procDir);
+  if (scope === null || !scope.endsWith(`/${unit}`)) {
+    return { kind: "refused", reason: `process ${pid} is not in ${unit}${scope === null ? "" : `: it is in ${scope}`}` };
+  }
+  const directory = path11.join(cgroupRoot, scope, name);
+  try {
+    await mkdir5(directory);
+  } catch (error) {
+    return { kind: "refused", reason: `${unit} could not be divided: ${messageOf(error)}` };
+  }
+  try {
+    await writeFile5(path11.join(directory, "cgroup.procs"), String(pid));
+  } catch (error) {
+    await rmdir(directory).catch(() => void 0);
+    return { kind: "refused", reason: `process ${pid} could not be moved into ${name} of ${unit}: ${messageOf(error)}` };
+  }
+  if (await cgroupOf(pid, procDir) !== `${scope}/${name}`) {
+    await rmdir(directory).catch(() => void 0);
+    return { kind: "refused", reason: `process ${pid} did not stay in ${name} of ${unit}` };
+  }
+  return { kind: "entered", subgroup: new CgroupSubgroup(name, directory) };
+}
+var CgroupSubgroup = class {
+  name;
+  #directory;
+  constructor(name, directory) {
+    this.name = name;
+    this.#directory = directory;
+  }
+  async stop(bounds) {
+    try {
+      const empty2 = () => cgroupEmpty(this.#directory);
+      if (!await empty2()) {
+        await signalMembers(this.#directory, "SIGTERM");
+        if (!await waitUntil(empty2, bounds.stopGraceMs)) {
+          await killMembers(this.#directory);
+          if (!await waitUntil(empty2, bounds.confirmMs)) {
+            const left = await members(this.#directory).catch(() => []);
+            return {
+              kind: "unconfirmed",
+              reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} in ${this.name} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
+            };
+          }
+        }
+      }
+      await rmdir(this.#directory).catch(() => void 0);
+      return { kind: "stopped" };
+    } catch (error) {
+      return { kind: "unconfirmed", reason: `could not stop ${this.name}: ${messageOf(error)}` };
+    }
+  }
+};
+async function cgroupOf(pid, procDir) {
+  const file = await readFile6(path11.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
+  const line = file.split("\n").find((entry) => entry.startsWith("0::"));
+  return line === void 0 ? null : line.slice("0::".length);
+}
+async function members(directory) {
+  const entries = await readdir5(directory, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (entries === null) return [];
+  const own = (await readFile6(path11.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path11.join(directory, entry.name))));
+  return [...own, ...below.flat()];
+}
+async function signalMembers(directory, signal) {
+  for (const pid of await members(directory)) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+    }
+  }
+}
+async function killMembers(directory) {
+  try {
+    await writeFile5(path11.join(directory, "cgroup.kill"), "1");
+  } catch {
+    await signalMembers(directory, "SIGKILL");
+  }
+}
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// src/contained-command.ts
+var UNESTABLISHED_STOPS_DIAGNOSTIC = "unestablishedStops";
+function unestablishedStopDiagnostics(stops) {
+  const accounts = stops.flatMap((stop) => stop.attemptAccount === null ? [] : [{ ...stop.attemptAccount }]);
+  return accounts.length === 0 ? {} : { [UNESTABLISHED_STOPS_DIAGNOSTIC]: accounts };
+}
+function unestablishedStopsOf(diagnostics) {
+  const carried = diagnostics?.[UNESTABLISHED_STOPS_DIAGNOSTIC];
+  if (!Array.isArray(carried)) {
+    return [];
+  }
+  return carried.flatMap((entry) => {
+    const { owner, reason } = entry ?? {};
+    return typeof owner === "string" && typeof reason === "string" ? [{ owner, reason }] : [];
+  });
+}
+var CommandContainment = class {
+  #scopes;
+  #stopBounds;
+  #grouping;
+  /** Distinguishes this run's command groups on a manager another run may share. */
+  #label = randomUUID2().slice(0, 8);
+  #count = 0;
+  /** Commands the run's close still answers for: not yet stopped, or stopped with their end unestablished on the run's account. */
+  #owned = /* @__PURE__ */ new Set();
+  /** Containments under way, so `close()` stops a command whose start it raced. */
+  #containing = /* @__PURE__ */ new Set();
+  #runEnding = false;
+  #closing = null;
+  constructor(scopes, options = {}) {
+    this.#scopes = scopes;
+    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
+    this.#grouping = options.grouping ?? "worker";
+  }
+  /**
+   * Start a command inside run-owned containment. `name` says what the
+   * command is to an operator reading a teardown report (`opencode run`).
+   * Resolves once the command is running inside its reach. Rejects only when
+   * the command cannot start — its executable does not resolve (an error
+   * shaped like Node's own spawn failure, `code` ENOENT or EACCES), or the
+   * containment is closed — and then nothing ran. A command that cannot be
+   * given a cgroup of its own still starts, at `process-group` reach.
+   */
+  async contain(name, file, args, options) {
+    if (this.#closing !== null) {
+      throw new EnsembleError(`the run's command containment is closed; ${name} was not started`);
+    }
+    const containing = this.#containBehindGate(name, file, args, options);
+    const tracked = containing.catch(() => void 0);
+    this.#containing.add(tracked);
+    try {
+      return await containing;
+    } finally {
+      this.#containing.delete(tracked);
+    }
+  }
+  async #containBehindGate(name, file, args, options) {
+    const gated = await spawnGated(file, args, options);
+    const pid = gated.child.pid;
+    this.#count += 1;
+    const own = `command-${this.#label}-${this.#count}`;
+    let held;
+    try {
+      held = this.#grouping === "run" ? await this.#joinRunScope(own, pid) : await this.#takeOwnScope(own, pid);
+    } catch (error) {
+      gated.child.kill("SIGKILL");
+      throw error;
+    }
+    const command = new Contained(
+      name,
+      gated.child,
+      held.reach,
+      held.stopper,
+      options.windUpMs,
+      () => this.#runEnding ? "run-ending" : "attempt",
+      (stopped) => this.#owned.delete(stopped)
+    );
+    this.#owned.add(command);
+    gated.open();
+    return command;
+  }
+  /** `worker` grouping: a scope the manager creates around the command alone, stopped as a whole. */
+  async #takeOwnScope(group, pid) {
+    const placement = await this.#scopes.place(group, [pid]);
+    const stopScope = (bounds) => this.#scopes.stop(group, bounds);
+    if (placement.kind === "placed") {
+      return { reach: { kind: "scope", unit: placement.unit }, stopper: { stop: stopScope, stopAgain: stopScope } };
+    }
+    return {
+      reach: { kind: "process-group", reason: withoutScope(placement) },
+      stopper: {
+        stop: async (bounds) => worstOf(await Promise.all([stopProcessGroup(pid, bounds), stopScope(bounds)])),
+        stopAgain: async (bounds) => worstOf(await Promise.all([processGroupEnded(pid, bounds), stopScope(bounds)]))
+      }
+    };
+  }
+  /**
+   * `run` grouping: the command joins the scope every worker of the run
+   * shares, then enters a subgroup of its own there, and a stop ends that
+   * subgroup. The scope itself is never stopped for a command — it holds
+   * the run's other workers — so a command left without a subgroup is
+   * stopped by its process group alone; whatever of it stays behind in the
+   * scope ends when the manager closes the scope with the run.
+   */
+  async #joinRunScope(subgroup, pid) {
+    const placement = await this.#scopes.place(RUN_SCOPE_GROUP, [pid]);
+    let reason;
+    if (placement.kind === "placed") {
+      const entry = await enterScopeSubgroup(placement.unit, subgroup, pid);
+      if (entry.kind === "entered") {
+        const stopSubgroup = (bounds) => entry.subgroup.stop(bounds);
+        return { reach: { kind: "scope", unit: placement.unit, subgroup }, stopper: { stop: stopSubgroup, stopAgain: stopSubgroup } };
+      }
+      reason = `the run's scope gave the command no subgroup: ${entry.reason}`;
+    } else {
+      reason = withoutScope(placement);
+    }
+    return {
+      reach: { kind: "process-group", reason },
+      stopper: { stop: (bounds) => stopProcessGroup(pid, bounds), stopAgain: (bounds) => processGroupEnded(pid, bounds) }
+    };
+  }
+  /**
+   * The run has begun to end: every stop that begins from here on is the
+   * run's teardown (`StopOccasion`). Whoever ends the run calls this before
+   * it cancels anything — synchronously, ahead of the first worker it tears
+   * down — so no teardown stop is taken for an attempt's. `close()` implies
+   * it. Calling it again changes nothing.
+   */
+  runEnding() {
+    this.#runEnding = true;
+  }
+  /**
+   * End the run's remaining commands and confirm every command the run
+   * started has ended: the run's statement that its workers' commands have
+   * stopped. Containment is refused once close has begun; one already under
+   * way finishes first and is stopped with the rest. Rejects with
+   * `StopUnconfirmedError` naming each command whose end the run could not
+   * establish:
+   *
+   * - one the run's own teardown stopped, where processes within its reach
+   *   outlived the stop, or where it was cut short at `process-group` reach
+   *   and a process that left the group was never visible;
+   * - one an attempt stopped and left running within its reach, which this
+   *   close stops again and still cannot confirm.
+   *
+   * A command an attempt cut short at `process-group` reach is not named:
+   * its group ended, the attempt's account already says what could not be
+   * seen, and nothing here could learn more. Later calls share the first
+   * call's outcome.
+   */
+  close() {
+    this.#closing ??= this.#closeOnce();
+    return this.#closing;
+  }
+  async #closeOnce() {
+    this.runEnding();
+    await Promise.all([...this.#containing]);
+    const accounts = await Promise.all([...this.#owned].map((command) => command.stopForRun(this.#stopBounds)));
+    const unconfirmed = accounts.flatMap((account) => account === null ? [] : [account]);
+    if (unconfirmed.length > 0) {
+      throw new StopUnconfirmedError(unconfirmed);
+    }
+  }
+};
+function withoutScope(placement) {
+  return placement.kind === "unavailable" ? "no systemd user manager is reachable" : `the manager gave the command no scope: ${placement.reason}`;
+}
+var Contained = class {
+  child;
+  reach;
+  #name;
+  #stopper;
+  #windUpMs;
+  #occasionNow;
+  #release;
+  /** The first stop: its occasion, whether it found the command still running, and what it observed. */
+  #first = null;
+  #stop = null;
+  /**
+   * `occasionNow` reads the run's state as a stop begins. `release` tells
+   * the run its close no longer answers for the command.
+   */
+  constructor(name, child, reach, stopper, windUpMs, occasionNow, release) {
+    this.#name = name;
+    this.child = child;
+    this.reach = reach;
+    this.#stopper = stopper;
+    this.#windUpMs = windUpMs;
+    this.#occasionNow = occasionNow;
+    this.#release = release;
+  }
+  /** How the operator finds the command's processes: its scope and any subgroup there, or its process group. */
+  get owner() {
+    if (this.reach.kind === "process-group") {
+      return `${this.#name} in process group ${this.child.pid ?? "unknown"}`;
+    }
+    return `${this.#name} in ${this.reach.unit}${this.reach.subgroup === void 0 ? "" : `/${this.reach.subgroup}`}`;
+  }
+  stop(bounds = DEFAULT_STOP_BOUNDS) {
+    this.#stop ??= this.#stopFirst(bounds);
+    return this.#stop;
+  }
+  async #stopFirst(bounds) {
+    const cutShort = this.child.exitCode === null && this.child.signalCode === null;
+    const windUpMs = cutShort ? this.#windUpMs : void 0;
+    const first = {
+      occasion: this.#occasionNow(),
+      cutShort,
+      observing: observed(async () => {
+        if (windUpMs !== void 0) await windUp(this.child, windUpMs);
+        return this.#stopper.stop(bounds);
+      })
+    };
+    this.#first = first;
+    const outcome = await first.observing;
+    const reason = this.#unestablished(outcome, first.cutShort);
+    if (reason === null || first.occasion === "attempt" && outcome.kind === "stopped") {
+      this.#release(this);
+    }
+    return {
+      outcome,
+      attemptAccount: reason !== null && first.occasion === "attempt" ? { owner: this.owner, reason } : null
+    };
+  }
+  /**
+   * The run's close answering for this command: what it could not
+   * establish, or null. A stop the run's ending made is final. One an
+   * attempt made that left processes within reach is made again here — the
+   * script may have run on long after it — and judged on what this pass
+   * observes; what the attempt already disclosed about a process group's
+   * limit is not said twice.
+   */
+  async stopForRun(bounds) {
+    await this.stop(bounds);
+    const first = this.#first;
+    const outcome = await first.observing;
+    if (first.occasion === "run-ending") {
+      const reason = this.#unestablished(outcome, first.cutShort);
+      return reason === null ? null : { owner: this.owner, reason };
+    }
+    if (outcome.kind === "stopped") {
+      return null;
+    }
+    const again = await observed(() => this.#stopper.stopAgain(bounds));
+    return again.kind === "stopped" ? null : { owner: this.owner, reason: again.reason };
+  }
+  /**
+   * The one judgement of whether a stop established the command's end; null
+   * when it did. An unconfirmed stop never does. A confirmed stop does,
+   * except for a command cut short — still running when it was stopped — at
+   * `process-group` reach: its group is observed empty, but what it had
+   * started outside the group is exactly what the run cannot see, and
+   * whoever answers for the stop says so rather than report the work
+   * stopped. A command that ended by itself at that reach is taken at its
+   * exit, as every worker's is on a machine without a scope manager.
+   */
+  #unestablished(outcome, cutShort) {
+    if (outcome.kind === "unconfirmed") {
+      return outcome.reason;
+    }
+    if (this.reach.kind === "process-group" && cutShort) {
+      return `cut short without a scope (${this.reach.reason}): its process group ended, and a process it started outside that group was never visible to the run`;
+    }
+    return null;
+  }
+};
+async function windUp(child, boundMs) {
+  let bound;
+  await new Promise((resolve) => {
+    child.once("exit", () => resolve());
+    bound = setTimeout(resolve, boundMs);
+    child.kill("SIGTERM");
+  });
+  clearTimeout(bound);
+}
+async function spawnGated(file, args, options) {
+  const executable = await resolveExecutable(file, args, options);
+  const child = spawn3("/bin/sh", ["-c", START_GATE, "ensemble-contained", executable, ...args], {
+    ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
+    ...options.env !== void 0 ? { env: options.env } : {},
+    stdio: [...options.stdio, "pipe"],
+    detached: true
+  });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  const gate = child.stdio[3];
+  gate.on("error", () => void 0);
+  return {
+    child,
+    open: () => {
+      gate.end("go\n");
+    }
+  };
+}
+async function resolveExecutable(file, args, options) {
+  const cwd = options.cwd ?? process.cwd();
+  const searchPath = (options.env ?? process.env).PATH ?? "";
+  const candidates = file.includes("/") ? [path12.resolve(cwd, file)] : searchPath.split(":").map((directory) => path12.resolve(cwd, directory.length > 0 ? directory : ".", file));
+  let code = "ENOENT";
+  for (const candidate of candidates) {
+    const isFile = await stat3(candidate).then(
+      (found) => found.isFile(),
+      () => false
+    );
+    if (!isFile) continue;
+    const executable = await access(candidate, constants2.X_OK).then(
+      () => true,
+      () => false
+    );
+    if (executable) {
+      return candidate;
+    }
+    code = "EACCES";
+  }
+  throw Object.assign(new Error(`spawn ${file} ${code}`), {
+    code,
+    errno: -osConstants.errno[code],
+    syscall: `spawn ${file}`,
+    path: file,
+    spawnargs: [...args]
+  });
+}
+async function stopProcessGroup(pgid, bounds) {
+  if (!groupExists(pgid)) {
+    return { kind: "stopped" };
+  }
+  signalGroup(pgid, "SIGTERM");
+  if ((await observeGroupEnd(pgid, bounds.stopGraceMs, `process group ${pgid} outlived SIGTERM`)).kind === "stopped") {
+    return { kind: "stopped" };
+  }
+  signalGroup(pgid, "SIGKILL");
+  return observeGroupEnd(
+    pgid,
+    bounds.confirmMs,
+    `process group ${pgid} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
+  );
+}
+async function processGroupEnded(pgid, bounds) {
+  return observeGroupEnd(
+    pgid,
+    bounds.confirmMs,
+    `process group ${pgid} still held processes at the run's close, after the SIGKILL its attempt's stop sent`
+  );
+}
+async function observeGroupEnd(pgid, boundMs, stillRunning) {
+  let observationError = null;
+  const ended = await waitUntil(async () => {
+    try {
+      return !await groupLive(pgid);
+    } catch (error) {
+      observationError = `could not observe process group ${pgid}: ${error instanceof Error ? error.message : String(error)}`;
+      return false;
+    }
+  }, boundMs);
+  return ended ? { kind: "stopped" } : { kind: "unconfirmed", reason: observationError ?? stillRunning };
+}
+async function observed(stop) {
+  try {
+    return await stop();
+  } catch (error) {
+    return { kind: "unconfirmed", reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+function groupExists(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+async function groupLive(pgid) {
+  if (!groupExists(pgid)) return false;
+  let sawMember = false;
+  for (const name of await readdir6("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const info = await readFile7(`/proc/${name}/stat`, "utf8").catch((error) => {
+      if (error.code === "ENOENT" || error.code === "ESRCH") return null;
+      throw error;
+    });
+    if (info === null) continue;
+    const fields = info.slice(info.lastIndexOf(")") + 2).split(" ");
+    if (Number(fields[2]) !== pgid) continue;
+    sawMember = true;
+    if (fields[0] !== "Z" && fields[0] !== "X" || Number(fields[17]) > 1) return true;
+  }
+  if (!sawMember && groupExists(pgid)) {
+    throw new Error(`could not observe members of process group ${pgid} in /proc`);
+  }
+  return false;
+}
+function signalGroup(pgid, signal) {
+  try {
+    process.kill(-pgid, signal);
+  } catch {
+  }
+}
+function worstOf(outcomes) {
+  const reasons = outcomes.flatMap((outcome) => outcome.kind === "unconfirmed" ? [outcome.reason] : []);
+  return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
+}
+
+// src/checkout-processes.ts
+var CHECKOUT_MARKER_VARIABLE = "ENSEMBLE_WORKTREE_CHECKOUT";
+var STOP_GRACE_MS2 = 2e3;
+var KILL_CONFIRM_MS2 = 1e3;
+var RESCAN_MS = 25;
+function createCheckoutScopes() {
+  return createWorkerScopes({ label: `${process.pid}-checkout` });
+}
+var CheckoutProcesses = class {
+  #marker;
+  #directory;
+  #known = /* @__PURE__ */ new Set();
+  #name;
+  #scopes;
+  #socket = null;
+  #unscoped = null;
+  /** `directory` is the worktree's physical path, as the kernel names a working directory. */
+  constructor(name, directory, scopes) {
+    this.#name = name;
+    this.#scopes = scopes;
+    this.#marker = `${CHECKOUT_MARKER_VARIABLE}=${name}`;
+    this.#directory = directory;
+  }
+  /** The environment that marks a command, and all it starts, as this checkout's. */
+  static environment(name) {
+    return { ...process.env, [CHECKOUT_MARKER_VARIABLE]: name };
+  }
+  /** Take charge of a git that has not started yet: `runLauncherCommand`'s `beforeStart`. */
+  async own(pid) {
+    const placement = await this.#scopes.place(this.#name, [pid]);
+    if (placement.kind === "placed") return;
+    this.#unscoped = withoutScope(placement);
+    this.#socket = await readlink(`/proc/${pid}/fd/${INHERITED_MARK}`).catch(() => null);
+  }
+  /** Why a process of the checkout may be running where nothing here can see it; null where git had a scope, or never started. */
+  get unseen() {
+    return this.#unscoped;
+  }
+  /** The checkout's processes still running, as far as they can be told outside its scope. Each one found is known from here on, whatever it does next. */
+  async #running() {
+    const names = await readdir7("/proc").catch(() => []);
+    const processes = (await Promise.all(names.filter((name) => /^\d+$/.test(name)).map((name) => this.#read(name)))).filter((found) => found !== null);
+    const children = /* @__PURE__ */ new Map();
+    for (const found of processes) children.set(found.parent, [...children.get(found.parent) ?? [], found]);
+    const belonging = new Set(processes.filter((found) => found.belongs || this.#known.has(found.identity)));
+    for (const found of belonging) {
+      this.#known.add(found.identity);
+      for (const child of children.get(found.pid) ?? []) belonging.add(child);
+    }
+    return [...belonging].map((found) => found.pid);
+  }
+  /** End them all: SIGTERM, then SIGKILL. Resolves within bounds, with an account of any still running, or null. */
+  async end() {
+    const scope = await this.#scopes.stop(this.#name, { stopGraceMs: STOP_GRACE_MS2, confirmMs: KILL_CONFIRM_MS2 });
+    const outside = await this.#endFound();
+    const accounts = [
+      ...scope.kind === "unconfirmed" ? [scope.reason] : [],
+      ...outside.length > 0 ? [`pids ${outside.join(", ")}`] : []
+    ];
+    return accounts.length === 0 ? null : accounts.join("; ");
+  }
+  async #endFound() {
+    const startedAt = Date.now();
+    const signalled = /* @__PURE__ */ new Set();
+    for (; ; ) {
+      const pids = await this.#running();
+      const waited = Date.now() - startedAt;
+      if (pids.length === 0 || waited > STOP_GRACE_MS2 + KILL_CONFIRM_MS2) return pids;
+      const signal = waited < STOP_GRACE_MS2 ? "SIGTERM" : "SIGKILL";
+      for (const pid of pids) {
+        if (signalled.has(`${signal} ${pid}`)) continue;
+        signalled.add(`${signal} ${pid}`);
+        try {
+          process.kill(pid, signal);
+        } catch {
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, RESCAN_MS));
+    }
+  }
+  async #read(name) {
+    const pid = Number(name);
+    const stat10 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
+    if (pid === process.pid || stat10 === null) return null;
+    const fields = stat10.slice(stat10.lastIndexOf(")") + 2).split(" ");
+    if (fields[0] === "Z" || fields[0] === "X") return null;
+    const [environment, cwd, holdsSocket] = await Promise.all([
+      readFile8(`/proc/${name}/environ`, "utf8").catch(() => ""),
+      readlink(`/proc/${name}/cwd`).catch(() => ""),
+      this.#holdsSocket(name)
+    ]);
+    return {
+      pid,
+      parent: Number(fields[1]),
+      identity: `${name} ${fields[19]}`,
+      belongs: holdsSocket || environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path13.sep}`)
+    };
+  }
+  async #holdsSocket(name) {
+    if (this.#socket === null) return false;
+    const descriptors = await readdir7(`/proc/${name}/fd`).catch(() => []);
+    const held = await Promise.all(descriptors.map((descriptor) => readlink(`/proc/${name}/fd/${descriptor}`).catch(() => null)));
+    return held.includes(this.#socket);
+  }
+};
+
+// src/worktree-isolation.ts
 function unknownWorktreeRecord(worktree) {
   return { ...worktree, state: "unknown", tipCommit: null, changed: true, removed: false };
 }
@@ -18906,29 +20032,85 @@ var GitWorktreeIsolationManager = class {
   #counter = 0;
   #repoRoots = /* @__PURE__ */ new Map();
   #worktreeRoots = /* @__PURE__ */ new Map();
-  constructor(limits = {}) {
+  #scopes;
+  /** `scopes` holds each git that makes a worktree; omitted, the machine's own manager, found when first needed. */
+  constructor(limits = {}, scopes) {
+    if (scopes !== void 0) this.#scopes = Promise.resolve(scopes);
     this.#limits = { ...DEFAULT_WORKTREE_GIT_LIMITS, ...limits };
   }
   #git(cwd, args) {
     return git2(cwd, args, { timeoutMs: this.#limits.commandMs });
   }
-  async create(baseCwd) {
+  async create(baseCwd, options = {}) {
+    const { signal } = options;
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
-    const worktreePath = path10.join(repoRoots.container, name);
-    await mkdir5(path10.dirname(worktreePath), { recursive: true });
-    await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"], {
-      timeoutMs: this.#limits.checkoutMs,
-      endsWithTerminalInterrupt: true
-    });
-    const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
-    this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
-    return {
-      path: worktreePath,
-      branch,
-      baseCommit
+    const worktreePath = path14.join(repoRoots.container, name);
+    const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+    const scopes = await (this.#scopes ??= createCheckoutScopes());
+    if (signal?.aborted) {
+      throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
+    }
+    await mkdir6(repoRoots.container, { recursive: true });
+    const processes = new CheckoutProcesses(name, path14.join(await realpath2(repoRoots.container), name), scopes);
+    try {
+      await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
+        timeoutMs: this.#limits.checkoutMs,
+        endsWithTerminalInterrupt: true,
+        env: CheckoutProcesses.environment(name),
+        ...signal === void 0 ? {} : { signal },
+        beforeStart: (pid) => processes.own(pid)
+      });
+      if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
+      const baseCommit = (await this.#git(worktreePath, ["rev-parse", "HEAD"])).trim();
+      this.#worktreeRoots.set(worktreePath, repoRoots.checkout);
+      return { path: worktreePath, branch, baseCommit };
+    } catch (error) {
+      if (error instanceof WorktreeGitUnavailableError) {
+        await removeEmptyContainer(repoRoots.container);
+        throw error;
+      }
+      const worktree = { path: worktreePath, branch, baseCommit: startCommit };
+      const remains = await this.#discard(repoRoots, worktree, processes);
+      const unseen = processes.unseen === null ? null : `${processes.unseen}, so a process that one of git's hooks or filters started may still be running unseen and write ${worktreePath} back`;
+      throw new WorktreeCreationError(
+        error instanceof Error ? error.message : String(error),
+        remains === null && unseen === null ? null : { worktree, remains, unseen },
+        { cause: error }
+      );
+    }
+  }
+  /**
+   * Take away a worktree no worker was given: its directory whatever it
+   * holds, its registration, and its branch unless something moved that.
+   * git keeps all three when it is stopped, or its `post-checkout` hook
+   * fails, after the files are written out. Resolves null once none is
+   * there and nothing the checkout started is known to be running, and
+   * otherwise with what remains and why.
+   */
+  async #discard({ checkout, container }, { path: directory, branch, baseCommit }, processes) {
+    const ref2 = `refs/heads/${branch}`;
+    const failures = [];
+    const attempt = async (step) => {
+      await step.catch((error) => failures.push(error instanceof Error ? error.message : String(error)));
     };
+    const running = await processes.end();
+    await attempt(rm4(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
+    await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
+    const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path14.basename(line) === path14.basename(directory)), () => true);
+    const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
+    await removeEmptyContainer(container);
+    const remains = [
+      ...directoryThere ? [`the directory ${directory}`] : [],
+      ...registered ? [`git's registration of the worktree ${directory}`] : [],
+      ...branchThere ? [`the branch ${branch}`] : [],
+      ...running !== null ? [`processes git's hooks or filters started, which may write there again: ${running}`] : []
+    ];
+    if (remains.length === 0) return null;
+    return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
   }
   async finish(worktree) {
     const status = await this.#git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"]);
@@ -18963,10 +20145,7 @@ var GitWorktreeIsolationManager = class {
     await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
     await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
-    try {
-      await rmdir(path10.dirname(worktree.path));
-    } catch {
-    }
+    await removeEmptyContainer(path14.dirname(worktree.path));
     return {
       ...worktree,
       state,
@@ -18976,7 +20155,7 @@ var GitWorktreeIsolationManager = class {
     };
   }
   async #gitRepoRoots(baseCwd) {
-    const resolvedCwd = path10.resolve(baseCwd);
+    const resolvedCwd = path14.resolve(baseCwd);
     let repoRoots = this.#repoRoots.get(resolvedCwd);
     if (repoRoots === void 0) {
       repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
@@ -18999,15 +20178,21 @@ var GitWorktreeIsolationManager = class {
     const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
     const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
     const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
-    const root = worktree.length > 0 ? path10.resolve(common, worktree) : path10.basename(common) === ".git" ? path10.dirname(common) : common;
-    const container = path10.join(path10.dirname(root), `${path10.basename(root)}.ensemble-workflows-worktrees`);
+    const root = worktree.length > 0 ? path14.resolve(common, worktree) : path14.basename(common) === ".git" ? path14.dirname(common) : common;
+    const container = path14.join(path14.dirname(root), `${path14.basename(root)}.ensemble-workflows-worktrees`);
     return { checkout, container };
   }
   #uniqueName() {
     this.#counter += 1;
-    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID2().slice(0, 8)}`;
+    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID3().slice(0, 8)}`;
   }
 };
+async function removeEmptyContainer(container) {
+  try {
+    await rmdir2(container);
+  } catch {
+  }
+}
 function inspectedState(observed2) {
   if (observed2.committed) {
     return observed2.uncommitted ? "committed-and-uncommitted" : "committed";
@@ -19019,7 +20204,7 @@ async function git2(cwd, args, options) {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });
     return stdout;
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT" && await stat3(cwd).then((info) => info.isDirectory(), () => false)) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT" && await stat4(cwd).then((info) => info.isDirectory(), () => false)) {
       throw new WorktreeGitUnavailableError({ cause: error });
     }
     throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${formatExecError(error)}`, {
@@ -19037,23 +20222,23 @@ var AgentPlacementManager = class {
   baseCwd;
   #worktreeManager;
   constructor(options) {
-    this.baseCwd = path11.resolve(options.baseCwd);
+    this.baseCwd = path15.resolve(options.baseCwd);
     this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
   }
   async assertUsableCwd(options) {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
-    await assertDirectory(requestedCwd, () => stat4(requestedCwd));
+    await assertDirectory(requestedCwd, () => stat5(requestedCwd));
   }
   assertUsableCwdSync(options) {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     assertDirectory(requestedCwd, () => statSync3(requestedCwd));
   }
-  async open(options) {
+  async open(options, signal) {
     const requestedCwd = resolveAgentCwd(this.baseCwd, options.cwd);
     if (options.isolation !== "worktree") {
       return { cwd: requestedCwd };
     }
-    const worktree = await this.#worktreeManager.create(requestedCwd);
+    const worktree = await this.#worktreeManager.create(requestedCwd, signal === void 0 ? {} : { signal });
     return { cwd: worktree.path, worktree };
   }
   async close(placement) {
@@ -19064,7 +20249,7 @@ var AgentPlacementManager = class {
   }
 };
 function resolveAgentCwd(baseCwd, requestedCwd) {
-  return path11.resolve(baseCwd, requestedCwd ?? ".");
+  return path15.resolve(baseCwd, requestedCwd ?? ".");
 }
 function assertDirectory(requestedCwd, read) {
   const reject = (cause) => {
@@ -19325,977 +20510,6 @@ function resolveLeanStart(engine, support) {
     throw new LeanStartUnsupportedError(engine, support?.detail ?? "the engine declares no lean-start route");
   }
   return { route: support.route, detail: support.detail };
-}
-
-// src/contained-command.ts
-import { spawn as spawn3 } from "node:child_process";
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { constants as constants2 } from "node:fs";
-import { access, readFile as readFile7, readdir as readdir6, stat as stat5 } from "node:fs/promises";
-import { constants as osConstants } from "node:os";
-import path14 from "node:path";
-
-// src/scope-subgroup.ts
-import { mkdir as mkdir6, readFile as readFile6, readdir as readdir5, rmdir as rmdir2, writeFile as writeFile5 } from "node:fs/promises";
-import path13 from "node:path";
-
-// src/worker-scopes.ts
-import { spawn as spawn2 } from "node:child_process";
-import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
-import path12 from "node:path";
-var PLACEMENT_ATTEMPTS = 3;
-var RUN_SCOPE_GROUP = "run";
-var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
-var SystemdWorkerScopes = class {
-  slice;
-  #label;
-  #busctlBin;
-  #systemdRunBin;
-  #systemctlBin;
-  #env;
-  #procDir;
-  #moveTimeoutMs;
-  #cgroupRoot;
-  #stopBounds;
-  /** The unit each group's processes are placed in now, by group. */
-  #units = /* @__PURE__ */ new Map();
-  /**
-   * Units of each group that no placement joins again: ones the manager
-   * failed, and ones it was asked to create without answering in time. They
-   * stay owned — stopped by `stop()` and `close()` with the group's current
-   * unit — because a process may still be in one, or be moved into one by a
-   * request the manager acts on late.
-   */
-  #abandonedUnits = /* @__PURE__ */ new Map();
-  /** How many scopes each group has had created, so a replacement for a failed one takes a fresh name. */
-  #generations = /* @__PURE__ */ new Map();
-  /** One placement at a time per group, so concurrent first placements create one scope rather than race for the name. */
-  #groupTurns = /* @__PURE__ */ new Map();
-  #closed = false;
-  #closing = null;
-  constructor(options = {}) {
-    this.slice = options.slice ?? null;
-    this.#label = options.label ?? String(process.pid);
-    this.#busctlBin = options.busctlBin ?? "busctl";
-    this.#systemdRunBin = options.systemdRunBin ?? "systemd-run";
-    this.#systemctlBin = options.systemctlBin ?? "systemctl";
-    this.#env = options.env ?? process.env;
-    this.#procDir = options.procDir ?? "/proc";
-    this.#moveTimeoutMs = options.moveTimeoutMs ?? 5e3;
-    this.#cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
-    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
-  }
-  /** The unit a group's processes are placed in: `ensemble-<label>-<group>.scope`, the group made unit-name safe. */
-  unitFor(group) {
-    return `ensemble-${unitSafe(this.#label)}-${unitSafe(group)}.scope`;
-  }
-  async place(group, pids) {
-    if (this.#closed) {
-      return { kind: "refused", reason: "the scope manager is closed" };
-    }
-    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#placeInTurn(group, pids));
-    this.#groupTurns.set(group, turn.catch(() => void 0));
-    return turn;
-  }
-  async #placeInTurn(group, requested) {
-    if (this.#closed) {
-      return { kind: "refused", reason: "the scope manager is closed" };
-    }
-    let unplaced = "the processes to place exited while being placed";
-    for (let attempt = 0; attempt < PLACEMENT_ATTEMPTS; attempt += 1) {
-      const pids = requested.filter(isLive);
-      if (pids.length === 0) {
-        return { kind: "refused", reason: "every process to place had already exited" };
-      }
-      const held = this.#units.get(group);
-      const unit = held ?? this.#nextUnit(group);
-      const outcome = held !== void 0 ? await this.#attach(unit, pids, true) : await this.#start(unit, pids, true);
-      if (outcome === null) {
-        this.#units.set(group, unit);
-        if (!await this.#moved(unit, pids)) {
-          return { kind: "refused", reason: `the manager accepted ${unit} but its processes had not moved within ${this.#moveTimeoutMs}ms` };
-        }
-        const state = await this.#activeState(unit);
-        if (state.kind === "unreadable") {
-          return { kind: "refused", reason: `the processes moved into ${unit} but its state could not be read: ${state.reason}` };
-        }
-        if (state.state === "active") {
-          return { kind: "placed", unit, pids };
-        }
-        this.#units.delete(group);
-        this.#abandon(group, unit);
-        unplaced = `the manager left ${unit} ${state.state} after moving its processes`;
-        continue;
-      }
-      if (held === void 0 && outcome.unanswered) {
-        this.#abandon(group, unit);
-      }
-      if (!outcome.unanswered && /No such process/.test(outcome.reason)) {
-        unplaced = "the processes to place exited while being placed";
-        continue;
-      }
-      return { kind: "refused", reason: outcome.reason };
-    }
-    return { kind: "refused", reason: unplaced };
-  }
-  /** Keep owning a unit that no later placement joins. */
-  #abandon(group, unit) {
-    this.#abandonedUnits.set(group, (this.#abandonedUnits.get(group) ?? /* @__PURE__ */ new Set()).add(unit));
-  }
-  /**
-   * The unit a group's next scope is created as: `unitFor(group)` the first
-   * time, then that name with `:<generation>` before `.scope`. A scope the
-   * manager failed keeps its name while processes remain in it, so its
-   * replacement cannot take the same one; the colon is never part of a
-   * group the launcher names, so a generation never meets another group.
-   */
-  #nextUnit(group) {
-    const generation = this.#generations.get(group) ?? 0;
-    this.#generations.set(group, generation + 1);
-    const unit = this.unitFor(group);
-    return generation === 0 ? unit : `${unit.slice(0, -".scope".length)}:${generation}.scope`;
-  }
-  /** The unit's `ActiveState` as the manager reports it on the bus, or why it could not be read. */
-  async #activeState(unit) {
-    try {
-      const { stdout, stderr } = await runLauncherCommand(
-        this.#busctlBin,
-        ["--user", "--", "get-property", "org.freedesktop.systemd1", unitObjectPath(unit), "org.freedesktop.systemd1.Unit", "ActiveState"],
-        { env: this.#env, timeoutMs: this.#moveTimeoutMs }
-      );
-      const state = /^s "([^"]*)"$/.exec(stdout.trim())?.[1];
-      return state !== void 0 ? { kind: "read", state } : { kind: "unreadable", reason: boundedEvidence(stderr.trim() || `unexpected answer: ${stdout.trim()}`) };
-    } catch (error) {
-      return { kind: "unreadable", reason: commandRefusal(error) };
-    }
-  }
-  /**
-   * Create the group's scope around these processes. A unit of that name
-   * already loaded — a leftover of an earlier launcher with this label, or
-   * a concurrent creation — is joined instead. Null on success; otherwise
-   * the manager's refusal. Each route falls back to the other once: the
-   * unit's state can change between the two calls, and a second flip is
-   * reported rather than chased.
-   */
-  async #start(unit, pids, joinExisting) {
-    const properties = [
-      ["PIDs", "au", String(pids.length), ...pids.map(String)],
-      ["Delegate", "b", "true"],
-      ["CollectMode", "s", "inactive-or-failed"],
-      ...this.slice !== null ? [["Slice", "s", this.slice]] : []
-    ];
-    const started = await this.#manager("StartTransientUnit", "ssa(sv)a(sa(sv))", [
-      unit,
-      "fail",
-      String(properties.length),
-      ...properties.flat(),
-      "0"
-    ], this.#moveTimeoutMs);
-    if (started === null || !joinExisting || !/already loaded/.test(started.reason)) {
-      return started;
-    }
-    return this.#attach(unit, pids, false);
-  }
-  /** Add processes to the group's existing scope; a scope that ended with its last process is created again. */
-  async #attach(unit, pids, recreateGone) {
-    const attached = await this.#manager("AttachProcessesToUnit", "ssau", [unit, "/", String(pids.length), ...pids.map(String)], this.#moveTimeoutMs);
-    if (attached === null || !recreateGone || !/not loaded/.test(attached.reason)) {
-      return attached;
-    }
-    return this.#start(unit, pids, false);
-  }
-  /** Whether every listed process that is still alive sits in the unit, waited for up to the move timeout. */
-  async #moved(unit, pids) {
-    const deadline = Date.now() + this.#moveTimeoutMs;
-    for (; ; ) {
-      const lines = await Promise.all(
-        pids.map((pid) => readFile5(path12.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
-      );
-      if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
-        return true;
-      }
-      if (Date.now() >= deadline) {
-        return false;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-  /**
-   * The slice a launched command's scope goes in: the parent of the
-   * launcher's own slice, so the command — and a supervisor it starts —
-   * sits outside the box the launcher's slice draws, whether that box is
-   * the slice itself or a scope inside it. A launcher in `agents-run1.slice`
-   * launches into `agents.slice`; one in `agents.slice` or `app.slice`
-   * launches into the user manager's root slice. A root-slice launcher also
-   * launches into the root slice, in a scope separate from its own. Null
-   * where the launcher's slice is unknown: the manager's default applies.
-   */
-  get launchSlice() {
-    return this.slice === null ? null : parentSlice(this.slice);
-  }
-  async launch(file, args, options) {
-    const slice = this.launchSlice;
-    return spawn2(
-      this.#systemdRunBin,
-      [
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        ...slice !== null ? [`--slice=${slice}`] : [],
-        `--description=ensemble: ${file} ${args[0] ?? ""}`.trimEnd(),
-        "--",
-        file,
-        ...args
-      ],
-      { ...options, detached: true }
-    );
-  }
-  stop(group, bounds = DEFAULT_STOP_BOUNDS) {
-    const turn = (this.#groupTurns.get(group) ?? Promise.resolve()).then(() => this.#stopInTurn(group, bounds));
-    this.#groupTurns.set(group, turn);
-    void turn.then(() => {
-      if (this.#groupTurns.get(group) === turn && this.#ownedUnits(group).length === 0) {
-        this.#groupTurns.delete(group);
-      }
-    });
-    return turn;
-  }
-  async #stopInTurn(group, bounds) {
-    const stops = await Promise.all(this.#ownedUnits(group).map(async (unit) => ({ unit, outcome: await this.#stopUnit(unit, bounds) })));
-    const reasons = [];
-    for (const { unit, outcome } of stops) {
-      if (outcome.kind === "stopped") {
-        this.#release(group, unit);
-      } else {
-        reasons.push(outcome.reason);
-      }
-    }
-    return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
-  }
-  /** Every unit the manager owns for a group: the current one and any abandoned since. */
-  #ownedUnits(group) {
-    const current2 = this.#units.get(group);
-    return [...current2 !== void 0 ? [current2] : [], ...this.#abandonedUnits.get(group) ?? []];
-  }
-  /** Give up ownership of a unit confirmed empty. */
-  #release(group, unit) {
-    if (this.#units.get(group) === unit) {
-      this.#units.delete(group);
-    }
-    const abandoned = this.#abandonedUnits.get(group);
-    abandoned?.delete(unit);
-    if (abandoned?.size === 0) {
-      this.#abandonedUnits.delete(group);
-    }
-  }
-  /**
-   * Signal every process in a unit and wait, within the bounds, until its
-   * cgroup reports nothing left. Emptiness is read from the cgroup itself —
-   * `populated 0`, or the cgroup gone because the manager collected the
-   * unit — never inferred from a signal having been sent or a job having
-   * been queued. A unit the manager no longer has loaded holds no process;
-   * a manager that cannot be asked leaves the stop unconfirmed. Never
-   * rejects.
-   */
-  async #stopUnit(unit, bounds) {
-    const cgroup = await this.#controlGroup(unit, bounds.confirmMs);
-    if (cgroup.kind === "unreadable") {
-      return { kind: "unconfirmed", reason: `the manager did not report the processes of ${unit}: ${cgroup.reason}` };
-    }
-    if (cgroup.kind === "unloaded") {
-      return { kind: "stopped" };
-    }
-    const directory = path12.join(this.#cgroupRoot, cgroup.path);
-    if (await cgroupEmpty(directory)) {
-      return { kind: "stopped" };
-    }
-    await this.#manager("KillUnit", "ssi", [unit, "all", "15"], bounds.stopGraceMs);
-    if (await waitUntil(() => cgroupEmpty(directory), bounds.stopGraceMs)) {
-      return { kind: "stopped" };
-    }
-    await this.#manager("KillUnit", "ssi", [unit, "all", "9"], bounds.confirmMs);
-    if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
-      return { kind: "stopped" };
-    }
-    const procs = await readFile5(path12.join(directory, "cgroup.procs"), "utf8").catch(() => "");
-    const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
-    return {
-      kind: "unconfirmed",
-      reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
-    };
-  }
-  /** The unit's cgroup path below the cgroup mount, as the manager reports it. */
-  async #controlGroup(unit, timeoutMs) {
-    try {
-      const { stdout } = await runLauncherCommand(
-        this.#systemctlBin,
-        ["--user", "show", "--property=ControlGroup", "--value", unit],
-        { env: this.#env, timeoutMs }
-      );
-      const reported = stdout.trim();
-      return reported.length > 0 ? { kind: "loaded", path: reported } : { kind: "unloaded" };
-    } catch (error) {
-      return { kind: "unreadable", reason: commandRefusal(error) };
-    }
-  }
-  close() {
-    this.#closing ??= this.#closeOnce();
-    return this.#closing;
-  }
-  async #closeOnce() {
-    this.#closed = true;
-    await Promise.all([...this.#groupTurns.values()]);
-    this.#groupTurns.clear();
-    const owned = [.../* @__PURE__ */ new Set([...this.#units.keys(), ...this.#abandonedUnits.keys()])].flatMap(
-      (group) => this.#ownedUnits(group).map((unit) => ({ group, unit }))
-    );
-    const stops = await Promise.all(owned.map(async ({ group, unit }) => ({ group, unit, outcome: await this.#stopUnit(unit, this.#stopBounds) })));
-    const unconfirmed = [];
-    for (const { group, unit, outcome } of stops) {
-      if (outcome.kind === "stopped") {
-        this.#release(group, unit);
-      } else {
-        unconfirmed.push({ owner: unit, reason: outcome.reason });
-      }
-    }
-    if (unconfirmed.length > 0) {
-      throw new StopUnconfirmedError(unconfirmed);
-    }
-  }
-  /**
-   * One call on the manager object. Null when it succeeded; otherwise the
-   * bounded text of its refusal. A call that outlives `timeoutMs` is
-   * reported as refused and unanswered.
-   */
-  async #manager(method, signature, args, timeoutMs) {
-    try {
-      await runLauncherCommand(
-        this.#busctlBin,
-        [
-          "--user",
-          "--",
-          "call",
-          "org.freedesktop.systemd1",
-          "/org/freedesktop/systemd1",
-          "org.freedesktop.systemd1.Manager",
-          method,
-          signature,
-          ...args
-        ],
-        { env: this.#env, timeoutMs }
-      );
-      return null;
-    } catch (error) {
-      return { reason: commandRefusal(error), unanswered: error instanceof LauncherCommandError && error.cutShort };
-    }
-  }
-};
-var NoWorkerScopes = class {
-  slice = null;
-  async place() {
-    return { kind: "unavailable" };
-  }
-  async launch(file, args, options) {
-    return spawn2(file, [...args], { ...options, detached: true });
-  }
-  async stop() {
-    return { kind: "stopped" };
-  }
-  async close() {
-  }
-};
-async function createWorkerScopes(options = {}) {
-  const { procDir = "/proc", ...systemd } = options;
-  const env = systemd.env ?? process.env;
-  if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
-    return new NoWorkerScopes();
-  }
-  const cgroup = await readFile5(path12.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
-  return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
-}
-function containingSlice(cgroupFile) {
-  const line = cgroupFile.split("\n").find((entry) => entry.startsWith("0::"));
-  if (line === void 0) {
-    return null;
-  }
-  const segments = line.slice("0::".length).split("/").filter((segment) => segment.length > 0);
-  const userManager = segments.findIndex((segment) => /^user@\d+\.service$/.test(segment));
-  if (userManager === -1) {
-    return null;
-  }
-  for (let index = segments.length - 1; index > userManager; index -= 1) {
-    const segment = segments[index];
-    if (segment.endsWith(".slice")) {
-      return segment;
-    }
-  }
-  return "-.slice";
-}
-function parentSlice(slice) {
-  if (slice === "-.slice") return slice;
-  const name = slice.slice(0, -".slice".length);
-  const dash = name.lastIndexOf("-");
-  return dash === -1 ? "-.slice" : `${name.slice(0, dash)}.slice`;
-}
-async function processTree(pid, procDir = "/proc") {
-  const seen = /* @__PURE__ */ new Set([pid]);
-  const queue = [pid];
-  while (queue.length > 0) {
-    const parent = queue.shift();
-    const taskDir = path12.join(procDir, String(parent), "task");
-    const tasks = await readdir4(taskDir).catch(() => []);
-    for (const task of tasks) {
-      const children = await readFile5(path12.join(taskDir, task, "children"), "utf8").catch(() => "");
-      for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
-        if (!seen.has(child)) {
-          seen.add(child);
-          queue.push(child);
-        }
-      }
-    }
-  }
-  return [...seen];
-}
-function userManagerAnswers(busctlBin, env) {
-  return runLauncherCommand(
-    busctlBin,
-    ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Peer", "Ping"],
-    { env, timeoutMs: 5e3 }
-  ).then(() => true, () => false);
-}
-function commandRefusal(error) {
-  if (error instanceof LauncherCommandError) return boundedEvidence(error.account);
-  return boundedEvidence(error instanceof Error ? error.message : String(error));
-}
-async function cgroupEmpty(directory) {
-  try {
-    return /^populated 0$/m.test(await readFile5(path12.join(directory, "cgroup.events"), "utf8"));
-  } catch (error) {
-    return error.code === "ENOENT";
-  }
-}
-async function waitUntil(condition, boundMs) {
-  const deadline = Date.now() + boundMs;
-  for (; ; ) {
-    if (await condition()) return true;
-    if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-function isLive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function unitObjectPath(unit) {
-  const escaped = [...Buffer.from(unit, "utf8")].map((byte, index) => {
-    const char = String.fromCharCode(byte);
-    return /[A-Za-z]/.test(char) || index > 0 && /[0-9]/.test(char) ? char : `_${byte.toString(16).padStart(2, "0")}`;
-  }).join("");
-  return `/org/freedesktop/systemd1/unit/${escaped}`;
-}
-function unitSafe(text) {
-  return text.replace(/[^A-Za-z0-9:_.-]/g, "_").slice(0, 64);
-}
-
-// src/scope-subgroup.ts
-async function enterScopeSubgroup(unit, name, pid, options = {}) {
-  const procDir = options.procDir ?? "/proc";
-  const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
-  const scope = await cgroupOf(pid, procDir);
-  if (scope === null || !scope.endsWith(`/${unit}`)) {
-    return { kind: "refused", reason: `process ${pid} is not in ${unit}${scope === null ? "" : `: it is in ${scope}`}` };
-  }
-  const directory = path13.join(cgroupRoot, scope, name);
-  try {
-    await mkdir6(directory);
-  } catch (error) {
-    return { kind: "refused", reason: `${unit} could not be divided: ${messageOf(error)}` };
-  }
-  try {
-    await writeFile5(path13.join(directory, "cgroup.procs"), String(pid));
-  } catch (error) {
-    await rmdir2(directory).catch(() => void 0);
-    return { kind: "refused", reason: `process ${pid} could not be moved into ${name} of ${unit}: ${messageOf(error)}` };
-  }
-  if (await cgroupOf(pid, procDir) !== `${scope}/${name}`) {
-    await rmdir2(directory).catch(() => void 0);
-    return { kind: "refused", reason: `process ${pid} did not stay in ${name} of ${unit}` };
-  }
-  return { kind: "entered", subgroup: new CgroupSubgroup(name, directory) };
-}
-var CgroupSubgroup = class {
-  name;
-  #directory;
-  constructor(name, directory) {
-    this.name = name;
-    this.#directory = directory;
-  }
-  async stop(bounds) {
-    try {
-      const empty2 = () => cgroupEmpty(this.#directory);
-      if (!await empty2()) {
-        await signalMembers(this.#directory, "SIGTERM");
-        if (!await waitUntil(empty2, bounds.stopGraceMs)) {
-          await killMembers(this.#directory);
-          if (!await waitUntil(empty2, bounds.confirmMs)) {
-            const left = await members(this.#directory).catch(() => []);
-            return {
-              kind: "unconfirmed",
-              reason: `${left.length > 0 ? `pids ${left.join(", ")}` : "processes"} in ${this.name} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
-            };
-          }
-        }
-      }
-      await rmdir2(this.#directory).catch(() => void 0);
-      return { kind: "stopped" };
-    } catch (error) {
-      return { kind: "unconfirmed", reason: `could not stop ${this.name}: ${messageOf(error)}` };
-    }
-  }
-};
-async function cgroupOf(pid, procDir) {
-  const file = await readFile6(path13.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
-  const line = file.split("\n").find((entry) => entry.startsWith("0::"));
-  return line === void 0 ? null : line.slice("0::".length);
-}
-async function members(directory) {
-  const entries = await readdir5(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (entries === null) return [];
-  const own = (await readFile6(path13.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
-  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path13.join(directory, entry.name))));
-  return [...own, ...below.flat()];
-}
-async function signalMembers(directory, signal) {
-  for (const pid of await members(directory)) {
-    try {
-      process.kill(pid, signal);
-    } catch {
-    }
-  }
-}
-async function killMembers(directory) {
-  try {
-    await writeFile5(path13.join(directory, "cgroup.kill"), "1");
-  } catch {
-    await signalMembers(directory, "SIGKILL");
-  }
-}
-function messageOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-// src/contained-command.ts
-var UNESTABLISHED_STOPS_DIAGNOSTIC = "unestablishedStops";
-function unestablishedStopDiagnostics(stops) {
-  const accounts = stops.flatMap((stop) => stop.attemptAccount === null ? [] : [{ ...stop.attemptAccount }]);
-  return accounts.length === 0 ? {} : { [UNESTABLISHED_STOPS_DIAGNOSTIC]: accounts };
-}
-function unestablishedStopsOf(diagnostics) {
-  const carried = diagnostics?.[UNESTABLISHED_STOPS_DIAGNOSTIC];
-  if (!Array.isArray(carried)) {
-    return [];
-  }
-  return carried.flatMap((entry) => {
-    const { owner, reason } = entry ?? {};
-    return typeof owner === "string" && typeof reason === "string" ? [{ owner, reason }] : [];
-  });
-}
-var CommandContainment = class {
-  #scopes;
-  #stopBounds;
-  #grouping;
-  /** Distinguishes this run's command groups on a manager another run may share. */
-  #label = randomUUID3().slice(0, 8);
-  #count = 0;
-  /** Commands the run's close still answers for: not yet stopped, or stopped with their end unestablished on the run's account. */
-  #owned = /* @__PURE__ */ new Set();
-  /** Containments under way, so `close()` stops a command whose start it raced. */
-  #containing = /* @__PURE__ */ new Set();
-  #runEnding = false;
-  #closing = null;
-  constructor(scopes, options = {}) {
-    this.#scopes = scopes;
-    this.#stopBounds = options.stopBounds ?? DEFAULT_STOP_BOUNDS;
-    this.#grouping = options.grouping ?? "worker";
-  }
-  /**
-   * Start a command inside run-owned containment. `name` says what the
-   * command is to an operator reading a teardown report (`opencode run`).
-   * Resolves once the command is running inside its reach. Rejects only when
-   * the command cannot start — its executable does not resolve (an error
-   * shaped like Node's own spawn failure, `code` ENOENT or EACCES), or the
-   * containment is closed — and then nothing ran. A command that cannot be
-   * given a cgroup of its own still starts, at `process-group` reach.
-   */
-  async contain(name, file, args, options) {
-    if (this.#closing !== null) {
-      throw new EnsembleError(`the run's command containment is closed; ${name} was not started`);
-    }
-    const containing = this.#containBehindGate(name, file, args, options);
-    const tracked = containing.catch(() => void 0);
-    this.#containing.add(tracked);
-    try {
-      return await containing;
-    } finally {
-      this.#containing.delete(tracked);
-    }
-  }
-  async #containBehindGate(name, file, args, options) {
-    const gated = await spawnGated(file, args, options);
-    const pid = gated.child.pid;
-    this.#count += 1;
-    const own = `command-${this.#label}-${this.#count}`;
-    let held;
-    try {
-      held = this.#grouping === "run" ? await this.#joinRunScope(own, pid) : await this.#takeOwnScope(own, pid);
-    } catch (error) {
-      gated.child.kill("SIGKILL");
-      throw error;
-    }
-    const command = new Contained(
-      name,
-      gated.child,
-      held.reach,
-      held.stopper,
-      options.windUpMs,
-      () => this.#runEnding ? "run-ending" : "attempt",
-      (stopped) => this.#owned.delete(stopped)
-    );
-    this.#owned.add(command);
-    gated.open();
-    return command;
-  }
-  /** `worker` grouping: a scope the manager creates around the command alone, stopped as a whole. */
-  async #takeOwnScope(group, pid) {
-    const placement = await this.#scopes.place(group, [pid]);
-    const stopScope = (bounds) => this.#scopes.stop(group, bounds);
-    if (placement.kind === "placed") {
-      return { reach: { kind: "scope", unit: placement.unit }, stopper: { stop: stopScope, stopAgain: stopScope } };
-    }
-    return {
-      reach: { kind: "process-group", reason: withoutScope(placement) },
-      stopper: {
-        stop: async (bounds) => worstOf(await Promise.all([stopProcessGroup(pid, bounds), stopScope(bounds)])),
-        stopAgain: async (bounds) => worstOf(await Promise.all([processGroupEnded(pid, bounds), stopScope(bounds)]))
-      }
-    };
-  }
-  /**
-   * `run` grouping: the command joins the scope every worker of the run
-   * shares, then enters a subgroup of its own there, and a stop ends that
-   * subgroup. The scope itself is never stopped for a command — it holds
-   * the run's other workers — so a command left without a subgroup is
-   * stopped by its process group alone; whatever of it stays behind in the
-   * scope ends when the manager closes the scope with the run.
-   */
-  async #joinRunScope(subgroup, pid) {
-    const placement = await this.#scopes.place(RUN_SCOPE_GROUP, [pid]);
-    let reason;
-    if (placement.kind === "placed") {
-      const entry = await enterScopeSubgroup(placement.unit, subgroup, pid);
-      if (entry.kind === "entered") {
-        const stopSubgroup = (bounds) => entry.subgroup.stop(bounds);
-        return { reach: { kind: "scope", unit: placement.unit, subgroup }, stopper: { stop: stopSubgroup, stopAgain: stopSubgroup } };
-      }
-      reason = `the run's scope gave the command no subgroup: ${entry.reason}`;
-    } else {
-      reason = withoutScope(placement);
-    }
-    return {
-      reach: { kind: "process-group", reason },
-      stopper: { stop: (bounds) => stopProcessGroup(pid, bounds), stopAgain: (bounds) => processGroupEnded(pid, bounds) }
-    };
-  }
-  /**
-   * The run has begun to end: every stop that begins from here on is the
-   * run's teardown (`StopOccasion`). Whoever ends the run calls this before
-   * it cancels anything — synchronously, ahead of the first worker it tears
-   * down — so no teardown stop is taken for an attempt's. `close()` implies
-   * it. Calling it again changes nothing.
-   */
-  runEnding() {
-    this.#runEnding = true;
-  }
-  /**
-   * End the run's remaining commands and confirm every command the run
-   * started has ended: the run's statement that its workers' commands have
-   * stopped. Containment is refused once close has begun; one already under
-   * way finishes first and is stopped with the rest. Rejects with
-   * `StopUnconfirmedError` naming each command whose end the run could not
-   * establish:
-   *
-   * - one the run's own teardown stopped, where processes within its reach
-   *   outlived the stop, or where it was cut short at `process-group` reach
-   *   and a process that left the group was never visible;
-   * - one an attempt stopped and left running within its reach, which this
-   *   close stops again and still cannot confirm.
-   *
-   * A command an attempt cut short at `process-group` reach is not named:
-   * its group ended, the attempt's account already says what could not be
-   * seen, and nothing here could learn more. Later calls share the first
-   * call's outcome.
-   */
-  close() {
-    this.#closing ??= this.#closeOnce();
-    return this.#closing;
-  }
-  async #closeOnce() {
-    this.runEnding();
-    await Promise.all([...this.#containing]);
-    const accounts = await Promise.all([...this.#owned].map((command) => command.stopForRun(this.#stopBounds)));
-    const unconfirmed = accounts.flatMap((account) => account === null ? [] : [account]);
-    if (unconfirmed.length > 0) {
-      throw new StopUnconfirmedError(unconfirmed);
-    }
-  }
-};
-function withoutScope(placement) {
-  return placement.kind === "unavailable" ? "no systemd user manager is reachable" : `the manager gave the command no scope: ${placement.reason}`;
-}
-var Contained = class {
-  child;
-  reach;
-  #name;
-  #stopper;
-  #windUpMs;
-  #occasionNow;
-  #release;
-  /** The first stop: its occasion, whether it found the command still running, and what it observed. */
-  #first = null;
-  #stop = null;
-  /**
-   * `occasionNow` reads the run's state as a stop begins. `release` tells
-   * the run its close no longer answers for the command.
-   */
-  constructor(name, child, reach, stopper, windUpMs, occasionNow, release) {
-    this.#name = name;
-    this.child = child;
-    this.reach = reach;
-    this.#stopper = stopper;
-    this.#windUpMs = windUpMs;
-    this.#occasionNow = occasionNow;
-    this.#release = release;
-  }
-  /** How the operator finds the command's processes: its scope and any subgroup there, or its process group. */
-  get owner() {
-    if (this.reach.kind === "process-group") {
-      return `${this.#name} in process group ${this.child.pid ?? "unknown"}`;
-    }
-    return `${this.#name} in ${this.reach.unit}${this.reach.subgroup === void 0 ? "" : `/${this.reach.subgroup}`}`;
-  }
-  stop(bounds = DEFAULT_STOP_BOUNDS) {
-    this.#stop ??= this.#stopFirst(bounds);
-    return this.#stop;
-  }
-  async #stopFirst(bounds) {
-    const cutShort = this.child.exitCode === null && this.child.signalCode === null;
-    const windUpMs = cutShort ? this.#windUpMs : void 0;
-    const first = {
-      occasion: this.#occasionNow(),
-      cutShort,
-      observing: observed(async () => {
-        if (windUpMs !== void 0) await windUp(this.child, windUpMs);
-        return this.#stopper.stop(bounds);
-      })
-    };
-    this.#first = first;
-    const outcome = await first.observing;
-    const reason = this.#unestablished(outcome, first.cutShort);
-    if (reason === null || first.occasion === "attempt" && outcome.kind === "stopped") {
-      this.#release(this);
-    }
-    return {
-      outcome,
-      attemptAccount: reason !== null && first.occasion === "attempt" ? { owner: this.owner, reason } : null
-    };
-  }
-  /**
-   * The run's close answering for this command: what it could not
-   * establish, or null. A stop the run's ending made is final. One an
-   * attempt made that left processes within reach is made again here — the
-   * script may have run on long after it — and judged on what this pass
-   * observes; what the attempt already disclosed about a process group's
-   * limit is not said twice.
-   */
-  async stopForRun(bounds) {
-    await this.stop(bounds);
-    const first = this.#first;
-    const outcome = await first.observing;
-    if (first.occasion === "run-ending") {
-      const reason = this.#unestablished(outcome, first.cutShort);
-      return reason === null ? null : { owner: this.owner, reason };
-    }
-    if (outcome.kind === "stopped") {
-      return null;
-    }
-    const again = await observed(() => this.#stopper.stopAgain(bounds));
-    return again.kind === "stopped" ? null : { owner: this.owner, reason: again.reason };
-  }
-  /**
-   * The one judgement of whether a stop established the command's end; null
-   * when it did. An unconfirmed stop never does. A confirmed stop does,
-   * except for a command cut short — still running when it was stopped — at
-   * `process-group` reach: its group is observed empty, but what it had
-   * started outside the group is exactly what the run cannot see, and
-   * whoever answers for the stop says so rather than report the work
-   * stopped. A command that ended by itself at that reach is taken at its
-   * exit, as every worker's is on a machine without a scope manager.
-   */
-  #unestablished(outcome, cutShort) {
-    if (outcome.kind === "unconfirmed") {
-      return outcome.reason;
-    }
-    if (this.reach.kind === "process-group" && cutShort) {
-      return `cut short without a scope (${this.reach.reason}): its process group ended, and a process it started outside that group was never visible to the run`;
-    }
-    return null;
-  }
-};
-async function windUp(child, boundMs) {
-  let bound;
-  await new Promise((resolve) => {
-    child.once("exit", () => resolve());
-    bound = setTimeout(resolve, boundMs);
-    child.kill("SIGTERM");
-  });
-  clearTimeout(bound);
-}
-var START_GATE = 'IFS= read -r go <&3 || exit 125; exec 3<&-; exec "$@"';
-async function spawnGated(file, args, options) {
-  const executable = await resolveExecutable(file, args, options);
-  const child = spawn3("/bin/sh", ["-c", START_GATE, "ensemble-contained", executable, ...args], {
-    ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
-    ...options.env !== void 0 ? { env: options.env } : {},
-    stdio: [...options.stdio, "pipe"],
-    detached: true
-  });
-  await new Promise((resolve, reject) => {
-    child.once("spawn", resolve);
-    child.once("error", reject);
-  });
-  const gate = child.stdio[3];
-  gate.on("error", () => void 0);
-  return {
-    child,
-    open: () => {
-      gate.end("go\n");
-    }
-  };
-}
-async function resolveExecutable(file, args, options) {
-  const cwd = options.cwd ?? process.cwd();
-  const searchPath = (options.env ?? process.env).PATH ?? "";
-  const candidates = file.includes("/") ? [path14.resolve(cwd, file)] : searchPath.split(":").map((directory) => path14.resolve(cwd, directory.length > 0 ? directory : ".", file));
-  let code = "ENOENT";
-  for (const candidate of candidates) {
-    const isFile = await stat5(candidate).then(
-      (found) => found.isFile(),
-      () => false
-    );
-    if (!isFile) continue;
-    const executable = await access(candidate, constants2.X_OK).then(
-      () => true,
-      () => false
-    );
-    if (executable) {
-      return candidate;
-    }
-    code = "EACCES";
-  }
-  throw Object.assign(new Error(`spawn ${file} ${code}`), {
-    code,
-    errno: -osConstants.errno[code],
-    syscall: `spawn ${file}`,
-    path: file,
-    spawnargs: [...args]
-  });
-}
-async function stopProcessGroup(pgid, bounds) {
-  if (!groupExists(pgid)) {
-    return { kind: "stopped" };
-  }
-  signalGroup(pgid, "SIGTERM");
-  if ((await observeGroupEnd(pgid, bounds.stopGraceMs, `process group ${pgid} outlived SIGTERM`)).kind === "stopped") {
-    return { kind: "stopped" };
-  }
-  signalGroup(pgid, "SIGKILL");
-  return observeGroupEnd(
-    pgid,
-    bounds.confirmMs,
-    `process group ${pgid} outlived SIGTERM by ${bounds.stopGraceMs}ms and SIGKILL by ${bounds.confirmMs}ms`
-  );
-}
-async function processGroupEnded(pgid, bounds) {
-  return observeGroupEnd(
-    pgid,
-    bounds.confirmMs,
-    `process group ${pgid} still held processes at the run's close, after the SIGKILL its attempt's stop sent`
-  );
-}
-async function observeGroupEnd(pgid, boundMs, stillRunning) {
-  let observationError = null;
-  const ended = await waitUntil(async () => {
-    try {
-      return !await groupLive(pgid);
-    } catch (error) {
-      observationError = `could not observe process group ${pgid}: ${error instanceof Error ? error.message : String(error)}`;
-      return false;
-    }
-  }, boundMs);
-  return ended ? { kind: "stopped" } : { kind: "unconfirmed", reason: observationError ?? stillRunning };
-}
-async function observed(stop) {
-  try {
-    return await stop();
-  } catch (error) {
-    return { kind: "unconfirmed", reason: error instanceof Error ? error.message : String(error) };
-  }
-}
-function groupExists(pgid) {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (error) {
-    return error.code === "EPERM";
-  }
-}
-async function groupLive(pgid) {
-  if (!groupExists(pgid)) return false;
-  let sawMember = false;
-  for (const name of await readdir6("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    const info = await readFile7(`/proc/${name}/stat`, "utf8").catch((error) => {
-      if (error.code === "ENOENT" || error.code === "ESRCH") return null;
-      throw error;
-    });
-    if (info === null) continue;
-    const fields = info.slice(info.lastIndexOf(")") + 2).split(" ");
-    if (Number(fields[2]) !== pgid) continue;
-    sawMember = true;
-    if (fields[0] !== "Z" && fields[0] !== "X" || Number(fields[17]) > 1) return true;
-  }
-  if (!sawMember && groupExists(pgid)) {
-    throw new Error(`could not observe members of process group ${pgid} in /proc`);
-  }
-  return false;
-}
-function signalGroup(pgid, signal) {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-  }
-}
-function worstOf(outcomes) {
-  const reasons = outcomes.flatMap((outcome) => outcome.kind === "unconfirmed" ? [outcome.reason] : []);
-  return reasons.length === 0 ? { kind: "stopped" } : { kind: "unconfirmed", reason: reasons.join("; ") };
 }
 
 // src/failure-classification.ts
@@ -20987,8 +21201,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path29) {
-    this.#archiveDir = path29;
+  setArchiveDir(path30) {
+    this.#archiveDir = path30;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -20998,16 +21212,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path29) {
+  noteAgentTranscript(id, path30) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path29;
+    record.transcript = path30;
     this.#touch();
   }
-  noteAgentWorktree(id, path29) {
+  noteAgentWorktree(id, path30) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path29;
+    record.worktree = path30;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -21296,23 +21510,23 @@ function rank(state) {
 
 // src/resource-preflight.ts
 import { randomBytes } from "node:crypto";
-import { mkdtemp as mkdtemp2, rm as rm4, stat as stat6 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, rm as rm5, stat as stat6 } from "node:fs/promises";
 import { createServer } from "node:net";
-import path16 from "node:path";
+import path17 from "node:path";
 
 // src/resource-location.ts
-import path15 from "node:path";
+import path16 from "node:path";
 function readSetting(setting, value, base) {
-  return { setting, value, resolvedAgainst: path15.isAbsolute(value) ? null : base };
+  return { setting, value, resolvedAgainst: path16.isAbsolute(value) ? null : base };
 }
 function declaredDirectory(reading, ...below) {
   return { path: directoryOf(reading, below), location: { kind: "declared", reading } };
 }
 function defaultDirectory(chosen, root, ...below) {
-  return typeof root === "string" ? { path: path15.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
+  return typeof root === "string" ? { path: path16.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
 }
 function fixedDirectory(rule, directory) {
-  return { path: path15.resolve(directory), location: { kind: "fixed", rule } };
+  return { path: path16.resolve(directory), location: { kind: "fixed", rule } };
 }
 function settingToChange(location) {
   switch (location.kind) {
@@ -21326,7 +21540,7 @@ function settingToChange(location) {
 }
 function directoryOf(reading, below) {
   const base = reading.resolvedAgainst === null ? [] : [reading.resolvedAgainst];
-  return path15.resolve(...base, reading.value, ...below);
+  return path16.resolve(...base, reading.value, ...below);
 }
 
 // src/resource-preflight.ts
@@ -21408,15 +21622,15 @@ async function probeResource(requirement) {
 async function probeEntryCreation(requirement, dir) {
   let scratch;
   try {
-    scratch = await mkdtemp2(path16.join(dir, ".ensemble-probe-"));
+    scratch = await mkdtemp2(path17.join(dir, ".ensemble-probe-"));
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
-  await rm4(scratch, { recursive: true, force: true });
+  await rm5(scratch, { recursive: true, force: true });
   return null;
 }
 async function probeSocketBinding(requirement, dir) {
-  const socketPath = path16.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
+  const socketPath = path17.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
     return {
       requirement,
@@ -21430,12 +21644,12 @@ async function probeSocketBinding(requirement, dir) {
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
-  await rm4(socketPath, { force: true });
+  await rm5(socketPath, { force: true });
   return null;
 }
 var MAX_SOCKET_PATH_BYTES = 107;
 async function nearestExistingDirectory(target) {
-  let current2 = path16.resolve(target);
+  let current2 = path17.resolve(target);
   for (; ; ) {
     try {
       const entry = await stat6(current2);
@@ -21445,7 +21659,7 @@ async function nearestExistingDirectory(target) {
       return { path: current2, code: "ENOTDIR", message: `${current2} exists and is not a directory` };
     } catch (error) {
       const code = errnoOf(error);
-      const parent = path16.dirname(current2);
+      const parent = path17.dirname(current2);
       if (code !== "ENOENT" || parent === current2) {
         return { path: current2, code, message: messageOf2(error) };
       }
@@ -21507,7 +21721,7 @@ var EngineResourceGate = class {
 import { createHash as createHash4, randomUUID as randomUUID5 } from "node:crypto";
 
 // src/claude-transcript.ts
-import { readFile as readFile8 } from "node:fs/promises";
+import { readFile as readFile9 } from "node:fs/promises";
 function expandedCommand(content) {
   const command = /^<command-message>[^]*?<\/command-message>\n<command-name>(\/[^<\n]+)<\/command-name>(?:\n<command-args>([^]*)<\/command-args>)?$/.exec(content);
   return command === null ? null : { name: command[1] ?? "", args: command[2] ?? "" };
@@ -21583,14 +21797,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path29) {
+async function readTranscriptFile(path30) {
   let text;
   try {
-    text = await readFile8(path29, "utf8");
+    text = await readFile9(path30, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path29}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path30}`, { cause: error });
   }
-  return { path: path29, text, entries: parseTranscriptText(text) };
+  return { path: path30, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22195,25 +22409,25 @@ function laterTurnPrompt(parts) {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { access as access2, mkdtemp as mkdtemp3, readFile as readFile9, readdir as readdir7, readlink, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
+import { access as access2, mkdtemp as mkdtemp3, readFile as readFile10, readdir as readdir8, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import path19 from "node:path";
+import path20 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
-import path18 from "node:path";
+import path19 from "node:path";
 
 // src/engine-environment.ts
-import path17 from "node:path";
+import path18 from "node:path";
 var SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
 function launchEnvironment(engine, declared, inherited = process.env) {
   const env = writtenEnvironment(engine, declared, inherited);
   if (engine === "claude") {
     env[SANDBOXED_WORKSPACE_VARIABLE] = "1";
     if (env.CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = path17.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
+      env.CLAUDE_CONFIG_DIR = path18.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
     }
   }
   return env;
@@ -22235,8 +22449,8 @@ function codexResources(env) {
 function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
-  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path18.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path18.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path19.join(env.worker.PREFIX, "tmp") : "/tmp";
+  const daemon = path19.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -22290,10 +22504,10 @@ function zcodeResources(env) {
   ];
 }
 function claudeConfigDirectory(env, cwd) {
-  return path18.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path18.join(homeOf(env), ".claude")).normalize("NFC"));
+  return path19.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path19.join(homeOf(env), ".claude")).normalize("NFC"));
 }
 function claudeValveDirectory(env) {
-  return path18.resolve(env.TMUX_TMPDIR || "/tmp");
+  return path19.resolve(env.TMUX_TMPDIR || "/tmp");
 }
 function temporaryDirectory(env, cwd) {
   return temporaryLocation(env, cwd);
@@ -22570,7 +22784,7 @@ var ClaudeCliControlPlane = class {
     return (this.#launchValues ?? this.#readEnvironment()).env;
   }
   get #projectsDir() {
-    return this.#declaredProjectsDir ?? path19.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
+    return this.#declaredProjectsDir ?? path20.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
   placementOf(handle) {
@@ -22696,7 +22910,7 @@ var ClaudeCliControlPlane = class {
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
     const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
-    args.push("--settings", path19.join(settingsDir, "settings.json"));
+    args.push("--settings", path20.join(settingsDir, "settings.json"));
     let registered = null;
     let candidate = null;
     const dispatch = { result: null };
@@ -22813,7 +23027,7 @@ var ClaudeCliControlPlane = class {
       if (error instanceof Error) {
         const logs = registered === null ? null : await this.#run(this.#claudeBin, ["logs", registered.id], cleanup).catch(() => null);
         const file = registered === null ? null : await this.transcriptPath(registered).catch(() => null);
-        const transcript = file === null ? null : await readFile9(file, "utf8").catch(() => null);
+        const transcript = file === null ? null : await readFile10(file, "utf8").catch(() => null);
         const diagnostics = { claudeLaunch: {
           failure: error.message,
           cleanupConfirmed: registered === null,
@@ -22890,10 +23104,10 @@ var ClaudeCliControlPlane = class {
     };
     const owner = `${JSON.stringify(await captureProcessOwner(this.#procDir, hostname3()))}
 `;
-    const dir = await mkdtemp3(path19.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
+    const dir = await mkdtemp3(path20.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
     try {
-      await writeFile6(path19.join(dir, OWNER_FILENAME), owner, { mode: 384 });
-      await writeFile6(path19.join(dir, "settings.json"), `${JSON.stringify(settings)}
+      await writeFile6(path20.join(dir, OWNER_FILENAME), owner, { mode: 384 });
+      await writeFile6(path20.join(dir, "settings.json"), `${JSON.stringify(settings)}
 `, {
         mode: 384
       });
@@ -22904,7 +23118,7 @@ var ClaudeCliControlPlane = class {
     return dir;
   }
   async #removeSettingsDir(dir) {
-    await rm5(dir, { recursive: true, force: true }).catch(() => void 0);
+    await rm6(dir, { recursive: true, force: true }).catch(() => void 0);
   }
   /**
    * Remove every per-dispatch settings directory whose recorded owner is
@@ -22926,15 +23140,15 @@ var ClaudeCliControlPlane = class {
    */
   async #sweepOrphanedSettingsDirs() {
     const root = temporaryDirectory(process.env, process.cwd()).path;
-    const entries = await readdir7(root, { withFileTypes: true }).catch(() => []);
+    const entries = await readdir8(root, { withFileTypes: true }).catch(() => []);
     const host = hostname3();
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
         continue;
       }
-      const dir = path19.join(root, entry.name);
+      const dir = path20.join(root, entry.name);
       try {
-        const owner = JSON.parse(await readFile9(path19.join(dir, OWNER_FILENAME), "utf8"));
+        const owner = JSON.parse(await readFile10(path20.join(dir, OWNER_FILENAME), "utf8"));
         if (owner !== null && typeof owner === "object" && await judgeOwnerGone(owner, this.#procDir, host) !== null) {
           await this.#removeSettingsDir(dir);
         }
@@ -22973,13 +23187,13 @@ var ClaudeCliControlPlane = class {
     const filename = `${handle.sessionId}.jsonl`;
     let projectDirs;
     try {
-      const entries = await readdir7(this.#projectsDir, { withFileTypes: true });
+      const entries = await readdir8(this.#projectsDir, { withFileTypes: true });
       projectDirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
     } catch {
       return null;
     }
     for (const dir of projectDirs) {
-      const candidate = path19.join(this.#projectsDir, dir, filename);
+      const candidate = path20.join(this.#projectsDir, dir, filename);
       try {
         await access2(candidate);
         return candidate;
@@ -23004,18 +23218,18 @@ var ClaudeCliControlPlane = class {
     const valve = `ensemble-valve-${handle.id}-${this.#valveCounter}`;
     let socketDir;
     try {
-      socketDir = await mkdtemp3(path19.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+      socketDir = await mkdtemp3(path20.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error);
       return { submitted: false, reason: `valve socket directory failed: ${boundedEvidence(said)}` };
     }
-    const server = ["-S", path19.join(socketDir, "tmux.sock")];
+    const server = ["-S", path20.join(socketDir, "tmux.sock")];
     let submitAttempted = false;
     try {
-      const payload = path19.join(socketDir, "prompt.txt");
-      const editor = path19.join(socketDir, "editor.cjs");
-      const copied = path19.join(socketDir, "copied");
-      const screen = path19.join(socketDir, "screen");
+      const payload = path20.join(socketDir, "prompt.txt");
+      const editor = path20.join(socketDir, "editor.cjs");
+      const copied = path20.join(socketDir, "copied");
+      const screen = path20.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
         "pipe-pane",
@@ -23067,7 +23281,7 @@ var ClaudeCliControlPlane = class {
         }
         const drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         if (attachment === 1) await record();
-        const drawnBefore = (await readFile9(screen).catch(() => Buffer.alloc(0))).length;
+        const drawnBefore = (await readFile10(screen).catch(() => Buffer.alloc(0))).length;
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
         const found = await this.#awaitPromptCopy({ handle, editor, copied, screen, drawnBefore, drafts, deadline: copyDeadline }, signal);
@@ -23096,7 +23310,7 @@ var ClaudeCliControlPlane = class {
       };
     } finally {
       await this.#run(this.#tmuxBin, [...server, "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
-      await rm5(socketDir, { recursive: true, force: true }).catch(() => void 0);
+      await rm6(socketDir, { recursive: true, force: true }).catch(() => void 0);
     }
   }
   /**
@@ -23123,7 +23337,7 @@ var ClaudeCliControlPlane = class {
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== void 0) return { kind: "open", command: other.command };
-        const drawn = await readFile9(delivery.screen).catch(() => Buffer.alloc(0));
+        const drawn = await readFile10(delivery.screen).catch(() => Buffer.alloc(0));
         const editor = promptEditorState(drawnText(drawn.subarray(delivery.drawnBefore)));
         if (editor === "none" && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
@@ -23143,7 +23357,7 @@ var ClaudeCliControlPlane = class {
   async #otherPromptEditors(handle, helper) {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === void 0 ? null : await this.#terminalOf(session);
-    const commandOf = async (pid) => (await readFile9(path19.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const commandOf = async (pid) => (await readFile10(path20.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
     const own = session === void 0 ? "" : await commandOf(session);
     const onTerminal = /* @__PURE__ */ new Set();
     if (session !== void 0 && terminal !== null) {
@@ -23161,7 +23375,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink(path19.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink2(path20.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -23315,14 +23529,14 @@ var ClaudeCliControlPlane = class {
     let directory = this.#heldAttachments.get(handle.sessionId);
     const name = `ensemble-held-${handle.id}`;
     if (directory !== void 0) {
-      const alive = await this.#run(this.#tmuxBin, ["-S", path19.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
+      const alive = await this.#run(this.#tmuxBin, ["-S", path20.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
       signal?.throwIfAborted();
       if (alive.ok) return;
       await this.#releaseHeldAttachment(handle);
     }
-    directory = await mkdtemp3(path19.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+    directory = await mkdtemp3(path20.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     this.#heldAttachments.set(handle.sessionId, directory);
-    const server = ["-S", path19.join(directory, "tmux.sock")];
+    const server = ["-S", path20.join(directory, "tmux.sock")];
     try {
       const created = await this.#launch(this.#tmuxBin, [
         ...server,
@@ -23347,8 +23561,8 @@ var ClaudeCliControlPlane = class {
     const directory = this.#heldAttachments.get(handle.sessionId);
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
-    await this.#run(this.#tmuxBin, ["-S", path19.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
-    await rm5(directory, { recursive: true, force: true });
+    await this.#run(this.#tmuxBin, ["-S", path20.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    await rm6(directory, { recursive: true, force: true });
   }
   #operationSignal() {
     const context = controlCommandContext.getStore();
@@ -23492,7 +23706,7 @@ var ClaudeCliControlPlane = class {
     const needle = `${WORKER_MARKER_VARIABLE}=${dispatchName}`;
     let entries;
     try {
-      entries = await readdir7(this.#procDir);
+      entries = await readdir8(this.#procDir);
     } catch {
       return [];
     }
@@ -23507,7 +23721,7 @@ var ClaudeCliControlPlane = class {
       }
       let environ;
       try {
-        environ = await readFile9(path19.join(this.#procDir, entry, "environ"), "utf8");
+        environ = await readFile10(path20.join(this.#procDir, entry, "environ"), "utf8");
       } catch {
         continue;
       }
@@ -23548,9 +23762,9 @@ var ClaudeCliControlPlane = class {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
   }
   async #dispatchExecutable(cwd) {
-    if (this.#claudeBin.includes(path19.sep)) return path19.resolve(cwd, this.#claudeBin);
-    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path19.delimiter)) {
-      const candidate = path19.resolve(cwd, directory, this.#claudeBin);
+    if (this.#claudeBin.includes(path20.sep)) return path20.resolve(cwd, this.#claudeBin);
+    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path20.delimiter)) {
+      const candidate = path20.resolve(cwd, directory, this.#claudeBin);
       try {
         await access2(candidate);
         return candidate;
@@ -23626,7 +23840,7 @@ function promptEditorState(drawn) {
 async function promptEditorNotice(screen, signal) {
   const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
   for (; ; ) {
-    const drawn = await readFile9(screen).catch(() => Buffer.alloc(0));
+    const drawn = await readFile10(screen).catch(() => Buffer.alloc(0));
     const notice = [...drawnText(drawn).matchAll(PROMPT_EDITOR_NOTICE)].at(-1)?.[1];
     if (notice !== void 0) return notice;
     if (Date.now() >= deadline) return null;
@@ -24575,13 +24789,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path29 = await this.#controlPlane.transcriptPath(handle);
-    if (path29 === null) {
+    const path30 = await this.#controlPlane.transcriptPath(handle);
+    if (path30 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path29);
+    const transcript = await readTranscriptFile(path30);
     try {
-      observers?.onTranscriptPath?.(path29);
+      observers?.onTranscriptPath?.(path30);
     } catch {
     }
     return transcript;
@@ -26984,22 +27198,22 @@ function asObject(value) {
 // src/agy-strip-preparation.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
-import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir8, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
+import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir9, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path21 from "node:path";
+import path22 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
-import { readFile as readFile10 } from "node:fs/promises";
+import { readFile as readFile11 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 var AGY_USER_REQUEST_BYTES = 192e3;
 function agyHome(env, cwd) {
-  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path20.resolve(cwd, env.HOME) : homedir5();
-  return path20.join(home, ".gemini", "antigravity-cli");
+  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path21.resolve(cwd, env.HOME) : homedir5();
+  return path21.join(home, ".gemini", "antigravity-cli");
 }
 function agyConversationRecordPath(env, cwd, sessionId) {
-  return path20.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path21.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
@@ -27017,7 +27231,7 @@ function wholeUserInput(content) {
 async function readAgyConversationRecord(record, judged, sent = null) {
   let text;
   try {
-    text = await readFile10(record, "utf8");
+    text = await readFile11(record, "utf8");
   } catch {
     return { steps: judged, cut: null, received: false, modelMessage: null };
   }
@@ -27054,7 +27268,7 @@ var JSON_ANSWER = /^: (?:[\d{}[\]:,.-]|\d[eE]\+?|true|false|null|[a-z]+\.{3}$|"(
 async function readAgyModelCalls(record) {
   let text;
   try {
-    text = await readFile10(record, "utf8");
+    text = await readFile11(record, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;
@@ -27533,34 +27747,34 @@ var AgyStripPreparer = class {
    * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
-    const bundled = path21.join(agyHome(this.#options.env, cwd), "builtin", "skills");
-    const shipped = await readdir8(bundled).catch((error) => {
+    const bundled = path22.join(agyHome(this.#options.env, cwd), "builtin", "skills");
+    const shipped = await readdir9(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const found = [...surface.skillDirectories.map((directory) => path21.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    const found = [...surface.skillDirectories.map((directory) => path22.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
     if (found.length === 0) return;
-    const manifest = path21.join(customisation.directory, ".agents", "skills.json");
+    const manifest = path22.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
-    const directory = await mkdtemp4(path21.join(tmpdir(), "ensemble-agy-strip-"));
+    const directory = await mkdtemp4(path22.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID8().slice(0, 8)}`;
     const marker = `${name}-loaded`;
-    const root = path21.join(directory, ".agents");
-    const markerDirectory = withoutAgents ? path21.join(directory, marker) : path21.join(root, "skills", marker);
-    await mkdir7(path21.join(root, "agents"), { recursive: true });
+    const root = path22.join(directory, ".agents");
+    const markerDirectory = withoutAgents ? path22.join(directory, marker) : path22.join(root, "skills", marker);
+    await mkdir7(path22.join(root, "agents"), { recursive: true });
     await mkdir7(markerDirectory, { recursive: true });
-    await writeFile7(path21.join(markerDirectory, "SKILL.md"), frontmatter({
+    await writeFile7(path22.join(markerDirectory, "SKILL.md"), frontmatter({
       name: marker,
       description: "Shows that this directory was loaded.",
       "disable-model-invocation": true
     }));
     if (withoutAgents) {
-      await writeFile7(path21.join(root, "agents", `${name}.md`), frontmatter({
+      await writeFile7(path22.join(root, "agents", `${name}.md`), frontmatter({
         name,
         description: "A worker without subagents.",
         tools: KEPT_TOOLS,
@@ -27569,10 +27783,10 @@ var AgyStripPreparer = class {
       }));
     }
     if (withoutSkills) {
-      const scriptPath = path21.join(directory, "turn-gate.mjs");
+      const scriptPath = path22.join(directory, "turn-gate.mjs");
       const { script, hooks } = gateHook(scriptPath);
       await writeFile7(scriptPath, script);
-      await writeFile7(path21.join(root, "hooks.json"), hooks);
+      await writeFile7(path22.join(root, "hooks.json"), hooks);
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
@@ -27638,21 +27852,21 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 `;
 }
 async function seal(directory) {
-  for (const entry of await readdir8(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await seal(path21.join(directory, entry.name));
-    else await chmod(path21.join(directory, entry.name), 256);
+  for (const entry of await readdir9(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) await seal(path22.join(directory, entry.name));
+    else await chmod(path22.join(directory, entry.name), 256);
   }
   await chmod(directory, 320);
 }
 async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
-    for (const entry of await readdir8(at2, { withFileTypes: true })) {
-      if (entry.isDirectory()) await unseal(path21.join(at2, entry.name));
+    for (const entry of await readdir9(at2, { withFileTypes: true })) {
+      if (entry.isDirectory()) await unseal(path22.join(at2, entry.name));
     }
   };
   await unseal(directory);
-  await rm6(directory, { recursive: true, force: true });
+  await rm7(directory, { recursive: true, force: true });
 }
 
 // src/scheduler.ts
@@ -27717,8 +27931,8 @@ var Scheduler = class {
 
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
-import { mkdtemp as mkdtemp5, rm as rm7, writeFile as writeFile8 } from "node:fs/promises";
-import path22 from "node:path";
+import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
+import path23 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
 var NAME_DIGEST_CHARACTERS = 16;
@@ -27729,7 +27943,7 @@ function taskFileName(digest) {
   return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
 }
 function taskFilePathOfLength(root = defaultTaskFileRoot()) {
-  return path22.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+  return path23.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
 }
 var TaskFiles = class {
   #root;
@@ -27753,7 +27967,7 @@ var TaskFiles = class {
   }
   async #writeFile(digest, task) {
     const directory = await this.#ensureDirectory();
-    const file = path22.join(directory, taskFileName(digest));
+    const file = path23.join(directory, taskFileName(digest));
     try {
       await writeFile8(file, task, { encoding: "utf8", mode: 384 });
     } catch (error) {
@@ -27765,7 +27979,7 @@ var TaskFiles = class {
     this.#directory ??= (async () => {
       const root = this.#root();
       try {
-        return await mkdtemp5(path22.join(root, DIRECTORY_PREFIX));
+        return await mkdtemp5(path23.join(root, DIRECTORY_PREFIX));
       } catch (error) {
         throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
@@ -27779,7 +27993,7 @@ var TaskFiles = class {
   async close() {
     this.#closed = true;
     const directory = await this.#directory?.catch(() => null);
-    if (directory !== null && directory !== void 0) await rm7(directory, { recursive: true, force: true });
+    if (directory !== null && directory !== void 0) await rm8(directory, { recursive: true, force: true });
   }
 };
 async function deliverableMessage(task, assemble, fits, files) {
@@ -29094,9 +29308,9 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir10, readFile as readFile12, rm as rm9, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path23 from "node:path";
+import path24 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -29106,15 +29320,15 @@ async function sweepAbandonedOpenCodeProfiles() {
   const parent = await stat7(root).catch(() => null);
   if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
   const host = hostname4();
-  const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir10(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path23.join(root, entry.name);
+    const directory = path24.join(root, entry.name);
     try {
-      const profile = await lstat(directory);
+      const profile = await lstat2(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path23.join(directory, OWNER_FILENAME2);
-      if (!(await lstat(recordPath)).isFile()) continue;
+      const recordPath = path24.join(directory, OWNER_FILENAME2);
+      if (!(await lstat2(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
       try {
@@ -29124,7 +29338,7 @@ async function sweepAbandonedOpenCodeProfiles() {
         await record.close();
       }
       if (await judgeOwnerGone(owner, "/proc", host) === "owner-process-gone") {
-        await rm8(directory, { recursive: true, force: true });
+        await rm9(directory, { recursive: true, force: true });
       }
     } catch {
     }
@@ -29132,16 +29346,16 @@ async function sweepAbandonedOpenCodeProfiles() {
 }
 async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path23.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path23.join(directory, "opencode.json");
+  const directory = await mkdtemp6(path24.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path24.join(directory, "opencode.json");
   let unnamed;
   const close = async () => {
     await unnamed?.close();
     unnamed = void 0;
-    await rm8(directory, { recursive: true, force: true });
+    await rm9(directory, { recursive: true, force: true });
   };
   try {
-    await writeFile9(path23.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    await writeFile9(path24.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
     await close();
     throw error;
@@ -29152,7 +29366,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
       if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path23.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+      unnamed = await writeUnnamed(path24.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -29160,10 +29374,10 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
 async function writeUnnamed(file, text, procRoot) {
   const handle = await open(file, "wx+", 384);
   try {
-    await rm8(file);
+    await rm9(file);
     await handle.writeFile(text);
     await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
-    if (await readFile11(file, "utf8").catch(() => null) !== text) {
+    if (await readFile12(file, "utf8").catch(() => null) !== text) {
       throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
     }
     return handle;
@@ -29178,7 +29392,7 @@ function resolvedConfigText(config) {
 
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
-import path24 from "node:path";
+import path25 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
@@ -29273,14 +29487,14 @@ async function prepareOpenCode1Launch(options) {
   }
 }
 async function restoreCommandConfigHome(directory, configHome) {
-  const tools = path24.join(directory, "tools");
+  const tools = path25.join(directory, "tools");
   await mkdir8(tools, { mode: 448 });
-  await writeFile10(path24.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+  await writeFile10(path25.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
 `, { mode: 384 });
-  for (const configured of [directory, path24.join(directory, "opencode")]) {
-    await mkdir8(path24.join(configured, "node_modules"), { recursive: true, mode: 448 });
+  for (const configured of [directory, path25.join(directory, "opencode")]) {
+    await mkdir8(path25.join(configured, "node_modules"), { recursive: true, mode: 448 });
     await writeFile10(
-      path24.join(configured, "package-lock.json"),
+      path25.join(configured, "package-lock.json"),
       JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
       { mode: 384 }
     );
@@ -31527,14 +31741,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path29) => {
+  const visit = (value, path30) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path29]);
+      const seenRefs = /* @__PURE__ */ new Set([path30]);
       let current2 = object2;
-      let currentPath = path29;
+      let currentPath = path30;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -31546,7 +31760,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path30}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -31571,14 +31785,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path29) => {
+  const walk = (value, path30) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path29, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path30, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path29);
+    active.set(value, path30);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path29}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path30}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -32474,11 +32688,13 @@ function optionsForTarget(options, target) {
 }
 var RUN_ENDED_LEG = {
   "in-flight": "while this worker's turn was in flight",
+  placing: "while this worker's worktree was being made, so its turn never started",
   queued: "before this worker's queued turn was dispatched",
   dispatching: "before this worker's dispatch record landed, so no outcome was observed"
 };
 var BODY_RETURNED_LEG = {
   "in-flight": "its turn was cut short in flight",
+  placing: "its worktree was still being made, so its turn never started",
   queued: "its queued turn was never dispatched",
   dispatching: "its dispatch record was still landing, so no outcome was observed"
 };
@@ -32607,6 +32823,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   #eventListeners = /* @__PURE__ */ new Set();
   #completed = [];
   #runRecorder = null;
+  /** The agents whose record, as last written, reached the archive. */
+  #writtenAgentRecords = /* @__PURE__ */ new Set();
   #executingAgentRecords = /* @__PURE__ */ new Map();
   // Every dispatched record remains here until its own agent() call settles.
   // close() uses this to terminalise work a run ended before
@@ -32642,6 +32860,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** The first close() call's run, latched so later calls join it. */
   #closeRun = null;
   #closed = false;
+  /** Aborts as the run closes, for work of the harness's own that no engine's teardown reaches. */
+  #runEnded = new AbortController();
   #workerSessions = /* @__PURE__ */ new Set();
   #sessionCounter = 0;
   /** Injectable clock (tests): drives the staleness mark's idle reading. */
@@ -33372,14 +33592,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       state.stripRoutes = this.#recordStripRoutesFor(agentRecord, targetEngine, options.strip);
       state.leanRoute = this.#recordLeanRouteFor(agentRecord, targetEngine, options.lean);
     }
-    state.placement ??= await this.#placement.open({
-      ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
-      ...options.isolation !== void 0 ? { isolation: options.isolation } : {}
-    });
+    state.placement ??= await this.#openPlacement(options, agentId, agentRecord);
     if (state.closed || this.#closed) {
-      const placement = state.placement;
-      state.placement = null;
-      await this.#placement.close(placement).catch(() => void 0);
+      await this.#closeSessionPlacement(state);
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
     agentRecord.resolvedCwd = state.placement.cwd;
@@ -33529,6 +33744,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch {
     }
     await state.pendingTurn?.catch(() => void 0);
+    await this.#closeSessionPlacement(state);
+  }
+  /** Finalise the worktree a session holds, if any, and publish what became of it on every turn's record. */
+  async #closeSessionPlacement(state) {
     const placement = state.placement;
     state.placement = null;
     if (placement !== null) {
@@ -33682,7 +33901,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           const target = boundedEvidence(`${engine2}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedEvidence((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"), this.agentRecordFile(agentId));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -33809,7 +34028,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    */
   #announceFailure(engine, identity, agentId, agentRecord, thrown) {
     const failure = settledFailureAccount(agentRecord);
-    const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown);
+    const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
     const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
@@ -33825,6 +34044,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
+      receivedAt: Date.now()
+    });
+  }
+  /**
+   * An attempt that failed and is being tried again on the same target,
+   * announced as the next attempt starts. The answer that may follow hides
+   * what the failed attempt spent and any change it made. Its account is on
+   * the record by now, and persisted. A run that is ending tries nothing
+   * again.
+   */
+  #announceRetry(engine, record) {
+    const failed = record.attempts.at(-1);
+    if (this.#closed || failed?.failure == null) return;
+    this.#emitEvent({
+      method: `${engine}/attemptRetried`,
+      params: { agentId: record.id, label: record.label, phase: record.phase, attempt: failed.attempt, failure: failed.failure },
       receivedAt: Date.now()
     });
   }
@@ -33905,9 +34140,16 @@ var EnsembleRuntime = class _EnsembleRuntime {
         record.terminationCause ?? attemptedFailureAccount(record)
       );
     }
+    this.#writtenAgentRecords.delete(record.id);
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
+      this.#writtenAgentRecords.add(record.id);
     });
+  }
+  /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
+  agentRecordFile(agentId) {
+    const archiveDir = this.#runRecorder?.archiveDir;
+    return archiveDir === void 0 || !this.#writtenAgentRecords.has(agentId) ? null : agentRecordFile(archiveDir, agentId);
   }
   /** Archive writes share one best-effort error-reporting contract. */
   async #recordArchiveWriteSafely(agentId, write) {
@@ -33986,21 +34228,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path29 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path29 != null) this.progress.noteAgentTranscript(agentId, path29);
+            const path30 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path30 != null) this.progress.noteAgentTranscript(agentId, path30);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path29) => {
-            if (path29 === transcriptPath || !active) return;
-            transcriptPath = path29;
+          onTranscriptPath: (path30) => {
+            if (path30 === transcriptPath || !active) return;
+            transcriptPath = path30;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path29);
+              this.progress.noteAgentTranscript(agentId, path30);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path29);
-                this.progress.noteAgentTranscript(agentId, path29);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path30);
+                this.progress.noteAgentTranscript(agentId, path30);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -34111,6 +34353,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#shutdownAgentStatus = status;
     this.#closeOccasion = occasion;
     this.#closed = true;
+    this.#runEnded.abort();
     this.#engines.runEnding();
     for (const call of this.#openCalls) {
       void call.outward?.catch(() => void 0);
@@ -34220,6 +34463,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (this.#closed && (isRunEnding(error) || error instanceof EngineShutdownError || error instanceof TurnTimeoutError || substrate instanceof AppServerExitedError)) {
       return this.#closeCause(dispatch);
     }
+    if (this.#closed && error instanceof WorktreeCreationError) {
+      return this.#closeCause("placing");
+    }
     return null;
   }
   /**
@@ -34277,7 +34523,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * moves on, the refused target's placement already closed here).
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
-    const placement = await this.#placement.open(options);
+    const placement = await this.#openPlacement(options, agentId, agentRecord);
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
@@ -34373,6 +34619,31 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     return completion.execution;
   }
+  /**
+   * Open a call's or session's placement. A worktree that could not be made
+   * and could not all be taken away again, or may be written back, is
+   * published as one left behind.
+   */
+  async #openPlacement(options, agentId, agentRecord) {
+    try {
+      return await this.#placement.open({
+        ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
+        ...options.isolation !== void 0 ? { isolation: options.isolation } : {}
+      }, this.#runEnded.signal);
+    } catch (error) {
+      if (error instanceof WorktreeCreationError && error.left !== null) {
+        agentRecord.resolvedCwd = error.left.path;
+        const worktree = unknownWorktreeRecord(error.left);
+        this.#publishWorktree(agentRecord, worktree);
+        this.#emitEvent({
+          method: "worktree/leftBehind",
+          params: { agentId, path: worktree.path, branch: worktree.branch, remains: error.remains, unseen: error.unseen },
+          receivedAt: Date.now()
+        });
+      }
+      throw error;
+    }
+  }
   async #publishSessionWorktree(state, worktree) {
     this.worktrees.push(worktree);
     for (const record of state.records) {
@@ -34428,6 +34699,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -34497,6 +34769,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let previousFailure;
     let lastThrown;
     while (boundRemains(attempts.ledger)) {
+      if (previousFailure !== void 0) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = void 0;
       this.progress.noteAttempt(agentId, attempt);
@@ -35339,9 +35612,9 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants5 } from "node:fs";
-import { access as access4, readFile as readFile13, stat as stat8 } from "node:fs/promises";
+import { access as access4, readFile as readFile14, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path26 from "node:path";
+import path27 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -41039,9 +41312,9 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants4 } from "node:fs";
-import { access as access3, readdir as readdir10, readFile as readFile12 } from "node:fs/promises";
+import { access as access3, readdir as readdir11, readFile as readFile13 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path25 from "node:path";
+import path26 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -41050,10 +41323,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path25.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path26.join(homedir6(), ".local", "share");
   return {
-    project: path25.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path25.join(dataHome2, "ensemble", "workflows")
+    project: path26.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path26.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -41063,7 +41336,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path25.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path26.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants4.R_OK);
   } catch (error) {
@@ -41120,7 +41393,7 @@ async function resolveWorkflowName(name, options) {
 async function listRegistryDir(dir, scope, readMeta) {
   let directoryEntries;
   try {
-    directoryEntries = await readdir10(dir, { withFileTypes: true });
+    directoryEntries = await readdir11(dir, { withFileTypes: true });
   } catch (error) {
     if (isMissingDirectory(error)) {
       return { entries: [], notes: [] };
@@ -41136,9 +41409,9 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path25.join(dir, entry.name);
+    const scriptPath = path26.join(dir, entry.name);
     try {
-      const source = await readFile12(scriptPath, "utf8");
+      const source = await readFile13(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
       if (meta === null) {
         notes.push({ scriptPath, message: "meta.name must be a string" });
@@ -41201,14 +41474,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path29, ancestors, honourToJson) {
+function findUnserialisable(value, path30, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path29} is a function`;
+      return `${path30} is a function`;
     case "symbol":
-      return `${path29} is a symbol`;
+      return `${path30} is a symbol`;
     case "bigint":
-      return `${path29} is a BigInt`;
+      return `${path30} is a BigInt`;
     case "object":
       break;
     default:
@@ -41219,16 +41492,16 @@ function findUnserialisable(value, path29, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path29, ancestors, false);
+    return findUnserialisable(toJson.call(value), path30, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path29} closes a cycle`;
+    return `${path30} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path29}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path30}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -41236,7 +41509,7 @@ function findUnserialisable(value, path29, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path29}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path30}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -41291,8 +41564,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path26.resolve(options.filename);
-  const cwd = options.cwd ?? path26.dirname(resolvedFilename);
+  const resolvedFilename = path27.resolve(options.filename);
+  const cwd = options.cwd ?? path27.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -41747,7 +42020,7 @@ function acornSyntaxErrorPosition(wrappedSource) {
 }
 async function readWorkflowScript(scriptPath) {
   try {
-    return await readFile13(scriptPath, "utf8");
+    return await readFile14(scriptPath, "utf8");
   } catch (error) {
     throw workflowScriptReadError(scriptPath, error);
   }
@@ -42504,9 +42777,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path27.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path28.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path27.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path28.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -42514,9 +42787,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path27.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path28.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path27.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path28.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -42603,7 +42876,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path27.resolve(cwd, statusDir),
+        dir: path28.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -42645,6 +42918,7 @@ async function runEnsembleCli(argv, options = {}) {
       runtime.setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
     }
+    const recordFileOf = (event) => typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
     runtime.onEvent((event) => {
       if (event.method === "hold/raised") {
         const holdId = String(event.params.holdId);
@@ -42767,7 +43041,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempts = typeof event.params.attempts === "number" ? event.params.attempts : 0;
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         const diagnosis = typeof event.params.diagnosis === "string" ? event.params.diagnosis : null;
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
@@ -42777,6 +43051,18 @@ async function runEnsembleCli(argv, options = {}) {
         const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused2} refused target${refused2 === 1 ? "" : "s"}`;
         const outcome = targetsTried !== null && targetsTried > 1 ? `${chainCount} across ${targetsTried} chain targets \u2014 the last target's failure: ${account}` : `${count} \u2014 ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}
+`);
+        return;
+      }
+      if (event.method.endsWith("/attemptRetried")) {
+        const engine = event.method.slice(0, -"/attemptRetried".length);
+        const agentId = typeof event.params.agentId === "number" ? event.params.agentId : "?";
+        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
+        const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
+        const failure = event.params.failure;
+        const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
+        stderr.write(`[${engine}] agent ${agentId}${label} attempt ${attempt} failed and is being tried again \u2014 ${kind}: ${message}
 `);
         return;
       }
@@ -42792,7 +43078,7 @@ async function runEnsembleCli(argv, options = {}) {
           const kind = typeof refusal2.failure?.kind === "string" ? boundedEvidence(refusal2.failure.kind) : "unknown";
           const rule = typeof refusal2.classification?.rule === "string" ? boundedEvidence(refusal2.classification.rule) : "unmatched";
           const raw = typeof refusal2.failure?.message === "string" ? refusal2.failure.message : "";
-          const message = boundedEvidence(raw.replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), recordFileOf(event));
           return `${targetName(refusal2.target)} (${rule}): ${kind}: ${message}`;
         });
         stderr.write(
@@ -42808,7 +43094,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedEvidence(failure.message) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         const classification = event.params.classification;
         const failureClass = classification?.class === "output" ? "output" : "unclassified";
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
@@ -42833,6 +43119,18 @@ async function runEnsembleCli(argv, options = {}) {
         });
         stderr.write(
           `[${engine}] agent ${agentId}${label} attempt ${attempt} stopped a command and could not establish that everything it started has ended: ${accounts.join("; ")}
+`
+        );
+        return;
+      }
+      if (event.method === "worktree/leftBehind") {
+        const { path: worktreePath2, branch: branch2, remains, unseen } = event.params;
+        const accounts = [
+          ...typeof remains === "string" ? [`this could not be removed: ${remains}`] : ["it was removed"],
+          ...typeof unseen === "string" ? [unseen] : []
+        ];
+        stderr.write(
+          `[worktree] ${typeof remains === "string" ? "left behind" : "not certainly gone:"} ${String(worktreePath2)} (${String(branch2)}): its making did not finish, and ${accounts.join("; ")}
 `
         );
         return;
@@ -42916,9 +43214,11 @@ async function runEnsembleCli(argv, options = {}) {
     const status = error instanceof WorkflowTimeoutError ? "timed-out" : error instanceof WorkflowInterruptedError ? "interrupted" : "failed";
     terminalError = error instanceof SingleAgentFailedError && error.failure !== null ? error.failure : describeError(error);
     finalRecord = { status, exitCode: error instanceof WorkflowInterruptedError ? error.exitCode : 1, result: null };
+    const lastAgentRecord = runtime?.lastAgentRecord?.() ?? null;
     const diagnosis = presentTerminalError(error, {
       archiveDir: runRecordWriter?.archiveDir ?? null,
-      lastAgentRecord: runtime?.lastAgentRecord?.() ?? null
+      lastAgentRecord,
+      agentRecordFile: lastAgentRecord === null ? null : writtenAgentRecordFile(runtime, lastAgentRecord.id)
     });
     stderr.write(`${diagnosis ?? formatError2(error)}
 `);
@@ -43020,6 +43320,9 @@ function workerOutcomes(progress, runtime) {
   const totals = progress.snapshot().totals;
   return { done: totals.done, failed: totals.failed, cutShort: 0, unsettled: totals.active + totals.queued };
 }
+function writtenAgentRecordFile(runtime, agentId) {
+  return runtime?.agentRecordFile?.(agentId) ?? null;
+}
 function completedDirectAgentWithNull(runtime) {
   const completed = runtime.completedOutputs?.() ?? [];
   return completed.some((agent) => agent.output === null);
@@ -43039,7 +43342,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path27.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path28.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat9(requestedCwd)).isDirectory();
@@ -43051,7 +43354,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path27.join(cwd, "<ensemble-agent>"),
+      workflowPath: path28.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -43063,7 +43366,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path27.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path28.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -43079,7 +43382,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path27.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path28.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -43353,7 +43656,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat9(path27.resolve(cwd, "run"));
+      await stat9(path28.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -43448,7 +43751,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed.values.schema.startsWith("@") ? path27.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
+      const source = parsed.values.schema.startsWith("@") ? path28.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -43737,10 +44040,10 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path27.resolve(cwd, filename);
+    const filePath = path28.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
-      source = await readFile14(filePath, "utf8");
+      source = await readFile15(filePath, "utf8");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
@@ -43999,7 +44302,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path27.resolve(scriptPath);
+  const absolutePath = path28.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -44131,7 +44434,7 @@ function isError(error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path28.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path29.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

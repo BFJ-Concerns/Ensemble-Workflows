@@ -282,9 +282,9 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
 });
 
 test("a refused credential the machine declares is named before any sign-in, and never offered to Claude as one", () => {
-  const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, lean = false) => diagnoseAttemptFailure(evidence({
+  const refusal = (engine: AttemptFailureEvidence["engine"], file: string | null, { lean = false, certain = engine === "claude" } = {}) => diagnoseAttemptFailure(evidence({
     engine, lean, failure: { kind: "engine-error", message: "HTTP 401: invalid credentials" },
-    credentials: [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file }]
+    credentials: [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file, certain }]
   }));
   for (const file of ["~/keys/gateway", null]) {
     for (const [engine, step] of [["codex", "codex login"], ["opencode", "opencode auth login"], ["zcode", "in ZCode"], ["agy", "Run `agy`"]] as const) {
@@ -298,7 +298,9 @@ test("a refused credential the machine declares is named before any sign-in, and
     assert.ok(message.includes(`worker_environment.claude.GATEWAY_KEY (${file === null ? "written inline" : `read from ${file}`})`));
     assert.doesNotMatch(message, /auth login/);
   }
-  const lean = refusal("opencode", null, true).message;
+  assert.match(refusal("claude", "/keys/headers", { certain: false }).message, /GATEWAY_KEY \(read from .*Otherwise: Run `claude auth login`/,
+    "headers Claude Code sends beside its own sign-in");
+  const lean = refusal("opencode", null, { lean: true }).message;
   assert.match(lean, /worker_environment\.opencode\.GATEWAY_KEY.*Otherwise: Drop `lean` from the call/);
   assert.doesNotMatch(lean, /auth login/);
 });

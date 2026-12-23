@@ -67,7 +67,7 @@ import {
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
 import { boundedEvidence, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
-import { EngineResourceGate } from "./resource-preflight.js";
+import { EngineResourceGate, ResourcePreflightRefusedError } from "./resource-preflight.js";
 
 import type { HoldDecision } from "./holds.js";
 import {
@@ -2327,7 +2327,7 @@ export class EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...(liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event: unknown) => enqueue(async () => {
-            const path = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event));
+            const path = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event, "transcript"));
             if (path != null) this.progress.noteAgentTranscript(agentId, path);
           })
         } : liveTranscript?.held === "engine" ? {
@@ -2350,13 +2350,14 @@ export class EnsembleRuntime {
           }
         } : {})
       });
-      // A failure is masked whole. An answer is the worker's own and stays
-      // as given; its transcript can still hold a refusal the engine retried.
-      result = result.attemptFailure !== undefined ? maskDeclaredValues(engine, result)
-        : result.transcripts === undefined ? result : { ...result, transcripts: maskDeclaredValues(engine, result.transcripts) };
+      // An answer is the worker's own and stays as given; its transcript can
+      // still hold a refusal the engine retried. A failure is masked once it
+      // is classified (`#recordOperationalFailure`).
+      if (result.attemptFailure === undefined && result.transcripts !== undefined) {
+        result = { ...result, transcripts: maskDeclaredValues(engine, result.transcripts, "transcript") };
+      }
       return result;
     } catch (error) {
-      maskDeclaredValues(engine, error);
       result = failedTurnResultOf(error) ?? undefined;
       if (result === undefined && error instanceof Error &&
         (observedUsage.length > 0 || observedModel !== null || observedEffort !== null)) {
@@ -3129,7 +3130,7 @@ export class EnsembleRuntime {
     if (result.attemptFailure === undefined) {
       return undefined;
     }
-    const failure = diagnoseAttemptFailure({
+    const diagnosed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
@@ -3137,11 +3138,13 @@ export class EnsembleRuntime {
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
-    if (failure.kind === "effort-rejected") {
+    if (diagnosed.kind === "effort-rejected") {
       delete result.resolvedEffort;
       record.resolvedEffort = null;
     }
-    const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
+    const classification = this.#classify(attempts.target.engine, diagnosed, null, result.diagnostics);
+    const failure = maskQuotedDiagnostic(attempts.target.engine, diagnosed, result.attemptFailure.message);
+    result = maskDeclaredValues(attempts.target.engine, result, "failed");
     const refused = classification.class === "availability" && attempts.chainRemains;
     if (!refused) {
       attempts.ledger.answered += 1;
@@ -3183,16 +3186,23 @@ export class EnsembleRuntime {
     startedAt: number,
     attempts: TargetAttempts
   ): { refused: boolean; failure: PreviousAttemptFailure; settles: boolean } {
-    // An error met before the attempt ran, in a probe of the engine, comes here directly.
-    maskDeclaredValues(attempts.target.engine, error);
-    const observed = diagnoseAttemptFailure({
+    const raw = failureFromError(error);
+    const diagnosed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
-      failure: failureFromError(error),
+      failure: raw,
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
+    // Settled before masking, which must not touch a word they are read from.
+    const settlement = this.#runSettlementCause(error);
+    const classification = this.#classify(
+      attempts.target.engine, settlement ?? diagnosed, appServerDiagnosticOf(error), failedTurnResultOf(error)?.diagnostics);
+    // A denied directory is Ensemble's own finding: it quotes the setting to mend, and no provider.
+    const quotesProvider = !(error instanceof ResourcePreflightRefusedError);
+    const observed = quotesProvider ? maskQuotedDiagnostic(attempts.target.engine, diagnosed, raw.message) : diagnosed;
+    if (quotesProvider) maskDeclaredValues(attempts.target.engine, error, "failed");
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
       // The route was recorded before the engine found it did not hold.
@@ -3214,10 +3224,8 @@ export class EnsembleRuntime {
     // describes the run's exit and not the attempt's cause. The cause
     // the runtime knows is named as the failure, and the observation is
     // kept beside it rather than published as the reason.
-    const settlement = this.#runSettlementCause(error);
     const failure = settlement ?? observed;
     const appServerDiagnostic = appServerDiagnosticOf(error);
-    const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused = settlement === null && classification.class === "availability" && attempts.chainRemains;
     // A substrate that refused before the worker existed produced no
     // answer whether or not a chain entry remains: the dispatch is
@@ -3750,6 +3758,12 @@ function recordTurnMetadata(record: RuntimeAgentRecord, result: TurnResult): voi
   if (result.stripEnforcement !== undefined && record.strip !== null) {
     record.strip = { ...record.strip, enforcement: result.stripEnforcement };
   }
+}
+
+/** A diagnosed failure with declared values masked in the engine's words, and Ensemble's own words around them left alone. */
+function maskQuotedDiagnostic<T extends { message: string }>(engine: EngineName, diagnosed: T, quoted: string): T {
+  return quoted === "" ? diagnosed
+    : { ...diagnosed, message: diagnosed.message.split(quoted).join(maskDeclaredValues(engine, quoted, "failed")) };
 }
 
 function failureFromError(error: unknown): { kind: string; message: string } {

@@ -15,11 +15,17 @@ test("no engine's failure, returned or thrown, repeats a declared key the provid
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-masking-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, "key");
-  await writeFile(file, "the value kept in a file\n");
+  await writeFile(file, "kept123\n");
   for (const engine of ["codex", "claude", "opencode", "agy", "zcode"] as const) {
-    for (const [declaration, key] of [["the value written inline", "the value written inline"], [{ file }, "the value kept in a file"]] as const) {
-      const name = engine === "claude" ? "ANTHROPIC_AUTH_TOKEN" : "GATEWAY_AUTH";
-      const workerEnvironment = { [engine]: { [name]: declaration } };
+    for (const [inline, name] of [
+      ["the value written inline", "GATEWAY_AUTH"], ["abc1234", "DEMO_KEY"], ["/esHmltKP1KFX37nQa4nZg==", "DEMO_KEY"], ["local-demo-12", "GATEWAY"], ["error", "GATEWAY"],
+      [null, "DEMO_KEY"]
+    ] as const) {
+      if (engine === "claude" && name === "GATEWAY") continue;
+      const key = inline ?? "kept123";
+      const declaration = inline ?? { file };
+      const entry = engine === "claude" ? "ANTHROPIC_AUTH_TOKEN" : name;
+      const workerEnvironment = { [engine]: { [entry]: declaration } };
       readWorkerVariables(engine, workerEnvironment[engine]);
       const message = `HTTP 401: Invalid API key: ${key}`;
       const adapter = new ChainEngine(engine, [
@@ -39,9 +45,11 @@ test("no engine's failure, returned or thrown, repeats a declared key the provid
         assert.equal(attempts.length, 2);
         for (const { failure } of attempts) {
           assert.equal(failure?.kind, "authentication-failure");
-          assert.ok(failure?.message.endsWith(`Invalid API key: <worker_environment.${engine}.${name}>`), failure?.message);
+          assert.ok(failure?.message.includes(`worker_environment.${engine}.${entry} (`), failure?.message);
+          assert.ok(failure?.message.endsWith(`Invalid API key: <worker_environment.${engine}.${entry}>`), failure?.message);
         }
-        assert.ok(!JSON.stringify([attempts, events, adapter.dispatches]).includes(key), engine);
+        // An ordinary word stays where it is no quotation, as in the name of a class.
+        if (key !== "error") assert.ok(!JSON.stringify([attempts, events, adapter.dispatches]).includes(key), `${engine} ${key}`);
       } finally {
         await runtime.close();
       }
@@ -65,14 +73,40 @@ test("a worker's answer is given as it stands, whatever it holds", async () => {
 test("a key is masked inside a header, inside JSON and after its file is replaced, and an ordinary word is not", () => {
   const [first, second, quoted] = ["first-of-two-shared-keys", "second-key-in-the-file", 'a "quoted" key value'];
   readWorkerVariables("claude", { ANTHROPIC_API_KEY: first });
-  readWorkerVariables("codex", { SHARED_KEY: first, HEADER_AUTH: `Bearer ${second}`, QUOTED_KEY: quoted, UNUSED_KEY: "unused", HOME_KEY: "/keys/for/codex" });
+  readWorkerVariables("codex", { SHARED_KEY: first, HEADER_AUTH: `Bearer ${second}`, QUOTED_KEY: quoted, UNUSED_KEY: "unused", HOME_KEY: "/tmp" });
   readWorkerVariables("codex", { SHARED_KEY: "a key that replaced it" });
-  assert.equal(maskDeclaredValues("codex", `${first} ${second}`), "<worker_environment.codex.SHARED_KEY> <worker_environment.codex.HEADER_AUTH>");
-  assert.equal(maskDeclaredValues("claude", first), "<worker_environment.claude.ANTHROPIC_API_KEY>");
-  assert.equal(maskDeclaredValues("codex", JSON.stringify({ data: JSON.stringify({ quoted }) })).includes("quoted\\\\\\\" key"), false);
-  assert.equal(maskDeclaredValues("codex", "unused, read from /keys/for/codex"), "unused, read from /keys/for/codex");
+  assert.equal(maskDeclaredValues("codex", `${first} ${second}`, "failed"), "<worker_environment.codex.SHARED_KEY> <worker_environment.codex.HEADER_AUTH>");
+  assert.equal(maskDeclaredValues("claude", first, "failed"), "<worker_environment.claude.ANTHROPIC_API_KEY>");
+  assert.equal(maskDeclaredValues("codex", JSON.stringify({ data: JSON.stringify({ quoted }) }), "failed").includes("quoted\\\\\\\" key"), false);
+  assert.equal(maskDeclaredValues("codex", "unused_1, read from /tmp", "failed"), "unused_1, read from /tmp");
   const error = attachAppServerDiagnostic(new Error(`outer ${first}`, { cause: new Error(first) }),
     { code: null, httpStatusCode: null, message: first, payload: first });
-  assert.equal(maskDeclaredValues("codex", error), error);
+  assert.equal(maskDeclaredValues("codex", error, "failed"), error);
   assert.ok(![error.message, error.stack, (error.cause as Error).message, JSON.stringify(appServerDiagnosticOf(error))].join().includes(first));
+});
+
+test("a credential inside a header or an address is masked by itself", () => {
+  readWorkerVariables("claude", { ANTHROPIC_CUSTOM_HEADERS: "X-Trace-Id: test\nX-Api-Key:demo-long-key-123456789\nAuthorization: Bearer brief77" });
+  readWorkerVariables("opencode", { BASE_URL: "https://user:pass-word9@gateway.example/v1?api_key=in-the-query" });
+  const headers = "<worker_environment.claude.ANTHROPIC_CUSTOM_HEADERS>";
+  assert.equal(maskDeclaredValues("claude", "demo-long-key-123456789 brief77 test", "failed"), `${headers} ${headers} test`);
+  assert.doesNotMatch(maskDeclaredValues("opencode", "pass-word9 in-the-query", "transcript"), /pass-word9|in-the-query/);
+});
+
+test("the key in a configuration given as JSON is masked, and the words of a setting's text are not", () => {
+  readWorkerVariables("opencode", {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { p: { npm: "@ai-sdk/openai-compatible", options: { apiKey: "json-key-1" } }, q: { options: { apiKey: "{env:OTHER}" } } } }),
+    GREETING: "RESOURCE_EXHAUSTED is a long word"
+  });
+  assert.equal(maskDeclaredValues("opencode", "json-key-1 @ai-sdk/openai-compatible {env:OTHER} RESOURCE_EXHAUSTED", "failed"),
+    "<worker_environment.opencode.OPENCODE_CONFIG_CONTENT> @ai-sdk/openai-compatible {env:OTHER} RESOURCE_EXHAUSTED");
+});
+
+test("masking leaves the structure of JSON whole, and a transcript the words of an ordinary setting", () => {
+  readWorkerVariables("zcode", { LEVEL: "assistant", GATEWAY_KEY: "result" });
+  const line = JSON.stringify({ type: "result", role: "assistant", result: 'said "result"', model: "result" });
+  const marked = JSON.stringify({ type: "result", role: "assistant", result: 'said "<worker_environment.zcode.GATEWAY_KEY>"', model: "result" });
+  assert.equal(maskDeclaredValues("zcode", `${line}\n${line}\n`, "transcript"), `${marked}\n${marked}\n`);
+  assert.equal(maskDeclaredValues("zcode", "the assistant", "transcript"), "the assistant");
+  assert.equal(maskDeclaredValues("zcode", "the assistant", "failed"), "the <worker_environment.zcode.LEVEL>");
 });

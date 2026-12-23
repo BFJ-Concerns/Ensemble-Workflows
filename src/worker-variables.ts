@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -39,19 +39,10 @@ export function valueFilePath(file: string): string | null {
   return path.isAbsolute(file) ? file : null;
 }
 
-/** The words that name a credential's variable, on any engine: `OPENAI_API_KEY`, `GATEWAY_AUTH`, `APITOKEN_2`. */
-const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT)(_|\d|$)/i;
+/** The words that name a credential, in a variable or a header: `OPENAI_API_KEY`, `GATEWAY_AUTH`, `X-Access-Token`. */
+const CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)([_-]|\d|$)/i;
 
-/** An inline value that shows itself to be an address, a path, a number or a switch, and so no key. */
-const PLAIN_SETTING = /^([a-z][a-z0-9+.-]*:\/\/.*|(~|\.{0,2})\/.*|[\d.]+|true|false)$/i;
-
-/** The length at which a value under a name that says nothing is taken for a key. */
-const KEY_LENGTH = 16;
-
-/** The length below which a value is too ordinary a string to replace wherever it appears. */
-const MASKED_LENGTH = 8;
-
-/** The variables Claude Code signs its model requests with. Any other credential a Claude worker is given is for its tools. */
+/** The variables Claude Code signs its model requests with. */
 const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
@@ -61,76 +52,156 @@ const CLAUDE_CREDENTIALS: ReadonlySet<string> = new Set([
   "AWS_BEARER_TOKEN_BEDROCK"
 ]);
 
+/** Headers Claude Code sends beside whatever it signs with, one `Name: value` to a line. */
+const CLAUDE_HEADERS = "ANTHROPIC_CUSTOM_HEADERS";
+
 /** A credential declared for an engine's workers: where it is kept, and never its value. */
 export interface DeclaredCredential {
   /** The declaration, as a `worker_environment` key. */
   entry: string;
   /** The file the value is read from, as declared; null for a value written inline. */
   file: string | null;
+  /** Whether the engine is known to sign with it. Otherwise the provider may read another entry, or none. */
+  certain: boolean;
 }
 
 /**
  * The declarations that may be the credential an engine's workers sign their
- * model requests with. Claude Code fixes those variables' names, and also
- * sends whatever headers `ANTHROPIC_CUSTOM_HEADERS` holds. On the other
- * engines the model provider's own configuration chooses the name, which can
- * be anything, so every declaration that could be a credential is returned
- * (`mayBeCredential`), and one of them may serve a worker's tools instead. A
- * variable declared empty supplies nothing.
+ * model requests with, the likeliest first. Claude Code fixes those
+ * variables' names; a gateway may also read a credential from the headers it
+ * is told to send. On the other engines the model provider's own
+ * configuration chooses the variable and can call it anything, so every
+ * declaration is returned that is not plainly some other setting. A variable
+ * declared empty supplies nothing.
  */
 export function declaredCredentials(
   engine: EngineName,
   declared: Readonly<Record<string, WorkerVariable>> | undefined
 ): DeclaredCredential[] {
-  return Object.entries(declared ?? {})
-    .filter(([name, value]) => value !== "" && (engine === "claude" ? isClaudeCredential(name, value) : mayBeCredential(name, value)))
-    .map(([name, value]) => ({ entry: entryOf(engine, name), file: typeof value === "string" ? null : value.file }));
+  const found = Object.entries(declared ?? {})
+    .filter(([name, declaration]) => {
+      if (declaration === "") return false;
+      if (engine !== "claude") return isLikelyCredential(name, declaration) || !isPlainSetting(declaration as string);
+      return CLAUDE_CREDENTIALS.has(name) || (name === CLAUDE_HEADERS && sendsCredentialHeader(entryOf(engine, name), declaration));
+    });
+  const likely = found.filter(([name, declaration]) => isLikelyCredential(name, declaration));
+  return [...likely, ...found.filter((candidate) => !likely.includes(candidate))].map(([name, declaration]) => ({
+    entry: entryOf(engine, name),
+    file: typeof declaration === "string" ? null : declaration.file,
+    certain: CLAUDE_CREDENTIALS.has(name) && engine === "claude"
+  }));
 }
 
-function isClaudeCredential(name: string, value: WorkerVariable): boolean {
-  return CLAUDE_CREDENTIALS.has(name) ||
-    (name === "ANTHROPIC_CUSTOM_HEADERS" && (typeof value !== "string" || /^\s*[\w-]*(authorization|api-?key|token)\s*:/im.test(value)));
+/** Whether a declaration's name says it is a credential, or its value is kept in a file as a credential should be. */
+function isLikelyCredential(name: string, declaration: WorkerVariable): boolean {
+  return typeof declaration !== "string" || CREDENTIAL_NAME.test(name);
 }
 
-/**
- * Whether a declaration could hold a credential: its name says so, its value
- * is kept in a file, or its value is as long as a key and is not plainly
- * some other setting.
- */
-function mayBeCredential(name: string, value: WorkerVariable): boolean {
-  return typeof value !== "string" || CREDENTIAL_NAME.test(name) || (value.length >= KEY_LENGTH && !PLAIN_SETTING.test(value));
+/** Whether a value is plainly a switch, a small number, a path or an address with no credential in it. */
+function isPlainSetting(value: string): boolean {
+  return /^(true|false|\d{1,5})$/i.test(value) || isPath(value) || (isUrl(value) && urlCredentials(value).length === 0);
+}
+
+/** A key can start with a slash too, as base64 does, so an absolute path is one that is there. */
+function isPath(value: string): boolean {
+  return /^(~|\.{1,2})\//.test(value) || (value.startsWith("/") && existsSync(value));
+}
+
+function isUrl(value: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(value);
+}
+
+/** The password and the credential parameters written into an address. */
+function urlCredentials(value: string): string[] {
+  if (!URL.canParse(value)) return [];
+  const url = new URL(value);
+  return [url.password, ...[...url.searchParams].filter(([name]) => CREDENTIAL_NAME.test(name)).map(([, parameter]) => parameter)]
+    .filter((part) => part !== "");
+}
+
+/** The credentials among the headers in a value; none where the value is not a list of headers. */
+function headerCredentials(value: string): string[] {
+  return value.split(/\r?\n/).flatMap((line) => {
+    const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
+    // A header under a gateway's own name is told by a value with the make of a key.
+    return name !== undefined && sent !== undefined &&
+      (CREDENTIAL_NAME.test(name) || (/^\S{8,}$/.test(sent) && /\d/.test(sent)) || /^\S{16,}$/.test(sent)) ? [sent] : [];
+  });
+}
+
+/** The credentials among the fields of a value that is JSON, as opencode's configuration is when a variable holds it. */
+function jsonCredentials(value: string): string[] {
+  if (!/^\s*[{[]/.test(value)) return [];
+  const found: string[] = [];
+  try {
+    JSON.parse(value, (field, item: unknown) => {
+      // `{env:NAME}` and `{file:path}` say where opencode finds the key.
+      if (typeof item === "string" && CREDENTIAL_NAME.test(field) && !item.startsWith("{")) found.push(item);
+      return item;
+    });
+  } catch {
+    return [];
+  }
+  return found;
+}
+
+/** The key in a value that has its scheme before it, `Bearer <key>`. */
+function afterScheme(value: string): string[] {
+  const [, key] = /^(?:bearer|basic|token|key|apikey|digest)\s+(\S+)$/i.exec(value.trim()) ?? [];
+  return key === undefined ? [] : [key];
+}
+
+/** Judged for a file by what its workers were last given from it, and assumed where nothing has been read. */
+function sendsCredentialHeader(entry: string, declaration: WorkerVariable): boolean {
+  const value = typeof declaration === "string" ? declaration : lastRead.get(entry);
+  return value === undefined || headerCredentials(value).length > 0;
 }
 
 function entryOf(engine: EngineName, name: string): string {
   return `worker_environment.${engine}.${name}`;
 }
 
-/** A credential value a worker has been given, and the `worker_environment` key that declares it. */
-interface CredentialReading {
+/** A value a worker has been given that may be a credential, and the `worker_environment` key that declares it. */
+export interface CredentialReading {
   engine: EngineName;
   entry: string;
-  value: string;
+  /** The value, then each part of it that a provider could quote as the key. */
+  values: string[];
+  /** False where the declaration may well be an ordinary setting, by its name and its length. */
+  likely: boolean;
 }
 
 /**
- * Every credential value this process has given a worker. A key file can be
+ * Every such value this process has given a worker. A key file can be
  * replaced while a worker still holds the key it was started with, so the
  * values are remembered as they are read.
  */
 const readings = new Map<string, CredentialReading>();
+/** The value last read for each entry. */
+const lastRead = new Map<string, string>();
 
-/** The credential values given to workers so far, `engine`'s own last, so that its entry names a value several engines share. */
-export function credentialReadings(engine: EngineName): CredentialReading[] {
-  const all = [...readings.values()];
-  return [...all.filter((reading) => reading.engine !== engine), ...all.filter((reading) => reading.engine === engine)];
+/** The credential values given to workers so far. Only ever added to. */
+export function credentialReadings(): ReadonlyMap<string, CredentialReading> {
+  return readings;
 }
 
-function rememberCredential(engine: EngineName, name: string, declared: WorkerVariable, value: string): void {
-  if (value.length >= MASKED_LENGTH && !PLAIN_SETTING.test(value) &&
-      (mayBeCredential(name, declared) || (engine === "claude" && isClaudeCredential(name, declared)))) {
-    const entry = entryOf(engine, name);
-    readings.set(`${entry}\0${value}`, { engine, entry, value });
-  }
+/** The length from which a value under a name that says nothing is likely a key. */
+const KEY_LENGTH = 16;
+
+function rememberCredential(engine: EngineName, name: string, declaration: WorkerVariable, value: string): void {
+  const entry = entryOf(engine, name);
+  lastRead.set(entry, value);
+  const key = `${entry}\0${value}`;
+  const known = readings.get(key);
+  const named = isLikelyCredential(name, declaration);
+  if (known?.likely === true || value === "" || /^(true|false)$/i.test(value) || isPath(value)) return;
+  const within = [...headerCredentials(value), ...jsonCredentials(value), ...(isUrl(value) ? urlCredentials(value) : [])];
+  if (within.length === 0 && (isUrl(value) || (!named && isPlainSetting(value)))) return;
+  const likely = named || within.length > 0 || value.length >= KEY_LENGTH;
+  const values = [value, ...within];
+  // Several words under a credential's name can be a key and what goes with it; under any other name they are text.
+  const words = named && within.length === 0 && /\s/.test(value) ? value.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  readings.set(key, { engine, entry, values: [...new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 
 /**

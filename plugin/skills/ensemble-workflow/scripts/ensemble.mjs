@@ -15912,7 +15912,7 @@ function assertValidRaiseHoldOptions(options) {
 }
 
 // src/worker-variables.ts
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path4 from "node:path";
 function readWorkerVariables(engine, declared) {
@@ -15926,10 +15926,7 @@ function valueFilePath(file) {
   if (file.startsWith("~/")) return path4.join(homedir2(), file.slice(2));
   return path4.isAbsolute(file) ? file : null;
 }
-var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT)(_|\d|$)/i;
-var PLAIN_SETTING = /^([a-z][a-z0-9+.-]*:\/\/.*|(~|\.{0,2})\/.*|[\d.]+|true|false)$/i;
-var KEY_LENGTH = 16;
-var MASKED_LENGTH = 8;
+var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)([_-]|\d|$)/i;
 var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
@@ -15938,28 +15935,86 @@ var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
   "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
   "AWS_BEARER_TOKEN_BEDROCK"
 ]);
+var CLAUDE_HEADERS = "ANTHROPIC_CUSTOM_HEADERS";
 function declaredCredentials(engine, declared) {
-  return Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? isClaudeCredential(name, value) : mayBeCredential(name, value))).map(([name, value]) => ({ entry: entryOf(engine, name), file: typeof value === "string" ? null : value.file }));
+  const found = Object.entries(declared ?? {}).filter(([name, declaration]) => {
+    if (declaration === "") return false;
+    if (engine !== "claude") return isLikelyCredential(name, declaration) || !isPlainSetting(declaration);
+    return CLAUDE_CREDENTIALS.has(name) || name === CLAUDE_HEADERS && sendsCredentialHeader(entryOf(engine, name), declaration);
+  });
+  const likely = found.filter(([name, declaration]) => isLikelyCredential(name, declaration));
+  return [...likely, ...found.filter((candidate) => !likely.includes(candidate))].map(([name, declaration]) => ({
+    entry: entryOf(engine, name),
+    file: typeof declaration === "string" ? null : declaration.file,
+    certain: CLAUDE_CREDENTIALS.has(name) && engine === "claude"
+  }));
 }
-function isClaudeCredential(name, value) {
-  return CLAUDE_CREDENTIALS.has(name) || name === "ANTHROPIC_CUSTOM_HEADERS" && (typeof value !== "string" || /^\s*[\w-]*(authorization|api-?key|token)\s*:/im.test(value));
+function isLikelyCredential(name, declaration) {
+  return typeof declaration !== "string" || CREDENTIAL_NAME.test(name);
 }
-function mayBeCredential(name, value) {
-  return typeof value !== "string" || CREDENTIAL_NAME.test(name) || value.length >= KEY_LENGTH && !PLAIN_SETTING.test(value);
+function isPlainSetting(value) {
+  return /^(true|false|\d{1,5})$/i.test(value) || isPath(value) || isUrl(value) && urlCredentials(value).length === 0;
+}
+function isPath(value) {
+  return /^(~|\.{1,2})\//.test(value) || value.startsWith("/") && existsSync(value);
+}
+function isUrl(value) {
+  return /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(value);
+}
+function urlCredentials(value) {
+  if (!URL.canParse(value)) return [];
+  const url = new URL(value);
+  return [url.password, ...[...url.searchParams].filter(([name]) => CREDENTIAL_NAME.test(name)).map(([, parameter]) => parameter)].filter((part) => part !== "");
+}
+function headerCredentials(value) {
+  return value.split(/\r?\n/).flatMap((line) => {
+    const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
+    return name !== void 0 && sent !== void 0 && (CREDENTIAL_NAME.test(name) || /^\S{8,}$/.test(sent) && /\d/.test(sent) || /^\S{16,}$/.test(sent)) ? [sent] : [];
+  });
+}
+function jsonCredentials(value) {
+  if (!/^\s*[{[]/.test(value)) return [];
+  const found = [];
+  try {
+    JSON.parse(value, (field, item) => {
+      if (typeof item === "string" && CREDENTIAL_NAME.test(field) && !item.startsWith("{")) found.push(item);
+      return item;
+    });
+  } catch {
+    return [];
+  }
+  return found;
+}
+function afterScheme(value) {
+  const [, key] = /^(?:bearer|basic|token|key|apikey|digest)\s+(\S+)$/i.exec(value.trim()) ?? [];
+  return key === void 0 ? [] : [key];
+}
+function sendsCredentialHeader(entry, declaration) {
+  const value = typeof declaration === "string" ? declaration : lastRead.get(entry);
+  return value === void 0 || headerCredentials(value).length > 0;
 }
 function entryOf(engine, name) {
   return `worker_environment.${engine}.${name}`;
 }
 var readings = /* @__PURE__ */ new Map();
-function credentialReadings(engine) {
-  const all = [...readings.values()];
-  return [...all.filter((reading) => reading.engine !== engine), ...all.filter((reading) => reading.engine === engine)];
+var lastRead = /* @__PURE__ */ new Map();
+function credentialReadings() {
+  return readings;
 }
-function rememberCredential(engine, name, declared, value) {
-  if (value.length >= MASKED_LENGTH && !PLAIN_SETTING.test(value) && (mayBeCredential(name, declared) || engine === "claude" && isClaudeCredential(name, declared))) {
-    const entry = entryOf(engine, name);
-    readings.set(`${entry}\0${value}`, { engine, entry, value });
-  }
+var KEY_LENGTH = 16;
+function rememberCredential(engine, name, declaration, value) {
+  const entry = entryOf(engine, name);
+  lastRead.set(entry, value);
+  const key = `${entry}\0${value}`;
+  const known = readings.get(key);
+  const named = isLikelyCredential(name, declaration);
+  if (known?.likely === true || value === "" || /^(true|false)$/i.test(value) || isPath(value)) return;
+  const within = [...headerCredentials(value), ...jsonCredentials(value), ...isUrl(value) ? urlCredentials(value) : []];
+  if (within.length === 0 && (isUrl(value) || !named && isPlainSetting(value))) return;
+  const likely = named || within.length > 0 || value.length >= KEY_LENGTH;
+  const values = [value, ...within];
+  const words = named && within.length === 0 && /\s/.test(value) ? value.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
+  readings.set(key, { engine, entry, values: [.../* @__PURE__ */ new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
 }
 function inlineCredentialEntries(environment) {
   return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
@@ -20049,7 +20104,7 @@ function diagnosedCause(evidence) {
 function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
   if (credentials.length > 0) {
     const declared = credentials.map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
-    const step = engine === "claude" ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.` : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
+    const step = credentials.some(({ certain }) => certain) ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.` : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
     return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
   }
   if (engine === "opencode" && lean === true) {
@@ -31748,26 +31803,83 @@ ${previousFailureNotice(failure)}`;
 }
 
 // src/declared-value-masking.ts
-function maskDeclaredValues(engine, value) {
-  const replacements = maskedForms(engine);
-  return replacements.length === 0 ? value : mask(value, replacements, /* @__PURE__ */ new Map());
+function maskDeclaredValues(engine, value, evidence) {
+  const masking = maskingFor(engine, evidence);
+  return masking === null ? value : mask(value, masking, /* @__PURE__ */ new Map());
 }
-var KEY_LENGTH2 = 16;
-function maskedForms(engine) {
-  const forms = /* @__PURE__ */ new Map();
-  for (const { value, entry } of credentialReadings(engine)) {
-    const parts = /\s/.test(value) ? value.split(/\s+/).filter((part) => part.length >= KEY_LENGTH2) : [];
-    for (const plain of [value, ...parts]) {
-      const once = JSON.stringify(plain).slice(1, -1);
-      for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) forms.set(form, `<${entry}>`);
+var SHORTEST_MASKED = 4;
+var DISTINCTIVE_LENGTH = 8;
+var STRUCTURAL_FIELDS = /* @__PURE__ */ new Set([
+  "type",
+  "subtype",
+  "method",
+  "status",
+  "role",
+  "kind",
+  "code",
+  "name",
+  "reason",
+  "model",
+  "modelID",
+  "providerID",
+  "resolvedModel",
+  "resolvedEffort",
+  "engine",
+  "source",
+  "filename",
+  "format"
+]);
+var maskings = /* @__PURE__ */ new Map();
+function maskingFor(engine, evidence) {
+  const readings2 = credentialReadings();
+  const kept = maskings.get(`${engine} ${evidence}`);
+  if (kept?.readings === readings2.size) return kept.masking;
+  const markers = /* @__PURE__ */ new Map();
+  const distinctive = /* @__PURE__ */ new Set();
+  for (const own of [false, true]) {
+    for (const reading of readings2.values()) {
+      if (reading.engine === engine !== own || evidence === "transcript" && !reading.likely) continue;
+      for (const plain of reading.values) {
+        if (plain.length < SHORTEST_MASKED) continue;
+        const once = JSON.stringify(plain).slice(1, -1);
+        for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {
+          markers.set(form, `<${reading.entry}>`);
+          if (reading.likely && plain.length >= DISTINCTIVE_LENGTH) distinctive.add(form);
+        }
+      }
     }
   }
-  return [...forms].sort(([a], [b]) => b.length - a.length);
+  const forms = [...markers.keys()].sort((a, b) => b.length - a.length).map((form) => {
+    const literal2 = form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+    return distinctive.has(form) ? literal2 : `(?<![A-Za-z0-9_])${literal2}(?![A-Za-z0-9_])`;
+  });
+  const masking = forms.length === 0 ? null : { pattern: new RegExp(forms.join("|"), "g"), markers };
+  maskings.set(`${engine} ${evidence}`, { readings: readings2.size, masking });
+  return masking;
 }
-function mask(value, replacements, seen) {
-  if (typeof value === "string") {
-    return replacements.reduce((text, [form, marker]) => text.replaceAll(form, marker), value);
+function maskText(text, { pattern, markers }) {
+  return text.replace(pattern, (form) => markers.get(form) ?? form);
+}
+function maskString(text, masking) {
+  const masked = maskText(text, masking);
+  if (masked === text) return text;
+  const lines = text.split("\n");
+  return [text, ...lines].some(isJsonContainer) ? isJsonContainer(text) ? maskJson(text, masking) : lines.map((line) => isJsonContainer(line) ? maskJson(line, masking) : maskText(line, masking)).join("\n") : masked;
+}
+function isJsonContainer(text) {
+  if (!/^\s*[{[]/.test(text)) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
   }
+}
+function maskJson(text, masking) {
+  return JSON.stringify(mask(JSON.parse(text), masking, /* @__PURE__ */ new Map()));
+}
+function mask(value, masking, seen) {
+  if (typeof value === "string") return maskString(value, masking);
   if (typeof value !== "object" || value === null) return value;
   const done = seen.get(value);
   if (done !== void 0) return done;
@@ -31776,7 +31888,7 @@ function mask(value, replacements, seen) {
     for (const key of Object.getOwnPropertyNames(value)) {
       const property = Object.getOwnPropertyDescriptor(value, key);
       if (property?.writable !== true) continue;
-      const masked = mask(property.value, replacements, seen);
+      const masked = maskField(key, property.value, masking, seen);
       if (masked !== property.value) Object.defineProperty(value, key, { ...property, value: masked });
     }
     return value;
@@ -31784,15 +31896,18 @@ function mask(value, replacements, seen) {
   if (Array.isArray(value)) {
     const copy2 = [];
     seen.set(value, copy2);
-    for (const item of value) copy2.push(mask(item, replacements, seen));
+    for (const item of value) copy2.push(mask(item, masking, seen));
     return copy2;
   }
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return value;
   const copy = {};
   seen.set(value, copy);
-  for (const [key, item] of Object.entries(value)) copy[key] = mask(item, replacements, seen);
+  for (const [key, item] of Object.entries(value)) copy[key] = maskField(key, item, masking, seen);
   return copy;
+}
+function maskField(key, value, masking, seen) {
+  return typeof value === "string" && STRUCTURAL_FIELDS.has(key) ? value : mask(value, masking, seen);
 }
 
 // src/runtime.ts
@@ -33355,7 +33470,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event));
+            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event, "transcript"));
             if (path27 != null) this.progress.noteAgentTranscript(agentId, path27);
           })
         } : liveTranscript?.held === "engine" ? {
@@ -33378,10 +33493,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
           }
         } : {}
       });
-      result = result.attemptFailure !== void 0 ? maskDeclaredValues(engine, result) : result.transcripts === void 0 ? result : { ...result, transcripts: maskDeclaredValues(engine, result.transcripts) };
+      if (result.attemptFailure === void 0 && result.transcripts !== void 0) {
+        result = { ...result, transcripts: maskDeclaredValues(engine, result.transcripts, "transcript") };
+      }
       return result;
     } catch (error) {
-      maskDeclaredValues(engine, error);
       result = failedTurnResultOf(error) ?? void 0;
       if (result === void 0 && error instanceof Error && (observedUsage.length > 0 || observedModel !== null || observedEffort !== null)) {
         const transcript = partialTranscriptOf(error);
@@ -33990,7 +34106,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (result.attemptFailure === void 0) {
       return void 0;
     }
-    const failure = diagnoseAttemptFailure({
+    const diagnosed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
@@ -33998,11 +34114,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
-    if (failure.kind === "effort-rejected") {
+    if (diagnosed.kind === "effort-rejected") {
       delete result.resolvedEffort;
       record.resolvedEffort = null;
     }
-    const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
+    const classification = this.#classify(attempts.target.engine, diagnosed, null, result.diagnostics);
+    const failure = maskQuotedDiagnostic(attempts.target.engine, diagnosed, result.attemptFailure.message);
+    result = maskDeclaredValues(attempts.target.engine, result, "failed");
     const refused2 = classification.class === "availability" && attempts.chainRemains;
     if (!refused2) {
       attempts.ledger.answered += 1;
@@ -34037,15 +34155,25 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * the run is ending, not the target.
    */
   #recordThrownFailure(record, attempt, error, startedAt, attempts) {
-    maskDeclaredValues(attempts.target.engine, error);
-    const observed2 = diagnoseAttemptFailure({
+    const raw = failureFromError(error);
+    const diagnosed = diagnoseAttemptFailure({
       engine: attempts.target.engine,
-      failure: failureFromError(error),
+      failure: raw,
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
+    const settlement = this.#runSettlementCause(error);
+    const classification = this.#classify(
+      attempts.target.engine,
+      settlement ?? diagnosed,
+      appServerDiagnosticOf(error),
+      failedTurnResultOf(error)?.diagnostics
+    );
+    const quotesProvider = !(error instanceof ResourcePreflightRefusedError);
+    const observed2 = quotesProvider ? maskQuotedDiagnostic(attempts.target.engine, diagnosed, raw.message) : diagnosed;
+    if (quotesProvider) maskDeclaredValues(attempts.target.engine, error, "failed");
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
       record.strip = { ...record.strip, enforcement: {} };
@@ -34057,10 +34185,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (failedResult !== null) {
       recordTurnMetadata(record, failedResult);
     }
-    const settlement = this.#runSettlementCause(error);
     const failure = settlement ?? observed2;
     const appServerDiagnostic = appServerDiagnosticOf(error);
-    const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused2 = settlement === null && classification.class === "availability" && attempts.chainRemains;
     if (!refused2 && !(error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
@@ -34459,6 +34585,9 @@ function recordTurnMetadata(record, result) {
   if (result.stripEnforcement !== void 0 && record.strip !== null) {
     record.strip = { ...record.strip, enforcement: result.stripEnforcement };
   }
+}
+function maskQuotedDiagnostic(engine, diagnosed, quoted) {
+  return quoted === "" ? diagnosed : { ...diagnosed, message: diagnosed.message.split(quoted).join(maskDeclaredValues(engine, quoted, "failed")) };
 }
 function failureFromError(error) {
   return describeError(error);

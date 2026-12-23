@@ -166,8 +166,7 @@ function authenticationFailure({ engine, failure: { message: diagnostic }, lean,
   if (credentials.length > 0) {
     const declared = credentials.map(({ entry, file }) =>
       file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
-    // Only Claude Code fixes the names of the variables it signs with.
-    const step = engine === "claude"
+    const step = credentials.some(({ certain }) => certain)
       ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.`
       : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, ` +
         `correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true

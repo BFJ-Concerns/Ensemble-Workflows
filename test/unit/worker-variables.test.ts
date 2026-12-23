@@ -78,35 +78,51 @@ test("an inline value looks like a credential by its variable's name and its len
   }), ["worker_environment.claude.ANTHROPIC_AUTH_TOKEN", "worker_environment.codex.db_password"]);
 });
 
-test("a declared credential is told by the engine's own variable names, or by its name where the provider chooses it", () => {
+test("a declared credential is told by the engine's own variable names, or taken from all that could be one", () => {
   const variables = {
     ANTHROPIC_AUTH_TOKEN: { file: "~/keys/gateway" }, ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "short",
     GITHUB_TOKEN: "for-a-tool", ANTHROPIC_BASE_URL: "https://gateway", ANTHROPIC_CUSTOM_HEADERS: "X-Team: core"
   };
   assert.deepEqual(declaredCredentials("claude", variables), [
-    { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway" },
-    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null }
+    { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway", certain: true },
+    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null, certain: true }
   ]);
   for (const engine of ["codex", "opencode", "zcode", "agy"] as const) {
-    assert.deepEqual(declaredCredentials(engine, { GATEWAY_KEY: { file: "/keys/gateway" }, BASE_URL: "https://gateway", UNSET_KEY: "" }),
-      [{ entry: `worker_environment.${engine}.GATEWAY_KEY`, file: "/keys/gateway" }]);
+    assert.deepEqual(declaredCredentials(engine, { GATEWAY: "local-demo-12", DEMO_KEY: { file: "/keys/demo" }, BASE_URL: "https://gateway", UNSET_KEY: "" }), [
+      { entry: `worker_environment.${engine}.DEMO_KEY`, file: "/keys/demo", certain: false },
+      { entry: `worker_environment.${engine}.GATEWAY`, file: null, certain: false }
+    ]);
   }
   assert.deepEqual(declaredCredentials("claude", undefined), []);
-  for (const headers of ["X-Team: core\nAuthorization: Bearer abc", "x-api-key: abc", { file: "/keys/headers" }]) {
-    assert.equal(declaredCredentials("claude", { ANTHROPIC_CUSTOM_HEADERS: headers }).length, 1);
+});
+
+test("Claude's custom headers count where one could be a credential, inline and in a file, and are never certain", async (t) => {
+  const { key } = await keyFixture(t, "");
+  for (const [headers, counts] of [
+    ["X-Trace-Id: test", false], ["X-Team: core\nX-Trace-Id: test", false],
+    ["X-Trace-Id: test\nAuthorization: Bearer abc", true], ["x-api-key:abc", true], ["X-Auth: demo", true], ["X-Access-Token: abc", true],
+    ["X-Gateway: demo-long-key-123456789", true]
+  ] as const) {
+    await writeFile(key, `${headers}\n`);
+    for (const declaration of [headers, { file: key }]) {
+      const declared = { ANTHROPIC_CUSTOM_HEADERS: declaration };
+      readWorkerVariables("claude", declared);
+      assert.deepEqual(declaredCredentials("claude", declared).map(({ certain }) => certain), counts ? [false] : [], headers);
+    }
   }
 });
 
-test("a credential under any name the provider chooses is found, and a plain setting is not taken for one", () => {
+test("any entry could be the credential but one that is plainly another setting", () => {
   const named = (name: string, value: WorkerVariable) => declaredCredentials("codex", { [name]: value }).length === 1;
-  for (const name of ["GATEWAY_AUTH", "OPENAI_KEY_2", "AWS_ACCESS_KEY_ID", "GATEWAY_CREDENTIAL", "apitoken", "PROXY_AUTHORIZATION"]) {
-    assert.ok(named(name, "short"), name);
-  }
-  assert.ok(named("GATEWAY", { file: "~/keys/gateway" }), "a value kept in a file");
-  assert.ok(named("GATEWAY", "opaque-value-as-long-as-a-key"));
   for (const [name, value] of [
-    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", "/home/somebody/.codex"], ["CONFIG", "~/somewhere/else/config"],
-    ["DEADLINE", "10000000000000000"], ["LOG_LEVEL", "debug"], ["GIT_AUTHOR_NAME", "Somebody"], ["MAX_TOKENS", "4096"]
+    ["GATEWAY_AUTH", "short"], ["OPENAI_KEY_2", "short"], ["AWS_ACCESS_KEY_ID", "short"], ["PROXY_AUTHORIZATION", "true"], ["GATEWAY", { file: "~/keys/gateway" }],
+    ["GATEWAY", "local-demo-12"], ["GATEWAY", "abc1234"], ["GATEWAY", "/esHmltKP1KFX37nQa4nZg=="], ["GATEWAY", "12345678"],
+    ["GATEWAY", "https://user:pass@gateway.example"], ["GATEWAY", "https://gateway.example?api_key=abc"]
+  ] as const) {
+    assert.ok(named(name, value), JSON.stringify(value));
+  }
+  for (const [name, value] of [
+    ["BASE_URL", "https://gateway.example/v1"], ["CODEX_HOME", tmpdir()], ["CONFIG", "~/somewhere/else"], ["DEADLINE", "10000"], ["VERBOSE", "true"]
   ] as const) {
     assert.ok(!named(name, value), name);
   }

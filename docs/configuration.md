@@ -219,28 +219,32 @@ claude authentication failed. Its workers are given the credential declared in E
 
 For Claude these variables count as its credential: `ANTHROPIC_AUTH_TOKEN`,
 `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
-`ANTHROPIC_FOUNDRY_AUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, and
-`ANTHROPIC_CUSTOM_HEADERS` where it is kept in a file or holds an authorisation,
-API key or token header. On the other engines the model provider's configuration
-chooses the variable and can call it anything, so the failure names every entry
-that could be a credential, and the engine's sign-in step follows in case the
-provider reads none of them. An entry could be one when:
+`ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. Claude Code sends
+the headers in `ANTHROPIC_CUSTOM_HEADERS` beside whatever it signs with. The
+failure names that entry too, inline or in a file, where one of its headers has
+a credential's word in its name, such as `Authorization`, `X-Api-Key` or
+`X-Auth`, or has a value without spaces that is at least 16 characters long, or
+at least 8 with a digit in it. Where it is the only entry named, the sign-in step
+follows.
 
-- its value is kept in a file;
-- its name has a part ending in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
-  `AUTH`, `AUTHORIZATION`, `CREDENTIAL`, `CREDENTIALS`, `BEARER` or `JWT`; or
-- its inline value has at least 16 characters and is not a URL, a path, a
-  number or a boolean.
-
-A variable declared as an empty string does not count on any engine.
+On the other engines the model provider's configuration chooses the variable and
+can call it anything. The failure names every entry that could be a credential,
+those named like one or kept in a file first, and the engine's sign-in step
+follows in case the provider reads none of them. Left out are an entry declared
+as an empty string and, unless its name has a credential's word in it or its
+value is kept in a file, one whose value is `true`, `false`, a number of up to
+five digits, a path that exists or starts with `~/`, `./` or `../`, or a URL
+with no credential in it.
 
 A provider can quote the key it refuses. In a failed attempt's error, evidence
-and retry, and in the transcripts Ensemble archives, Ensemble replaces the value
-of any entry that could be a credential with the entry's name, as in
-`Invalid API key: <worker_environment.codex.GATEWAY_AUTH>`. It leaves values
-shorter than 8 characters, URLs, paths, numbers and booleans as they are, and
-never alters a worker's answer. An engine's own files, such as the session
-transcripts Claude Code keeps, are outside this.
+and retry, Ensemble replaces the value of any entry that could be a credential
+with the entry's name, as in
+`Invalid API key: <worker_environment.codex.GATEWAY_AUTH>`. A credential inside a
+header, a URL or JSON is replaced by itself too. The transcripts Ensemble archives
+from other attempts lose the values of entries that are named like a credential,
+kept in a file or at least 16 characters long. A value shorter than 4 characters
+is left. A worker's answer is never altered, and an engine's own files, such as
+the session transcripts Claude Code keeps, are outside this.
 
 #### How the values reach a worker
 

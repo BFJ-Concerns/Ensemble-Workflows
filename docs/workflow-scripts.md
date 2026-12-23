@@ -1050,9 +1050,10 @@ it made stand:
 [codex] agent 3 (scan) attempt 1 failed and is being tried again — <kind>: <message>
 ```
 
-A message too long for its line is cut in the middle, at ` […] `, so that its
-cause and its advice stay; while the run is recorded, the line then ends with
-the path of the agent record that holds the whole message.
+A message too long for its line is cut in the middle, at ` […] `, and the line
+then ends with the path of the agent record that holds the whole message. Where
+no record holds it, as with `ENSEMBLE_RUN_RECORD=0`, the line carries the
+message whole, however long.
 
 A script that wants a failed call to stop the run checks for `null`.
 

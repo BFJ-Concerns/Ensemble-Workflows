@@ -66,7 +66,7 @@ import {
   WorktreeCreationError
 } from "./errors.js";
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
-import { boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
+import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
@@ -587,6 +587,8 @@ export class EnsembleRuntime {
   #eventListeners = new Set<RuntimeEventListener>();
   #completed: CompletedAgentOutput[] = [];
   #runRecorder: RunRecordWriter | null = null;
+  /** The agents whose record, as last written, reached the archive. */
+  readonly #writtenAgentRecords = new Set<number>();
   #executingAgentRecords = new Map<EngineName, Set<RuntimeAgentRecord>>();
   // Every dispatched record remains here until its own agent() call settles.
   // close() uses this to terminalise work a run ended before
@@ -1947,7 +1949,7 @@ export class EnsembleRuntime {
           const target = boundedEvidence(`${engine}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"), this.agentRecordFile(agentId));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -2134,7 +2136,7 @@ export class EnsembleRuntime {
     thrown?: unknown
   ): void {
     const failure = settledFailureAccount(agentRecord);
-    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown);
+    const diagnosis = thrown === undefined ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
     // Advancing spends no answered attempt. A terminal substrate refusal
     // also has no answer, even when no later chain entry exists.
     const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
@@ -2250,9 +2252,17 @@ export class EnsembleRuntime {
       this.progress.settleAgent(record.id, disposition,
         record.terminationCause ?? attemptedFailureAccount(record));
     }
+    this.#writtenAgentRecords.delete(record.id);
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
+      this.#writtenAgentRecords.add(record.id);
     });
+  }
+
+  /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
+  agentRecordFile(agentId: number): string | null {
+    const archiveDir = this.#runRecorder?.archiveDir;
+    return archiveDir === undefined || !this.#writtenAgentRecords.has(agentId) ? null : agentRecordFile(archiveDir, agentId);
   }
 
   /** Archive writes share one best-effort error-reporting contract. */

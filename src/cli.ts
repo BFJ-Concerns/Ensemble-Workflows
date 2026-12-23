@@ -11,7 +11,7 @@ import type { SentinelManifestAttestation, SentinelWorkerOutcomes } from "./comp
 import { assertValidFallbackOption, MAX_TIMER_DELAY_MS } from "./engine-option-validation.js";
 import { describeError, HoldTimeoutError, InvalidAgentSchemaError, PreSpawnAuthorError } from "./errors.js";
 import { answerHold, defaultHoldsDirectory, enumerateHolds, holdListingState, resolveHoldScope } from "./holds.js";
-import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError, presentTerminalError } from "./operator-diagnosis.js";
+import { boundedEvidence, boundedFailure, presentOperationalError, presentTerminalError } from "./operator-diagnosis.js";
 import { createRuntime } from "./index.js";
 import { checkWorkflowScriptPath, readWorkflowMeta, runWorkflowScript, WorkflowTimeoutError } from "./script-runner.js";
 import { StatusFileWriter } from "./status-file.js";
@@ -512,10 +512,8 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       announceRunRecord(runRecordWriter, stderr);
     }
 
-    const wholeFailure = (event: RuntimeEvent): string | null => {
-      const archiveDir = runRecordWriter?.archiveDir ?? null;
-      return archiveDir === null || typeof event.params.agentId !== "number" ? null : agentRecordFile(archiveDir, event.params.agentId);
-    };
+    const recordFileOf = (event: RuntimeEvent): string | null =>
+      typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
     runtime.onEvent((event) => {
       if (event.method === "hold/raised") {
         const holdId = String(event.params.holdId);
@@ -639,7 +637,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const attempts = typeof event.params.attempts === "number" ? event.params.attempts : 0;
         const failure = event.params.failure as { kind?: unknown; message?: unknown } | undefined;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         // A diagnosed failure (a deadline and its lever, a dead server and
         // how it died) reads as the diagnosis seam presents it — cause
         // first, detail indented beneath, the seam's own sanitisation
@@ -668,7 +666,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure as { kind?: unknown; message?: unknown } | undefined;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         stderr.write(`[${engine}] agent ${agentId}${label} attempt ${attempt} failed and is being tried again — ${kind}: ${message}\n`);
         return;
       }
@@ -686,7 +684,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           // The app-server's stderr tail is context, not an attribution of
           // its exit to whichever warning happened to be printed last.
           const raw = typeof refusal.failure?.message === "string" ? refusal.failure.message : "";
-          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), wholeFailure(event));
+          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), recordFileOf(event));
           return `${targetName(refusal.target)} (${rule}): ${kind}: ${message}`;
         });
         stderr.write(
@@ -701,7 +699,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure as { kind?: unknown; message?: unknown } | null | undefined;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         const classification = event.params.classification as { class?: unknown; rule?: unknown } | undefined;
         const failureClass = classification?.class === "output" ? "output" : "unclassified";
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
@@ -852,10 +850,12 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
     // author errors keep their clean line, and only a genuinely unknown
     // error falls through to its stack — internals as evidence, never as
     // the default surface.
+    const lastAgentRecord =
+      (runtime as { lastAgentRecord?: () => RuntimeAgentRecord | null } | null)?.lastAgentRecord?.() ?? null;
     const diagnosis = presentTerminalError(error, {
       archiveDir: runRecordWriter?.archiveDir ?? null,
-      lastAgentRecord:
-        (runtime as { lastAgentRecord?: () => RuntimeAgentRecord | null } | null)?.lastAgentRecord?.() ?? null
+      lastAgentRecord,
+      agentRecordFile: lastAgentRecord === null ? null : writtenAgentRecordFile(runtime, lastAgentRecord.id)
     });
     stderr.write(`${diagnosis ?? formatError(error)}\n`);
     exitCode = finalRecord.exitCode;
@@ -1047,6 +1047,11 @@ function workerOutcomes(progress: RunProgress | undefined, runtime: EnsembleRunt
   // never saw, which is exactly `unsettled`.
   const totals = progress.snapshot().totals;
   return { done: totals.done, failed: totals.failed, cutShort: 0, unsettled: totals.active + totals.queued };
+}
+
+/** The file that holds an agent's record, or null where none does and stderr is a failure's only account. */
+function writtenAgentRecordFile(runtime: EnsembleRuntime | null, agentId: number): string | null {
+  return (runtime as { agentRecordFile?: (agentId: number) => string | null } | null)?.agentRecordFile?.(agentId) ?? null;
 }
 
 function completedDirectAgentWithNull(runtime: EnsembleRuntime): boolean {

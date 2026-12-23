@@ -18471,8 +18471,8 @@ function presentTerminalError(error, context) {
   const [first, ...detail] = lines;
   return [first, ...detail.map((line) => `  ${line}`)].join("\n");
 }
-function presentOperationalError(error) {
-  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null });
+function presentOperationalError(error, recordFile = null) {
+  return presentTerminalError(error, { archiveDir: null, lastAgentRecord: null, agentRecordFile: recordFile });
 }
 function diagnose(error, context) {
   if (isInterrupt(error)) {
@@ -18492,18 +18492,17 @@ function diagnose(error, context) {
   if (error instanceof Error && error.name === "SingleAgentFailedError") {
     const attempts = context.lastAgentRecord?.attempts ?? [];
     const repeatsAttempt = attempts.some((attempt) => attempt.failure?.message === error.message);
-    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message)];
+    const lines = [repeatsAttempt ? "Agent failed without producing a result" : boundedFailure(error.message, context.agentRecordFile)];
     for (const attempt of attempts) {
       if (attempt.failure !== null) {
         const diagnosis = attempt.rawOutput === null ? "" : bounded(attempt.rawOutput);
         const workerDiagnosis = diagnosis === "" ? "" : `; worker diagnosis: ${diagnosis}`;
         const kind = INTERNAL_CLASS_NAME.test(attempt.failure.kind) ? "" : ` (${attempt.failure.kind})`;
-        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message)}${workerDiagnosis}`);
+        lines.push(`attempt ${attempt.attempt}${kind}: ${boundedFailure(attempt.failure.message, context.agentRecordFile)}${workerDiagnosis}`);
       }
     }
-    const record = context.lastAgentRecord;
-    if (context.archiveDir !== null && record !== null) {
-      lines.push(`full attempt evidence: ${agentRecordFile(context.archiveDir, record.id)}`);
+    if (context.agentRecordFile !== null) {
+      lines.push(`full attempt evidence: ${context.agentRecordFile}`);
     }
     return lines;
   }
@@ -18524,8 +18523,8 @@ function diagnose(error, context) {
     const diagnostic = appServerDiagnosticOf(error);
     if (diagnostic !== null) {
       const rest = payloadBesideMessage(diagnostic);
-      const payload = rest.trim().length === 0 ? "" : `; data: ${bounded(rest)}`;
-      lines.push(`server diagnostic (${String(diagnostic.code)}): ${bounded(diagnostic.message)}${payload}`);
+      const payload = rest.trim().length === 0 ? "" : `; data: ${rest}`;
+      lines.push(`server diagnostic (${String(diagnostic.code)}): ${boundedFailure(`${diagnostic.message}${payload}`, context.agentRecordFile)}`);
     }
     return lines;
   }
@@ -18596,10 +18595,10 @@ function boundedEvidence(text, limit = 400) {
 }
 var FAILURE_HEAD = 400;
 var FAILURE_TAIL = 400;
-function boundedFailure(text, whole = null) {
+function boundedFailure(text, recordFile) {
   const flat = bounded(text, Infinity);
-  if (flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
-  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} [\u2026] ${flat.slice(-FAILURE_TAIL).trimStart()}` + (whole === null ? "" : ` (whole message: ${whole})`);
+  if (recordFile === null || flat.length <= FAILURE_HEAD + FAILURE_TAIL) return flat;
+  return `${flat.slice(0, FAILURE_HEAD).trimEnd()} [\u2026] ${flat.slice(-FAILURE_TAIL).trimStart()} (whole message: ${recordFile})`;
 }
 function agentRecordFile(archiveDir, agentId) {
   return `${archiveDir}/agents/${String(agentId).padStart(6, "0")}/agent.json`;
@@ -32437,6 +32436,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   #eventListeners = /* @__PURE__ */ new Set();
   #completed = [];
   #runRecorder = null;
+  /** The agents whose record, as last written, reached the archive. */
+  #writtenAgentRecords = /* @__PURE__ */ new Set();
   #executingAgentRecords = /* @__PURE__ */ new Map();
   // Every dispatched record remains here until its own agent() call settles.
   // close() uses this to terminalise work a run ended before
@@ -33513,7 +33514,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           const target = boundedEvidence(`${engine2}/${model ?? "default"}`);
           const rule = boundedEvidence(attempt.classification?.rule ?? "unmatched");
           const kind = boundedEvidence(attempt.failure?.kind ?? "unknown");
-          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"));
+          const message = boundedFailure((attempt.failure?.message ?? "").replace(/Recent stderr:/g, "Engine stderr context:"), this.agentRecordFile(agentId));
           return `${target} (${rule}): ${kind}: ${message}`;
         });
         if (refusals.length > 0) {
@@ -33640,7 +33641,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
    */
   #announceFailure(engine, identity, agentId, agentRecord, thrown) {
     const failure = settledFailureAccount(agentRecord);
-    const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown);
+    const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
     const refusedTargets = advancesOf(agentRecord).length + (thrown instanceof SubstrateRefusedError ? 1 : 0);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
@@ -33752,9 +33753,16 @@ var EnsembleRuntime = class _EnsembleRuntime {
         record.terminationCause ?? attemptedFailureAccount(record)
       );
     }
+    this.#writtenAgentRecords.delete(record.id);
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
+      this.#writtenAgentRecords.add(record.id);
     });
+  }
+  /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
+  agentRecordFile(agentId) {
+    const archiveDir = this.#runRecorder?.archiveDir;
+    return archiveDir === void 0 || !this.#writtenAgentRecords.has(agentId) ? null : agentRecordFile(archiveDir, agentId);
   }
   /** Archive writes share one best-effort error-reporting contract. */
   async #recordArchiveWriteSafely(agentId, write) {
@@ -42523,10 +42531,7 @@ async function runEnsembleCli(argv, options = {}) {
       runtime.setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
     }
-    const wholeFailure = (event) => {
-      const archiveDir = runRecordWriter?.archiveDir ?? null;
-      return archiveDir === null || typeof event.params.agentId !== "number" ? null : agentRecordFile(archiveDir, event.params.agentId);
-    };
+    const recordFileOf = (event) => typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
     runtime.onEvent((event) => {
       if (event.method === "hold/raised") {
         const holdId = String(event.params.holdId);
@@ -42649,7 +42654,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempts = typeof event.params.attempts === "number" ? event.params.attempts : 0;
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         const diagnosis = typeof event.params.diagnosis === "string" ? event.params.diagnosis : null;
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
@@ -42669,7 +42674,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         stderr.write(`[${engine}] agent ${agentId}${label} attempt ${attempt} failed and is being tried again \u2014 ${kind}: ${message}
 `);
         return;
@@ -42686,7 +42691,7 @@ async function runEnsembleCli(argv, options = {}) {
           const kind = typeof refusal2.failure?.kind === "string" ? boundedEvidence(refusal2.failure.kind) : "unknown";
           const rule = typeof refusal2.classification?.rule === "string" ? boundedEvidence(refusal2.classification.rule) : "unmatched";
           const raw = typeof refusal2.failure?.message === "string" ? refusal2.failure.message : "";
-          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), wholeFailure(event));
+          const message = boundedFailure(raw.replace(/Recent stderr:/g, "Engine stderr context:"), recordFileOf(event));
           return `${targetName(refusal2.target)} (${rule}): ${kind}: ${message}`;
         });
         stderr.write(
@@ -42702,7 +42707,7 @@ async function runEnsembleCli(argv, options = {}) {
         const attempt = typeof event.params.attempt === "number" ? event.params.attempt : "?";
         const failure = event.params.failure;
         const kind = typeof failure?.kind === "string" ? failure.kind : "unknown";
-        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, wholeFailure(event)) : "";
+        const message = typeof failure?.message === "string" ? boundedFailure(failure.message, recordFileOf(event)) : "";
         const classification = event.params.classification;
         const failureClass = classification?.class === "output" ? "output" : "unclassified";
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
@@ -42822,9 +42827,11 @@ async function runEnsembleCli(argv, options = {}) {
     const status = error instanceof WorkflowTimeoutError ? "timed-out" : error instanceof WorkflowInterruptedError ? "interrupted" : "failed";
     terminalError = error instanceof SingleAgentFailedError && error.failure !== null ? error.failure : describeError(error);
     finalRecord = { status, exitCode: error instanceof WorkflowInterruptedError ? error.exitCode : 1, result: null };
+    const lastAgentRecord = runtime?.lastAgentRecord?.() ?? null;
     const diagnosis = presentTerminalError(error, {
       archiveDir: runRecordWriter?.archiveDir ?? null,
-      lastAgentRecord: runtime?.lastAgentRecord?.() ?? null
+      lastAgentRecord,
+      agentRecordFile: lastAgentRecord === null ? null : writtenAgentRecordFile(runtime, lastAgentRecord.id)
     });
     stderr.write(`${diagnosis ?? formatError2(error)}
 `);
@@ -42925,6 +42932,9 @@ function workerOutcomes(progress, runtime) {
   }
   const totals = progress.snapshot().totals;
   return { done: totals.done, failed: totals.failed, cutShort: 0, unsettled: totals.active + totals.queued };
+}
+function writtenAgentRecordFile(runtime, agentId) {
+  return runtime?.agentRecordFile?.(agentId) ?? null;
 }
 function completedDirectAgentWithNull(runtime) {
   const completed = runtime.completedOutputs?.() ?? [];

@@ -166,6 +166,9 @@ const SETTLED_CONFIRMATION_POLLS = 5;
 /** How long an interrupted turn may take to show as interrupted before it is followed to its end instead. */
 const INTERRUPTION_BOUND_MS = 10_000;
 
+/** Consecutive roster reads that must find a session idle before an interrupted turn that left no row of its own is taken as over. */
+const INTERRUPTED_REST_POLLS = 2;
+
 /** Where a message still queued behind earlier work reached the model: past every entry so far, so none of them answers it. */
 const NOT_YET_RECEIVED = Infinity;
 
@@ -264,7 +267,7 @@ interface PendingSubmission extends Submission {
  *   Code cleaned it of characters that do not show, the attempt fails as
  *   `claude-prompt-altered` instead, which settles the call: every copy
  *   would be cleaned alike. A held session's turn on the cleaned text is
- *   interrupted, not followed.
+ *   interrupted, not followed, and the session takes its next message.
  * - **Without the valve** (no tmux), correction degrades to a fresh re-dispatch
  *   whose prompt carries the prior failure; the engine never depends on the valve.
  * - **Operational failures** (dispatch died, poll timed out, blocked past the
@@ -845,7 +848,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    *   by its failure, which ends the turn with it.
    * - The receipt differs only by characters Claude Code cleaned out →
    *   `ClaudePromptAlteredError`, once a held session's turn on the cleaned
-   *   text has been interrupted.
+   *   text has been interrupted, or its time to end has run out.
    * - The receipt is missing at the deadline → `ClaudeDeliveryError`, with
    *   the submission left pending: it may yet land, so the next attempt
    *   reads its receipt again before sending (`#accountForPending`).
@@ -932,7 +935,6 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
       await this.#endDifferingTurn(handle, submission, failure, observers);
-      this.#pending = null;
     }
     throw failure;
   }
@@ -955,23 +957,51 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * The turn's work is wanted by no one. Where the call settles on the
    * failure, nothing is gained by waiting, so the turn is interrupted; where
    * a retry follows, or the interruption does not take, it is followed to
-   * its end.
+   * its end. The submission is accounted for once the session is at rest,
+   * with or without a reply. A cleaned message's turn that cannot be brought
+   * to rest leaves it pending for the session's next turn to account for,
+   * and does not displace the failure that names the character.
    */
   async #endDifferingTurn(
     handle: ClaudeSessionHandle, submission: Submission, failure: ClaudeWorkerError, observers: AttemptObservers
   ): Promise<void> {
-    if (failure instanceof ClaudePromptAlteredError && this.#controlPlane.interrupt !== undefined) {
-      await this.#controlPlane.interrupt(handle);
-      const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
-      do {
-        this.#assertOpen();
-        const transcript = await this.#tryReadTranscript(handle, observers);
-        if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) ||
-          this.#answered(transcript.entries, this.#collectionMark))) return;
-        await this.#pollDelay();
-      } while (Date.now() < deadline);
+    const settles = failure instanceof ClaudePromptAlteredError;
+    if (!settles || !await this.#interruptTurn(handle, submission, observers)) {
+      try {
+        await this.#runToCompletion(handle, this.#collectionMark, observers);
+      } catch (error) {
+        if (!(error instanceof ClaudeCollectionError)) {
+          if (settles && error instanceof ClaudeWorkerError) return;
+          throw error;
+        }
+      }
     }
-    await this.#runToCompletion(handle, this.#collectionMark, observers);
+    this.#pending = null;
+  }
+
+  /**
+   * Interrupt the turn a held session is running on `submission`, and say
+   * whether it ended. Claude Code records an interruption only once the
+   * worker has written some of its reply. Before that it writes no row and
+   * puts the message back in its prompt, where the next message replaces it
+   * (2.1.357), so the roster's word that the session is idle counts too.
+   */
+  async #interruptTurn(handle: ClaudeSessionHandle, submission: Submission, observers: AttemptObservers): Promise<boolean> {
+    if (this.#controlPlane.interrupt === undefined) return false;
+    await this.#controlPlane.interrupt(handle);
+    const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
+    let idlePolls = 0;
+    do {
+      this.#assertOpen();
+      const transcript = await this.#tryReadTranscript(handle, observers);
+      if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) ||
+        this.#answered(transcript.entries, this.#collectionMark))) return true;
+      const status = await this.#controlPlane.poll(handle);
+      idlePolls = status.present && status.status === "idle" && status.waitingFor === undefined ? idlePolls + 1 : 0;
+      if (idlePolls >= INTERRUPTED_REST_POLLS) return true;
+      await this.#pollDelay();
+    } while (Date.now() < deadline);
+    return false;
   }
 
   /**
@@ -1075,7 +1105,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    *   that one attempt covers one stretch of the transcript.
    *
    * The submission stays pending if following its turn fails, so the next
-   * attempt accounts for it again instead of sending on top of it.
+   * attempt accounts for it again instead of sending on top of it. A session
+   * that came to rest without answering it has nothing left to follow, so
+   * it is dropped there.
    */
   async #accountForPending(
     handle: ClaudeSessionHandle,
@@ -1106,11 +1138,16 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       }
       if (receipt.state === "differing" && this.#deliveryFailure instanceof ClaudePromptAlteredError) {
         await this.#endDifferingTurn(handle, pending, this.#deliveryFailure, observers);
-        this.#pending = null;
         throw this.#deliveryFailure;
       }
     }
-    const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
+    let transcript: TranscriptFile;
+    try {
+      transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
+    } catch (error) {
+      if (error instanceof ClaudeCollectionError) this.#pending = null;
+      throw error;
+    }
     this.#pending = null;
     if (receipt.state !== "differing" && pending.answersTurn && this.#turn === "verified" && this.#deliveryFailure === null) {
       return this.#buildResult(handle, transcript, this.#collectionMark);

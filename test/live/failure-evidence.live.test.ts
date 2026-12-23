@@ -25,10 +25,8 @@ const OBSERVATION_MS = 150_000;
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
 
 for (const scenario of [
-  { engine: "claude", model: null, error: /claude-worker-lost: worker left the roster/ },
-  // An opencode run failure consumes its (single) attempt, so exhaustion
-  // surfaces the engine diagnostic on the failure notice.
-  { engine: "opencode", model: liveOpenCodeModel, error: /opencode run was ended by signal SIGKILL/ }
+  { engine: "claude", model: null, kind: "claude-worker-lost", account: /worker left the roster/ },
+  { engine: "opencode", model: liveOpenCodeModel, kind: "opencode-worker-lost", account: /the worker was lost/ }
 ] as const) {
   test(
     `live built CLI archives observed partial ${scenario.engine} text and reports its termination cause`,
@@ -99,17 +97,17 @@ for (const scenario of [
         // The script returned its worker's null, so the run itself
         // completed; the failure is announced on stderr and archived.
         assert.equal(result.code, 0, result.stderr);
-        assert.match(result.stderr, scenario.error);
+        assert.match(result.stderr, scenario.account);
         const agent = await recordedAgent(recordStore, `failure-evidence-${scenario.engine}`);
-        if (scenario.engine === "claude") {
-          assert.equal(agent.status, "failed");
-          assert.equal(agent.attempts[0]?.failure?.kind, "claude-worker-lost");
-        }
+        assert.equal(agent.status, "failed");
+        assert.equal(agent.attempts[0]?.failure?.kind, scenario.kind);
+        assert.match(agent.attempts[0]?.failure?.message ?? "", scenario.account);
+        // Claude's worker is stopped through its own command, which reports no signal.
+        if (scenario.engine === "opencode") assert.equal(agent.attempts[0]?.worker_exit?.signal, "SIGKILL");
         assert.ok(
           (agent.attempts[0]?.raw_output ?? "").includes(observedWorkerText),
           "The archived attempt omitted text observed from the live worker"
         );
-        assert.match(agent.attempts[0]?.failure?.message ?? "", /left the roster|SIG(?:TERM|KILL)|exit code|terminated/i);
       } catch (error) {
         testFailed = true;
         throw error;
@@ -226,6 +224,7 @@ interface RecordedAgent {
   attempts: Array<{
     raw_output: string | null;
     failure: { kind: string; message: string } | null;
+    worker_exit: { exit_code: number | null; signal: string | null } | null;
   }>;
 }
 

@@ -691,7 +691,8 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
         }, FOLLOW_UP_SETTLE_MS);
       }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
-      clearTimeout(settleFollowUp);
+      // News of a running command does not put off a notice's check.
+      if (update.kind === "tool_call" || turn.notice === null) clearTimeout(settleFollowUp);
       const { toolCallId, status } = update.body;
       const backgroundCommand = typeof toolCallId === "string" && commands.has(toolCallId);
       trackCommand(commands, update.body);
@@ -938,6 +939,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   switch (ending.kind) {
     case "replied":
       if (turn.notice !== null) {
+        evidence.text = turn.allText;
         evidence.attemptFailure = noticeFailure(turn.notice);
       } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
@@ -952,6 +954,7 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
     case "whitespace":
       throw attachPartialWorkerText(attachFailedTurnResult(new WhitespaceStreamError(), evidence), turn.allText);
     case "notice":
+      evidence.text = turn.allText;
       evidence.attemptFailure = noticeFailure(ending.notice);
       return evidence;
     case "strip-refused":

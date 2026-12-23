@@ -346,36 +346,39 @@ async function turnCounter(t: TestContext): Promise<string> {
 }
 
 /** A Codex stand-in that enforces any strip and answers every call: a chain's next entry. */
-const answeringCodex: EngineAdapter = {
+const codexAnswering = (text: string): EngineAdapter => ({
   name: "codex", concurrency: 1, schedule: (task) => task(), close: async () => undefined,
   capabilities: { skills: { route: "config", detail: "fixture" }, agents: { route: "config", detail: "fixture" } },
   createInvocation: () => ({
-    runAttempt: async (): Promise<EngineAttemptResult> => ({ text: "from codex", deltaText: "", durationMs: 1, firstDeltaMs: null, items: {}, tokenUsageEvents: [] })
+    runAttempt: async (): Promise<EngineAttemptResult> => ({ text, deltaText: "", durationMs: 1, firstDeltaMs: null, items: {}, tokenUsageEvents: [] })
   })
-};
+});
 
 const QUOTA_NOTICES = [
   "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h12m5s.",
   "You have exhausted your quota on this model.",
-  "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 3h12m5s."
+  "RESOURCE_EXHAUSTED (code 429): Resource has been used up.",
+  "You have exhausted your capacity on this model.",
+  "Your prepaid balance is insufficient."
 ];
 
 for (const text of QUOTA_NOTICES) {
   test(`an agy turn that ends in the notice ${JSON.stringify(text.slice(0, 40))} fails for availability on a text and a schema call`, async (t) => {
     const { runtime } = await scriptedRuntime(t, { counter: await turnCounter(t), turns: [[notice(text), UNMETERED], [say("Looking."), tool("t1"), notice(text)]] }, 1);
-    for (const options of [{}, { schema: { type: "string" } }]) {
+    for (const [options, before] of [[{}, ""], [{ schema: { type: "string" } }, "Looking."]] as const) {
       assert.equal(await runtime.agent("go", { engine: "agy", ...options }), null);
       const attempt = runtime.lastAgentRecord()?.attempts[0];
       assert.equal(attempt?.failure?.kind, "agy-quota-reached");
       assert.ok(attempt?.failure?.message.includes(text));
       assert.deepEqual(attempt?.classification, { class: "availability", rule: "agy.quota-reached" });
+      assert.equal(attempt?.rawOutput, `${before}\n⚠ ${text}\n`, "what the worker wrote first is kept");
     }
   });
 }
 
 test("a reached agy quota steps the call to its next chain entry", async (t) => {
   const { adapter } = await scriptedAdapter(t, { turns: [[notice(QUOTA_NOTICES[0]!), UNMETERED]] });
-  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, answeringCodex]) });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
   t.after(() => runtime.close());
   assert.equal(await runtime.agent("go", { engine: "agy", fallback: [{ engine: "codex", model: "m" }] }), "from codex");
   assert.equal(runtime.lastAgentRecord()?.attempts.length, 2, "the quota is not retried on agy");
@@ -385,13 +388,15 @@ test("agy's other notices fail the turn under rules of their own, and a worker's
   const { runtime } = await scriptedRuntime(t, {
     counter: await turnCounter(t),
     turns: [
-      [notice("Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): busy)"), UNMETERED],
+      [notice("Our servers are experiencing high traffic right now, please try again in a minute."), UNMETERED],
+      [notice("UNAVAILABLE (code 503): busy"), UNMETERED],
       [notice("INVALID_ARGUMENT (code 400): the quota project is unavailable"), UNMETERED],
       [say("⚠ The quota table is empty.")],
       [say("Checked."), say("\n⚠ The quota table is empty.\n"), say("Nothing else.")]
     ]
   }, 1);
-  for (const expected of [{ class: "availability", rule: "agy.overloaded" }, { class: "unclassified", rule: "agy.turn-error" }]) {
+  const overloaded = { class: "availability", rule: "agy.overloaded" };
+  for (const expected of [overloaded, overloaded, { class: "unclassified", rule: "agy.turn-error" }]) {
     assert.equal(await runtime.agent("go", { engine: "agy" }), null);
     assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, expected);
   }
@@ -650,7 +655,7 @@ test("an agy dispatch carrying a strip nobody prepared refuses", async (t) => {
 
 test("a stripped call steps past an agy that is not signed in", async (t) => {
   const { adapter } = await scriptedAdapter(t, { signedOut: true });
-  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, answeringCodex]) });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
   t.after(() => runtime.close());
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"], fallback: [{ engine: "codex", model: "m" }] }), "from codex");
 });
@@ -898,6 +903,26 @@ test("agy's notice in the automatic follow-up ends the attempt, though no usage 
   assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
 });
 
+test("news of a running command does not put off the check of agy's notice in a follow-up", async (t) => {
+  const agent = inProcessAgent(t, { ignoreCancel: true });
+  const adapter = new AgyEngineAdapter({ commands: agent.commands });
+  t.after(() => adapter.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const pending = adapter.createInvocation("run commands", { cwd: process.cwd() }).runAttempt({ attempt: 1 });
+  await until(() => agent.prompts.length === 1);
+  for (const toolCallId of ["short", "long"]) agent.update({ sessionUpdate: "tool_call", name: "run_command", toolCallId, status: "in_progress" });
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "short", status: "completed" });
+  agent.update(notice(QUOTA_NOTICES[1]!).update);
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "long", status: "in_progress" });
+  await flush();
+  t.mock.timers.tick(250);
+  await until(() => agent.cancels() === 1);
+  agent.update({ sessionUpdate: "tool_call_update", toolCallId: "long", status: "failed" });
+  assert.equal((await pending).attemptFailure?.kind, "agy-quota-reached");
+});
+
 for (const after of ["the message", "a follow-up"]) {
   for (const text of [QUOTA_NOTICES[1]!, "Our servers are experiencing high traffic right now, please try again in a minute.", "bad"]) {
     test(`agy's notice ${JSON.stringify(text.slice(0, 12))} in place of ${after} fails a held turn at once while a command still runs, and the command is cancelled`, async (t) => {
@@ -968,14 +993,15 @@ test("a quota agy reaches while a command runs steps a text and a schema call to
     turns: [1, 2].map(() => [command, notice(QUOTA_NOTICES[1]!), UNMETERED]),
     onCancel: [{ update: { sessionUpdate: "tool_call_update", toolCallId: "long", status: "failed" } }], counter: await turnCounter(t)
   });
-  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, answeringCodex]) });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter, codexAnswering('"from codex"')]) });
   t.after(() => runtime.close());
   const fallback = [{ engine: "codex" as const, model: "m" }];
-  assert.equal(await runtime.agent("go", { engine: "agy", fallback }), "from codex");
-  await runtime.agent("go", { engine: "agy", fallback, schema: { type: "string" } }).catch(() => undefined);
-  const attempts = runtime.lastAgentRecord()?.attempts;
-  assert.equal(attempts?.[0]?.failure?.kind, "agy-quota-reached");
-  assert.equal(attempts?.length, 2, "the schema call reached its next entry");
+  for (const [options, answer] of [[{}, '"from codex"'], [{ schema: { type: "string" } }, "from codex"]] as const) {
+    assert.equal(await runtime.agent("go", { engine: "agy", fallback, ...options }), answer);
+    const attempts = runtime.lastAgentRecord()?.attempts;
+    assert.equal(attempts?.[0]?.failure?.kind, "agy-quota-reached");
+    assert.deepEqual(attempts?.map(({ status }) => status), ["failed", "complete"]);
+  }
 });
 
 test("command completion resets the silence bound before a missing automatic follow-up", async (t) => {

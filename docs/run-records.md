@@ -1161,8 +1161,7 @@ The fields present throughout a record's lifetime are:
   diagnostic and add a recovery step to `failure.message`, which for a
   refused credential names any
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
-  first. A declared key the diagnostic quotes is replaced there, and in the
-  attempt's other evidence, by its entry's name. An explicit
+  first. An explicit
   provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
   422 is one where the provider's words or error type say that the credential
   itself is refused, as in `Invalid API key`. Both hold when the

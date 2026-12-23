@@ -15915,52 +15915,14 @@ function assertValidRaiseHoldOptions(options) {
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path4 from "node:path";
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
-}
-function withoutJsonComments(text) {
-  const string = /"(?:[^"\\]|\\.)*"/g.source;
-  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
-  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
-  return uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? "");
-}
-
-// src/worker-variables.ts
 function readWorkerVariables(engine, declared) {
-  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, declaration]) => {
-    const value = typeof declaration === "string" ? declaration : readValueFile(entryOf(engine, name), declaration.file);
-    rememberCredential(engine, name, declaration, value);
-    return [name, value];
-  }));
+  return Object.fromEntries(Object.entries(declared ?? {}).map(([name, value]) => [name, typeof value === "string" ? value : readValueFile(`worker_environment.${engine}.${name}`, value.file)]));
 }
 function valueFilePath(file) {
   if (file.startsWith("~/")) return path4.join(homedir2(), file.slice(2));
   return path4.isAbsolute(file) ? file : null;
 }
-var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)([_-]|\d|$)/i;
+var CREDENTIAL_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|AUTHORI[SZ]ATION|CREDENTIALS?|BEARER|JWT|COOKIE)(_|\d|$)/i;
 var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
@@ -15971,110 +15933,23 @@ var CLAUDE_CREDENTIALS = /* @__PURE__ */ new Set([
 ]);
 var CLAUDE_HEADERS = "ANTHROPIC_CUSTOM_HEADERS";
 function declaredCredentials(engine, declared) {
-  const found = Object.entries(declared ?? {}).filter(([name, declaration]) => {
-    if (declaration === "") return false;
-    if (engine !== "claude") return isLikelyCredential(name, declaration) || !isPlainSetting(declaration);
-    return CLAUDE_CREDENTIALS.has(name) || name === CLAUDE_HEADERS && sendsCredentialHeader(entryOf(engine, name), declaration);
-  });
-  const likely = found.filter(([name, declaration]) => isLikelyCredential(name, declaration));
-  return [...likely, ...found.filter((candidate) => !likely.includes(candidate))].map(([name, declaration]) => ({
-    entry: entryOf(engine, name),
-    file: typeof declaration === "string" ? null : declaration.file,
-    certain: CLAUDE_CREDENTIALS.has(name) && engine === "claude"
+  const signedWith = (name) => engine === "claude" && CLAUDE_CREDENTIALS.has(name);
+  const named = (name, value) => typeof value !== "string" || CREDENTIAL_NAME.test(name);
+  const found = Object.entries(declared ?? {}).filter(([name, value]) => value !== "" && (engine === "claude" ? signedWith(name) || name === CLAUDE_HEADERS : named(name, value) || !isPlainSetting(value)));
+  return [...found.filter((entry) => named(...entry)), ...found.filter((entry) => !named(...entry))].map(([name, value]) => ({
+    entry: `worker_environment.${engine}.${name}`,
+    file: typeof value === "string" ? null : value.file,
+    certain: signedWith(name)
   }));
 }
-function isLikelyCredential(name, declaration) {
-  return typeof declaration !== "string" || CREDENTIAL_NAME.test(name);
-}
 function isPlainSetting(value) {
-  return /^(true|false)$/i.test(value) || isPath(value) || isUrl(value) && urlCredentials(value).length === 0;
-}
-function isPath(value) {
-  return /^(~|\.{1,2})\//.test(value) || value.startsWith("/") && existsSync(value);
-}
-function isUrl(value) {
-  return /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(value);
-}
-function urlCredentials(value) {
-  if (!URL.canParse(value)) return [];
-  const url = new URL(value);
-  return [url.password, ...[...url.searchParams].filter(([name]) => CREDENTIAL_NAME.test(name)).map(([, parameter]) => parameter)].filter((part) => part !== "");
-}
-var DESCRIPTIVE_HEADER = new RegExp("^(?:accept(?:-.+)?|content-.+|user-agent|referer|origin|cache-control|traceparent|tracestate|baggage|anthropic-(?:beta|version)|(?:.+-)?(?:(?:trace|span|request|correlation|session|user|team|org|organi[sz]ation|project|tenant|client|app)(?:-(?:id|name))?|version|environment|env|region|source|title|tags?|metadata))$", "i");
-function headerCredentials(value) {
-  return value.split(/\r?\n/).flatMap((line) => {
-    const [, name, sent] = /^\s*([\w-]+)\s*:(?!\/\/)\s*(.+?)\s*$/.exec(line) ?? [];
-    return name !== void 0 && sent !== void 0 && isCredentialHeader(name, sent) ? [sent] : [];
-  });
-}
-function isCredentialHeader(name, sent) {
-  return CREDENTIAL_NAME.test(name) || !(DESCRIPTIVE_HEADER.test(name) || isPlainSetting(sent));
-}
-function jsonIn(value) {
-  if (!/^(?:[{[]|\/[/*])/.test(value)) return null;
-  try {
-    const parsed = JSON.parse(withoutJsonComments(value));
-    return typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-var SIGN_IN_FIELD = /^(?:access|refresh)$/i;
-function jsonCredentials(value, field = "", inHeaders = false) {
-  if (typeof value === "string") {
-    if (/\{(?:env|file):/.test(value)) return [];
-    const named = inHeaders ? isCredentialHeader(field, value) : CREDENTIAL_NAME.test(field) || SIGN_IN_FIELD.test(field);
-    return named ? [value] : isUrl(value) ? urlCredentials(value) : [];
-  }
-  if (typeof value !== "object" || value === null) return [];
-  if (Array.isArray(value)) return value.flatMap((item) => jsonCredentials(item, field, inHeaders));
-  return Object.entries(value).flatMap(([name, item]) => jsonCredentials(item, name, /headers$/i.test(field)));
-}
-function afterScheme(value) {
-  const [, key] = /^(?:bearer|basic|token|key|apikey|digest)\s+(\S+)$/i.exec(value.trim()) ?? [];
-  return key === void 0 ? [] : [key];
-}
-function sendsCredentialHeader(entry, declaration) {
-  const value = typeof declaration === "string" ? declaration : lastRead.get(entry);
-  return value === void 0 || headerCredentials(value).length > 0;
-}
-function entryOf(engine, name) {
-  return `worker_environment.${engine}.${name}`;
-}
-var readings = /* @__PURE__ */ new Map();
-var lastRead = /* @__PURE__ */ new Map();
-function credentialReadings() {
-  return readings;
-}
-var KEY_LENGTH = 16;
-function rememberCredential(engine, name, declaration, value) {
-  const entry = entryOf(engine, name);
-  lastRead.set(entry, value);
-  const key = `${entry}\0${value}`;
-  const known = readings.get(key);
-  const named = isLikelyCredential(name, declaration);
-  const trimmed = value.trim();
-  if (known?.likely === true || trimmed === "" || /^(true|false)$/i.test(trimmed) || isPath(trimmed)) return;
-  const json = jsonIn(trimmed);
-  const parts = json !== null ? jsonCredentials(json) : isUrl(trimmed) ? urlCredentials(trimmed) : headerCredentials(trimmed);
-  const within = parts.flatMap((part) => [part, part.trim()]).filter((part) => part.trim() !== "" && !/^(true|false)$/i.test(part.trim()));
-  if (within.length === 0 && (isUrl(trimmed) || !named && isPlainSetting(trimmed))) return;
-  const likely = named || within.length > 0 || trimmed.length >= KEY_LENGTH;
-  const values = [value, trimmed, ...within];
-  const words = named && json === null && within.length === 0 && /\s/.test(trimmed) ? trimmed.split(/\s+/).filter((word) => word.length >= KEY_LENGTH) : [];
-  readings.set(key, { engine, entry, values: [.../* @__PURE__ */ new Set([...values, ...values.flatMap(afterScheme), ...words])], likely });
+  return /^(?:true|false|(?:~|\.{1,2})\/.*|[a-z][a-z0-9+.-]*:\/\/[^\s@?]+)$/i.test(value) || value.startsWith("/") && existsSync(value);
 }
 function inlineCredentialEntries(environment) {
   return Object.entries(environment).flatMap(([engine, variables]) => Object.entries(variables).filter(([name, value]) => typeof value === "string" && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(name) && /^[^\s/~]\S{15,}$/.test(value)).map(([name]) => `worker_environment.${engine}.${name}`));
 }
-var ValueFileRefusedError = class extends SubstrateRefusedError {
-  constructor(message, options) {
-    super(message, options);
-    this.name = SubstrateRefusedError.name;
-  }
-};
 function readValueFile(entry, file) {
-  const refuse = (reason, cause) => new ValueFileRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
+  const refuse = (reason, cause) => new SubstrateRefusedError(`${entry} takes its value from ${file}, ${reason}`, cause === void 0 ? void 0 : { cause });
   const resolved = valueFilePath(file);
   if (resolved === null) throw refuse("which is neither an absolute path nor one starting with ~/");
   let content;
@@ -16203,7 +16078,7 @@ function readMachineConfig(configFile) {
   } catch (error) {
     throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
-  if (!isObject2(parsed) || Array.isArray(parsed)) {
+  if (!isObject(parsed) || Array.isArray(parsed)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
   }
   const newer = typeof parsed.schema_version === "number" && parsed.schema_version > CONFIG_SCHEMA_VERSION;
@@ -16247,7 +16122,7 @@ function validateSection(root, key, knownKeys, configFile, validate) {
   if (value === void 0) {
     return;
   }
-  if (!isObject2(value) || Array.isArray(value)) {
+  if (!isObject(value) || Array.isArray(value)) {
     throw fileValueError(configFile, key, "must be a JSON object");
   }
   assertKnownKeys(value, knownKeys, configFile, key);
@@ -16273,7 +16148,7 @@ function validateWorkerEnvironment(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "worker_environment", "must be a JSON object");
   }
   assertKnownKeys(section, ENGINES, configFile, "worker_environment");
@@ -16283,7 +16158,7 @@ function validateWorkerEnvironment(root, configFile) {
       continue;
     }
     const qualified = `worker_environment.${engine}`;
-    if (!isObject2(variables) || Array.isArray(variables)) {
+    if (!isObject(variables) || Array.isArray(variables)) {
       throw fileValueError(configFile, qualified, "must be a JSON object of variable names to values");
     }
     for (const [name, value] of Object.entries(variables)) {
@@ -16297,7 +16172,7 @@ function validateWorkerEnvironment(root, configFile) {
   }
 }
 function validateValueFile(value, key, configFile) {
-  if (!isObject2(value) || Array.isArray(value)) {
+  if (!isObject(value) || Array.isArray(value)) {
     throw fileValueError(configFile, key, 'must be a string, or { "file": "<path>" } naming the file that holds the value');
   }
   assertKnownKeys(value, ["file"], configFile, key);
@@ -16310,7 +16185,7 @@ function validateModelFamilies(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "model_families", "must be a JSON object of model names to family names");
   }
   for (const [model, family] of Object.entries(section)) {
@@ -16327,7 +16202,7 @@ function validateZCodeProviders(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "zcode_providers", "must be a JSON object of zcode provider ids to { stale_after_minutes? }");
   }
   for (const [provider, declaration] of Object.entries(section)) {
@@ -16335,7 +16210,7 @@ function validateZCodeProviders(root, configFile) {
       throw fileValueError(configFile, "zcode_providers", 'provider ids must be non-empty and hold no "/"');
     }
     const qualified = `zcode_providers.${provider}`;
-    if (!isObject2(declaration) || Array.isArray(declaration)) {
+    if (!isObject(declaration) || Array.isArray(declaration)) {
       throw fileValueError(configFile, qualified, "must be a JSON object carrying stale_after_minutes");
     }
     assertKnownKeys(declaration, ["stale_after_minutes"], configFile, qualified);
@@ -16350,7 +16225,7 @@ function validateOpenCodeModels(root, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "opencode_models", "must be a JSON object of model keys to declarations");
   }
   for (const [key, declaration] of Object.entries(section)) {
@@ -16367,7 +16242,7 @@ function validateOpenCodeModelDeclaration(key, declaration, configFile) {
     throw fileValueError(configFile, "opencode_models", "model keys must be non-empty");
   }
   const qualified = `opencode_models.${key}`;
-  if (!isObject2(declaration) || Array.isArray(declaration)) {
+  if (!isObject(declaration) || Array.isArray(declaration)) {
     throw fileValueError(configFile, qualified, "must be a JSON object");
   }
   assertKnownKeys(declaration, OPENCODE_MODEL_DECLARATION_KEYS, configFile, qualified);
@@ -16396,7 +16271,7 @@ function validateNamedTargetBindings(section, configFile) {
   if (section === void 0) {
     return;
   }
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "targets", "must be a JSON object of target names to { engine, model?, fallback? } bindings");
   }
   for (const [name, binding] of Object.entries(section)) {
@@ -16404,7 +16279,7 @@ function validateNamedTargetBindings(section, configFile) {
       throw fileValueError(configFile, "targets", "target names must be non-empty");
     }
     const qualified = `targets.${name}`;
-    if (!isObject2(binding) || Array.isArray(binding)) {
+    if (!isObject(binding) || Array.isArray(binding)) {
       throw fileValueError(configFile, qualified, "must be a JSON object naming engine, and optionally model and fallback");
     }
     assertKnownKeys(binding, ["engine", "model", "fallback"], configFile, qualified);
@@ -16423,7 +16298,7 @@ function validateNamedTargetBindings(section, configFile) {
 }
 function validateMachineFallback(section, targets, configFile) {
   if (section === void 0) return;
-  if (!isObject2(section) || Array.isArray(section)) {
+  if (!isObject(section) || Array.isArray(section)) {
     throw fileValueError(configFile, "fallback", "must be a JSON object keyed by engine or engine:model");
   }
   for (const [key, chain] of Object.entries(section)) {
@@ -16458,12 +16333,12 @@ function validateConfiguredChain(chain, targets, configFile, key) {
         `entry ${index} names target ${JSON.stringify(entry.target)} beside a literal engine or model; an entry names one or the other`
       );
     }
-    const named = isObject2(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : void 0;
+    const named = isObject(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : void 0;
     if (named === void 0) {
       throw fileValueError(configFile, key, `entry ${index} names target ${JSON.stringify(entry.target)}, which this file does not bind`);
     }
     try {
-      if (isObject2(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
+      if (isObject(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
     } catch (error) {
       if (error instanceof AgentOptionRejectedError) throw fileValueError(configFile, key, error.message);
       throw error;
@@ -16651,7 +16526,7 @@ function isDirectory(candidate) {
     return false;
   }
 }
-function isObject2(value) {
+function isObject(value) {
   return typeof value === "object" && value !== null;
 }
 function isNodeError2(error, code) {
@@ -18041,7 +17916,7 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
     try {
       const agentJsonPath = path7.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
-      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject3(agentRecord.abandonment))) {
+      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject2(agentRecord.abandonment))) {
         continue;
       }
       if (agentRecord.schema_version === SCHEMA_VERSION) {
@@ -18119,7 +17994,7 @@ async function abandonedCostRollup(runDir) {
       if (!entry.isDirectory()) continue;
       const record = JSON.parse(await readFile4(path7.join(runDir, "agents", entry.name, "agent.json"), "utf8"));
       const view = rollupViewOfArchivedRecord(record);
-      if (view === null || !isObject3(record) || record.status === "in-progress") return null;
+      if (view === null || !isObject2(record) || record.status === "in-progress") return null;
       views.push(view);
     }
     return buildCostRollup(views);
@@ -18128,7 +18003,7 @@ async function abandonedCostRollup(runDir) {
   }
 }
 function rollupViewOfArchivedRecord(value) {
-  if (!isObject3(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject2(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -18137,7 +18012,7 @@ function rollupViewOfArchivedRecord(value) {
   }
   const views = [];
   for (const attempt of attempts) {
-    if (!isObject3(attempt) || typeof attempt.attempt !== "number" || !isObject3(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
+    if (!isObject2(attempt) || typeof attempt.attempt !== "number" || !isObject2(attempt.target) || !isEngineName(attempt.target.engine) || !Array.isArray(attempt.token_usage_events)) {
       return null;
     }
     const failure = attempt.failure;
@@ -18146,11 +18021,11 @@ function rollupViewOfArchivedRecord(value) {
       engine: attempt.target.engine,
       resolvedModel: typeof attempt.resolved_model === "string" ? attempt.resolved_model : null,
       settled: attempt.status !== "abandoned",
-      failureKind: isObject3(failure) && typeof failure.kind === "string" ? failure.kind : null,
+      failureKind: isObject2(failure) && typeof failure.kind === "string" ? failure.kind : null,
       tokenUsageEvents: attempt.token_usage_events
     });
   }
-  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject3(value.abandonment));
+  const writerSettled = status !== "in-progress" && !(status === "abandoned" && isObject2(value.abandonment));
   return {
     id,
     engine,
@@ -18159,7 +18034,7 @@ function rollupViewOfArchivedRecord(value) {
     mayHaveUnlistedAttempt: !writerSettled && views.every((attempt) => attempt.settled)
   };
 }
-function isObject3(value) {
+function isObject2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isEngineName(value) {
@@ -20173,8 +20048,9 @@ var CREDENTIAL_REFUSAL = (() => {
 })();
 function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }) {
   if (credentials.length > 0) {
-    const declared = credentials.map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
-    const step = credentials.some(({ certain }) => certain) ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.` : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
+    const named = (certain) => credentials.filter((credential) => credential.certain === certain).map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    const [signedWith, possible] = [named(true), named(false)];
+    const step = signedWith !== "" ? `Its workers are given the credential declared in Ensemble's configuration as ${signedWith}. Correct it there: signing in does not change it.` + (possible === "" ? "" : ` They are also given ${possible}, which a gateway may read a credential from.`) : `Its workers are given ${possible} by Ensemble's configuration. If your model provider reads a credential from there, correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies." : signInStep(engine)}`;
     return { kind: "authentication-failure", message: `${engine} authentication failed. ${step} Engine diagnostic: ${diagnostic}` };
   }
   if (engine === "opencode" && lean === true) {
@@ -28715,6 +28591,34 @@ import { constants as constants3 } from "node:fs";
 import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path22 from "node:path";
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject3(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject3(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-lean-profile.ts
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -28769,7 +28673,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     configFile,
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      if (!Object.values(credentials).some((value) => isObject(value) && Object.keys(value).length > 0)) return;
+      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
       unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
@@ -28828,7 +28732,7 @@ async function prepareOpenCode1Launch(options) {
     if (list(original.plugin).length > 0 && !/^(1|true)$/i.test(env.OPENCODE_PURE ?? "")) {
       refuse("active external plugins can change agent permissions after configuration is loaded");
     }
-    const injected = parseObject(withoutJsonComments(env.OPENCODE_CONFIG_CONTENT || "{}"));
+    const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
     if (injected === null) return refuse("OPENCODE_CONFIG_CONTENT must be a JSONC object for a stripped worker");
     const denied = withStrippedPermissions(original, strip);
     const stripped = {
@@ -28944,6 +28848,12 @@ function verifyStrips(config, strip) {
     }
   }
 }
+function parseConfigContent(text) {
+  const string = /"(?:[^"\\]|\\.)*"/g.source;
+  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
+  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
+  return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
+}
 
 // src/opencode-2-launch-config.ts
 var OPENCODE_2_STRIP_TOOLS = {
@@ -28967,9 +28877,9 @@ async function prepareOpenCode2Launch(options) {
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
-  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject).filter((entry) => entry.type === "document");
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
-    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
     return agents2.length > 0 ? agents2 : refuse("opencode was asked for its agents and named none");
   };
   const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
@@ -29063,13 +28973,13 @@ function overlay(base, over) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(over)) {
     const existing = merged[key];
-    merged[key] = isObject(existing) && isObject(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
   }
   return merged;
 }
 function overlayVariants(base, over) {
   const merged = [...base];
-  for (const variant of over.filter(isObject)) {
+  for (const variant of over.filter(isObject3)) {
     const index = merged.findIndex((entry) => object(entry).id === variant.id);
     if (index < 0) merged.push(variant);
     else merged[index] = overlay(object(merged[index]), variant);
@@ -31859,133 +31769,6 @@ function promptWithFailureFeedback(prompt, failure) {
 ${previousFailureNotice(failure)}`;
 }
 
-// src/declared-value-masking.ts
-function maskDeclaredValues(engine, value, evidence) {
-  const masking = maskingFor(engine, evidence);
-  return masking === null ? value : mask(value, masking, /* @__PURE__ */ new Map());
-}
-var SHORTEST_IN_TRANSCRIPTS = 4;
-var DISTINCTIVE_LENGTH = 8;
-var UNMISTAKABLE_LENGTH = 16;
-var STRUCTURAL_FIELDS = /* @__PURE__ */ new Set([
-  "type",
-  "subtype",
-  "method",
-  "status",
-  "role",
-  "kind",
-  "code",
-  "name",
-  "reason",
-  "source"
-]);
-var IDENTITY_FIELDS = /* @__PURE__ */ new Set([
-  "model",
-  "modelID",
-  "providerID",
-  "resolvedModel",
-  "resolvedEffort",
-  "engine",
-  "filename",
-  "format"
-]);
-var maskings = /* @__PURE__ */ new Map();
-function maskingFor(engine, evidence) {
-  const readings2 = credentialReadings();
-  const kept = maskings.get(`${engine} ${evidence}`);
-  if (kept?.readings === readings2.size) return kept.masking;
-  const markers = /* @__PURE__ */ new Map();
-  const distinctive = /* @__PURE__ */ new Set();
-  const unmistakable = /* @__PURE__ */ new Set();
-  for (const own of [false, true]) {
-    for (const reading of readings2.values()) {
-      if (reading.engine === engine !== own || evidence === "transcript" && !reading.likely) continue;
-      for (const plain of reading.values) {
-        if (evidence === "transcript" && plain.length < SHORTEST_IN_TRANSCRIPTS) continue;
-        const once = JSON.stringify(plain).slice(1, -1);
-        for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {
-          markers.set(form, `<${reading.entry}>`);
-          if (!reading.likely || plain.length < DISTINCTIVE_LENGTH) continue;
-          distinctive.add(form);
-          if (plain.length >= UNMISTAKABLE_LENGTH || /\d/.test(plain)) unmistakable.add(form);
-        }
-      }
-    }
-  }
-  const longestFirst = [...markers.keys()].sort((a, b) => b.length - a.length);
-  const literalOf = (form) => form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
-  const forms = longestFirst.map((form) => {
-    const literal2 = literalOf(form);
-    return distinctive.has(form) ? literal2 : `(?<![A-Za-z0-9_])${literal2}(?![A-Za-z0-9_])`;
-  });
-  const masking = forms.length === 0 ? null : {
-    pattern: new RegExp(forms.join("|"), "g"),
-    unmistakable: unmistakable.size === 0 ? null : new RegExp(longestFirst.filter((form) => unmistakable.has(form)).map(literalOf).join("|"), "g"),
-    markers
-  };
-  maskings.set(`${engine} ${evidence}`, { readings: readings2.size, masking });
-  return masking;
-}
-function maskText(text, { pattern, markers }) {
-  return text.replace(pattern, (form) => markers.get(form) ?? form);
-}
-function maskIdentifier(text, { unmistakable, markers }) {
-  return unmistakable === null ? text : text.replace(unmistakable, (form) => markers.get(form) ?? form);
-}
-function maskString(text, masking) {
-  const masked = maskText(text, masking);
-  if (masked === text) return text;
-  const lines = text.split("\n");
-  return [text, ...lines].some(isJsonContainer) ? isJsonContainer(text) ? maskJson(text, masking) : lines.map((line) => isJsonContainer(line) ? maskJson(line, masking) : maskText(line, masking)).join("\n") : masked;
-}
-function isJsonContainer(text) {
-  if (!/^\s*[{[]/.test(text)) return false;
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function maskJson(text, masking) {
-  return JSON.stringify(mask(JSON.parse(text), masking, /* @__PURE__ */ new Map()));
-}
-function mask(value, masking, seen) {
-  if (typeof value === "string") return maskString(value, masking);
-  if (typeof value !== "object" || value === null) return value;
-  const done = seen.get(value);
-  if (done !== void 0) return done;
-  if (value instanceof Error) {
-    seen.set(value, value);
-    for (const key of Object.getOwnPropertyNames(value)) {
-      const property = Object.getOwnPropertyDescriptor(value, key);
-      if (property?.writable !== true) continue;
-      const masked = maskField(key, property.value, masking, seen);
-      if (masked !== property.value) Object.defineProperty(value, key, { ...property, value: masked });
-    }
-    return value;
-  }
-  if (Array.isArray(value)) {
-    const copy2 = [];
-    seen.set(value, copy2);
-    for (const item of value) copy2.push(mask(item, masking, seen));
-    return copy2;
-  }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return value;
-  const copy = {};
-  seen.set(value, copy);
-  for (const [key, item] of Object.entries(value)) copy[maskIdentifier(key, masking)] = maskField(key, item, masking, seen);
-  return copy;
-}
-function maskField(key, value, masking, seen) {
-  if (typeof value === "string") {
-    if (IDENTITY_FIELDS.has(key) && !/\s/.test(value)) return value;
-    if (STRUCTURAL_FIELDS.has(key) && /^[\w./@-]*$/.test(value)) return maskIdentifier(value, masking);
-  }
-  return mask(value, masking, seen);
-}
-
 // src/runtime.ts
 function assertPromptFits(engine, prompt, schema) {
   if (engine === "zcode") assertZCodePromptFits(prompt, schema);
@@ -33546,7 +33329,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, maskDeclaredValues(engine, event, "transcript"));
+            const path27 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
             if (path27 != null) this.progress.noteAgentTranscript(agentId, path27);
           })
         } : liveTranscript?.held === "engine" ? {
@@ -33569,9 +33352,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
           }
         } : {}
       });
-      if (result.attemptFailure === void 0 && result.transcripts !== void 0) {
-        result = { ...result, transcripts: maskDeclaredValues(engine, result.transcripts, "transcript") };
-      }
       return result;
     } catch (error) {
       result = failedTurnResultOf(error) ?? void 0;
@@ -34182,7 +33962,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (result.attemptFailure === void 0) {
       return void 0;
     }
-    const diagnosed = diagnoseAttemptFailure({
+    const failure = diagnoseAttemptFailure({
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
@@ -34190,13 +33970,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
-    if (diagnosed.kind === "effort-rejected") {
+    if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
       record.resolvedEffort = null;
     }
-    const classification = this.#classify(attempts.target.engine, diagnosed, null, result.diagnostics);
-    const failure = maskQuotedDiagnostic(attempts.target.engine, diagnosed, result.attemptFailure.message);
-    result = maskDeclaredValues(attempts.target.engine, result, "failed");
+    const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
     const refused2 = classification.class === "availability" && attempts.chainRemains;
     if (!refused2) {
       attempts.ledger.answered += 1;
@@ -34231,25 +34009,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * the run is ending, not the target.
    */
   #recordThrownFailure(record, attempt, error, startedAt, attempts) {
-    const raw = failureFromError(error);
-    const diagnosed = diagnoseAttemptFailure({
+    const observed2 = diagnoseAttemptFailure({
       engine: attempts.target.engine,
-      failure: raw,
+      failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
       lean: record.lean !== null,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
-    const settlement = this.#runSettlementCause(error);
-    const classification = this.#classify(
-      attempts.target.engine,
-      settlement ?? diagnosed,
-      appServerDiagnosticOf(error),
-      failedTurnResultOf(error)?.diagnostics
-    );
-    const quotesProvider = !(error instanceof ResourcePreflightRefusedError || error instanceof ValueFileRefusedError);
-    const observed2 = quotesProvider ? maskQuotedDiagnostic(attempts.target.engine, diagnosed, raw.message) : diagnosed;
-    if (quotesProvider) maskDeclaredValues(attempts.target.engine, error, "failed");
     const failedResult = failedTurnResultOf(error);
     if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
       record.strip = { ...record.strip, enforcement: {} };
@@ -34261,8 +34028,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (failedResult !== null) {
       recordTurnMetadata(record, failedResult);
     }
+    const settlement = this.#runSettlementCause(error);
     const failure = settlement ?? observed2;
     const appServerDiagnostic = appServerDiagnosticOf(error);
+    const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
     const refused2 = settlement === null && classification.class === "availability" && attempts.chainRemains;
     if (!refused2 && !(error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
@@ -34661,9 +34430,6 @@ function recordTurnMetadata(record, result) {
   if (result.stripEnforcement !== void 0 && record.strip !== null) {
     record.strip = { ...record.strip, enforcement: result.stripEnforcement };
   }
-}
-function maskQuotedDiagnostic(engine, diagnosed, quoted) {
-  return quoted === "" ? diagnosed : { ...diagnosed, message: diagnosed.message.split(quoted).join(maskDeclaredValues(engine, quoted, "failed")) };
 }
 function failureFromError(error) {
   return describeError(error);

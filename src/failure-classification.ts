@@ -191,11 +191,13 @@ const CREDENTIAL_REFUSAL = (() => {
  */
 function authenticationFailure({ engine, failure: { message: diagnostic }, lean, credentials = [] }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
   if (credentials.length > 0) {
-    const declared = credentials.map(({ entry, file }) =>
-      file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
-    const step = credentials.some(({ certain }) => certain)
-      ? `Its workers are given the credential declared in Ensemble's configuration as ${declared}. Correct it there: signing in does not change it.`
-      : `Its workers are given ${declared} by Ensemble's configuration. If your model provider reads a credential from there, ` +
+    const named = (certain: boolean) => credentials.filter((credential) => credential.certain === certain)
+      .map(({ entry, file }) => file === null ? `${entry} (written inline)` : `${entry} (read from ${file})`).join(" and ");
+    const [signedWith, possible] = [named(true), named(false)];
+    const step = signedWith !== ""
+      ? `Its workers are given the credential declared in Ensemble's configuration as ${signedWith}. Correct it there: signing in does not change it.` +
+        (possible === "" ? "" : ` They are also given ${possible}, which a gateway may read a credential from.`)
+      : `Its workers are given ${possible} by Ensemble's configuration. If your model provider reads a credential from there, ` +
         `correct it there: signing in does not change it. Otherwise: ${engine === "opencode" && lean === true
           ? "Drop `lean` from the call, since a lean worker is given no credential that the project's opencode configuration or an external plugin supplies."
           : signInStep(engine)}`;

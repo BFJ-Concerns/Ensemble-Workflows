@@ -85,7 +85,8 @@ test("a declared credential is told by the engine's own variable names, or taken
   };
   assert.deepEqual(declaredCredentials("claude", variables), [
     { entry: "worker_environment.claude.ANTHROPIC_AUTH_TOKEN", file: "~/keys/gateway", certain: true },
-    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null, certain: true }
+    { entry: "worker_environment.claude.CLAUDE_CODE_OAUTH_TOKEN", file: null, certain: true },
+    { entry: "worker_environment.claude.ANTHROPIC_CUSTOM_HEADERS", file: null, certain: false }
   ]);
   for (const engine of ["codex", "opencode", "zcode", "agy"] as const) {
     assert.deepEqual(declaredCredentials(engine, { GATEWAY: "local-demo-12", DEMO_KEY: { file: "/keys/demo" }, BASE_URL: "https://gateway", UNSET_KEY: "" }), [
@@ -94,23 +95,6 @@ test("a declared credential is told by the engine's own variable names, or taken
     ]);
   }
   assert.deepEqual(declaredCredentials("claude", undefined), []);
-});
-
-test("Claude's custom headers count where one could be a credential, inline and in a file, and are never certain", async (t) => {
-  const { key } = await keyFixture(t, "");
-  for (const [headers, counts] of [
-    ["X-Trace-Id: test", false], ["X-Team: core\nX-Trace-Id: test", false],
-    ["X-Trace-Id: test\nAuthorization: Bearer abc", true], ["x-api-key:abc", true], ["X-Auth: demo", true], ["X-Access-Token: abc", true],
-    ["X-Gateway: staging-demo", true], ["X-Trace-Id: test\nGateway-Pass: dev", true],
-    ["User-Agent: ensemble/1.0", false], ["X-Request-ID: 0123456789abcdef0123456789abcdef", false], ["X-Verbose: true", false]
-  ] as const) {
-    await writeFile(key, `${headers}\n`);
-    for (const declaration of [headers, { file: key }]) {
-      const declared = { ANTHROPIC_CUSTOM_HEADERS: declaration };
-      readWorkerVariables("claude", declared);
-      assert.deepEqual(declaredCredentials("claude", declared).map(({ certain }) => certain), counts ? [false] : [], headers);
-    }
-  }
 });
 
 test("any entry could be the credential but one that is plainly another setting", () => {

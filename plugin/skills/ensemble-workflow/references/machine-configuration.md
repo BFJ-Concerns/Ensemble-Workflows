@@ -212,35 +212,10 @@ the value. A wrong key is the operator's to correct, so give the user each
 entry and where it is kept, as the message has them. A key does not show
 why it was refused, so do not print the file or the inline value to look.
 
-A provider can quote the key it refuses, in the words the message carries
-after `Engine diagnostic:`. Ensemble puts the entry's name there in place
-of the value, as in `Invalid API key: <worker_environment.codex.<VARIABLE>>`,
-and does the same in the record of the failed attempt and in what a
-retry is told of the failure. Read that marker as the place where the
-entry's value appeared: the worker was sent the real value, not the
-marker. Where the key is one part of a value, as in a header, a URL or
-JSON, the marker can stand for that part alone, and the entry it names
-holds the whole.
-
-Replacing a key the provider quotes is a best effort: the replacement
-finds a declared value as written, the same value without the spaces
-around it, and a key that is one part of a value, as in a header, a URL
-or JSON, but it never takes the words `true` or `false` for a key, and
-it replaces a short value under a name that says nothing only in a
-failed attempt, and there only where the value stands as a word by
-itself.
-In a failed attempt the replacement covers every declared value that
-could be a key, whatever its length, and an ordinary setting's value can
-be one of those. A marker is therefore a quoted key only where the
-provider's words around it say so, and that entry is then the one to
-point the user to first. A marker anywhere else shows only that the
-diagnostic carried that entry's value. The transcripts Ensemble archives
-from attempts that did not fail are marked more sparingly: only a value
-likely to be a key is replaced there, and not a very short one. Only
-declared values are replaced. A key the worker inherited from the
-launching process, with no declaration here, appears as the provider
-quoted it. A diagnostic can therefore still show a key, so do not copy
-into anything you write a value that a diagnostic gives as a key.
+Only Ensemble's own words leave the value out. A provider can quote the
+key it refuses, and its words follow `Engine diagnostic:` as it wrote
+them. Do not copy into anything you write a value that a diagnostic
+gives as a key.
 
 Which entries the message names, and what follows them, depends on the
 engine:
@@ -251,9 +226,9 @@ engine:
   `ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. A
   declared one of those is what the worker signed with, so the message
   takes the first form, names it and offers no sign-in. Do not offer one
-  either. The message also names `ANTHROPIC_CUSTOM_HEADERS`, written
-  inline or kept in a file, where one of its headers could be a
-  credential. Claude Code sends those headers beside whatever it signs
+  either. The message also names a declared `ANTHROPIC_CUSTOM_HEADERS`,
+  after any of those, since a gateway can read a credential from a
+  header. Claude Code sends those headers beside whatever it signs
   with, so the headers may not be what the provider refused. Where the
   headers are the only entry named, the message takes the second form,
   and Claude Code's sign-in step follows after `Otherwise:`. Give the
@@ -265,7 +240,7 @@ engine:
   the variable it reads and can call it anything, and the runtime cannot
   see which. The message names every declared entry that is not plainly
   another setting, such as a switch, a path that exists or a URL with no
-  credential in it. Those named like a credential or kept in a file come
+  `@` or `?` in it. Those named like a credential or kept in a file come
   first. Being named does not make an entry a key.
   It may be for a worker's tools or an ordinary setting, and the provider
   may read none of them, so the engine's sign-in step follows after

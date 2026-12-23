@@ -335,6 +335,13 @@ test("a refused credential the machine declares is named before any sign-in, and
   }
   assert.match(refusal("claude", "/keys/headers", { certain: false }).message, /GATEWAY_KEY \(read from .*Otherwise: Run `claude auth login`/,
     "headers Claude Code sends beside its own sign-in");
+  const several = (engine: "codex" | "claude", certain: boolean) => diagnoseAttemptFailure(evidence({
+    engine, failure: { kind: "engine-error", message: "HTTP 401: denied" },
+    credentials: [{ entry: "FIRST", file: "/keys/first", certain }, { entry: "SECOND", file: null, certain: false }]
+  })).message;
+  assert.match(several("codex", false), /given FIRST \(read from \/keys\/first\) and SECOND \(written inline\) by .*Otherwise: Run `codex login`/);
+  assert.match(several("claude", true), /configuration as FIRST \(read from \/keys\/first\)\. Correct it there.*also given SECOND \(written inline\)/);
+  assert.doesNotMatch(several("claude", true), /auth login/);
   const lean = refusal("opencode", null, { lean: true }).message;
   assert.match(lean, /worker_environment\.opencode\.GATEWAY_KEY.*Otherwise: Drop `lean` from the call/);
   assert.doesNotMatch(lean, /auth login/);

@@ -946,11 +946,23 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   its models there and yours was not among them: only the project's
   configuration or an external plugin supplies its provider, definition or
   credential, or no opencode worker can reach it, because the provider no
-  longer offers it, has no credential or is turned off. opencode 2 passes
-  over a configuration file it cannot parse, and any provider in it.
+  longer offers it, has no credential or is turned off, or because opencode
+  could not read the configuration file that defines it.
+  opencode 1 stops at a configuration file it cannot parse. opencode 2 carries
+  on without it, and without any provider in it, and says so only in its log.
+  Ensemble reads that log where opencode 2 lacks a worker's model, so on both
+  releases the refusal of a lean start, or the failed attempt of any other
+  worker, names the file. Correct the file: a change to the call does not help.
+  Where the command that shows opencode 2's log fails, the refusal or failed
+  attempt instead says that whether opencode passed over a file is not known,
+  and names the command and how it ended.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
-  deadline. Where the command's standard error begins with an opening known to
+  deadline, and does not advise dropping `lean` or the strip, since an ordinary
+  worker can meet the same fault. The one exception is that log: the refusal is
+  then over the model opencode does not list, and says that dropping `lean` helps
+  only where the lean start left the model out.
+  Where the command's standard error begins with an opening known to
   hold nothing from your configuration, such as the file that is not valid
   JSON, the refusal shows that opening and does not mention any text after it.
   Any other text there is withheld whole, since opencode can print a
@@ -1605,8 +1617,10 @@ engine's own diagnostic:
   that died or never started; a Claude API refusal carrying a 429, 503, or 529, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
-  before answering (`claude.worker-lost`). A held worker's loss after it has
-  shown life is `session-lost`, listed below. On any engine, availability
+  before answering (`claude.worker-lost`), or an opencode worker whose process
+  was ended by a signal before its turn completed, or whose private opencode 2
+  server died under it, whatever text it had written (`opencode.worker-lost`).
+  A held worker's loss after it has shown life is `session-lost`, listed below. On any engine, availability
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).

@@ -988,6 +988,15 @@ class AgyAccount {
 }
 
 /**
+ * Whether agy ran the turn to its end. A reply that gives another stop reason
+ * ended it early, and a notice stands where the model's request failed. What
+ * Ensemble then makes of a completed turn's answer does not count here.
+ */
+function turnCompleted({ ending, notice }: AgyTurn): boolean {
+  return ending.kind === "replied" && ending.reply.stopReason === "end_turn" && notice === null;
+}
+
+/**
  * What a turn showed, as an attempt result with no failure yet: all its text,
  * its usage (accounted and reported here), its transcript and agy's own
  * diagnostics.
@@ -1002,7 +1011,7 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
     source: "agy acp session/update stream",
     content: `${turn.transcript.join("\n")}\n`,
     sessionId: worker.session.id,
-    ...(ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true })
+    ...(turnCompleted(turn) ? {} : { partial: true })
   };
   const model = worker.model;
   const { guard } = worker;

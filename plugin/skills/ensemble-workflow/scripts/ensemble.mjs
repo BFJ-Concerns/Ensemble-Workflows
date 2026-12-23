@@ -427,11 +427,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants6);
+          this.rhs = optimizeExpr(this.rhs, names, constants7);
         return this;
       }
       get names() {
@@ -448,10 +448,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants6);
+        this.rhs = optimizeExpr(this.rhs, names, constants7);
         return this;
       }
       get names() {
@@ -512,8 +512,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants6) {
-        this.code = optimizeExpr(this.code, names, constants6);
+      optimizeNames(names, constants7) {
+        this.code = optimizeExpr(this.code, names, constants7);
         return this;
       }
       get names() {
@@ -542,12 +542,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         const { nodes } = this;
         let i2 = nodes.length;
         while (i2--) {
           const n = nodes[i2];
-          if (n.optimizeNames(names, constants6))
+          if (n.optimizeNames(names, constants7))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i2, 1);
@@ -600,12 +600,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         var _a;
-        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants6);
-        if (!(super.optimizeNames(names, constants6) || this.else))
+        this.else = (_a = this.else) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants7);
+        if (!(super.optimizeNames(names, constants7) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants6);
+        this.condition = optimizeExpr(this.condition, names, constants7);
         return this;
       }
       get names() {
@@ -628,10 +628,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants6) {
-        if (!super.optimizeNames(names, constants6))
+      optimizeNames(names, constants7) {
+        if (!super.optimizeNames(names, constants7))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants6);
+        this.iteration = optimizeExpr(this.iteration, names, constants7);
         return this;
       }
       get names() {
@@ -667,10 +667,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants6) {
-        if (!super.optimizeNames(names, constants6))
+      optimizeNames(names, constants7) {
+        if (!super.optimizeNames(names, constants7))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants6);
+        this.iterable = optimizeExpr(this.iterable, names, constants7);
         return this;
       }
       get names() {
@@ -712,11 +712,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants6) {
+      optimizeNames(names, constants7) {
         var _a, _b;
-        super.optimizeNames(names, constants6);
-        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants6);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants6);
+        super.optimizeNames(names, constants7);
+        (_a = this.catch) === null || _a === void 0 ? void 0 : _a.optimizeNames(names, constants7);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants7);
         return this;
       }
       get names() {
@@ -1017,7 +1017,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants6) {
+    function optimizeExpr(expr, names, constants7) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -1032,14 +1032,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants6[n.str];
+        const c = constants7[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants6[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants7[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -14741,17 +14741,15 @@ var EffortBoundsUnservedError = class extends AgentOptionRejectedError {
   }
 };
 var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, detail) {
-    super(
-      `the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. Remove the lean request, or use an engine that can withhold the operator's context.`
-    );
+  /** `advice` is the refusal's last sentence; empty where nothing the author could change in the call would help. */
+  constructor(engine, detail, advice = "Remove the lean request, or use an engine that can withhold the operator's context.") {
+    super(`the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
   }
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, capability, detail) {
-    super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. Remove the strip request, or use an engine that can enforce it.`
-    );
+  /** `advice` is as for `LeanStartUnsupportedError`. */
+  constructor(engine, capability, detail, advice = "Remove the strip request, or use an engine that can enforce it.") {
+    super(`the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
     this.engine = engine;
     this.capability = capability;
     this.detail = detail;
@@ -21924,6 +21922,11 @@ function turnComplete(entries, fromIndex = 0) {
   }
   return false;
 }
+var FINISHED_REPLY = /* @__PURE__ */ new Set(["end_turn", "stop_sequence"]);
+function finishedReply(entries, fromIndex = 0) {
+  const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
+  return FINISHED_REPLY.has(last?.message?.stop_reason);
+}
 function usageSince(entries, fromIndex = 0) {
   const start = Math.max(0, fromIndex);
   const counted = /* @__PURE__ */ new Set();
@@ -24947,7 +24950,8 @@ var ClaudeEngineInvocation = class {
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text
+          content: transcript.text,
+          ...transcriptPartial(entries, fromIndex) ? { partial: true } : {}
         }
       ]
     };
@@ -24997,7 +25001,7 @@ var ClaudeEngineInvocation = class {
     return {
       handle,
       transcript,
-      completed: turnComplete(transcript.entries, fromIndex) && outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
+      partial: transcriptPartial(transcript.entries, fromIndex),
       resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
       resolvedEffort: effortSince(transcript.entries, fromIndex),
       usage: this.#unaccountedUsage(handle, transcript.entries),
@@ -25208,11 +25212,14 @@ function failedTurnResult(error, evidence, usageEvent) {
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: evidence.handle.sessionId,
           content: evidence.transcript.text,
-          partial: !evidence.completed
+          partial: evidence.partial
         }
       ]
     }
   };
+}
+function transcriptPartial(entries, fromIndex) {
+  return !turnComplete(entries, fromIndex) || !finishedReply(entries, fromIndex) || endsInSyntheticReply(entries, fromIndex) || outstandingBackgroundTasks(entries, fromIndex).length > 0;
 }
 function claudeAttemptFailure(error) {
   if (error instanceof WhitespaceStreamError) {
@@ -26247,6 +26254,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         return;
       }
       turn.completedAt = now;
+      turn.endedShort = completionEndsShort(params);
       if (turn.systemErrorDiagnosticGraceDeadline !== void 0) {
         this.#rejectTurn(threadId, turn, turn.systemErrorDiagnosticFallback);
         return;
@@ -26513,7 +26521,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         source: CODEX_TRANSCRIPT.source,
         threadId,
         content: this.#transcriptText(threadId),
-        partial: turn.completedAt === null
+        partial: true
       });
     }
     this.#transcripts.delete(threadId);
@@ -26560,7 +26568,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId)
+          content: this.#transcriptText(threadId),
+          ...turn.endedShort ? { partial: true } : {}
         }
       ]
     };
@@ -26617,6 +26626,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       promptId: void 0,
       onTranscriptEvent: void 0,
       completedAt: null,
+      endedShort: false,
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
@@ -26813,6 +26823,10 @@ function turnIdFromParams(params) {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : void 0;
+}
+function completionEndsShort(params) {
+  const status = asJsonObject(params.turn)?.status;
+  return status !== void 0 && status !== "completed";
 }
 var MAX_INBOUND_PAYLOAD_DEPTH = 64;
 function payloadContainsInvalidJsonSchema(value, depth = 0) {
@@ -28894,6 +28908,9 @@ var AgyAccount = class {
     return event;
   }
 };
+function turnCompleted({ ending, notice }) {
+  return ending.kind === "replied" && ending.reply.stopReason === "end_turn" && notice === null;
+}
 function turnEvidence(worker, turn, context) {
   const ending = turn.ending;
   const usageEvents = worker.account.usage(worker, turn.replies, context);
@@ -28905,7 +28922,7 @@ function turnEvidence(worker, turn, context) {
     content: `${turn.transcript.join("\n")}
 `,
     sessionId: worker.session.id,
-    ...ending.kind === "replied" || ending.kind === "notice" ? {} : { partial: true }
+    ...turnCompleted(turn) ? {} : { partial: true }
   };
   const model = worker.model;
   const { guard } = worker;
@@ -29350,6 +29367,7 @@ var AgyEngineAdapter = class {
 
 // src/opencode-engine.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
+import { constants as constants4 } from "node:os";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -29547,9 +29565,12 @@ function collectProcess(command, startedAt, options) {
 }
 
 // src/opencode-command-failure.ts
-var SAFE_OPENINGS = [
+var CONFIGURATION_FAULTS = [
   /^Config file at .+? is not valid JSON\(C\)/,
-  /^Configuration is invalid at .+?(?=: |$)/,
+  /^Configuration is invalid at .+?(?=: |$)/
+];
+var SAFE_OPENINGS = [
+  ...CONFIGURATION_FAULTS,
   // A system call that failed: `ENOTDIR: not a directory, mkdir '/home/a/.local/share/opencode'`.
   /^E[A-Z0-9]+: [a-z -]+, [a-z]+ '[^']+'/,
   // The same on opencode 2: `PlatformError: BadResource: FileSystem.makeDirectory (/home/a/.local/share/opencode/log)`.
@@ -29558,16 +29579,24 @@ var SAFE_OPENINGS = [
   /^HTTP \d{3}\b/
 ];
 function safeOpenCodeAccount(stderr) {
+  return openingOf(stderr, SAFE_OPENINGS);
+}
+function openCodeConfigurationFault(stderr) {
+  return openingOf(stderr, CONFIGURATION_FAULTS);
+}
+function openingOf(stderr, openings) {
   const line = stripVTControlCharacters2(stderr).trimStart().split(/\r?\n/, 1)[0].replace(/^Error: /, "");
-  for (const opening of SAFE_OPENINGS) {
+  for (const opening of openings) {
     const account = opening.exec(line)?.[0];
     if (account !== void 0) return account;
   }
   return null;
 }
+function openCodeCommandLine(args) {
+  return ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
+}
 function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
-  const command = ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
-  const ending = `\`${command}\` ${commandEnding(result, timeoutMs)}`;
+  const ending = `\`${openCodeCommandLine(args)}\` ${commandEnding(result, timeoutMs)}`;
   const account = safeOpenCodeAccount(result.stderr);
   if (account !== null) return `${ending}: ${account}`;
   if (result.stderr.trim().length === 0) return ending;
@@ -29658,24 +29687,74 @@ function resolvedConfigText(config) {
   return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
 }
 
+// src/opencode-passed-over-configuration.ts
+function configurationLogArguments(cwd) {
+  return ["--standalone", "--print-logs", "api", "get", configurationRequest(cwd)];
+}
+function configurationRequest(cwd) {
+  return `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+}
+var REJECTED_DOCUMENT = /\bsource=("(?:[^"\\]|\\.)*"|\S+) path=\$ kind=\S+ action="rejected /;
+function passedOverConfigurations(log) {
+  const sources = log.split(/\r?\n/).flatMap((line) => {
+    const source = REJECTED_DOCUMENT.exec(line)?.[1];
+    return source === void 0 ? [] : [unquoted(source)];
+  });
+  return [...new Set(sources)];
+}
+function unquoted(value) {
+  if (!value.startsWith('"')) return value;
+  try {
+    return String(JSON.parse(value));
+  } catch {
+    return value;
+  }
+}
+async function readPassedOver(cwd, run) {
+  const args = configurationLogArguments(cwd);
+  try {
+    const answer = await run(args);
+    return "failure" in answer ? answer : { files: passedOverConfigurations(answer.stderr ?? "") };
+  } catch (error) {
+    return { failure: `\`${openCodeCommandLine(args)}\` could not be run: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+function passedOverAccount(reading) {
+  if ("failure" in reading) {
+    return `Whether opencode passed over a configuration file it could not parse is not known, because the command that shows it failed: ${reading.failure}`;
+  }
+  const { files } = reading;
+  if (files.length === 0) return null;
+  return `opencode could not parse ${files.join(" or ")} and carried on without what is defined there, which can include the model's provider; correct that configuration first`;
+}
+
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
 import path25 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
-function refuseOpenCodeLaunch({ lean, strip }, detail) {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
+function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
+  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail, advice);
 }
+var NO_CALL_CHANGE_HELPS = "";
 function openCodeAnswerText(request, answer) {
-  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
 }
-function requireListedModel(request, listing) {
+async function requireListedModel(request, listing, readPassedOver2 = async () => ({ files: [] })) {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
-    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`);
+    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
-  refuseOpenCodeLaunch(request, `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. That configuration leaves out a provider, model or credential that only the project's opencode configuration or an external plugin supplies. If an ordinary worker cannot reach the model either, the provider may no longer offer it, have no credential, or be turned off in opencode's configuration`);
+  const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
+  const passedOver = await readPassedOver2();
+  const account = passedOverAccount(passedOver);
+  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account, NO_CALL_CHANGE_HELPS);
+  refuseOpenCodeLaunch(
+    request,
+    unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`),
+    "Removing the lean request helps only in the first case."
+  );
 }
 function permissionPatternCovers(pattern, tool) {
   const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
@@ -29747,7 +29826,7 @@ async function prepareOpenCode1Launch(options) {
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(resolved, strip);
-    requireListedModel(options, await run(["models"], isolated));
+    await requireListedModel(options, await run(["models"], isolated));
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -29853,7 +29932,7 @@ async function prepareOpenCode2Launch(options) {
     const text = openCodeAnswerText(options, await options.run(["--standalone", ...args], environment));
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
-  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+  const configPath = configurationRequest(cwd);
   const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject2).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
     const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject2).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
@@ -29926,7 +30005,7 @@ async function prepareOpenCode2Launch(options) {
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips2(isolatedAgents, strip);
-    requireListedModel(options, models);
+    await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -30025,6 +30104,7 @@ var OPENCODE_2 = {
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],
+  readPassedOver,
   subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell
@@ -30040,6 +30120,12 @@ var OPENCODE_2 = {
 function openCodeReleaseOf(versionOutput) {
   const major = /(?:^|[\sv])(\d+)\.\d+/.exec(versionOutput)?.[1];
   return major === "1" ? OPENCODE_1 : OPENCODE_2;
+}
+
+// src/reply-ending.ts
+var CUT_SHORT = /* @__PURE__ */ new Set(["length", "content-filter"]);
+function replyCutShort(finish) {
+  return CUT_SHORT.has(finish);
 }
 
 // src/opencode-engine.ts
@@ -30119,7 +30205,13 @@ var OpenCodeCliRunner = class {
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
         const { openTurns } = release;
         if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
-        return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
+        if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
+        if (release.readPassedOver === void 0 || !modelUnavailable(result.stdout)) return { ...result, turnMayBeOpen: true };
+        const passedOver = await release.readPassedOver(
+          cwd,
+          (args) => this.#answer(args, cwd, options, launch.env, launch.env === env ? cwd : void 0)
+        );
+        return { ...result, turnMayBeOpen: true, passedOver };
       } finally {
         await launch.close?.().catch(() => void 0);
       }
@@ -30239,7 +30331,7 @@ var OpenCodeCliRunner = class {
   /** A short command's output, or how it failed. */
   async #answer(args, cwd, supervision, env, rerunIn) {
     const result = await this.#command(args, cwd, supervision, env);
-    return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
+    return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout, stderr: result.stderr } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
   /**
    * What `converse` learns from an opencode 1 server, started for it and ended
@@ -30406,7 +30498,7 @@ var OpenCodeEngineInvocation = class {
       const workerExit = { exitCode: run.exitCode, signal: run.signal };
       const advice = this.#options.lean === true ? LEAN_OPENCODE_ADVICE : void 0;
       const error = timeoutMs === void 0 ? new WhitespaceStreamError() : new TurnTimeoutError(
-        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events)}` + (advice === void 0 ? "" : ` (${advice})`),
+        `opencode turn timed out after ${timeoutMs}ms: ${openCodeFailureMessage(run, parsedRun.events, streamedMessages(parsedRun.events))}` + (advice === void 0 ? "" : ` (${advice})`),
         {
           kind: "turn",
           timeoutMs,
@@ -30414,7 +30506,7 @@ var OpenCodeEngineInvocation = class {
           ...advice === void 0 ? {} : { advice }
         }
       );
-      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents);
+      const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents, streamShowsCompletion(parsedRun.events));
       attachFailedTurnResult(error, {
         text: streamedText,
         resolvedModel: this.#providerModel,
@@ -30442,7 +30534,7 @@ var OpenCodeEngineInvocation = class {
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
-        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents),
+        ...this.#attemptEvidence(parsedRun, null, sessionId, streamUsage, subagents, streamShowsCompletion(parsedRun.events)),
         ...retried === null && subagents.diagnostic === void 0 ? {} : {
           diagnostics: {
             opencode: {
@@ -30499,13 +30591,19 @@ var OpenCodeEngineInvocation = class {
       );
     }
     const exported = assistantMessages(exportData);
+    const exportedText = writtenText(exportData);
+    const streamed = streamedMessages(parsedRun.events);
+    const session = run.exitCode === 0 ? exported : withStreamed(exported, streamed);
     let written;
     let answer;
-    const exportedText = writtenText(exportData);
+    let messages;
     if (exportedText.length > 0) {
-      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
-      written = exportedText;
+      messages = session.filter(({ fields }) => fields.summary !== true);
+      answer = answerText(messages);
+      const sessionText = joinMessageTexts(session.map(({ text }) => text));
+      written = streamedText.startsWith(sessionText) ? streamedText : sessionText;
     } else {
+      messages = streamed;
       answer = streamedAnswer(parsedRun.events);
       written = streamedText || answer;
       if (exportData !== null) {
@@ -30517,16 +30615,21 @@ var OpenCodeEngineInvocation = class {
     const usage2 = exportData === null ? streamUsage : usageFromExport(exportData, streamUsage);
     const subagentDiagnostic = subagents.diagnostic === void 0 ? {} : { subagent_sessions: subagents.diagnostic };
     reportUsage(sessionId, usage2);
-    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents);
-    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, session, answer);
+    const serverLoss = privateServerLoss(parsedRun.events, exportData);
+    const cutOff = serverLoss !== null || reportedFailure === null && run.exitCode !== 0;
+    const record = session.length > exported.length ? null : exportData;
+    const turnOver = cutOff ? workerTurnOver(parsedRun.events, messages, record) : reportedFailure === null && modelEndedTurn(messages) !== false;
+    const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents, turnOver && !replyCutShort(messages.at(-1)?.finish));
     if (run.exitCode !== 0 || reportedFailure !== null) {
+      const passedOver = run.passedOver === void 0 ? null : passedOverAccount(run.passedOver);
+      const loss = serverLoss ?? (turnOver || reportedFailure !== null ? null : workerProcessLoss(run, parsedRun.events, messages));
       return {
         text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
-          kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
-          message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}`
+          kind: loss === null ? "opencode-run-error" : "opencode-worker-lost",
+          message: loss ?? (reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events, messages) : `opencode run failed: ${reportedFailure.message}` + (passedOver === null ? "" : `. ${passedOver}`))
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -30627,7 +30730,7 @@ var OpenCodeEngineInvocation = class {
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
-  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents) {
+  #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents, turnCompleted2) {
     const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
@@ -30637,6 +30740,7 @@ var OpenCodeEngineInvocation = class {
         format: "jsonl",
         source: OPENCODE_TRANSCRIPT.source,
         content: transcriptContent(events),
+        ...turnCompleted2 ? {} : { partial: true },
         ...parsedRun.sessionId !== null ? { sessionId: parsedRun.sessionId } : {}
       }]
     };
@@ -30770,8 +30874,23 @@ function assistantMessages(exportData) {
     const content = message.parts ?? message.content;
     const parts = Array.isArray(content) ? content.filter(isRecord) : [];
     const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
-    return [{ fields, parts, text, finish: fields.finish }];
+    return [{ id: fields.id, fields, parts, text, finish: fields.finish }];
   });
+}
+function withStreamed(exported, streamed) {
+  const session = exported.map((message) => ({ ...message }));
+  const turn = session.filter(({ fields }) => fields.summary !== true);
+  const identified = [...session, ...streamed].every(({ id }) => typeof id === "string");
+  for (const [index, shown] of streamed.entries()) {
+    const stored = identified ? session.find(({ id }) => id === shown.id) : turn[index];
+    if (stored === void 0) {
+      session.push({ ...shown, fields: {}, parts: [] });
+      continue;
+    }
+    if (shown.text.startsWith(stored.text)) stored.text = shown.text;
+    if (stored.finish === void 0 || errorFromEvent(stored.fields)?.type === "aborted") stored.finish = shown.finish ?? stored.finish;
+  }
+  return session;
 }
 function answerText(messages) {
   const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
@@ -30794,8 +30913,8 @@ function streamedMessageText(events) {
 function streamedMessages(events) {
   const messages = [];
   let open2 = null;
-  const begin = () => {
-    const message = { text: "", finish: void 0 };
+  const begin = (id) => {
+    const message = { id, text: "", finish: void 0 };
     messages.push(message);
     return message;
   };
@@ -30803,10 +30922,10 @@ function streamedMessages(events) {
     if (!isRecord(event) || !isRecord(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
-      open2 = begin();
+      open2 = begin(event.part.messageID);
     } else if (text !== null) {
       if (open2 === null && answerText(messages).length > 0) continue;
-      open2 ??= begin();
+      open2 ??= begin(event.part.messageID);
       open2.text += text;
     } else if (event.type === "step_finish" && event.part.type === "step-finish") {
       if (open2 !== null) open2.finish = event.part.reason;
@@ -30947,12 +31066,52 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
     ...unreadableMark(unreadable2)
   };
 }
-function openCodeFailureMessage(run, events) {
-  const reported = streamedFailure(events) ?? outstandingRetryError(events);
+function modelEndedTurn(messages) {
+  const finish = messages.at(-1)?.finish;
+  return typeof finish === "string" ? finish !== "tool-calls" && finish !== "error" : null;
+}
+function streamShowsCompletion(events) {
+  const messages = streamedMessages(events);
+  return workerTurnOver(events, messages, null) && !replyCutShort(messages.at(-1)?.finish);
+}
+function workerTurnOver(events, messages, exportData) {
+  if (outstandingRetryError(events, messages) !== null) return false;
+  const last = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord).at(-1) : void 0;
+  if (last?.type === "idle") return last.outcome === "succeeded";
+  if (last !== void 0 && (isRecord(last.info) ? last.info.role : last.type) !== "assistant") return false;
+  return modelEndedTurn(messages) === true;
+}
+function endingSignal({ exitCode, signal }) {
+  if (signal !== null || exitCode === null) return signal;
+  return Object.entries(constants4.signals).find(([, number]) => exitCode === 128 + number)?.[0] ?? null;
+}
+var SERVER_LOST = /^Transport: /;
+var SERVER_NEVER_READY = /^Standalone server exited before reporting readiness/;
+function privateServerLoss(events, exportData) {
+  const printed = lastPrintedError(events);
+  if (printed?.type !== "unknown" || turnFailureRecorded(events, exportData)) return null;
+  const account = printed.message.replace(SERVER_LOST, "").replace(/ For more information, pass `verbose: true`.*$/, "");
+  if (SERVER_LOST.test(printed.message)) {
+    return `the worker was lost: the private opencode server it ran on died before the run ended (${account})`;
+  }
+  if (SERVER_NEVER_READY.test(printed.message)) {
+    return `the worker was lost: the private opencode server it was to run on ended as it started (${account})`;
+  }
+  return null;
+}
+function workerProcessLoss(run, events, messages) {
+  const signal = endingSignal(run);
+  if (signal === null) return null;
+  const retried = outstandingRetryError(events, messages);
+  const stderr = run.stderr.trim();
+  return `the worker was lost: its opencode process was ended by signal ${signal} before its turn completed` + (retried === null ? "" : `, while opencode was trying again after: ${retried.message}`) + (stderr.length === 0 ? "" : `. It wrote on standard error: ${stderr}`);
+}
+function openCodeFailureMessage(run, events, messages) {
+  const reported = streamedFailure(events) ?? outstandingRetryError(events, messages);
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  const stderr = run.stderr.trim();
+  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
@@ -30973,8 +31132,14 @@ function streamedFailure(events) {
 function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
 }
+function lastPrintedError(events) {
+  return errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+}
+function modelUnavailable(stdout) {
+  return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
+}
 function turnFailureRecorded(events, exportData) {
-  const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));
+  const printed = lastPrintedError(events);
   if (printed === null || !Array.isArray(exportData?.messages)) return false;
   return exportData.messages.some((message) => {
     if (!isRecord(message) || message.type !== "idle") return false;
@@ -30982,21 +31147,24 @@ function turnFailureRecorded(events, exportData) {
     return recorded !== null && recorded.type === printed.type && recorded.message === printed.message;
   });
 }
-function outstandingRetryError(events) {
-  return events.slice(events.findLastIndex(isRetryEvent) + 1).some(isProgressEvent) ? null : lastRetriedError(events);
+function outstandingRetryError(events, messages) {
+  const last = events.findLastIndex(isRetryEvent);
+  if (events.slice(last + 1).some(isProgressEvent)) return null;
+  const retry = events[last];
+  const retried = isRecord(retry) && typeof retry.messageID === "string" ? messages.find(({ id }) => id === retry.messageID) : void 0;
+  return typeof retried?.finish === "string" && retried.finish !== "error" ? null : lastRetriedError(events);
 }
-function reportedRunFailure(run, events, exportData, text) {
+function reportedRunFailure(run, events, messages, text) {
   const eventError = streamedFailure(events);
   if (eventError !== null) {
     return eventError;
   }
   const isTraceOfDeath = (failure) => failure?.type === "aborted" && run.exitCode !== 0;
-  const messages = assistantMessages(exportData);
   const assistantError = errorFromEvent(messages.at(-1)?.fields);
   if (assistantError !== null && !isTraceOfDeath(assistantError)) {
     return assistantError;
   }
-  if (text.trim().length > 0) {
+  if (text.trim().length > 0 || endingSignal(run) !== null) {
     return null;
   }
   const exportedTools = messages.flatMap(({ parts }) => parts).filter((part) => part.type === "tool");
@@ -31665,6 +31833,12 @@ var ZCodeStream = class {
   #resolvedModel = null;
   #resolvedEffort = null;
   #turnError = null;
+  /** Why the worker's own last model reply ended (`stop`, `tool-calls`, `length`, `content-filter`). */
+  #lastReplyFinish = null;
+  /** The session the run's turns are in, by the first turn it started. */
+  #turnSession = null;
+  /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
+  #turnSucceeded = false;
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(settings, context, onPromptDelivered, earlier) {
     this.#settings = settings;
@@ -31706,12 +31880,18 @@ var ZCodeStream = class {
     }
     const payload = isRecord2(event.payload) ? event.payload : null;
     if (payload === null) return;
+    if (event.type === "turn.started") this.#turnSession ??= event.sessionId;
+    if ((event.type === "turn.started" || event.type === "turn.completed") && event.sessionId === this.#turnSession) {
+      this.#turnSucceeded = event.type === "turn.completed" && payload.resultType === "success";
+    }
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
       this.#messages.add(payload.assistantMessageId, payload.delta);
       this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord2(payload.error)) {
       this.#turnError = payload.error;
+    } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
+      this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
@@ -31768,6 +31948,15 @@ var ZCodeStream = class {
       raw: { threadId, turnId, model: `${this.#settings.selection.provider}/${this.#settings.selection.model}`, tokenUsage: { last, total } }
     };
   }
+  /**
+   * Whether the worker finished its turn: by the closing result, or by the
+   * turn's own end where the process died waiting for background work. zcode
+   * reports success even where a filter stopped the last reply.
+   */
+  #turnFinished() {
+    const succeeded = this.#result === null ? this.#turnSucceeded : this.#result.outcome === "finished";
+    return succeeded && !replyCutShort(this.#lastReplyFinish);
+  }
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
@@ -31789,6 +31978,7 @@ var ZCodeStream = class {
         format: "jsonl",
         source: ZCODE_TRANSCRIPT.source,
         content,
+        ...this.#turnFinished() ? {} : { partial: true },
         ...this.#sessionId !== null ? { sessionId: this.#sessionId } : {}
       }],
       diagnostics: (run) => ({
@@ -35911,7 +36101,7 @@ function describeWorkerFailure(error) {
 // src/script-runner.ts
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
-import { constants as constants5 } from "node:fs";
+import { constants as constants6 } from "node:fs";
 import { access as access4, readFile as readFile14, stat as stat8 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import path27 from "node:path";
@@ -41611,7 +41801,7 @@ function parseExpressionAt2(input, pos, options) {
 var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
-import { constants as constants4 } from "node:fs";
+import { constants as constants5 } from "node:fs";
 import { access as access3, readdir as readdir11, readFile as readFile13 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import path26 from "node:path";
@@ -41638,7 +41828,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   }
   const scriptPath = path26.resolve(options.cwd, nameOrRef.scriptPath);
   try {
-    await access3(scriptPath, constants4.R_OK);
+    await access3(scriptPath, constants5.R_OK);
   } catch (error) {
     throw new WorkflowResolutionError(`workflow({ scriptPath }) could not read ${scriptPath}`, { cause: error });
   }
@@ -42327,7 +42517,7 @@ async function readWorkflowScript(scriptPath) {
 }
 async function checkWorkflowScriptPath(scriptPath) {
   try {
-    await access4(scriptPath, constants5.R_OK);
+    await access4(scriptPath, constants6.R_OK);
     if ((await stat8(scriptPath)).isDirectory()) {
       throw Object.assign(new Error("script path is a directory"), { code: "EISDIR" });
     }

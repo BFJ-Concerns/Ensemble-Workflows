@@ -964,11 +964,9 @@ export class EffortBoundsUnservedError extends AgentOptionRejectedError {
  * believes withheld.
  */
 export class LeanStartUnsupportedError extends AgentOptionRejectedError {
-  constructor(engine: string, detail: string) {
-    super(
-      `the ${engine} engine cannot arrange a lean start: ${detail}. ` +
-        "The worker was not dispatched. Remove the lean request, or use an engine that can withhold the operator's context."
-    );
+  /** `advice` is the refusal's last sentence; empty where nothing the author could change in the call would help. */
+  constructor(engine: string, detail: string, advice = "Remove the lean request, or use an engine that can withhold the operator's context.") {
+    super(`the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
   }
 }
 
@@ -981,11 +979,12 @@ export class LeanStartUnsupportedError extends AgentOptionRejectedError {
  * (`EngineAttemptFailure`).
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
-  constructor(readonly engine: string, readonly capability: string, readonly detail: string) {
-    super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` +
-        "The worker was not dispatched. Remove the strip request, or use an engine that can enforce it."
-    );
+  /** `advice` is as for `LeanStartUnsupportedError`. */
+  constructor(
+    readonly engine: string, readonly capability: string, readonly detail: string,
+    advice = "Remove the strip request, or use an engine that can enforce it."
+  ) {
+    super(`the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
   }
 }
 

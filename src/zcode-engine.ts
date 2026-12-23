@@ -59,6 +59,7 @@ import type {
 } from "./engines.js";
 import type { LeanStartSupport } from "./lean-start.js";
 import { MessageTexts } from "./message-texts.js";
+import { replyCutShort } from "./reply-ending.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
 import type { EngineName, JsonObject, JsonSchema, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
@@ -878,6 +879,12 @@ class ZCodeStream {
   #resolvedModel: string | null = null;
   #resolvedEffort: string | null = null;
   #turnError: Record<string, unknown> | null = null;
+  /** Why the worker's own last model reply ended (`stop`, `tool-calls`, `length`, `content-filter`). */
+  #lastReplyFinish: unknown = null;
+  /** The session the run's turns are in, by the first turn it started. */
+  #turnSession: unknown = null;
+  /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
+  #turnSucceeded = false;
 
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(
@@ -927,12 +934,18 @@ class ZCodeStream {
     }
     const payload = isRecord(event.payload) ? event.payload : null;
     if (payload === null) return;
+    if (event.type === "turn.started") this.#turnSession ??= event.sessionId;
+    if ((event.type === "turn.started" || event.type === "turn.completed") && event.sessionId === this.#turnSession) {
+      this.#turnSucceeded = event.type === "turn.completed" && payload.resultType === "success";
+    }
     if (event.type === "model.streaming" && payload.kind === "text_delta" && typeof payload.delta === "string") {
       this.#messages.add(payload.assistantMessageId, payload.delta);
       this.#modelAsked = true;
       this.#firstTextAt ??= Date.now();
     } else if (event.type === "turn.failed" && isRecord(payload.error)) {
       this.#turnError = payload.error;
+    } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
+      this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
@@ -995,6 +1008,16 @@ class ZCodeStream {
     };
   }
 
+  /**
+   * Whether the worker finished its turn: by the closing result, or by the
+   * turn's own end where the process died waiting for background work. zcode
+   * reports success even where a filter stopped the last reply.
+   */
+  #turnFinished(): boolean {
+    const succeeded = this.#result === null ? this.#turnSucceeded : this.#result.outcome === "finished";
+    return succeeded && !replyCutShort(this.#lastReplyFinish);
+  }
+
   evidence() {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
@@ -1016,6 +1039,7 @@ class ZCodeStream {
         format: "jsonl" as const,
         source: ZCODE_TRANSCRIPT.source,
         content,
+        ...(this.#turnFinished() ? {} : { partial: true }),
         ...(this.#sessionId !== null ? { sessionId: this.#sessionId } : {})
       }],
       diagnostics: (run: StreamedCommandResult): JsonObject => ({

@@ -1136,7 +1136,38 @@ test("a zcode turn that streams only whitespace, or passes its deadline, spends 
       const failed = records.at(-1)!.attempts[0]!;
       assert.equal(failed.failure?.kind, ending === "whitespace" ? "WhitespaceStreamError" : "TurnTimeoutError", ending);
       assert.equal(failed.rawOutput, "   ", ending);
+      assert.deepEqual(records.at(-1)!.attempts.map(({ transcripts }) => transcripts[0]?.partial === true), [true, false], ending);
       assert.equal(records.at(-1)!.attempts.length, 2);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("a zcode transcript is partial unless the worker finished its turn, whatever then became of the process", async () => {
+  const { events } = finishedRun("sess_e", "Done.");
+  const [completed, result] = [events.at(-2)!, events.at(-1)!];
+  const reply = (stopReason: string, querySource = "main_turn") =>
+    ({ type: "session.updated", sessionId: "sess_e", payload: { querySource, stopReason, content: "Done.", toolCallCount: 0 } });
+  const turn = (type: string, payload: object, sessionId = "sess_e") => ({ type, sessionId, payload });
+  const begun = events.slice(0, -2);
+  const killed = { exitCode: null, signal: "SIGKILL" } as const;
+  for (const [name, run, partial] of [
+    ["finished", { events: [...begun, reply("stop"), completed, result] }, false],
+    ["stopped by a filter", { events: [...begun, reply("content-filter"), completed, result] }, true],
+    ["went on after the output limit", { events: [...begun, reply("length"), reply("stop"), completed, result] }, false],
+    ["finished before another request was cut", { events: [...begun, reply("stop"), reply("length", "session_title"), completed, result] }, false],
+    ["ran out of output", { events: [...begun, reply("length"), { ...result, outcome: "failed", error: "exceeded the output token maximum" }], exitCode: 1 }, true],
+    ["was killed after its turn", { events: [...begun, reply("stop"), completed], ...killed }, false],
+    ["passed its deadline after its turn", { events: [...begun, reply("stop"), completed], ...killed, deadlineExpired: true }, false],
+    ["was killed in a turn background work opened", { events: [...begun, reply("stop"), completed, turn("turn.started", {})], ...killed }, true],
+    ["was killed while only a subagent had finished", { events: [...begun, turn("turn.completed", { resultType: "success" }, "sess_sub")], ...killed }, true],
+    ["was cancelled", { events: [...begun, turn("turn.completed", { resultType: "cancelled" })], ...killed }, true]
+  ] as const) {
+    const { runtime, records } = runtimeWith(new FakeZCodeRunner([{ ...run, events: [...run.events] }]), { maxAttempts: 1 });
+    try {
+      await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 60_000 }).catch(() => null);
+      assert.equal(records.at(-1)!.attempts[0]!.transcripts[0]?.partial === true, partial, name);
     } finally {
       await runtime.close();
     }
@@ -1152,6 +1183,7 @@ test("a killed zcode attempt keeps the text it had streamed", async () => {
     const attempt = records.at(-1)!.attempts[0]!;
     assert.equal(attempt.failure?.kind, "zcode-worker-lost");
     assert.equal(attempt.rawOutput, "par");
+    assert.equal(attempt.transcripts[0]?.partial, true);
   } finally {
     await runtime.close();
   }

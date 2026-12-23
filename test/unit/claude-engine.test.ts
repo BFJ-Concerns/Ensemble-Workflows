@@ -539,6 +539,22 @@ test("Claude dispatches resolved native effort and reads served effort from the 
   );
 });
 
+for (const [stop, partial] of [
+  ["end_turn", false], ["stop_sequence", false], ["max_tokens", true], ["model_context_window_exceeded", true], ["refusal", true]
+] as const) {
+  test(`the transcript of a Claude turn whose last reply stopped with ${stop} is ${partial ? "partial" : "whole"}`, async () => {
+    await withControlPlane([{ assistant: { text: "The ans", stop } }], async (controlPlane) => {
+      const runtime = makeRuntime(controlPlane, { maxAttempts: 1 });
+      try {
+        assert.equal(await runtime.agent("go", { engine: "claude" }), "The ans");
+        assert.equal(runtime.lastAgentRecord()?.attempts[0]?.transcripts[0]?.partial === true, partial);
+      } finally {
+        await runtime.close();
+      }
+    });
+  });
+}
+
 test("Claude adapter close stops an active session and winds down its poll loop", async () => {
   await withControlPlane([{ busyPolls: Number.MAX_SAFE_INTEGER, assistant: { text: "partial from Claude", stop: "tool_use" } }], async (controlPlane) => {
     // A long poll interval: without the abortable delay, close() would sit
@@ -1259,6 +1275,10 @@ for (const refusal of [
         }
         assert.deepEqual(attempt?.diagnostics?.apiError, { status: refusal.status ?? null, code: refusal.code });
         assert.equal(attempt?.rawOutput, null);
+        assert.equal(attempt?.transcripts[0]?.partial, true);
+        if (arrival === "follow-up") {
+          assert.notEqual(records[0]?.attempts[0]?.transcripts[0]?.partial, true, "the answered turn before it was whole");
+        }
         assert.equal(plane.steerCount, arrival === "follow-up" ? 1 : 0);
         assert.ok(plane.handle);
         const file = await plane.transcriptPath();
@@ -2477,7 +2497,7 @@ test("a client diagnostic in place of a model reply still keeps the transcript a
         // make the archive report that the engine produced none.
         assert.equal(attempt?.transcripts.length, 1);
         assert.match(attempt?.transcripts[0]?.content ?? "", /unknown provider/);
-        assert.equal(attempt?.transcripts[0]?.partial, false);
+        assert.equal(attempt?.transcripts[0]?.partial, true, "no model ended the turn");
         // The diagnostic stays a failure and the placeholder stays no model:
         // retaining the evidence reclassifies nothing.
         assert.equal(records.at(-1)?.resolvedModel, null);

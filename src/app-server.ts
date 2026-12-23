@@ -102,6 +102,8 @@ interface TurnState {
   promptId: string | undefined;
   onTranscriptEvent: TurnStartOptions["onTranscriptEvent"];
   completedAt: number | null;
+  /** Whether the server's completion notice says the turn failed or was interrupted. */
+  endedShort: boolean;
   /** What each agent message streamed. */
   deltaTexts: MessageTexts;
   /** Every agent message of the turn: as completed, or what had streamed of it. */
@@ -1174,6 +1176,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         return;
       }
       turn.completedAt = now;
+      turn.endedShort = completionEndsShort(params);
       // A systemError has already made this turn terminal. Codex normally
       // follows it with an error notification carrying the useful diagnostic,
       // but a completion frame cannot turn that failed turn into success.
@@ -1487,7 +1490,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         source: CODEX_TRANSCRIPT.source,
         threadId,
         content: this.#transcriptText(threadId),
-        partial: turn.completedAt === null
+        partial: true
       });
     }
     this.#transcripts.delete(threadId);
@@ -1540,7 +1543,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
           format: "jsonl",
           source: CODEX_TRANSCRIPT.source,
           threadId,
-          content: this.#transcriptText(threadId)
+          content: this.#transcriptText(threadId),
+          ...(turn.endedShort ? { partial: true } : {})
         }
       ]
     };
@@ -1612,6 +1616,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       promptId: undefined,
       onTranscriptEvent: undefined,
       completedAt: null,
+      endedShort: false,
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: new Map<string, number>(),
@@ -1865,6 +1870,16 @@ function turnIdFromParams(params: JsonObject): string | undefined {
   }
   const turn = asJsonObject(params.turn);
   return typeof turn?.id === "string" ? turn.id : undefined;
+}
+
+/**
+ * Whether a `turn/completed` notice reports a turn that did not complete.
+ * Codex sends the one notice for every ending and names which in
+ * `turn.status`: `completed`, `failed` or `interrupted`.
+ */
+function completionEndsShort(params: JsonObject): boolean {
+  const status = asJsonObject(params.turn)?.status;
+  return status !== undefined && status !== "completed";
 }
 
 /**

@@ -221,6 +221,8 @@ test("an opencode worker's answer is the text of the message that ended its turn
   for (const [name, messages, expected] of [
     ["narration before the answer", [narration, answer], answer.text],
     ["an answer cut at the output limit", [narration, { text: "The ans", finish: "length" }], "The ans"],
+    ["an answer a filter stopped", [narration, { text: "The ans", finish: "content-filter" }], "The ans"],
+    ["an answer whose provider named no reason", [narration, { text: "The answer.", finish: "unknown" }], "The answer."],
     ["a message with nothing to add after the answer", [narration, answer, silence], answer.text],
     ["narration, then a final message with no text", [narration, silence], null],
     ["an answer the worker then went back on with more work", [answer, narration, silence], null],
@@ -236,6 +238,7 @@ test("an opencode worker's answer is the text of the message that ended its turn
         assert.equal(result.attemptFailure, undefined, name);
         assert.equal(result.text, expected, name);
       }
+      assert.equal(result.transcripts?.[0]?.partial === true, ["tool-calls", "length", "content-filter"].includes(messages.at(-1)!.finish), name);
     }
   }
 });
@@ -371,7 +374,7 @@ test("an opencode 2 worker that died reports how it ended, not the marks its dea
     const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
     const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
     assert.deepEqual(killed.attemptFailure, {
-      kind: "opencode-worker-lost", message: "opencode run was ended by signal SIGKILL"
+      kind: "opencode-worker-lost", message: "the worker was lost: its opencode process was ended by signal SIGKILL before its turn completed"
     });
     const interrupted = await attempt({ stdout }, exported);
     assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");

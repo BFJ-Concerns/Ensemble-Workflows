@@ -6,6 +6,7 @@ import {
   type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
 import { createOpenCodeLeanProfile, resolvedConfigText } from "./opencode-lean-profile.js";
+import { configurationRequest, readPassedOver } from "./opencode-passed-over-configuration.js";
 import type { JsonObject } from "./types.js";
 
 /**
@@ -45,7 +46,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
   // `debug config` masks credentials, which a lean profile has to carry.
-  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+  const configPath = configurationRequest(cwd);
   const readDocuments = async (environment: NodeJS.ProcessEnv): Promise<JsonObject[]> =>
     (await read(["api", "get", configPath], environment, "configuration"))
       .filter(isObject).filter((entry) => entry.type === "document");
@@ -130,7 +131,7 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(isolatedAgents, strip);
-    requireListedModel(options, models);
+    await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
     return { env: isolated, close };
   } catch (error) {
     await close();

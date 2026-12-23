@@ -253,8 +253,12 @@ Each attempt is one run of the opencode CLI.
   - **opencode does not list the model for the lean worker.** The call
     is refused before the worker spawns, as a `LeanStartUnsupportedError`
     saying that the isolated configuration cannot reach the registered
-    model, because opencode does not list it there. The refusal cannot
-    tell which of two things it met:
+    model, because opencode does not list it there. Where opencode could
+    not parse a configuration file, the refusal names the file. opencode 2
+    names such a file only in its log. Where the command that shows the log
+    failed, the refusal says that whether opencode passed over a file is
+    not known, and names the command and how it ended. Unless it names a
+    file, the refusal cannot tell which of two things it met:
 
     - The lean start left the model out. Only the project's opencode
       configuration or an external plugin supplies the provider, the
@@ -263,10 +267,10 @@ Each attempt is one run of the opencode CLI.
     - No opencode worker on this machine can reach the model. The
       provider no longer offers it, has no credential, is turned off in
       opencode's configuration or, on opencode 2, is defined in a
-      configuration file opencode cannot parse. opencode 2 passes over
-      such a file and prints nothing, so what the file defines is
-      missing with no error to show for it. The same call without
-      `lean` fails too.
+      configuration file opencode cannot read. opencode 2 passes over
+      such a file, so what the file defines is missing. The same call
+      without `lean` fails too, and its failure names a file opencode
+      could not parse, or says that whether there is one is not known.
 
     A short call to the same model without `lean` tells the two apart:
     it answers in the first case and fails in the second. The second is
@@ -345,10 +349,12 @@ Each attempt is one run of the opencode CLI.
   the runtime could not use what it answered.
 
   Either way it is opencode or its configuration that failed, and no
-  fault in the call. The refusal ends, as every refused `strip` or
-  `lean` does, by saying to remove the request or use another engine.
-  Removing the request may not help here, because an ordinary opencode
-  worker can fail on the same thing. The repair is the operator's: give
+  fault in the call. A refusal over a command that failed does not say to
+  remove the request; one over an answer the runtime could not use still
+  does. Removing the request may not help in either case, because an
+  ordinary opencode worker can fail on the same thing. A refusal over a
+  model opencode does not list can name a failed command as well, and says
+  when removing `lean` helps. The repair is the operator's: give
   the user the refusal as it reads. To carry on meanwhile, put the leg
   on another engine.
 

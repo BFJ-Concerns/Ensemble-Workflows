@@ -30,6 +30,7 @@ import {
   enteredWorktrees,
   endsInSyntheticReply,
   finalAssistantText,
+  finishedReply,
   outstandingBackgroundTasks,
   parseTranscriptText,
   readTranscriptFile,
@@ -1391,7 +1392,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text
+          content: transcript.text,
+          ...(transcriptPartial(entries, fromIndex) ? { partial: true } : {})
         }
       ]
     };
@@ -1447,8 +1449,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     return {
       handle,
       transcript,
-      completed: turnComplete(transcript.entries, fromIndex) &&
-        outstandingBackgroundTasks(transcript.entries, fromIndex).length === 0,
+      partial: transcriptPartial(transcript.entries, fromIndex),
       resolvedModel: resolvedModelSince(transcript.entries, fromIndex),
       resolvedEffort: effortSince(transcript.entries, fromIndex),
       usage: this.#unaccountedUsage(handle, transcript.entries),
@@ -1727,18 +1728,29 @@ function failedTurnResult(
               source: CLAUDE_TRANSCRIPT.source,
               sessionId: evidence.handle.sessionId,
               content: evidence.transcript.text,
-              partial: !evidence.completed
+              partial: evidence.partial
             }
           ]
         })
   };
 }
 
+/**
+ * Whether a turn's transcript stops short of the turn's end: nothing shows
+ * the turn over, a background task was still to wake it, Claude Code wrote
+ * the last reply in the model's place, or the model's own was cut short.
+ */
+function transcriptPartial(entries: TranscriptEntry[], fromIndex: number): boolean {
+  return !turnComplete(entries, fromIndex) || !finishedReply(entries, fromIndex) ||
+    endsInSyntheticReply(entries, fromIndex) || outstandingBackgroundTasks(entries, fromIndex).length > 0;
+}
+
 /** What one best-effort pre-teardown transcript read yields a dying turn. */
 interface FailureEvidence {
   handle: Pick<ClaudeSessionHandle, "sessionId">;
   transcript: Pick<TranscriptFile, "text" | "entries">;
-  completed: boolean;
+  /** Whether the turn ended before the model finished it (`transcriptPartial`). */
+  partial: boolean;
   resolvedModel: string | null;
   resolvedEffort: string | null;
   usage: TokenUsageBreakdown;

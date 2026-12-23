@@ -2,6 +2,7 @@ import { prepareOpenCode2Launch } from "./opencode-2-launch-config.js";
 import {
   prepareOpenCode1Launch, type OpenCodeAnswer, type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
+import { readPassedOver, type PassedOverReading } from "./opencode-passed-over-configuration.js";
 import { openCode1SubagentSessions, openCode2SubagentSessions, type SubagentSessions } from "./opencode-subagent-sessions.js";
 
 /** What one `opencode run` is asked for on its command line. */
@@ -39,6 +40,8 @@ export interface OpenCodeRelease {
   exportArguments(sessionId: string): string[];
   /** The command that answers one GET request of opencode's API. Absent, a server has to be started to ask. */
   apiArguments?(request: string): string[];
+  /** Asks which configuration files the release carried on without. Absent, it stops at such a file. */
+  readPassedOver?(cwd: string, run: (args: string[]) => Promise<OpenCodeAnswer>): Promise<PassedOverReading>;
   /** Reads the sessions of a worker's subagents, which neither its stream nor its export covers. */
   subagentSessions(sessionId: string, get: (request: string) => Promise<OpenCodeAnswer>): Promise<SubagentSessions>;
   /** For a release that takes a turn left open up again; absent, a stopped turn stays stopped. */
@@ -73,6 +76,7 @@ export const OPENCODE_2: OpenCodeRelease = {
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],
+  readPassedOver,
   subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell

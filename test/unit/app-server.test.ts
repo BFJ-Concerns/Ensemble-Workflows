@@ -349,6 +349,7 @@ test("every failing terminal path carries the worker's partial text", async () =
             "nine tenths of an answer",
             `${terminal.name} lost the worker's partial text`
           );
+          assert.equal(partialTranscriptOf(error)?.partial, true, terminal.name);
           return true;
         }
       );
@@ -357,6 +358,19 @@ test("every failing terminal path carries the worker's partial text", async () =
     }
   }
 });
+
+for (const status of ["completed", "interrupted", "failed"] as const) {
+  test(`the transcript of a Codex turn whose completion notice says ${status} is ${status === "completed" ? "whole" : "partial"}`, async () => {
+    const transport = await CodexAppServerTransport.start(defaultTransportOptions(await fakeCodexFailingTurnServer(`completed-as-${status}`)));
+    try {
+      const result = await transport.runTurn(await transport.openThread({}), "report the ending", {});
+      assert.equal(result.text, "nine tenths of an answer");
+      assert.equal(result.transcripts?.[0]?.partial === true, status !== "completed");
+    } finally {
+      await transport.close();
+    }
+  });
+}
 
 test("the systemError failure-mode reports the protocol's missing diagnostic without inventing one", async () => {
   const codexBin = await fakeCodexFailingTurnServer("system-error");
@@ -414,7 +428,7 @@ test("a systemError followed by completion remains a diagnostic-less terminal fa
         assert.ok(error instanceof AppServerSystemError);
         assert.match(error.message, /systemError without a diagnostic/);
         assert.equal(partialWorkerTextOf(error), "nine tenths of an answer");
-        assert.equal(partialTranscriptOf(error)?.partial, false);
+        assert.equal(partialTranscriptOf(error)?.partial, true);
         return true;
       }
     );
@@ -2269,6 +2283,7 @@ reader.on("line", (line) => {
 async function fakeCodexFailingTurnServer(
   mode:
     | "error-notification"
+    | `completed-as-${"completed" | "interrupted" | "failed"}`
     | "system-error"
     | "system-error-then-boundary-error"
     | "system-error-then-completed"
@@ -2551,7 +2566,9 @@ reader.on("line", (line) => {
       return;
     }
     send({ method: "item/agentMessage/delta", params: { threadId, turnId: "turn-1", delta: "nine tenths of an answer" } });
-    if (mode === "error-notification") {
+    if (mode.startsWith("completed-as-")) {
+      send({ method: "turn/completed", params: { threadId, turn: { id: "turn-1", items: [], status: mode.slice("completed-as-".length) } } });
+    } else if (mode === "error-notification") {
       send({ method: "error", params: { threadId, willRetry: false, error: { message: "upstream fell over" } } });
     } else if (mode === "system-error") {
       send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });

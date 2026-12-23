@@ -1,5 +1,5 @@
 import { confirmClaudeStrip, deriveClaudeStrip, CLAUDE_TOOL_CLASSIFICATION } from "./claude-tool-surface.js";
-import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudeRegistrationTimeoutError, EngineShutdownError, SubstrateRefusedError } from "./errors.js";
+import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, SubstrateRefusedError } from "./errors.js";
 
 import type { StrippableCapability } from "./capability-stripping.js";
 import type { ClaudeToolSurfaceProbe } from "./claude-control-plane.js";
@@ -123,7 +123,7 @@ export class ClaudeStripPreparer {
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("claude");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof SubstrateRefusedError) throw error;
-      if (error instanceof ClaudeRegistrationTimeoutError) {
+      if (error instanceof ClaudeRegistrationTimeoutError || error instanceof ClaudePromptEditorError) {
         throw new ClaudeDispatchError(`Claude tool-surface probe failed to register or submit: ${error.message}`, { cause: error });
       }
       if (signal.aborted) {

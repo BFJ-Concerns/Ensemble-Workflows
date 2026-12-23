@@ -680,6 +680,14 @@ export class ClaudeFirstLifeTimeoutError extends ClaudeWorkerError {}
  */
 export class ClaudeRegistrationTimeoutError extends ClaudeWorkerError {}
 
+/**
+ * The session registered, but Claude Code opened an editor other than
+ * Ensemble's copy helper for the prompt, could not start one, or found none,
+ * so the opening was never submitted. Availability-classed like
+ * `ClaudeRegistrationTimeoutError`: the session never held the prompt.
+ */
+export class ClaudePromptEditorError extends ClaudeWorkerError {}
+
 export class ClaudeBlockedError extends ClaudeWorkerError {}
 
 /**
@@ -808,7 +816,11 @@ export class WorktreePlacementRejectedError extends AgentOptionRejectedError {
  * operator-facing line never couples to prose the harness itself wrote.
  */
 export type TurnTimeoutDeadline =
-  | { readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string }
+  | {
+      readonly kind: "turn"; readonly timeoutMs: number; readonly threadId: string;
+      /** Another thing to change than the deadline, where the engine knows of one. */
+      readonly advice?: string;
+    }
   | { readonly kind: "request"; readonly timeoutMs: number; readonly method: string };
 
 export class TurnTimeoutError extends EnsembleError {
@@ -895,18 +907,22 @@ export class LeanStartUnsupportedError extends AgentOptionRejectedError {
   }
 }
 
+/** How far a worker had got when its strip was found not to hold. */
+export type StripRefusalPoint = "before-dispatch" | "while-running";
+
 /**
- * Thrown before any worker spawns when a requested capability strip cannot
- * be enforced through the target engine's own configuration surface. A
+ * Thrown when a requested capability strip cannot be enforced through the
+ * target engine's own configuration surface: before any worker spawns, or,
+ * where only a running worker shows it, in place of the worker's answer. A
  * restriction the author asked for and did not get is exactly the silent
- * no-op the options invariant exists to prevent — the worker must not
- * dispatch unrestricted.
+ * no-op the options invariant exists to prevent.
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
-  constructor(engine: string, capability: string, detail: string) {
+  constructor(readonly engine: string, readonly capability: string, readonly detail: string, found: StripRefusalPoint = "before-dispatch") {
     super(
       `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` +
-        "The worker was not dispatched. Remove the strip request, or use an engine that can enforce it."
+        (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") +
+        "Remove the strip request, or use an engine that can enforce it."
     );
   }
 }

@@ -73,7 +73,11 @@ them.
 
 **On `claude`**, follow-up turns are delivered through `tmux` and fail
 without it. A follow-up that begins with `/name` runs as a command, as an
-opening prompt does.
+opening prompt does. A follow-up that fails as `claude-valve-error` was
+never submitted, and is sent again in the same session within the
+attempt bound. One cause is another terminal attaching to the worker's
+session: see *Another terminal on a worker's session* under `claude` in
+[engines.md](engines.md).
 
 **Keeping the check.** A session gives one worker a long memory, which is
 also one family's view carried forward. Have a worker of another family
@@ -139,8 +143,10 @@ node <launcher> holds --all
 With no option, `holds` lists the inherited scope's holds, or every scope's
 when none is set. `--all` lists every scope, the shared default included.
 Each entry shows the hold's id, state, scope, verdicts and content, with the
-raising run's workflow name and phase. A hold is `open`, or `bounced` when a
-rejected answer is waiting to be corrected.
+raising run's workflow name and phase, and on its `answer:` lines one ready
+`holds answer` command for each verdict. A hold is `open`, or `bounced` when
+a rejected answer is waiting to be corrected; its `rejected:` line then gives
+the reason and the time.
 
 ```sh
 node <launcher> holds answer <hold-id> --verdict approve --note 'Looks right; go ahead.'
@@ -172,10 +178,10 @@ hold until a later one replaces it, so it is about the answer you wrote
 only if it is not the one the hold carried before you wrote. Before you
 rename a correction into place, read the hold's `answer_rejection` from
 `holds --json`; afterwards, a record that differs from it in any field is
-the judgement of your answer. Comparing `rejected_at` with the time you
-wrote is a clue and no more: that time is kept to the millisecond, so the
-rejection of your answer can carry the same time as your write and not a
-later one. The plain listing does not show that time.
+the judgement of your answer. Comparing `rejected_at`, the time on the plain
+listing's `rejected:` line, with the time you wrote is a clue and no more:
+that time is kept to the millisecond, so the rejection of your answer can
+carry the same time as your write and not a later one.
 
 An accepted answer removes the hold. A hold also goes when its `timeoutMs`
 runs out, when its run ends, and when the run that raised it is found dead

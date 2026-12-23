@@ -5,7 +5,8 @@ classed and retried, and every way a run can end.
 
 ## A failed call is a value
 
-Once a worker has spawned, its call cannot throw on the worker's account. It
+Once a worker has spawned, its call does not throw on the worker's account,
+save for an `agy` `skills` strip found not to hold ([below](#what-throws)). It
 resolves the answer, or `null` when the attempts are spent. This covers bad
 output on every attempt, an availability failure no fallback entry answered,
 a transport error, a deadline, and a schema Codex rejected. Stderr carries
@@ -35,6 +36,11 @@ neither can pass unnoticed:
 
 - an unrecognised option, an invalid option value, or an option the named
   engine cannot honour (`lean` on `codex`, `session()` on `opencode`);
+- a `strip` or `lean` the engine could not arrange on this machine
+  (`CapabilityStripUnsupportedError`, `LeanStartUnsupportedError`). The
+  refusal says what stood in the way. For `opencode`, where the cause can
+  be opencode's own commands failing, read its `strip` and `lean` entries
+  in [engines.md](engines.md) before acting on the refusal's advice;
 - no `engine` and no `target`, an unknown engine, a `target` the machine
   does not bind, or a `target` beside an `engine` or `model`;
 - an `opencode` or `zcode` call with no model, or an `opencode` model the
@@ -49,8 +55,15 @@ neither can pass unnoticed:
   the engine needs that the launching process cannot use
   (`ResourcePreflightRefusedError`).
 
-They pass through `parallel()` and `pipeline()`. Uncaught, one fails the
-run: exit code 1, with the partial-result envelope on stdout. A script may
+One refusal can also come after the worker has started. Where a `skills`
+strip on `agy` is found not to hold while the worker runs, the call throws
+`CapabilityStripUnsupportedError`, whose message says the worker had
+started. Where `agy`'s skills could not be read, a remaining fallback entry
+takes the call, and otherwise it throws `AgySubstrateRefusedError`. The
+worker may have done some work, and its answer is not used.
+
+All of these pass through `parallel()` and `pipeline()`. Uncaught, one fails
+the run: exit code 1, with the partial-result envelope on stdout. A script may
 catch one where it has a real alternative, such as stopping a loop when the
 budget refuses.
 
@@ -70,7 +83,7 @@ Every failed attempt is classified from the engine's own diagnostic.
 
 | Class | Covers | What the runtime does |
 |---|---|---|
-| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit or overload that outlasted the engine's own retries, missing or rejected credentials, a process that died or never started, a directory the engine could not use | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
+| availability | The engine refused or lost the worker before it answered: an exhausted allowance, a rate limit or overload that outlasted the engine's own retries, missing or rejected credentials, a process that died or never started, a directory the engine could not use, a Claude session whose opening prompt could not be submitted | Moves to the next fallback entry without spending an attempt. With no entry left, the failure spends an attempt, or throws when no worker ever existed |
 | output | An empty, unparseable or off-schema answer, or a turn that streamed only whitespace for two minutes | Retries on the same target, telling the worker what was wrong |
 | unclassified | Everything else: a deadline, a schema Codex rejected, a request the provider rejected, a bad model name, a diagnostic no rule recognised | Retries on the same target, and leaves any fallback chain unconsulted |
 
@@ -176,7 +189,11 @@ engine, held sessions included, so a stopped run stops spending.
 
 - **Stopping a run:** send the launcher SIGINT. It ends the run once, fully
   recorded, and prints what finished. SIGKILL ends it sooner and leaves no
-  completion sentinel.
+  completion sentinel. It also leaves the runtime no chance to stop its
+  workers, and an opencode 2 worker cut off that way can be resumed later
+  by opencode itself, outside any run: read *A stopped worker* under
+  `opencode` in [engines.md](engines.md) before killing a run that has
+  opencode workers, and after one was killed.
 - **`process.exit` in a script** is intercepted: the run ends `failed` with
   `WorkflowProcessExitError`.
 - **Returning with a worker still running** ends the run. The worker is

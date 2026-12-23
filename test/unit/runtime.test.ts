@@ -53,6 +53,7 @@ import type {
 
 import type {
   AgentOptions,
+  CodexThreadAgentSettings,
   EngineName,
   JsonSchema,
   RuntimeTransport,
@@ -75,17 +76,25 @@ class FakeTransport implements RuntimeTransport {
   openedThreads: ThreadStartOptions[] = [];
   turns: Array<{ threadId: string; prompt: string; options: TurnStartOptions & TurnProgressObserver }> = [];
   discoveredSkillCwds: Array<string | undefined> = [];
+  /** What the app-server reports of every started thread; a thread the strip took effect on by default. */
+  agentSettings: CodexThreadAgentSettings = { multiAgentV2: false, agentsEnabled: null };
+  agentSettingsReads: Array<{ threadId: string; cwd: string | undefined }> = [];
   #responses: TurnResult[];
-  #skills: readonly string[];
+  skills: readonly string[];
 
   constructor(responses: TurnResult[], skills: readonly string[] = []) {
     this.#responses = responses;
-    this.#skills = skills;
+    this.skills = skills;
   }
 
   async listSkills(cwd?: string): Promise<readonly string[]> {
     this.discoveredSkillCwds.push(cwd);
-    return this.#skills;
+    return this.skills;
+  }
+
+  async readThreadAgentSettings(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings> {
+    this.agentSettingsReads.push({ threadId, cwd });
+    return this.agentSettings;
   }
 
   async openThread(options: ThreadStartOptions): Promise<string> {
@@ -3125,7 +3134,7 @@ test("a codex skills strip denies the stabilised discovery set; an unstripped ca
         skills: {
           route: "config",
           detail:
-            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade)"
+            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
         }
       }
     });
@@ -3134,11 +3143,7 @@ test("a codex skills strip denies the stabilised discovery set; an unstripped ca
   }
 });
 
-test("codex skill discovery is paid once per transport and cwd, not per stripped dispatch", async () => {
-  // The stabilisation loop is seconds of wall-clock inside a held admission
-  // slot: sibling stripped dispatches, retries, and thread re-opens read
-  // the cached result rather than re-paying it. Pre-fix, each dispatch ran
-  // its own discovery.
+test("each Codex worker stripped of skills denies the skills installed as it starts", async () => {
   const transport = new FakeTransport([turn("one"), turn("two")], ["repo-skill"]);
   const runtime = new EnsembleRuntime({
     transport,
@@ -3147,14 +3152,98 @@ test("codex skill discovery is paid once per transport and cwd, not per stripped
   });
   try {
     await runtime.agent("first stripped", { engine: "codex", strip: ["skills"] });
+    transport.skills = ["added-during-run", "repo-skill"];
     await runtime.agent("second stripped", { engine: "codex", strip: ["skills"] });
-    assert.equal(transport.discoveredSkillCwds.length, 1);
-    // Both dispatches still carry the complete overlay.
-    for (const opened of transport.openedThreads) {
-      assert.deepEqual(opened.threadConfig, {
-        skills: { bundled: { enabled: false }, config: [{ name: "repo-skill", enabled: false }] }
-      });
+    assert.deepEqual(
+      transport.openedThreads.map((opened) => opened.threadConfig),
+      [
+        { skills: { bundled: { enabled: false }, config: [{ name: "repo-skill", enabled: false }] } },
+        {
+          skills: {
+            bundled: { enabled: false },
+            config: [
+              { name: "added-during-run", enabled: false },
+              { name: "repo-skill", enabled: false }
+            ]
+          }
+        }
+      ]
+    );
+  } finally {
+    await runtime.close();
+  }
+});
+
+/** Records each agent record a runtime writes, as it stood when written. */
+function collectAgentRecords(runtime: EnsembleRuntime): RuntimeAgentRecord[] {
+  const records: RuntimeAgentRecord[] = [];
+  runtime.setRunRecorder({
+    recordAttemptStart: ignoreAttemptStart,
+    recordAttemptEnd: ignoreAttemptEnd,
+    recordAgent: async (record) => {
+      records.push(structuredClone(record));
     }
+  } as RunRecordWriter);
+  return records;
+}
+
+for (const [cause, agentSettings, message] of [
+  ["its multi_agent_v2 feature is still on", { multiAgentV2: true, agentsEnabled: null }, /multi_agent_v2 feature still on/],
+  ["Codex does not list the multi_agent_v2 feature", { multiAgentV2: null, agentsEnabled: null }, /does not report/],
+  [
+    "a managed layer sets agents.enabled over the overlay",
+    { multiAgentV2: false, agentsEnabled: { value: true, layer: "legacyManagedConfigTomlFromFile" } },
+    /outranks the thread's own settings \(legacyManagedConfigTomlFromFile\)/
+  ],
+  [
+    "agents.enabled is set by a layer Codex does not name",
+    { multiAgentV2: false, agentsEnabled: { value: true, layer: null } },
+    /outranks the thread's own settings \(one Codex does not name\)/
+  ]
+] as const) {
+  test(`a Codex worker stripped of agents is refused before its task where ${cause}`, async () => {
+    const transport = new FakeTransport([]);
+    transport.agentSettings = agentSettings;
+    const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 3 });
+    const records = collectAgentRecords(runtime);
+    try {
+      await assert.rejects(
+        () => runtime.agent("never given", { engine: "codex", strip: ["agents"] }),
+        (error: unknown) => error instanceof CapabilityStripUnsupportedError && message.test(error.message)
+      );
+      assert.equal(transport.openedThreads.length, 1, "a refusal is not retried");
+      assert.deepEqual(transport.turns, []);
+      assert.deepEqual(records.at(-1)?.strip, { requested: ["agents"], enforcement: {} }, "a refused strip claims no enforcement");
+
+      const session = runtime.createWorkerSession({ engine: "codex", strip: ["agents"] });
+      await assert.rejects(() => session.send("never given"), CapabilityStripUnsupportedError);
+      assert.deepEqual(transport.turns, []);
+    } finally {
+      await runtime.close();
+    }
+  });
+}
+
+test("a Codex agents strip holds where a layer the overlay outranks turns agents on", async () => {
+  const transport = new FakeTransport([turn("restricted")]);
+  transport.agentSettings = { multiAgentV2: false, agentsEnabled: { value: true, layer: "user" } };
+  const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 1 });
+  try {
+    assert.equal(await runtime.agent("restricted work", { engine: "codex", strip: ["agents"] }), "restricted");
+    assert.deepEqual(transport.agentSettingsReads, [{ threadId: "thread-1", cwd: process.cwd() }]);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a Codex worker keeping its agent tools has no settings read back", async () => {
+  const transport = new FakeTransport([turn("one"), turn("two")]);
+  transport.agentSettings = { multiAgentV2: true, agentsEnabled: null };
+  const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 1 });
+  try {
+    await runtime.agent("unrestricted work", { engine: "codex" });
+    await runtime.agent("no skills", { engine: "codex", strip: ["skills"] });
+    assert.deepEqual(transport.agentSettingsReads, []);
   } finally {
     await runtime.close();
   }
@@ -3222,7 +3311,7 @@ test("a Codex agents-only strip keeps skills untouched", async () => {
         agents: {
           route: "config",
           detail:
-            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models"
+            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; both settings are read back from the started thread before its first turn"
         }
       }
     });

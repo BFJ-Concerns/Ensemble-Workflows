@@ -39,6 +39,7 @@ import {
   AppServerExitedError,
   attachAgentIdentity,
   BudgetExceededError,
+  CapabilityStripUnsupportedError,
   describeError,
   EngineShutdownError,
   failedTurnResultOf,
@@ -1644,17 +1645,22 @@ export class EnsembleRuntime {
     };
     const attempts = { target, ledger, chainRemains };
     let outcome: AgentExecutionOutcome;
-    if (turn.schema !== undefined) {
-      outcome = await this.#runSchemaAgent(
-        state.engine.name,
-        invocation,
-        { ...sharedOptions, schema: turn.schema },
-        agentId,
-        agentRecord,
-        attempts
-      );
-    } else {
-      outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    try {
+      if (turn.schema !== undefined) {
+        outcome = await this.#runSchemaAgent(
+          state.engine.name,
+          invocation,
+          { ...sharedOptions, schema: turn.schema },
+          agentId,
+          agentRecord,
+          attempts
+        );
+      } else {
+        outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+      }
+    } finally {
+      // A later turn's record opens with what the worker is known to run without, a turn that threw included.
+      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     }
     if (outcome.status === "refused") {
       // The refused target's held worker is not this session's: close it
@@ -3114,7 +3120,8 @@ export class EnsembleRuntime {
       engine: attempts.target.engine,
       failure: result.attemptFailure,
       appServerDiagnostic: null,
-      diagnostics: result.diagnostics
+      diagnostics: result.diagnostics,
+      lean: record.lean !== null
     });
     if (failure.kind === "effort-rejected") {
       delete result.resolvedEffort;
@@ -3166,9 +3173,14 @@ export class EnsembleRuntime {
       engine: attempts.target.engine,
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
-      diagnostics: failedTurnResultOf(error)?.diagnostics
+      diagnostics: failedTurnResultOf(error)?.diagnostics,
+      lean: record.lean !== null
     });
     const failedResult = failedTurnResultOf(error);
+    if (error instanceof CapabilityStripUnsupportedError && record.strip !== null) {
+      // The route was recorded before the engine found it did not hold.
+      record.strip = { ...record.strip, enforcement: {} };
+    }
     if (observed.kind === "effort-rejected") {
       if (failedResult !== null) delete failedResult.resolvedEffort;
       record.resolvedEffort = null;
@@ -3717,6 +3729,9 @@ function recordTurnMetadata(record: RuntimeAgentRecord, result: TurnResult): voi
   }
   if (result.transcriptCapture !== undefined) {
     record.transcriptCapture = result.transcriptCapture;
+  }
+  if (result.stripEnforcement !== undefined && record.strip !== null) {
+    record.strip = { ...record.strip, enforcement: result.stripEnforcement };
   }
 }
 

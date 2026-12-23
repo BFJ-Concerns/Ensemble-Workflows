@@ -1513,6 +1513,7 @@ async function runScript(
 
   const exitCode = await runEnsembleCli([script, ...args], {
     cwd: directory,
+    env: hermeticEstateEnvironment(),
     stdout,
     stderr,
     createRuntime: async () => runtime
@@ -1537,6 +1538,7 @@ async function runScriptWithEngines(
   try {
     const exitCode = await runEnsembleCli([script, ...args], {
       cwd: directory,
+      env: hermeticEstateEnvironment(),
       stdout,
       stderr,
       createRuntime: async () =>
@@ -1678,6 +1680,7 @@ async function runScriptWithBudgetedEngines(
   try {
     const exitCode = await runEnsembleCli([script], {
       cwd: directory,
+      env: hermeticEstateEnvironment(),
       stdout,
       stderr,
       createRuntime: async () => {

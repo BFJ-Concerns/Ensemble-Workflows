@@ -103,3 +103,96 @@ export async function readAgyConversationRecord(record: string, judged: number):
   }
   return { steps: Math.max(judged, lines.length), cut, modelMessage };
 }
+
+/** One model response in agy's record of a conversation. */
+export interface AgyModelResponse {
+  step: number;
+  /** The step of the response or sent message before it, or -1: the call that gave this one began after that. */
+  after: number;
+}
+
+/** The model calls agy's record of a conversation shows, and the agents its turns started. */
+export interface AgyModelCalls {
+  /** The conversation's own responses, without those it holds a copy of. */
+  responses: AgyModelResponse[];
+  /**
+   * The step of the last response to end a turn since the last sent message,
+   * or null where none has: agy ends a turn on a response that called no tool.
+   */
+  ended: number | null;
+  /** Where there is such a response, whether a message of agy's own follows it, so another turn has started and not ended. */
+  followedUp: boolean;
+  /** The conversations of those agents. */
+  started: string[];
+}
+
+/** What agy heads a tool's result with, before an `invoke_subagent` result or a `swarm` one that added a worker. */
+const AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
+/** What agy reports of a finished `run_workflow`, whose log then has a line for each agent it ran. */
+const WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
+/** What agy tells a `swarm` worker started from another's conversation, after the copy of that conversation's steps. */
+const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
+/**
+ * Such a line: the first line of the agent's prompt, cut to 60 characters,
+ * then how it ended, its conversation, and its answer as JSON or its error.
+ * The prompt and the answer can each quote another conversation in the same
+ * form. This captures the first conversation near enough to be the agent's,
+ * the rest of the line, and the last one near enough. The agent's is the
+ * first where the rest reads as its answer, and otherwise the last.
+ */
+const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] (?=.{0,60}?: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(.*))(?=.{0,60}: \w+ \(([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\))/gmu;
+/** An answer after its agent's conversation: JSON, which agy can cut short with `...`, so with nothing outside a string but JSON's own marks and words. */
+const JSON_ANSWER = /^: (?:[\d{}[\]:,.-]|\d[eE]\+?|true|false|null|[a-z]+\.{3}$|"(?:[^"\\]|\\.)*(?:"|\\?\.{3}$))*$/u;
+
+/**
+ * Reads every model call a conversation's record shows, whether or not agy
+ * ran a hook for it, or null where there is no record. Rejects where there
+ * is one that cannot be read, since that shows nothing. agy 1.6.2
+ * keeps one `PLANNER_RESPONSE` step for each response, written within a few
+ * milliseconds of sending its text. Every agent a turn starts has a
+ * conversation and a record of its own.
+ */
+export async function readAgyModelCalls(record: string): Promise<AgyModelCalls | null> {
+  let text: string;
+  try {
+    text = await readFile(record, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const calls: AgyModelCalls = { responses: [], ended: null, followedUp: false, started: [] };
+  let after = -1;
+  // A line still being written is left for a later read.
+  for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
+    let step: unknown;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof step !== "object" || step === null) continue;
+    const { type, content, step_index: at, tool_calls: tools } = step as { type?: unknown; content?: unknown; step_index?: unknown; tool_calls?: unknown };
+    // agy counts a sent message before it asks the hook, and one of its own after: a call begun before a sent message was for an earlier one.
+    if (type === "USER_INPUT" && typeof at === "number") {
+      after = at;
+      calls.ended = null;
+    }
+    if (type === "SYSTEM_MESSAGE") calls.followedUp = true;
+    if (type === "PLANNER_RESPONSE" && typeof at === "number") {
+      calls.responses.push({ step: at, after });
+      after = at;
+      if (!Array.isArray(tools) || tools.length === 0) {
+        calls.ended = at;
+        calls.followedUp = false;
+      } else if (!calls.followedUp) {
+        calls.ended = null;
+      }
+    } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
+      const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
+      if (agent !== null) calls.started.push(agent[1]!);
+      if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
+      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map(([, first, rest, last]) => JSON_ANSWER.test(rest!) ? first! : last!));
+    }
+  }
+  return calls;
+}

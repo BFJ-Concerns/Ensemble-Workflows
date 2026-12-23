@@ -1,6 +1,6 @@
 import type { EffortPolicy } from "./effort-resolution.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
-import type { StrippableCapability } from "./capability-stripping.js";
+import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
 import type { DispatchRemap } from "./dispatch-remap.js";
 import type { MachineFallback } from "./fallback-source.js";
 import type { NamedTargets } from "./named-targets.js";
@@ -21,7 +21,14 @@ export type EngineConcurrencyCaps = Partial<Record<EngineName, number>>;
  * engine's workers; everything undeclared still inherits from the launching
  * process.
  */
-export type EngineWorkerEnvironment = Partial<Record<EngineName, Record<string, string>>>;
+export type EngineWorkerEnvironment = Partial<Record<EngineName, Record<string, WorkerVariable>>>;
+
+/**
+ * One declared variable: its value, or the file that holds it. The file is
+ * absolute or starts with `~/`, and is read each time an engine's process is
+ * launched, so the declaration itself carries no secret.
+ */
+export type WorkerVariable = string | { file: string };
 
 /**
  * One entry of a fallback chain: a full literal target — engine and model
@@ -518,6 +525,13 @@ export interface TurnResult {
    * omission means the runtime has no observation to record.
    */
   transcriptCapture?: "retained" | "lost";
+  /**
+   * How the worker's strip was enforced up to the end of this turn, in place
+   * of what its preparation recorded; empty where the turn showed the strip
+   * did not hold. Only an engine whose enforcement can change while a worker
+   * runs reports it.
+   */
+  stripEnforcement?: Partial<Record<StrippableCapability, DischargedEnforcement>>;
   /** Engine-specific operational evidence retained by the durable attempt record. */
   diagnostics?: JsonObject;
 }
@@ -587,6 +601,17 @@ export interface CodexModelListing {
   supportedReasoningEfforts: readonly string[];
 }
 
+export interface CodexThreadAgentSettings {
+  /** The thread's own `multi_agent_v2` feature, or null where Codex does not list that feature. */
+  multiAgentV2: boolean | null;
+  /**
+   * `agents.enabled` as Codex's configuration files set it for the thread's
+   * directory, without the thread's own overlay, and the type of the layer
+   * it comes from (null where Codex names none). Null where no file sets it.
+   */
+  agentsEnabled: { value: boolean; layer: string | null } | null;
+}
+
 export interface RuntimeTransport {
   listModels?(): Promise<readonly CodexModelListing[]>;
   readonly cwd: string;
@@ -596,8 +621,18 @@ export interface RuntimeTransport {
    * Intentional close is not a failure. Returns an unsubscribe function.
    */
   onTermination?(listener: (error: Error) => void): () => void;
-  /** The Codex app-server's stabilised skill discovery result for a worker cwd. */
+  /**
+   * The Codex app-server's stabilised skill discovery result for a worker
+   * cwd. Asked as each thread stripped of skills starts, so an answer must
+   * include a skill added since the last one.
+   */
   listSkills?(cwd?: string): Promise<readonly string[]>;
+  /**
+   * What the app-server reports of the settings that decide whether a
+   * started thread has agent tools. Asked of each thread stripped of agents
+   * before its first turn; a transport without it refuses that strip.
+   */
+  readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;
   runTurn(threadId: string, prompt: string, options: TurnStartOptions): Promise<TurnResult>;
   close(): Promise<void>;

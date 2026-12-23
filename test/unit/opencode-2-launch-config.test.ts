@@ -24,16 +24,17 @@ function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unkn
     assert.equal(args[0], "--standalone", "a command without a server of its own answers for another environment");
     const { documents = [], agents, models = providerModel } = await answer(env);
     switch (args.slice(1).join(" ")) {
-      case "api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree": return { exitCode: 0, stdout: JSON.stringify(documents) };
-      case "debug agents": return { exitCode: 0, stdout: JSON.stringify(agents) };
-      case "models": return { exitCode: 0, stdout: `${models}\n` };
+      case "api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree": return { stdout: JSON.stringify(documents) };
+      case "debug agents": return { stdout: JSON.stringify(agents) };
+      case "models": return { stdout: `${models}\n` };
       default: return assert.fail(`unexpected opencode command ${args.join(" ")}`);
     }
   };
 }
 
 function launch(request: Partial<OpenCodeLaunchRequest> & Pick<OpenCodeLaunchRequest, "run">) {
-  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree", ...request });
+  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree",
+    serve: async () => assert.fail("opencode 2 answers for itself"), ...request });
 }
 
 /** opencode's own resolution: the global rules, then the agent's. */
@@ -95,10 +96,19 @@ test("an opencode 2 strip is refused while any agent can still use a stripped to
   }
 });
 
-test("opencode 2 refuses a strip or lean start when it cannot read its own answer", async () => {
-  const run = async () => ({ exitCode: 0, stdout: "not JSON" });
-  await assert.rejects(launch({ strip: ["skills"], run }), CapabilityStripUnsupportedError);
-  await assert.rejects(launch({ lean: true, run }), LeanStartUnsupportedError);
+test("opencode 2 refuses a strip or lean start on an answer it cannot read or a command that failed, and says which", async () => {
+  for (const [answer, expected] of [
+    [{ stdout: "not JSON" }, /succeeded, but what it printed is not a JSON list/],
+    [{ stdout: "[]" }, /was asked for its agents and named none/],
+    [{ failure: "`opencode debug agents` failed with exit code 1" }, /: `opencode debug agents` failed with exit code 1\. The worker was not dispatched/]
+  ] as const) {
+    for (const [asked, refusal] of [
+      [{ strip: ["skills"] }, CapabilityStripUnsupportedError], [{ lean: true }, LeanStartUnsupportedError]
+    ] as const) {
+      await assert.rejects(launch({ ...asked as Partial<OpenCodeLaunchRequest>, run: async () => answer }), (error: unknown) =>
+        error instanceof refusal && expected.test(error.message));
+    }
+  }
 });
 
 const operator = {
@@ -144,7 +154,9 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
     run: opencode(async (probe) => {
       if (probe.OPENCODE_CONFIG_DIR === undefined) return operatorAnswer(probe);
       const file = path.join(probe.OPENCODE_CONFIG_DIR!, "opencode.json");
-      const profile = JSON.parse(await readFile(file, "utf8")) as JsonObject & { agents: Record<string, Agent> };
+      const profile = {
+        ...JSON.parse(await readFile(file, "utf8")), ...JSON.parse(await readFile(`${file}c`, "utf8"))
+      } as JsonObject & { agents: Record<string, Agent> };
       return {
         documents: [{ type: "document", path: file, info: profile }],
         agents: [{ ...profile.agents.build!, id: "build" }]
@@ -153,10 +165,13 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
   });
   const directory = prepared.env.OPENCODE_CONFIG_DIR!;
   const file = path.join(directory, "opencode.json");
-  const text = await readFile(file, "utf8");
+  const settings = await readFile(file, "utf8");
+  const text = await readFile(`${file}c`, "utf8");
   assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal((await stat(`${file}c`)).mode & 0o777, 0o600);
+  assert.doesNotMatch(settings, /file:key|identities/, "what can hold a credential stays out of the named file");
   assert.doesNotMatch(text, /\{file:/, "a value opencode already resolved must not be expanded again");
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual({ ...JSON.parse(settings), ...JSON.parse(text) }, {
     providers: { gateway: { settings: { baseURL: "https://example.invalid", apiKey: "a {file:key}" }, models: {
       proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1, b: 2 } }, { id: "high" }] },
       variants: { name: "V" }

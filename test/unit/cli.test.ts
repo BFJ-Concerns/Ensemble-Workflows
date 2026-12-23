@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";
-import { programNameFor, runEnsembleCli } from "../../src/cli.js";
+import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
@@ -31,6 +31,15 @@ import type { EngineAdapter, EngineAttemptResult, EngineInvocation, EngineTurnOp
 import type { Budget, EngineName, RuntimeEvent, RuntimeOptions, TurnResult } from "../../src/types.js";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * The CLI under this process's environment without the machine's own
+ * configuration, which can add lines to stderr. A test that needs a
+ * configuration passes an environment of its own.
+ */
+function runEnsembleCli(...[args, options = {}]: Parameters<typeof runCli>): ReturnType<typeof runCli> {
+  return runCli(args, { env: { ...process.env, XDG_CONFIG_HOME: "/definitely/absent" }, ...options });
+}
 
 class CaptureStream extends Writable {
   chunks: string[] = [];
@@ -1892,6 +1901,41 @@ test("CLI threads the config file's worker environment and opencode models into 
   assert.equal(bareObserved[0]?.openCodeModels, undefined);
 });
 
+test("a run says which worker_environment entries hold a credential inline, and never the value", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-inline-credential-"));
+  const configFile = path.join(directory, "ensemble", "config.json");
+  const script = path.join(directory, "workflow.js");
+  await mkdir(path.dirname(configFile), { recursive: true });
+  await writeFile(script, `export const meta = { name: "cli-inline-credential" }; return "done";`);
+  const stderrOf = async (workerEnvironment: unknown): Promise<string> => {
+    await writeFile(configFile, JSON.stringify({ schema_version: 1, worker_environment: workerEnvironment }));
+    const stderr = new CaptureStream();
+    assert.equal(await runEnsembleCli([script], {
+      cwd: directory, stdout: new CaptureStream(), stderr, env: { XDG_CONFIG_HOME: directory },
+      runRecordDir: null, createRuntime: async () => fakeRuntime()
+    }), 0);
+    return stderr.text();
+  };
+  try {
+    const inline = await stderrOf({
+      claude: { ANTHROPIC_AUTH_TOKEN: "sentinel".repeat(3), ANTHROPIC_BASE_URL: "https://gateway.example" },
+      codex: { GATEWAY_KEY: "sentinel".repeat(3) }
+    });
+    const notices = inline.split("\n").filter((line) => line.startsWith("[configuration] "));
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0]!.includes(configFile));
+    assert.match(notices[0]!, /worker_environment\.claude\.ANTHROPIC_AUTH_TOKEN, worker_environment\.codex\.GATEWAY_KEY/);
+    assert.doesNotMatch(inline, /sentinel|ANTHROPIC_BASE_URL/);
+
+    assert.doesNotMatch(await stderrOf({
+      claude: { ANTHROPIC_AUTH_TOKEN: { file: "/keys/gateway" }, ANTHROPIC_API_KEY: "unused", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000" },
+      codex: { TLS_KEY: "/etc/ssl/private/gateway.pem" }
+    }), /\[configuration\]/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CLI wires the whole-workflow agent ceiling into runtime construction", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-agent-ceiling-"));
   const script = path.join(directory, "workflow.js");
@@ -3016,15 +3060,25 @@ test("CLI holds renders real verdict choices and a bounced answer's rejection fe
   await writeFile(path.join(sharedDir, "open-hold.json"), JSON.stringify(record("open-hold", {})));
   const stdout = new CaptureStream();
 
-  assert.equal(await runEnsembleCli(["holds"], { cwd: directory, stdout, stderr: new CaptureStream(), env: { XDG_DATA_HOME: dataHome } }), 0);
+  assert.equal(await runEnsembleCli(["holds"], { cwd: directory, stdout, stderr: new CaptureStream(), programName: "node /opt/ensemble.mjs", env: { XDG_DATA_HOME: dataHome } }), 0);
   assert.match(stdout.text(), /verdicts: approve \| reject/);
+  // Each verdict's ready command comes first, then the form for a decider
+  // writing the file by hand.
+  assert.ok(
+    stdout.text().includes(
+      "  answer:   node /opt/ensemble.mjs holds answer 'open-hold' --verdict='approve'\n" +
+        "            node /opt/ensemble.mjs holds answer 'open-hold' --verdict='reject'\n" +
+        '  by hand:  write {"nonce":"open-hold-nonce"'
+    ),
+    stdout.text()
+  );
   // The template spells an accepted verdict and names the alternatives, so a
   // decider copying it writes an answer the runtime accepts.
   assert.match(stdout.text(), /"verdict":"approve".*\(or use "reject"\)/);
   assert.match(stdout.text(), /"nonce":"open-hold-nonce","verdict":"approve"/);
   assert.doesNotMatch(stdout.text(), /"verdict":"…"/);
   // The bounced answer's feedback rides the listing; the untouched hold has none.
-  assert.match(stdout.text(), /rejected: invalid-verdict \("later"\)/);
+  assert.match(stdout.text(), /rejected: invalid-verdict \("later"\) at 1970-01-01T00:00:00\.001Z$/m);
   assert.equal(stdout.text().match(/rejected: /g)?.length, 1);
 });
 

@@ -479,7 +479,9 @@ ceiling, counts every token class an engine reports, cached input included:
   one-line answer from a fresh worker spends tens of thousands of budget
   tokens.
 - **opencode** counts input, cache reads and writes, output and reasoning,
-  plus any total a step reports without a breakdown.
+  summed over the worker's steps, each of which is a call to the provider
+  charged for its own input, plus any total a step reports without a
+  breakdown. The calls of a worker's own subagents are not counted.
 - **agy** uses the `totalTokens` reported in each turn's
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
@@ -583,8 +585,8 @@ fallback advance and no claim that the rejected level was served.
 The run record shows what each engine actually served: `resolved_model` and
 `resolved_effort` come from the engine's own report — Codex's answer when the
 thread starts, Claude Code's transcript — and are `null` when it reports none.
-opencode reports no served model, so its `resolved_model` is the configured
-`provider_model`. agy reports the model and thought level its session is set
+opencode reports no served model or effort, so its `resolved_model` is the
+configured `provider_model` and its `resolved_effort` is `null`. agy reports the model and thought level its session is set
 to; a model with a single level offers no level setting, and its
 `resolved_effort` is that level where the model's name spells it
 (`gpt-oss-120b-medium`) and `null` otherwise. zcode names the provider and
@@ -745,14 +747,21 @@ lift a run-wide one.
   that setting when the operator's configuration enables it. Codex then
   withholds the tools that spawn, message and manage agents, and
   `list_agent_models`, which only lists the models a spawned agent can use.
-  Every other tool stays. For `skills`, Ensemble first discovers the installed skills,
+  Every other tool stays. An administrator's managed Codex configuration
+  (`requirements.toml` or `managed_config.toml`) can outrank the overlay, so
+  before the thread is given the task Ensemble reads back from Codex whether
+  either setting still leaves it the agent tools, and refuses the call where
+  one does. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
-  then disables bundled skills and denies each discovered skill by name. The
-  result is cached per working directory for the run. If discovery errors or
-  never settles, the call fails before the worker spawns rather than run
-  unstripped. Codex has no skill tool: the strip removes the skill listing
-  from the worker's context and stops a `$name` mention loading a skill, and
-  the worker keeps every tool.
+  then disables bundled skills and denies each discovered skill by name. That
+  wait is paid once per working directory in a run. Each later stripped
+  worker there lists the skills again as it starts, so a skill added during
+  the run is denied too. If discovery errors or never settles, the attempt
+  fails before the worker is given its task rather than run unstripped. Codex
+  has no skill tool: the strip removes the skill listing from the worker's
+  context and stops a `$name` mention loading a skill, and the worker keeps
+  every tool. Codex does not report which skills a thread has, so a `skills`
+  strip is set and not read back.
 - **Claude** applies deny rules through the per-dispatch settings file, and
   derives them from the tools the served Claude Code actually offers. Before
   the first stripped worker in a working directory dispatches, Ensemble
@@ -840,7 +849,15 @@ lift a run-wide one.
   shows; the task is not sent twice. If agy cannot hide the new skill, the
   worker's turn is stopped there and the call is refused, naming the skill.
   A strip is also refused where agy does not run the hook or does not heed
-  it, which is tried before the first worker starts.
+  it. This is tried before the first worker starts. agy lets a turn go ahead
+  when its hook does not run, so Ensemble also checks before it takes an
+  answer: agy's own record of the conversation, and of each subagent, `swarm`
+  worker or workflow agent it started, must show no model call the hook did
+  not ask about. An answer whose record cannot be read is refused, and so is
+  one with an unchecked turn behind it. In a held session every message after
+  an unchecked turn is refused too, because it stays in the conversation. The
+  error for a strip that fails while a worker runs says the worker had
+  started.
 
   The worker sees the private directory as a second workspace, whose top
   level is read-only. Its shell can still run `agy` itself.
@@ -881,9 +898,42 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
-  opencode 1.19.6 masks an API key kept in its configuration when it reports
-  that configuration, so a lean worker there is refused by a provider whose
-  key is kept that way.
+  A refusal says which of these it was. One that says the isolated
+  configuration cannot reach the registered model means that opencode listed
+  its models there and yours was not among them: only the project's
+  configuration or an external plugin supplies its provider, definition or
+  credential, or no opencode worker can reach it, because the provider no
+  longer offers it, has no credential or is turned off. opencode 2 passes
+  over a configuration file it cannot parse, and any provider in it.
+  Where one of the opencode commands Ensemble asks failed, for a strip as for
+  a lean start, the refusal names the command and its exit code, signal or
+  deadline. Of what the command wrote on standard error it shows only an
+  opening known to hold nothing from your configuration, such as the file
+  that is not valid JSON; opencode can print a configuration whole, keys
+  included, so the rest is withheld and the refusal says so.
+  A lean worker reaches its provider with the credential an ordinary worker
+  would use: a key in your opencode configuration, one kept by
+  `opencode auth login`, or one the provider finds in your environment or home
+  directory, such as an AWS profile or Google application credentials. A
+  credential that only the project's opencode configuration or an external
+  plugin supplies does not reach it. Any answer that reads as that, a
+  403 or a 400 that speaks of a key as well as a 401, is then recorded
+  as `authentication-failure` with advice to drop `lean`. Every other failed
+  lean run, one stopped at its deadline included, keeps its kind and ends with
+  the same advice, since a provider can word a missing credential in any way
+  and opencode retries some refusals until the deadline. A failed tool, a
+  refused variant, a [whitespace stream](#whitespace-streams), and an answer
+  that is empty or fails its schema carry none.
+  opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
+  yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
+  behind a password made for that one read, and ends straight after. A lean
+  start is refused if that read fails, or if a key in it is still masked.
+  On both releases the provider settings, keys included, reach the worker's
+  private profile through a file that has no name on disk: only your user can
+  read it, while Ensemble has it open, and it is gone once Ensemble ends,
+  even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start is
+  refused where your opencode configuration has provider settings (on
+  opencode 2, `identities` too), and works where it has none.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.
@@ -1030,6 +1080,36 @@ processes have been removed. If cleanup cannot be confirmed, dispatch keeps
 the session owned rather than rejecting it, with the original failure under
 `diagnostics.claudeLaunch` when the engine reports its outcome.
 
+Claude Code opens the prompt in the editor named by the terminal that attached
+to the session last. When that terminal names none, the worker's own `VISUAL`
+or `EDITOR` decides, and then an editor Claude Code finds installed. Another
+terminal that attaches while Ensemble is delivering a message can therefore
+take the prompt to its own editor. Ensemble sees that its copy helper was not
+the editor opened, whether the other one is still open, has already exited or
+could not be started. It closes one that is still open and attaches once more,
+which delivers the message. An editor already open on the prompt before the
+delivery is left alone. If the second attachment goes the same way, the
+opening fails as `claude-prompt-editor`, an availability failure, without
+waiting out the thirty-second bound on the copy. The message names the command
+of an editor that was still open. For one that had exited or never started it
+says that Claude Code came back without Ensemble's helper having run, and
+quotes the reason Claude Code showed, such as `Couldn't open Vim: ENOENT…`,
+where it showed one. Otherwise it says that Claude Code found no editor to
+open. A follow-up, correction or nudge fails as `claude-valve-error` with the
+same account.
+
+If no other terminal is attached to the session, restart Claude Code's daemon:
+that cleared the fault when it was last seen. A restart ends every background
+session the daemon serves.
+
+Two cases still wait out the thirty-second bound, after which an opening fails
+as `claude-registration-timeout` with the message "prompt editor did not
+finish copying" and what the terminal showed. One is another editor that stays
+open where `/proc` cannot be read. The other is an editor that stays open
+while neither reading the session's terminal nor naming the prompt file on its
+command line, such as a wrapper that starts its editor with input from
+elsewhere.
+
 Once the opening has been submitted, the engine checks its receipt at the
 session's first transcript. A missing or differing receipt is
 `claude-delivery-error`, so it retries on the same target and never advances
@@ -1174,7 +1254,9 @@ to sign in through `agy`. Codex, Claude, opencode and zcode record
 `authentication-failure`, the engine's diagnostic and a recovery step
 (`codex login` or checking the credentials configured for the model provider
 on Codex, `claude auth login`, `opencode auth login`, or configuring
-the provider's credentials in ZCode). Their credential failures follow the
+the provider's credentials in ZCode). For a lean opencode worker the step is
+to drop `lean`, since signing in may not supply what the lean start withheld.
+Their credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401 identifies an authentication
@@ -1201,6 +1283,8 @@ start another session or become reparented. Stop uses SIGTERM, a two-second
 grace, then SIGKILL with three seconds to confirm the containment is empty. Output
 pipes drain for at most one further second after the stop attempt; a descendant
 holding a pipe cannot indefinitely delay the run's teardown report.
+An opencode 2 worker is first given time to cancel its turn (see
+[Stopped opencode 2 workers](#stopped-opencode-2-workers)).
 
 Without a reachable user manager, or when scope placement is refused, the
 command runs in its own process group. An unreadable process-membership list
@@ -1227,6 +1311,14 @@ An engine error reported with exit status zero also records an opencode run
 error. If a worker ends empty after a failed tool call, the failure names
 the tool and its diagnostic instead of reporting only `empty-output`.
 A tool error followed by a recovered answer does not fail the attempt.
+
+An opencode worker's answer is the text of the message that ended its turn.
+What it wrote beside its tool calls is narration: a worker whose final
+message has no text gave an empty answer, and the attempt fails as
+`empty-output`. A message with nothing to add after a finished answer
+leaves that answer standing. An attempt that ends without an answer,
+however it ends, keeps in its `raw_output` all the text opencode reported
+the worker had written, narration included.
 
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the
@@ -1309,6 +1401,37 @@ When a single `ensemble agent` run times out, the error says which deadline
 expired, because the remedies differ: the call's own `timeoutMs` (raise it or
 narrow the work), or the Codex transport's request deadline (where raising
 `timeoutMs` will not help).
+
+### Stopped opencode 2 workers
+
+opencode 2 keeps a mark on a session whose turn was cut off, and its
+background service resumes every marked session when it next starts: it tells
+the model to carry on, and the model can run commands again. A worker Ensemble
+stops must not come back that way. So a stop first sends SIGTERM to
+`opencode run` alone and gives it up to five seconds to cancel its turn and
+its subagents' turns, which clears the mark; the stop described under
+[Retries](#retries) then ends whatever is left. The cancelled session stays
+in opencode's own list.
+
+If opencode does not cancel in that time, or its process was killed from
+outside, Ensemble deletes the session from opencode's store, subagents'
+sessions included. The attempt keeps the text, stream and any export it had
+already read. If the deletion fails, `diagnostics.unestablishedStops` and
+stderr name the session and the command that clears it.
+
+Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
+power cut. A worker whose own processes survive runs on to the end of its
+turn. One that dies with Ensemble, or whose scope is later ended by force,
+leaves a marked session for the background service to resume. To clear it,
+before opencode next starts its service, run these in the worker's directory:
+
+```sh
+opencode --standalone session list          # Ensemble's are titled ensemble-worker
+opencode --standalone session delete <id>
+```
+
+Keep `--standalone`: without it, the command itself starts the background
+service. opencode 1 has no such service and resumes nothing.
 
 ### Whitespace streams
 
@@ -1793,11 +1916,12 @@ Feedback appears only once the raiser has polled and judged the answer. Until
 then the listing is as it was before the answer: `open` with no rejection
 fields for a first answer, and still `bounced` with the earlier rejection for
 one that corrects a rejected answer. Neither says that the new answer was
-accepted or rejected. In `ensemble holds --json`, `answer_rejection.rejected_at` has millisecond
-precision, so a rejection made in the same millisecond as the answer can carry
-the same timestamp: the time is a clue, and a changed `answer_rejection` record
-(a different timestamp, reason, or verdict) is what shows the new answer was
-judged. An accepted answer removes the hold. A hold can
+accepted or rejected. The rejection's time — on the listing's `rejected:`
+line, and `answer_rejection.rejected_at` in `ensemble holds --json` — has
+millisecond precision, so a rejection made in the same millisecond as the
+answer can carry the same timestamp: the time is a clue, and a changed
+`answer_rejection` record (a different timestamp, reason, or verdict) is what
+shows the new answer was judged. An accepted answer removes the hold. A hold can
 also go because its `timeoutMs` ran out, because the run ended, or because its
 raiser was found dead and the hold retired. Where the difference matters, read
 `hold_events` in the run's archive: an accepted answer has an `answered` entry
@@ -1810,9 +1934,11 @@ what became of the answer.
 
 `ensemble holds` lists the holds in the inherited scope (or every scope when
 none is set), `--scope <scope>` names a scope, and `--all` lists every scope.
-Each entry shows the hold's id, state, scope, verdicts, decision path, content,
-any rejection feedback, and the raising run's workflow name, phase, archive
-path, and agent counts as of the raise. A listed hold is `open` or `bounced`
+Each entry shows the hold's id, state, scope, verdicts, a ready
+`holds answer` command for each verdict, the JSON and decision path for
+answering by hand, content, the latest rejection's reason and time, and the
+raising run's workflow name, phase, archive path, and agent counts as of the
+raise. A listed hold is `open` or `bounced`
 (a rejected answer is waiting to be corrected). A hold whose raiser is
 provably dead is retired by whichever listing or run observes it and reported
 as `retired`, so the listing only shows holds that can still be answered.

@@ -1334,6 +1334,7 @@ on the same target.
 | `claude.valve` | `unclassified` | The message was never submitted to the session |
 | `claude.delivery` | `unclassified` | The transcript never showed the session holding the text as sent |
 | `claude.command-not-skill` | `unclassified` | The task opened with a `/<name>` Claude Code took as a command, and no skill by that name ran; *settles* |
+| `claude.prompt-altered` | `unclassified` | Claude Code took characters that do not show out of the message (kind `claude-prompt-altered`). The failure names the first and its place; *settles* |
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
 | `opencode.worker-lost` | `availability` | A signal ended the worker's process before its turn completed or reported a failure, or its private opencode 2 server died or never became ready (kind `opencode-worker-lost`). The message says which, and the attempt keeps the text the worker had written |

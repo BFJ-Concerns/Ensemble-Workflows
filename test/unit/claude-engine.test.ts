@@ -3209,6 +3209,29 @@ test("an opening the session received altered stays on its target: each session 
   );
 });
 
+test("an opening Claude Code cleaned settles the call on its first attempt, naming the character, and the chain is never consulted", async () => {
+  await withControlPlane([{ assistant: { text: "reply to the cleaned prompt" } }], async (controlPlane) => {
+    const runtime = makeRuntime(controlPlane);
+    const records: RuntimeAgentRecord[] = [];
+    runtime.setRunRecorder({
+      recordAgent: async (record: RuntimeAgentRecord) => void records.push(structuredClone(record))
+    } as unknown as RunRecordWriter);
+    try {
+      assert.equal(await runtime.agent("decide\nzero\u200bwidth", { engine: "claude", fallback: [{ engine: "claude", model: "sonnet" }] }), null);
+      assert.equal(controlPlane.dispatched.length, 1);
+      assert.equal(controlPlane.stopCount, 1);
+      const attempts = records.at(-1)?.attempts ?? [];
+      assert.deepEqual(attempts.map((attempt) => attempt.failure?.kind), ["claude-prompt-altered"]);
+      assert.match(attempts[0]?.failure?.message ?? "", /^the opening prompt holds U\+200B \(zero-width space\) at line 2, column 5 of the prompt/);
+      assert.deepEqual(attempts[0]?.classification, { class: "unclassified", rule: "claude.prompt-altered" });
+      assert.equal(attempts[0]?.chainDecision, "chain-not-consulted");
+      assert.equal(attempts[0]?.rawOutput, "reply to the cleaned prompt");
+    } finally {
+      await runtime.close();
+    }
+  }, { openingArrival: (sent) => sent.replaceAll("\u200b", "") });
+});
+
 test("a launch that left no session moves the call to its next chain entry, and that entry's opening is verified like any other", async () => {
   await withControlPlane([{ assistant: { text: "answer from the chain entry" } }], async (controlPlane) => {
     const launch = controlPlane.dispatch.bind(controlPlane);

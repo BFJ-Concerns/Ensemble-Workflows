@@ -131,6 +131,7 @@ export interface EngineAttemptFailure {
     | "claude-valve-error"
     | "claude-delivery-error"
     | "claude-command-not-skill"
+    | "claude-prompt-altered"
     | "claude-transcript-error"
     | "claude-collection-error"
     | "claude-worker-diagnostic"

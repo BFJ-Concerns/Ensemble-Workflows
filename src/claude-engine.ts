@@ -10,6 +10,7 @@ import {
   ClaudeFirstLifeTimeoutError,
   ClaudeHeldWhitespaceStreamError,
   ClaudePollTimeoutError,
+  ClaudePromptAlteredError,
   ClaudePromptEditorError,
   ClaudeRegistrationTimeoutError,
   ClaudeTranscriptError,
@@ -31,6 +32,7 @@ import {
   endsInSyntheticReply,
   finalAssistantText,
   finishedReply,
+  interruptedSince,
   outstandingBackgroundTasks,
   repliesToTurn,
   parseTranscriptText,
@@ -43,6 +45,7 @@ import {
   turnComplete,
   usageSince
 } from "./claude-transcript.js";
+import { cleanedPromptAccount } from "./claude-prompt-cleaning.js";
 import { isPreparedClaudeStrip } from "./claude-tool-surface.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
 import { subtractUsage } from "./usage-summary.js";
@@ -160,6 +163,9 @@ let dispatchCounter = 0;
 // bound exists to remove.
 const SETTLED_CONFIRMATION_POLLS = 5;
 
+/** How long an interrupted turn may take to show as interrupted before it is followed to its end instead. */
+const INTERRUPTION_BOUND_MS = 10_000;
+
 /** Where a message still queued behind earlier work reached the model: past every entry so far, so none of them answers it. */
 const NOT_YET_RECEIVED = Infinity;
 
@@ -254,7 +260,11 @@ interface PendingSubmission extends Submission {
  *   followed to its end first, a missing receipt is read again before
  *   anything else is sent, and a turn prompt that was accepted without a
  *   verified receipt is sent again only as a redelivery that says it
- *   replaces the earlier copy.
+ *   replaces the earlier copy. Where the text differs only because Claude
+ *   Code cleaned it of characters that do not show, the attempt fails as
+ *   `claude-prompt-altered` instead, which settles the call: every copy
+ *   would be cleaned alike. A held session's turn on the cleaned text is
+ *   interrupted, not followed.
  * - **Without the valve** (no tmux), correction degrades to a fresh re-dispatch
  *   whose prompt carries the prior failure; the engine never depends on the valve.
  * - **Operational failures** (dispatch died, poll timed out, blocked past the
@@ -306,7 +316,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   /** A message the valve refused before submission; the next attempt sends it again, a turn's with the failure it follows. */
   #refused: Submission | null = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
-  #deliveryFailure: ClaudeDeliveryError | null = null;
+  #deliveryFailure: ClaudeDeliveryError | ClaudePromptAlteredError | null = null;
   /** Start of the current answer's work; recovery-nudge receipts never move it. */
   #collectionMark = 0;
   /**
@@ -645,6 +655,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     // to the next entry of the call's fallback chain.
     const handle = await this.#controlPlane.dispatch({
       prompt,
+      task: this.#turnPrompt,
       appendSystemPrompt: WORKER_STANDING_INSTRUCTIONS,
       name: this.#nextName(),
       cwd: this.#cwd,
@@ -721,7 +732,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * The one way a message enters a live session: submit it through the
    * valve, then require its receipt (`#requireReceipt`). The valve did not
    * submit → `ClaudeValveError`: nothing reached the session and nothing is
-   * pending.
+   * pending. Where that is because Claude Code cleaned the message and held
+   * it for review → `ClaudePromptAlteredError`, since sending it again would
+   * go the same way.
    */
   async #deliver(handle: ClaudeSessionHandle, submission: Submission, observers: AttemptObservers): Promise<void> {
     if (this.#lost !== null) throw new ClaudeWorkerLostError(this.#lost.reason);
@@ -740,6 +753,12 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     // the request. A resend that finds it still waiting closes it again.
     const closedInput = outcome.closedInput ?? submission.closedInput;
     if (!outcome.submitted) {
+      const altered = outcome.keptText === undefined ? null
+        : this.#alteredFailure({ ...submission, message: textFor(closedInput) }, outcome.keptText);
+      if (altered !== null) {
+        this.#refused = null;
+        throw altered;
+      }
       this.#refused = closedInput !== undefined ? { ...submission, closedInput } : submission;
       throw new ClaudeValveError(`reply valve failed to inject ${submission.what}: ${outcome.reason}`);
     }
@@ -824,6 +843,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    *   boundary before anything else is sent, and the turn's text and spend
    *   belong on the attempt that started it. A one-shot call is torn down
    *   by its failure, which ends the turn with it.
+   * - The receipt differs only by characters Claude Code cleaned out →
+   *   `ClaudePromptAlteredError`, once a held session's turn on the cleaned
+   *   text has been interrupted.
    * - The receipt is missing at the deadline → `ClaudeDeliveryError`, with
    *   the submission left pending: it may yet land, so the next attempt
    *   reads its receipt again before sending (`#accountForPending`).
@@ -902,19 +924,54 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       }
       return;
     }
-    const failure = new ClaudeDeliveryError(
-      receipt.state === "differing"
-        ? `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, receipt.received)}`
-        : `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
+    const failure = receipt.state === "differing" ? this.#differenceFailure(submission, receipt.received) : new ClaudeDeliveryError(
+      `${submission.what} was submitted, but no receipt for it appeared in the transcript within ${this.#receiptTimeoutMs}ms: sent ${textIdentity(submission.message)}`
     );
     if (receipt.state === "differing" && this.#deliveryFailure === null) this.#deliveryFailure = failure;
     // The turn to follow is whatever the session made of the text it got.
     if (receipt.state === "differing" && this.#answerMark === NOT_YET_RECEIVED) this.#answerMark = 0;
     if (receipt.state === "differing" && this.#multiTurn) {
-      await this.#runToCompletion(handle, this.#collectionMark, observers);
+      await this.#endDifferingTurn(handle, submission, failure, observers);
       this.#pending = null;
     }
     throw failure;
+  }
+
+  /** The failure of a submission the session took as different text. */
+  #differenceFailure(submission: Submission, received: string): ClaudeDeliveryError | ClaudePromptAlteredError {
+    return this.#alteredFailure(submission, received) ?? new ClaudeDeliveryError(
+      `${submission.what} was submitted, but the session received different text: ${differenceAccount(submission.message, received)}`
+    );
+  }
+
+  /** The failure of a submission Claude Code cleaned, or null when cleaning does not account for the text it made. */
+  #alteredFailure(submission: Submission, received: string): ClaudePromptAlteredError | null {
+    const account = cleanedPromptAccount({ what: submission.what, sent: submission.message, received, prompt: this.#turnPrompt });
+    return account === null ? null : new ClaudePromptAlteredError(account);
+  }
+
+  /**
+   * Bring a held session to the end of a turn it took on text nobody sent.
+   * The turn's work is wanted by no one. Where the call settles on the
+   * failure, nothing is gained by waiting, so the turn is interrupted; where
+   * a retry follows, or the interruption does not take, it is followed to
+   * its end.
+   */
+  async #endDifferingTurn(
+    handle: ClaudeSessionHandle, submission: Submission, failure: ClaudeWorkerError, observers: AttemptObservers
+  ): Promise<void> {
+    if (failure instanceof ClaudePromptAlteredError && this.#controlPlane.interrupt !== undefined) {
+      await this.#controlPlane.interrupt(handle);
+      const deadline = Date.now() + Math.min(INTERRUPTION_BOUND_MS, this.#receiptTimeoutMs);
+      do {
+        this.#assertOpen();
+        const transcript = await this.#tryReadTranscript(handle, observers);
+        if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) ||
+          this.#answered(transcript.entries, this.#collectionMark))) return;
+        await this.#pollDelay();
+      } while (Date.now() < deadline);
+    }
+    await this.#runToCompletion(handle, this.#collectionMark, observers);
   }
 
   /**
@@ -1045,9 +1102,12 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         this.#turn = "verified";
         this.#deliveryFailure = null;
       } else if (receipt.state === "differing" && this.#deliveryFailure === null) {
-        this.#deliveryFailure = new ClaudeDeliveryError(
-          `${pending.what} was submitted, but the session received different text: ${differenceAccount(pending.message, receipt.received)}`
-        );
+        this.#deliveryFailure = this.#differenceFailure(pending, receipt.received);
+      }
+      if (receipt.state === "differing" && this.#deliveryFailure instanceof ClaudePromptAlteredError) {
+        await this.#endDifferingTurn(handle, pending, this.#deliveryFailure, observers);
+        this.#pending = null;
+        throw this.#deliveryFailure;
       }
     }
     const transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
@@ -1845,6 +1905,9 @@ function claudeAttemptFailure(error: ClaudeWorkerError | WhitespaceStreamError):
   }
   if (error instanceof ClaudeCommandNotSkillError) {
     return { kind: "claude-command-not-skill", message: error.message };
+  }
+  if (error instanceof ClaudePromptAlteredError) {
+    return { kind: "claude-prompt-altered", message: error.message };
   }
   if (error instanceof ClaudePollTimeoutError) {
     return { kind: "claude-poll-timeout", message: error.message };

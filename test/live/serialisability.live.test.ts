@@ -22,7 +22,7 @@ const isLive = process.env.ENSEMBLE_LIVE === "1";
 // duplicated — keeps the original assertion's protection over the remaining
 // bytes while additionally pinning the announcement's own shape.
 function withoutSentinelAnnouncement(stderr: string): string {
-  const announcement = /^\[sentinel\] will write \S+\/completion-sentinel\.json when the run ends\n/gm;
+  const announcement = /^\[sentinel\] will write [^\n]+\/completion-sentinel\.json when the run ends\n/gm;
   const matches = stderr.match(announcement) ?? [];
   assert.equal(matches.length, 1, `expected exactly one completion-sentinel announcement, got:\n${stderr}`);
   return stderr.replace(announcement, "");
@@ -62,7 +62,7 @@ function withoutSingleFamilyNotice(stderr: string): string {
 // required exactly once on the first machine and absent on the second.
 function withoutInlineCredentialNotice(stderr: string): string {
   const { workerEnvironment } = resolveAmbientSettings({ env: process.env, cwd: process.cwd() });
-  const notice = /^\[configuration\] \S+ holds what looks like a credential in [^\n]+\n/gm;
+  const notice = /^\[configuration\] [^\n]+ holds what looks like a credential in [^\n]+\n/gm;
   const matches = stderr.match(notice) ?? [];
   assert.equal(matches.length, inlineCredentialEntries(workerEnvironment).length > 0 ? 1 : 0, `unexpected inline-credential notices in:\n${stderr}`);
   return stderr.replace(notice, "");

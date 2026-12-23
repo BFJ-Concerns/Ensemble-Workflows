@@ -484,9 +484,11 @@ ceiling, counts every token class an engine reports, cached input included:
   breakdown. The calls of a worker's own subagents, and of theirs, are added
   when its attempt ends, one stopped at its deadline included; until then a
   worker that delegates has spent more than `spent()` shows. Where opencode
-  cannot be asked for them, the attempt's
+  is asked for them and cannot say, the attempt's
   [`subagent_sessions`](run-records.md#agent-records) says
-  so. An independent session a worker opens on opencode 2, one that is no
+  so. A worker that never named its session leaves nothing to ask about: its
+  subagents go uncounted and the attempt has no such entry. An
+  independent session a worker opens on opencode 2, one that is no
   subagent of its own, is not counted. To keep subagents out of a budget
   altogether, [strip `agents`](#permissions-and-strip).
 - **agy** uses the `totalTokens` reported in each turn's
@@ -500,8 +502,8 @@ Set a Claude ceiling with that in mind. The run record's
 [token usage](run-records.md#token-usage-and-cost) shows each class
 separately. opencode spend is read from
 the session export when one can be read, and otherwise from token-bearing step
-events in the output stream. Across a multi-step turn it counts the final
-input and cache-read figures once, plus every output and reasoning delta. A
+events in the output stream. Either way, input, cached input, output and
+reasoning are each summed over every step of the turn. A
 stream with no usable token data records no spend.
 
 `worktrees` lists the finished worktrees from `isolation: "worktree"` calls on
@@ -1019,7 +1021,8 @@ worktree. If clean-up itself fails, the call fails, the error is reported,
 and the branch is kept and recorded as changed with the state `"unknown"`,
 since it was not proven unchanged. Git has two minutes for each step of
 opening or cleaning up a worktree, and an hour to write out the checkout; a
-step that takes longer is ended and counts as failed. A linked
+step that takes longer is stopped and counts as failed. One that outlives even
+SIGKILL is left behind, and the step fails without waiting for it. A linked
 worktree shares its repository's objects and refs, so isolation separates checkouts; it does not contain the
 worker.
 
@@ -1465,7 +1468,9 @@ sessions included. It does the same after a run that failed by itself, unless
 the session records the failure the run reported: `opencode run` also exits
 with an error when its private server alone is killed, for want of memory say,
 and that leaves the worker's or a subagent's turn open. A run that ends on a
-provider's error keeps its session. The attempt keeps the text, stream and any
+provider's error keeps its session only where Ensemble could read the
+session's export and found that error recorded there; otherwise its session
+is deleted too. The attempt keeps the text, stream and any
 export it had already read. If the deletion fails,
 `diagnostics.unestablishedStops` and stderr name the session and the command
 that clears it.

@@ -1,4 +1,5 @@
-import { failureEvidenceMarker, removeTestDirectory } from "../dist/test/failure-evidence.js";
+import { failureEvidenceMarker, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
+import { reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
 
@@ -7,6 +8,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 import { clearTimeout, setTimeout } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -69,6 +71,8 @@ const suiteDirectory = path.join(temporaryRoot, handoffSuiteName(path.basename(p
 await rename(pendingSuiteDirectory, suiteDirectory);
 const schemaCacheDirectory = path.join(suiteDirectory, "schema-cache");
 const recordStoreDirectory = path.join(suiteDirectory, "run-records");
+const evidenceDirectory = path.join(suiteDirectory, "evidence");
+await mkdir(evidenceDirectory);
 // Test-only: estates that need to coordinate a real runner child can install
 // a direct child without changing the runner they exercise. The explicit
 // context marker prevents an ambient variable from replacing the gate child.
@@ -84,16 +88,27 @@ const liveSuiteOptions =
   process.env.ENSEMBLE_LIVE === "1"
     ? ["--test-concurrency=6", `--test-global-setup=${path.resolve(import.meta.dirname, "../dist/test/live/suite-setup.js")}`]
     : [];
+// The reporter names each result's file and start time; the module loaded into
+// every test file gives each test a run-record store of its own. Between them
+// a failure's evidence is known to be that test's.
+const testSupport = path.resolve(import.meta.dirname, "../dist/test");
 const child = spawn(
   process.execPath,
   suiteTestChildProgram === undefined
-    ? ["--test", "--test-reporter=tap", ...liveSuiteOptions, ...testPatterns]
+    ? [
+        `--import=${pathToFileURL(path.join(testSupport, "test-evidence-setup.js")).href}`,
+        "--test",
+        `--test-reporter=${pathToFileURL(path.join(testSupport, "suite-reporter.js")).href}`,
+        ...liveSuiteOptions,
+        ...testPatterns
+      ]
     : [suiteTestChildProgram],
   {
     cwd: repositoryRoot,
     env: {
       ...withoutRunScopedSettings(process.env),
       ENSEMBLE_RUN_RECORD_DIR: recordStoreDirectory,
+      [suiteEvidenceVariable]: evidenceDirectory,
       TMPDIR: suiteDirectory,
       ENSEMBLE_CODEX_SCHEMA_CACHE_DIRECTORY: schemaCacheDirectory,
       ENSEMBLE_SUITE_RUNNER_DEPTH: String(inheritedSuiteDepth + 1)
@@ -144,7 +159,9 @@ async function finish(code, signal) {
   if (child.exitCode === null && child.signalCode === null) {
     await childClosed.catch(() => undefined);
   }
-  await removeTestDirectory(temporaryRoot, code !== 0 || signal !== null);
+  const failed = code !== 0 || signal !== null;
+  if (failed) await reportFailureEvidence(temporaryRoot, evidenceDirectory);
+  await removeTestDirectory(temporaryRoot, failed);
   if (signal !== null) {
     process.kill(process.pid, signal);
   }

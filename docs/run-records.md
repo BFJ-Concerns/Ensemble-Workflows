@@ -1047,6 +1047,10 @@ The fields present throughout a record's lifetime are:
     growth since the previous attempt's session total, even if its transcript
     reference repeats earlier API calls. Summing attempts never charges that
     earlier work twice.
+    An opencode attempt whose command ended supplies `diagnostics.opencode`:
+    `session_export`, whose `status` says whether the session's export was
+    read, and on a failure the provider's `http_status` and opencode 2's
+    `error_type` (such as `provider.quota`) where the error carried them.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
@@ -1220,9 +1224,9 @@ on the same target.
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
 | `opencode.worker-lost` | `availability` | The process died by signal before reporting an answer or a failure |
-| `opencode.usage-limit` | `availability` | The provider reported HTTP 402 |
-| `opencode.rate-limit` | `availability` | The provider reported HTTP 429 |
-| `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx |
+| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget (`provider.quota`, `provider.go-active` or a `provider.*-limit` type other than `provider.rate-limit`) |
+| `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
+| `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.run-error` | `unclassified` | `opencode run` exited in error |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |

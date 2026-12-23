@@ -7,6 +7,7 @@ import test from "node:test";
 import { CommandContainment } from "../../src/contained-command.js";
 import { AgentPromptRejectedError, SubstrateRefusedError } from "../../src/errors.js";
 import { OpenCodeCliRunner } from "../../src/opencode-engine.js";
+import { OPENCODE_1, OPENCODE_2 } from "../../src/opencode-release.js";
 import { MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandOptions } from "../../src/streamed-command.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 
@@ -79,20 +80,21 @@ test("a command is given its stdin and reads it to the end", async () => {
   }
 });
 
-test("an opencode prompt too long for one argument reaches opencode on its stdin", async () => {
+test("an opencode prompt reaches opencode on its stdin, whatever its length or first character", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-stdin-"));
   const bin = path.join(dir, "opencode");
-  // Prints its last argument, then how many bytes arrived on stdin.
-  await writeFile(bin, '#!/bin/sh\nfor last; do :; done\nprintf "%s\\n" "$last"\nwc -c\n');
+  // Prints its last argument, then what arrived on stdin.
+  await writeFile(bin, '#!/bin/sh\nfor last; do :; done\nprintf "%s\\n" "$last"\ncat\n');
   await chmod(bin, 0o755);
   const commands = new CommandContainment(new NoWorkerScopes());
   try {
-    const runner = new OpenCodeCliRunner(bin, { commands });
-    const prompt = "p".repeat(200 * 1024);
-    const long = await runner.run({ prompt, cwd: dir, providerModel: "fixture/model" });
-    assert.deepEqual(long.stdout.trim().split("\n").map((line) => line.trim()), ["ensemble-worker", String(prompt.length)]);
-    const short = await runner.run({ prompt: "short prompt", cwd: dir, providerModel: "fixture/model" });
-    assert.deepEqual(short.stdout.trim().split("\n").map((line) => line.trim()), ["short prompt", "0"]);
+    for (const release of [OPENCODE_1, OPENCODE_2]) {
+      const runner = new OpenCodeCliRunner(bin, { commands, release });
+      for (const prompt of ["p".repeat(200 * 1024), "- a list opens this prompt"]) {
+        const { stdout } = await runner.run({ prompt, cwd: dir, providerModel: "fixture/model" });
+        assert.equal(stdout, `ensemble-worker\n${prompt}`);
+      }
+    }
   } finally {
     await commands.close();
     await rm(dir, { recursive: true, force: true });

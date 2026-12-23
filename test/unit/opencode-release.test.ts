@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { OpenCodeCliRunner, OpenCodeEngineInvocation, type OpenCodeRunResult } from "../../src/opencode-engine.js";
+import { OPENCODE_1, OPENCODE_2, openCodeReleaseOf } from "../../src/opencode-release.js";
+
+const fixture = (name: string) => readFile(path.join("test/fixtures/opencode", name), "utf8");
+
+test("each opencode release is told apart by its version line and given the arguments it takes", () => {
+  for (const line of ["1.19.6\n", "opencode v1.20.0"]) assert.equal(openCodeReleaseOf(line), OPENCODE_1, line);
+  for (const line of ["opencode v2.6.7\n", "2.0.0", "opencode v11.1.0", "local build"]) assert.equal(openCodeReleaseOf(line), OPENCODE_2, line);
+
+  const selection = { providerModel: "gateway/proof", variant: "low", cwd: "/work" };
+  assert.deepEqual(OPENCODE_1.runArguments(selection), [
+    "run", "--auto", "--format", "json", "--model", "gateway/proof", "--dir", "/work", "--title", "ensemble-worker", "--variant", "low"
+  ]);
+  assert.deepEqual(OPENCODE_2.runArguments(selection), [
+    "run", "--standalone", "--auto", "--format", "json", "--model", "gateway/proof#low", "--title", "ensemble-worker"
+  ]);
+  assert.ok(!OPENCODE_1.runArguments({ ...selection, variant: undefined }).includes("--variant"));
+  assert.ok(OPENCODE_2.runArguments({ ...selection, variant: undefined }).includes("gateway/proof"));
+  assert.deepEqual(OPENCODE_1.exportArguments("ses_a"), ["export", "ses_a"]);
+  assert.deepEqual(OPENCODE_2.exportArguments("ses_a"), ["--standalone", "session", "export", "ses_a"]);
+});
+
+/** An opencode that prints the contents of `version`, logs its other commands and fails them on request. */
+async function withOpenCode(body: (opencode: {
+  directory: string; bin: string; setVersion(text: string): Promise<void>; commands(): Promise<string[]>;
+}) => Promise<void>): Promise<void> {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-release-"));
+  const bin = path.join(directory, "opencode");
+  try {
+    await writeFile(bin, `#!/bin/sh
+cd '${directory}'
+echo "$1 $2" >> commands
+if [ "$1" = --version ]; then
+  [ -s version ] || { echo 'no such interpreter' >&2; exit 126; }
+  exec cat version
+fi
+[ "$(cat)" != fail ]
+`, { mode: 0o700 });
+    await body({
+      directory, bin,
+      setVersion: (text) => writeFile(path.join(directory, "version"), text),
+      commands: async () => (await readFile(path.join(directory, "commands"), "utf8")).trim().split("\n")
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("a runner asks opencode's version once, and again after a run fails", async () => {
+  await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
+    const runner = new OpenCodeCliRunner(bin);
+    const run = (prompt: string) => runner.run({ prompt, cwd: directory, providerModel: "fixture/model" });
+    await setVersion("1.19.6");
+    assert.equal((await run("one")).exitCode, 0);
+    assert.equal((await runner.exportSession("ses_a", directory)).status, "ok");
+    await setVersion("opencode v2.6.7");
+    assert.equal((await run("fail")).exitCode, 1);
+    assert.equal((await run("two")).exitCode, 0);
+    assert.equal((await runner.exportSession("ses_a", directory)).status, "ok");
+    assert.deepEqual(await commands(), [
+      "--version ", "run --auto", "export ses_a", "run --auto", "--version ", "run --standalone", "--standalone session"
+    ]);
+  });
+});
+
+test("an opencode that cannot name its version fails the run with its own account and is asked again", async () => {
+  await withOpenCode(async ({ directory, bin, setVersion, commands }) => {
+    const runner = new OpenCodeCliRunner(bin);
+    const invocation = new OpenCodeEngineInvocation({
+      prompt: "answer", cwd: directory, providerModel: "fixture/model", modelKey: "fixture", options: {}, runner
+    });
+    const { attemptFailure } = await invocation.runAttempt({ attempt: 1 });
+    assert.deepEqual(attemptFailure, {
+      kind: "opencode-run-error", message: "opencode run failed: `opencode --version` failed: no such interpreter"
+    });
+    await setVersion("opencode v2.6.7");
+    assert.equal((await runner.run({ prompt: "one", cwd: directory, providerModel: "fixture/model" })).exitCode, 0);
+    assert.deepEqual(await commands(), ["--version ", "--version ", "run --standalone"]);
+    await invocation.close();
+  });
+});
+
+function attempt(run: Partial<OpenCodeRunResult>, exported: string | null, timeoutMs?: number) {
+  return new OpenCodeEngineInvocation({
+    prompt: "answer", cwd: "/work", providerModel: "gateway/gpt-6-luna", modelKey: "luna",
+    options: timeoutMs === undefined ? {} : { timeoutMs },
+    runner: {
+      run: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, ...run }),
+      exportSession: async () => exported === null
+        ? { status: "command-failed", exitCode: 1, signal: null, stderr: "Session not found" }
+        : { status: "ok", stdout: exported }
+    }
+  }).runAttempt({ attempt: 1 });
+}
+
+test("an opencode 2 session gives the same answer and usage from its stream and its export", async () => {
+  const [stream, exported] = await Promise.all([fixture("release-2-run.jsonl"), fixture("release-2-export.json")]);
+  for (const [stdout, session] of [
+    [stream, null],
+    // Without its text and usage events, only the export can supply them.
+    [`${stream.split("\n")[0]}\n`, exported]
+  ] as const) {
+    const result = await attempt({ stdout }, session);
+    assert.equal(result.attemptFailure, undefined);
+    assert.equal(result.text, "```text\n/work\nMARK-9316\n```");
+    assert.deepEqual(result.tokenUsageEvents[0]?.last, {
+      cachedInputTokens: 5_292, cacheCreationInputTokens: 0, inputTokens: 53, outputTokens: 48, reasoningOutputTokens: 0, totalTokens: 5_393
+    });
+  }
+});
+
+const retrying = { type: "retry", sessionID: "ses_a", attempt: 1, error: { type: "provider.rate-limit", message: "slow down", status: 429 } };
+const lines = (...events: object[]) => events.map((event) => `${JSON.stringify(event)}\n`).join("");
+
+test("an error opencode 2 retried past is not the run's failure, and names what held up a run cut off by its deadline", async () => {
+  const recovered = lines(retrying, { type: "text", sessionID: "ses_a", part: { type: "text", text: "recovered" } });
+  const result = await attempt({ stdout: recovered }, null);
+  assert.equal(result.attemptFailure, undefined);
+  assert.equal(result.text, "recovered");
+
+  await assert.rejects(attempt({ stdout: lines(retrying), exitCode: null, signal: "SIGTERM", deadlineExpired: true }, null, 50),
+    /opencode turn timed out after 50ms: opencode run failed: slow down/);
+});
+
+test("an opencode 2 error keeps its type and status, and one raised before a session exists is not exported", async () => {
+  const refused = await attempt({ exitCode: 1, stdout: lines(retrying, {
+    type: "error", sessionID: "ses_a", error: { type: "provider.quota", message: "no credit", status: 402 }
+  }) }, null);
+  assert.equal(refused.attemptFailure?.message, "opencode run failed: no credit");
+  const { session_export: refusedExport, ...refusal } = refused.diagnostics?.opencode as Record<string, unknown>;
+  assert.deepEqual(refusal, { http_status: 402, error_type: "provider.quota" });
+  assert.equal((refusedExport as { status: string }).status, "command-failed");
+
+  const early = await attempt({ exitCode: 1, stdout: lines({
+    type: "error", sessionID: "", error: { type: "provider.no-route", message: "Model unavailable: gateway/nope" }
+  }) }, "{}");
+  assert.deepEqual(early.diagnostics?.opencode, { session_export: { status: "no-session-id" }, error_type: "provider.no-route" });
+});
+
+test("an opencode 2 export reports the message and tool errors that ended a session without an answer", async () => {
+  const stdout = lines({ type: "step_start", sessionID: "ses_a", part: { type: "step-start" } });
+  const tool = { type: "tool", name: "shell", state: { status: "error", error: { type: "tool.failed", message: "not allowed" } } };
+  for (const [message, expected] of [
+    [{ content: [tool] }, "opencode run failed: tool shell failed: not allowed"],
+    [{ content: [tool], error: { type: "provider.internal", message: "upstream broke" } }, "opencode run failed: upstream broke"]
+  ] as const) {
+    const exported = JSON.stringify({ messages: [{ type: "user", text: "answer" }, { type: "assistant", ...message }, { type: "idle" }] });
+    assert.equal((await attempt({ stdout }, exported)).attemptFailure?.message, expected);
+  }
+});
+
+test("an opencode 2 worker that died reports how it ended, not the marks its death left on the session", async () => {
+  const stdout = lines({ type: "step_start", sessionID: "ses_a", part: { type: "step-start" } });
+  const error = { type: "aborted", message: "Step interrupted" };
+  for (const message of [
+    { content: [], error },
+    { content: [{ type: "tool", name: "shell", state: { status: "error", error } }] }
+  ]) {
+    const exported = JSON.stringify({ messages: [{ type: "assistant", ...message }] });
+    const killed = await attempt({ stdout, exitCode: null, signal: "SIGKILL" }, exported);
+    assert.deepEqual(killed.attemptFailure, {
+      kind: "opencode-worker-lost", message: "opencode run failed with exit code signal SIGKILL"
+    });
+    const interrupted = await attempt({ stdout }, exported);
+    assert.equal(interrupted.attemptFailure?.kind, "opencode-run-error");
+    assert.match(interrupted.attemptFailure?.message ?? "", /Step interrupted/);
+  }
+});

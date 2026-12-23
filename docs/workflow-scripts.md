@@ -702,8 +702,8 @@ as a file instead:
   launcher's temporary directory, so a longer `TMPDIR` leaves a little less
   room for the schema.
 
-opencode takes a prompt too long for one command-line argument on its
-standard input. Codex and Claude workers are sent the task as given.
+opencode workers take the task on standard input, which bounds neither its
+length nor how it begins. Codex and Claude workers are sent the task as given.
 
 ### Permissions and `strip`
 
@@ -716,8 +716,9 @@ own `yolo` permission mode, which approves every tool call.
 
 Ensemble starts opencode with `--auto`, approving permissions that opencode
 would otherwise ask about, including shell access outside the worker's cwd.
-A prompt too long for one command-line argument (128 KiB on Linux) reaches
-opencode on its standard input instead.
+On opencode 2 every command Ensemble gives also carries `--standalone`: the
+worker gets a private server in its own environment, and neither uses the
+background service you may have running nor starts one.
 Explicit denies in the operator's opencode configuration still apply.
 
 agy asks its client to approve every tool call, and Ensemble grants each one,
@@ -775,11 +776,16 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   The agent record's enforcement detail names the deny rules and `env`
   variables, the Claude Code version that was probed, and which tools were
   denied or left in place. For `skills`, it also states this follow-up boundary.
-- **opencode** denies `skill` for `skills` and `task` for `agents`.
-  At the opencode target's dispatch, Ensemble checks the resolved global
-  and agent permission rules before launching the worker. The dispatch
-  refuses the strip if a rule overrides a deny or an active external
-  plugin can change the permissions after configuration loads.
+- **opencode** denies `skill` for `skills`. For `agents`, it denies `task`
+  on opencode 1; on opencode 2 it denies `subagent`, the
+  `opencode_session_create`, `opencode_session_prompt` and
+  `opencode_session_interrupt` tools that drive other sessions, and the
+  `automation_create`, `automation_update` and `automation_resume` tools that
+  schedule prompts.
+  At the opencode target's dispatch, Ensemble checks every agent's resolved
+  permission rules before launching the worker, and refuses the strip if a
+  rule overrides a deny. opencode 1 resolves them before its external plugins
+  load, so there an active external plugin also refuses the strip.
 - **agy** rejects any strip before the worker spawns. Its `session/new`
   takes a `DisableBuiltInTools` setting, read from agy 1.5.14 and never
   driven, so no route that withholds its skills or subagent tools has been
@@ -812,8 +818,8 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   prepare against the same context mode as their worker.
 - **opencode** uses an isolated configuration with the resolved provider
   settings and permissions, the original data home and built-in tools.
-  It disables external plugins and skips discovery of project configuration
-  and instructions. At the opencode target's dispatch, Ensemble checks
+  It loads none of your external plugins and skips discovery of project
+  configuration and instructions. At the opencode target's dispatch, Ensemble checks
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.

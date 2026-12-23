@@ -947,7 +947,7 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities: EngineCapabilityTable = {
     skills: { route: "config", detail: "opencode's skill permission is denied" },
-    agents: { route: "config", detail: "opencode's task permission is denied" }
+    agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
   };
 
   readonly leanStart: LeanStartSupport = {
@@ -1011,7 +1011,7 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
     const model = requireRegisteredOpenCodeModel(options.model, this.#modelRegistry);
     // Only a model-backed resolution can override the registry's variants.
     // Pass-through has no served-level source, so the registry must judge
-    // it too: opencode silently forwards unknown variants to the provider.
+    // it too: opencode 1 silently forwards unknown variants to the provider.
     const resolution = options.effortResolution;
     const modelBackedEffort = resolution !== undefined && resolution.served !== null &&
       resolution.dispatched === options.effort;

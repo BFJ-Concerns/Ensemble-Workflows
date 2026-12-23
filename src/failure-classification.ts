@@ -96,6 +96,10 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
     return authenticationFailure(engine, failure.message);
   }
+  // opencode 2 names one too, where no request went out to be refused.
+  if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
+    return authenticationFailure(engine, failure.message);
+  }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
   // Substrate failures may quote credential errors from recent stderr.
@@ -316,6 +320,25 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
 ]);
 
 /**
+ * The provider conditions opencode 2 names in a run's error (read from
+ * v2.6.7), which the engine records as `diagnostics.opencode.error_type`.
+ * opencode has already spent its own request retries on a rate limit or an
+ * internal error before the run fails on it.
+ */
+const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
+  ["provider.quota", "opencode.usage-limit"],
+  ["provider.chatgpt-limit", "opencode.usage-limit"],
+  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
+  ["provider.go-limit", "opencode.usage-limit"],
+  ["provider.go-active", "opencode.usage-limit"],
+  ["provider.free-limit", "opencode.usage-limit"],
+  ["provider.budget-limit", "opencode.usage-limit"],
+  ["provider.model-budget-limit", "opencode.usage-limit"],
+  ["provider.rate-limit", "opencode.rate-limit"],
+  ["provider.internal", "opencode.provider-internal-error"]
+]);
+
+/**
  * The agy engine's failure kinds (`src/agy-engine.ts`). A refused start, a
  * missing sign-in at `session/new` and a session agy would not open are
  * thrown as `AgySubstrateRefusedError`, a substrate refusal. A prompt error
@@ -387,13 +410,8 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "claude":
       return classifyClaudeFailure(kind, evidence.diagnostics);
     case "opencode": {
-      const status = openCodeHttpStatus(evidence);
-      if (status === 401) return { class: "availability", rule: "opencode.authentication-failure" };
-      if (status === 402) return { class: "availability", rule: "opencode.usage-limit" };
-      if (status === 429) return { class: "availability", rule: "opencode.rate-limit" };
-      if (status !== undefined && status >= 500 && status <= 599) {
-        return { class: "availability", rule: "opencode.provider-internal-error" };
-      }
+      const rule = openCodeProviderRule(evidence);
+      if (rule !== undefined) return { class: "availability", rule };
       return OPENCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     }
     case "agy":
@@ -401,6 +419,22 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "zcode":
       return classifyZCodeFailure(kind, evidence.diagnostics);
   }
+}
+
+/** The rule for a run the provider refused or failed, from the condition's name and its HTTP status. */
+function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefined {
+  if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return undefined;
+  const type = objectField(evidence.diagnostics?.opencode, "error_type");
+  const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : undefined;
+  if (named !== undefined) return named;
+  const status = openCodeHttpStatus(evidence);
+  // `provider.auth` covers a missing credential, which has no status, and a
+  // 403, which can refuse the one request rather than the credential.
+  if (status === 401 || (status === undefined && type === "provider.auth")) return "opencode.authentication-failure";
+  if (status === 402) return "opencode.usage-limit";
+  if (status === 429) return "opencode.rate-limit";
+  if (status !== undefined && status >= 500 && status <= 599) return "opencode.provider-internal-error";
+  return undefined;
 }
 
 function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefined {
@@ -511,6 +545,10 @@ function isProviderEffortRejection(evidence: AttemptFailureEvidence): boolean {
   // request, in its own words, and a retry sends the same level.
   if (engine === "zcode") {
     return failure.kind === "zcode-run-error" && /^zcode run failed: Unsupported reasoning level "/.test(failure.message);
+  }
+  // opencode 2 refuses a variant the model does not offer in the same way.
+  if (engine === "opencode") {
+    return failure.kind === "opencode-run-error" && /^opencode run failed: Variant unavailable for /.test(failure.message);
   }
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic") {
     const api = claudeApiErrorOf(diagnostics);

@@ -304,8 +304,9 @@ the entry by its route. A key or route that would name two entries is invalid.
 | `variants` | No | The served variants the model accepts as `effort` |
 
 With no `variants` declared, a raw variant request on that model throws before the
-worker spawns. Take variants from the provider's own listing: `opencode run`
-forwards an unknown variant without complaint.
+worker spawns. Take variants from the provider's own listing: opencode 1
+forwards an unknown variant without complaint, and opencode 2 fails the run,
+which settles the call as an effort rejection.
 
 ### `targets`
 

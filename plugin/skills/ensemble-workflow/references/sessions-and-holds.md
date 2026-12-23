@@ -7,7 +7,12 @@ listing and answering holds from the shell.
 ## Multi-turn sessions
 
 ```js
-const builder = session({ engine: "claude", effort: "medium", label: "builder" });
+const builder = session({
+  engine: "claude",
+  model: "<a Claude model>",
+  effort: "medium",
+  label: "builder",
+});
 
 const plan = await builder.send("Read docs/parser.md and propose a plan for the parser.");
 if (plan === null) throw new Error("the builder produced no plan");
@@ -156,6 +161,17 @@ Any process can also answer by hand. The hold is a JSON file under
 that names a `nonce` and a `decision_path`. Write
 `{ "nonce": "<the hold's nonce>", "verdict": "<one of the verdicts>", "note": "<optional>" }`
 to a temporary file beside `decision_path`, then rename it into place.
+
+Nothing replies to an answer written by hand. The run judges it at its next
+poll, and until then the hold is listed `open` with no rejection on it,
+which says the answer has not been judged yet, not that it was accepted. A
+rejected answer is consumed, and the listing then shows the hold `bounced`
+with the reason. An accepted answer removes the hold, and so does the death
+of the run that raised it, whose holds are retired. So an answer has taken
+effect only once a later listing shows the hold changed, and a hold that
+has gone was not necessarily accepted: where the difference matters, read
+the run's live status file or the `hold_events` in its archive
+([run-evidence.md](run-evidence.md)).
 
 **Whose answer it is.** A hold exists because the decision is not the
 script's. Answer on your own account only a hold the user has delegated to

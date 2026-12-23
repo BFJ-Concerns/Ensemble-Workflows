@@ -36,14 +36,19 @@ admitted in the order they asked.
 | `lean` | Refused | Yes | Yes | Refused | Refused |
 | `session()` | Yes | Yes | Refused | Yes | Yes |
 | Fallback chain entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
+| Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input when too long for one command-line argument (128 KiB on Linux) | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
 
-"Refused" means the call throws before its worker spawns.
+"Refused" means the call throws before its worker spawns. A task sent as a
+file is one the worker is told to read, and nothing checks that it read all
+of it; see *Prompt size* under `agy` and `zcode`.
 
 ## `codex`
 
 Workers are threads of one Codex app-server that the run starts and shares.
 
-- **Needs:** the `codex` CLI, signed in (`codex login`).
+- **Needs:** the `codex` CLI, able to reach its models however it is
+  configured. `codex login` signs an account in; a Codex set up with a model
+  provider of the operator's own needs no login.
 - **Model:** optional. Without one, Codex's own default runs and stderr
   names the model it resolved to. A model Codex does not know fails the
   attempt as `model-not-found`.
@@ -59,9 +64,10 @@ Workers are threads of one Codex app-server that the run starts and shares.
 
 Workers are Claude Code background sessions.
 
-- **Needs:** the `claude` CLI, signed in (`claude auth login`); `tmux`,
-  which the runtime uses to deliver prompts, follow-up turns and
-  corrections; and a one-time consent. Claude workers run with permission
+- **Needs:** the `claude` CLI, able to reach its models however it is
+  configured (`claude auth login` signs an account in); `tmux`, which the
+  runtime uses to deliver prompts, follow-up turns and corrections; and a
+  one-time consent. Claude workers run with permission
   prompts bypassed, which Claude Code allows only after the user has run
   `claude --dangerously-skip-permissions` interactively and accepted its
   disclaimer, once for the Claude configuration home the workers use. The
@@ -84,7 +90,10 @@ Workers are Claude Code background sessions.
   that starts with a slash as text, put something before it.
 - **Prompt size:** the runtime sets no limit on a Claude prompt. It counts
   a prompt as delivered only when the session's transcript records exactly
-  the text sent, and fails the attempt otherwise. That receipt covers what
+  the text sent, and fails the attempt otherwise. A prompt Claude Code
+  expands as a command is the one exception: its record holds the command's
+  name and its arguments, each of which must match exactly, and not the
+  whitespace between the two, which goes unchecked. That receipt covers what
   Claude Code took in, not what the model was shown.
   On a context error Claude Code can save the message to a file and retry,
   on opening or later turns. With Claude Code 2.1.353 and Haiku 5.5 this
@@ -104,9 +113,11 @@ Workers are Claude Code background sessions.
 
 Each attempt is one run of the opencode CLI.
 
-- **Needs:** the `opencode` CLI with its provider signed in
-  (`opencode auth login`), and the model declared in the machine
-  configuration's `opencode_models` section. The runtime ships no models:
+- **Needs:** the `opencode` CLI, able to reach the provider of each model
+  it is asked for, however that provider is configured
+  (`opencode auth login` signs one in), and the model declared in the
+  machine configuration's `opencode_models` section. The runtime ships no
+  models:
   without a declaration every opencode call is refused before it spawns,
   and the refusal names the section, the file, and the models that are
   declared. See [machine-configuration.md](machine-configuration.md).
@@ -124,8 +135,9 @@ Each attempt is one run of the opencode CLI.
 
 Each worker is one session of Google's Antigravity CLI.
 
-- **Needs:** the `agy` CLI, signed in to an account. A missing sign-in is
-  repaired by signing in through `agy` itself.
+- **Needs:** the `agy` CLI, able to reach its models however it is
+  configured. Normally that is an account it is signed in to, and a missing
+  sign-in is repaired by signing in through `agy` itself.
 - **Model:** optional. Give a base name as `agy` lists it; the reasoning
   level is not part of the name, it is the call's `effort`. A model `agy`
   does not list throws before any prompt is sent, and the error names what
@@ -138,17 +150,19 @@ Each worker is one session of Google's Antigravity CLI.
 - **Prompt size:** `agy` shows a worker at most 192,000 bytes of one
   message, its own wrapper included, and silently cuts the rest. A task
   that would take a message past that (about 187,600 bytes with no
-  schema) still reaches the worker whole: the runtime writes it to a
-  temporary file and the message tells the worker to read that file
-  first. The worker's instructions and any schema stay in the message.
+  schema) is sent whole all the same: the runtime writes it to a
+  temporary file and the message tells the worker to read that file to its
+  end before it starts. The worker's instructions and any schema stay in
+  the message.
   The agent record's `prompt` holds the whole task, and the attempt's
   `diagnostics.agy.task_file` shows it went by file. Only a schema too
   long to send by itself is refused before the worker spawns. A turn that
   `agy`'s own record shows was cut fails as `agy-prompt-cut` rather than
-  answering, and is retried within the attempt bound. A worker sent a
-  file reads all of it before it starts, so where most of a long task is
-  material already on disk, give its path and let the worker read what it
-  needs.
+  answering, and is retried within the attempt bound. Nothing checks how
+  much of the file the worker read, so do not rest a task on an
+  instruction far into a long one having been seen. Where most of a long
+  task is material already on disk, give its path and let the worker read
+  what it needs.
 
 ## `zcode`
 
@@ -166,13 +180,15 @@ Each turn is one headless run of the ZCode CLI.
   no `effort` runs at the model's highest listed level.
 - **Prompt size:** ZCode takes the prompt as one command-line argument,
   which Linux bounds at 128 KiB. A task that would take the prompt past
-  that still reaches the worker whole: the runtime writes it to a
-  temporary file and the prompt tells the worker to read that file first.
-  The worker's instructions and any schema stay in the prompt. The agent
+  that is sent whole all the same: the runtime writes it to a temporary
+  file and the prompt tells the worker to read that file to its end before
+  it starts. The worker's instructions and any schema stay in the prompt.
+  The agent
   record's `prompt` holds the whole task, and the attempt's
   `diagnostics.zcode.task_file` shows it went by file. Only a schema too
-  long to send by itself is refused before the worker spawns. A worker
-  sent a file reads all of it before it starts, so where most of a long
+  long to send by itself is refused before the worker spawns. Nothing
+  checks how much of the file the worker read, so do not rest a task on an
+  instruction far into a long one having been seen. Where most of a long
   task is material already on disk, give its path and let the worker read
   what it needs.
 - **No `lean`.**
@@ -264,3 +280,9 @@ branch with git.
 Each isolated worker that builds the project builds its own copy. Where the
 machine cannot bear that many builds at once, lower the engine's cap for the
 run with `--concurrency engine=N`.
+
+A build cache or output directory that the workers share saves that repeated
+work, and lets one worker's build replace an artefact another is about to
+run. That worker then tests code it did not write and reports on it as its
+own. Where workers share one, tell each to build to a path it owns and to
+run the artefact it built there.

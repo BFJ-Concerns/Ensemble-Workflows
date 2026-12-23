@@ -93,7 +93,7 @@ call in a script. Its options go after the word `agent` and before the
 prompt; the prompt is the one positional argument, or stdin when omitted.
 
 ```sh
-node <launcher> agent --engine codex --effort low \
+node <launcher> agent --engine codex --model <model> --effort low \
   --schema '{"type":"object","additionalProperties":false,"required":["answer"],"properties":{"answer":{"type":"string"}}}' \
   'What does the Makefile in this directory build?'
 ```
@@ -112,9 +112,14 @@ bare `null`.
   user running the launcher can, and can reach the network. A prompt limits
   what a worker does, never what it is able to do. Dispatch only where that
   is acceptable.
-- **Each engine a script names must be usable**: its CLI installed and
-  signed in, as the table under *Engines* lists. Engines start on first use,
-  so a run needs only the ones its script names.
+- **Each engine a script names must be usable**: its CLI installed and able
+  to reach its models, with whatever else the table under *Engines* lists.
+  How an engine reaches its models is its own tool's configuration: an
+  account it is signed in to, an API key, or a model provider the operator
+  has set up. Do not test for a sign-in before dispatching, because an
+  engine set up another way has none and still works. One that cannot reach
+  its models fails the dispatch, and the failure names what to repair.
+  Engines start on first use, so a run needs only the ones its script names.
 - **Claude workers need a one-time consent.** They run with Claude Code's
   permission prompts bypassed, which Claude Code allows only after its
   disclaimer has been accepted interactively, once per Claude configuration
@@ -138,8 +143,8 @@ export const meta = {
 };
 
 export const defaults = {
-  codex: { effort: "medium", fallback: false },
-  claude: { effort: "medium", fallback: false },
+  codex: { model: "<a Codex model>", effort: "medium", fallback: false },
+  claude: { model: "<a Claude model>", effort: "medium", fallback: false },
 };
 
 const file = args[0];
@@ -163,8 +168,12 @@ const findings = {
 const verdict = {
   type: "object",
   additionalProperties: false,
-  required: ["real", "reason"],
-  properties: { real: { type: "boolean" }, reason: { type: "string" } },
+  required: ["real", "reason", "outOfScopeConcerns"],
+  properties: {
+    real: { type: "boolean" },
+    reason: { type: "string" },
+    outOfScopeConcerns: { type: "string" },
+  },
 };
 
 phase("Find");
@@ -180,7 +189,10 @@ const checks = await parallel(
   found.bugs.map((bug, i) => () =>
     agent(
       `Someone claims ${file} has a bug at line ${bug.line}: "${bug.claim}". ` +
-        `Read the code and try to refute the claim. Call it real only if it survives.`,
+        `Read the code and try to refute the claim. Call it real only if it survives. ` +
+        `Put anything that matters but that this question does not ask about, such as ` +
+        `a claim that describes the wrong code, in outOfScopeConcerns. ` +
+        `Leave it empty when there is nothing.`,
       { engine: "claude", schema: verdict, label: `verify-${i + 1}`, identity: true },
     ),
   ),
@@ -192,14 +204,21 @@ await tally("unchecked", unchecked);
 return {
   confirmed: found.bugs.filter((_, i) => checks[i].output?.real === true),
   unchecked,
+  concerns: checks.flatMap((check, i) =>
+    check.output?.outOfScopeConcerns
+      ? [{ bug: found.bugs[i], concern: check.output.outOfScopeConcerns }]
+      : [],
+  ),
 };
 ```
 
-The example names no model, because model names belong to the machine it
-runs on; *Models and effort* says where to take them from. It switches
-fallback off on both engines, because a chain the machine supplies could
-otherwise carry either worker onto the other's family and leave one family
-checking itself.
+The two model names are placeholders, because model names belong to the
+machine the script runs on; *Models and effort* says where to take them
+from. The example switches fallback off on both engines, because a chain
+the machine supplies could otherwise carry either worker onto the other's
+family and leave one family checking itself. It returns each checker's
+`outOfScopeConcerns` beside the claim it was written about, for the reason
+*Checking one family's work with another* gives.
 
 What the format requires:
 
@@ -215,6 +234,12 @@ What the format requires:
   the network in plain code; a worker is for work that needs a model.
 - A name the body uses that is neither a Node global, a hook, nor a binding
   of its own fails at load, before any worker spawns.
+- The runtime declares every hook in the table below, `meta` and `require`
+  in the body's own scope, so the body cannot declare one of those names
+  again at its top level. `const log = …` there fails at load, before any
+  worker spawns, with an error at that line listing the names the runtime
+  provides: choose another name. A function or block nested in the body may
+  declare one, which shadows the runtime's inside it.
 - Return plain JSON data. Await every call the script starts: a script that
   returns while a worker is still running ends the run, and that worker is
   stopped. End with `return`, never `process.exit`, which is intercepted and
@@ -239,7 +264,8 @@ Read [references/script-api.md](references/script-api.md) whenever you write
 or edit a script: it has every hook, every `agent()` option, the schema
 rules, and how to write a worker's prompt. Read
 [references/patterns.md](references/patterns.md) when you are choosing a
-script's shape: staged pipelines, checker panels, loops, and fan-in.
+script's shape: staged pipelines, checker panels, independent attempts at
+open work, loops, and fan-in.
 
 ## Engines
 
@@ -249,8 +275,8 @@ neither throws before any worker spawns.
 
 | `engine` | Runs on | Needs | `model` | `session()` | `strip` | `lean` |
 |---|---|---|---|---|---|---|
-| `codex` | The Codex CLI | `codex`, signed in | Optional | Yes | Yes | No |
-| `claude` | Claude Code background sessions | `claude`, signed in; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
+| `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
+| `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
 | `opencode` | The opencode CLI | `opencode`; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
 | `agy` | Google's Antigravity CLI | `agy`, signed in | Optional | Yes | No | No |
 | `zcode` | The ZCode CLI | A `zcode` that accepts a run's provider, model and reasoning level and prints its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
@@ -267,11 +293,18 @@ git worktrees.
 
 ## Models and effort
 
-Take a model name from the user's request, the project's own guidance, or a
-named target the machine binds. Where nothing gives one, leave `model` off on
-`codex`, `claude` and `agy` and the engine's own default runs; a Codex or
-Claude call says so on stderr. Once a model is chosen, pin it in `defaults`,
-so the script records what it ran on.
+Pin a model and an effort for every engine a script uses, in `defaults` or
+on the call, and on every single-worker dispatch. Take the model from the
+user's request, the operator's or the project's own guidance, or a named
+target the machine binds. Where none of them gives one, choose it for the
+work, and pin that.
+
+`codex`, `claude` and `agy` accept a call with no model and run the engine's
+own default, which is whatever that tool is set to at the time and changes
+when its user changes it. A script that leaves `model` off can therefore run
+on a different model from one day to the next, and a line on stderr from a
+Codex or Claude call is the only sign of it. A model pinned in `defaults` is
+also the script's record of what it ran on.
 
 A model's family belongs to the model, not to the engine that runs it: a
 Claude model reached through `opencode` or `zcode` is still the `claude`
@@ -282,10 +315,9 @@ family. Cross-family checking is judged on families.
 level to what its model serves and takes the nearest served level when the
 model lacks the one asked for, so a script moves between engines unchanged.
 The machine configuration can set a floor and a ceiling, and the level is
-held within them first. State `effort` on every call or in `defaults`: on a
-machine that sets bounds a call with no effort is refused before it spawns,
-and elsewhere it falls to the engine's default. The run record shows the
-level requested and the level served.
+held within them first. A call with no effort is refused before it spawns
+on a machine that sets bounds, and elsewhere falls to the engine's default.
+The run record shows the level requested and the level served.
 
 Effort buys search. Set it by how much the prompt leaves the worker to
 decide, not by how important or long the task is: a low level for work whose
@@ -399,6 +431,12 @@ check is real is the script's doing.
   that summary.
 - The check covers what the workers derive, never what the prompt asserts.
   A mistake in your own framing comes back confirmed.
+- Give the checker somewhere to say what it was not asked. A checker that
+  finds its claim rests on a wrong premise has no field for that, so it
+  folds the objection into a hedged verdict, where it is lost. Give its
+  schema a free-text field such as `outOfScopeConcerns`, an empty string
+  when it has nothing, and have the script return every non-empty one beside
+  the verdicts. Read them before trusting those verdicts.
 - When a family the check needs cannot be reached, either stop, or run on
   one family and report that the cross-family check was not performed. Do
   not present a single-family run as a cross-family one.

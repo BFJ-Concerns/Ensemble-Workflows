@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import process from "node:process";
 import test from "node:test";
 
 import { assertNotInsideSuiteSpawningTest, runNode, runProcess, SUITE_SPAWNING_TEST_MARKER, type ProcessResult } from "./estate-process.js";
@@ -261,13 +262,17 @@ test("a file that dies mid-test is reported with what its unfinished test left",
   });
 });
 
-for (const { fault, breakEvidence, env } of [
+const unparsableResults = `appendFileSync(path.join(process.env.ENSEMBLE_SUITE_EVIDENCE_DIRECTORY, "outcomes.jsonl"), "not a result\\n");`;
+for (const { fault, breakEvidence, env, skip } of [
   { fault: "an unreadable directory under the suite root", env: { ENSEMBLE_LIVE_FAILURE_EVIDENCE: "1" } as NodeJS.ProcessEnv,
+    // Root reads it whatever its mode.
+    skip: process.getuid?.() === 0,
     breakEvidence: `mkdirSync(path.join(process.env.TMPDIR, "unreadable"), { mode: 0 });` },
-  { fault: "a list of results that does not parse", env: {},
-    breakEvidence: `appendFileSync(path.join(process.env.ENSEMBLE_SUITE_EVIDENCE_DIRECTORY, "outcomes.jsonl"), "not a result\\n");` }
+  { fault: "a list of results that does not parse, with evidence kept,", env: { ENSEMBLE_LIVE_FAILURE_EVIDENCE: "1" }, skip: false,
+    breakEvidence: unparsableResults },
+  { fault: "a list of results that does not parse", env: {}, skip: false, breakEvidence: unparsableResults }
 ]) {
-  test(`a failed suite exits 1 and says so when ${fault} stops the pass over its evidence`, { timeout: 30_000 }, async () => {
+  test(`a failed suite exits 1 and says so when ${fault} stops the pass over its evidence`, { skip, timeout: 30_000 }, async () => {
     await runSuite({ "failing.test.js": `
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";

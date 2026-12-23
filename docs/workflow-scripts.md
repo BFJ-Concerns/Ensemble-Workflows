@@ -1683,11 +1683,18 @@ beside the hold's `decision_path`, then rename it into place:
 A stale nonce, an unlisted verdict, or a malformed file is rejected: the file
 is consumed, the hold record gains the rejection reason (and the verdict, if
 one could be read), and the hold keeps waiting. An invalid answer never
-reaches the script. Feedback appears only after the raiser's next poll, so an
-open hold with no rejection fields means the answer has not been judged yet,
-not that it was accepted. An accepted answer removes the hold. A hold can
-also vanish because its raiser was found dead and the hold retired; where the
-difference matters, check the run's archive or live status file.
+reaches the script.
+
+Feedback appears only once the raiser has polled and judged the answer. Until
+then the listing is as it was before the answer: `open` with no rejection
+fields for a first answer, and still `bounced` with the earlier rejection for
+one that corrects a rejected answer. Neither says that the new answer was
+accepted or rejected. In `ensemble holds --json`, a rejection belongs to the
+new answer only if its `answer_rejection.rejected_at` is later than the moment
+that answer was put in place. An accepted answer removes the hold. A hold can
+also go because its `timeoutMs` ran out, because the run ended, or because its
+raiser was found dead and the hold retired; where the difference matters,
+check the run's archive or live status file.
 
 ### Listing holds
 

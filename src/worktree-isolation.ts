@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readlink, rm, rmdir, stat } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
+import { CheckoutProcesses } from "./checkout-processes.js";
 import { WorktreeCreationError, WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
 import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
 
@@ -112,13 +113,20 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     }
 
     await mkdir(repoRoots.container, { recursive: true });
+    const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name));
+    // The checkout's processes are looked up before git is stopped, while
+    // each can still be traced to it through its parents.
+    const stop = new AbortController();
+    const onAbort = (): void => void processes.running().finally(() => stop.abort());
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       // A checkout can be long, and can prompt through a filter or hook of
       // the user's, so it stays within a terminal Ctrl-C's reach.
       await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
         timeoutMs: this.#limits.checkoutMs,
         endsWithTerminalInterrupt: true,
-        ...(signal === undefined ? {} : { signal })
+        env: CheckoutProcesses.environment(name),
+        signal: stop.signal
       });
       if (signal?.aborted) throw new Error(`the run ended as git finished making the worktree ${worktreePath}`);
       // Read in the worktree: a hook may have committed there, and those
@@ -132,12 +140,14 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
         throw error;
       }
       const worktree = { path: worktreePath, branch, baseCommit: startCommit };
-      const remains = await this.#discard(repoRoots, worktree);
+      const remains = await this.#discard(repoRoots, worktree, processes);
       throw new WorktreeCreationError(
         error instanceof Error ? error.message : String(error),
         remains === null ? null : { worktree, remains },
         { cause: error }
       );
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -146,15 +156,20 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
    * holds, its registration, and its branch unless something moved that.
    * git keeps all three when it is stopped, or its `post-checkout` hook
    * fails, after the files are written out. Resolves null once none is
-   * there, and otherwise with what remains and why.
+   * there and nothing the checkout started is known to be running, and
+   * otherwise with what remains and why.
    */
-  async #discard({ checkout, container }: RepositoryRoots, { path: directory, branch, baseCommit }: IsolatedWorktree): Promise<string | null> {
+  async #discard(
+    { checkout, container }: RepositoryRoots,
+    { path: directory, branch, baseCommit }: IsolatedWorktree,
+    processes: CheckoutProcesses
+  ): Promise<string | null> {
     const ref = `refs/heads/${branch}`;
     const failures: string[] = [];
     const attempt = async (step: Promise<unknown>): Promise<void> => {
       await step.catch((error: unknown) => failures.push(error instanceof Error ? error.message : String(error)));
     };
-    await endProcessesWorkingIn(directory);
+    const survivors = await processes.end();
     await attempt(rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     // Both fail where git had not got that far. What is there afterwards is
     // what counts, so a failure is only told beside something that remains.
@@ -172,7 +187,8 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     const remains = [
       ...(directoryThere ? [`the directory ${directory}`] : []),
       ...(registered ? [`git's registration of the worktree ${directory}`] : []),
-      ...(branchThere ? [`the branch ${branch}`] : [])
+      ...(branchThere ? [`the branch ${branch}`] : []),
+      ...(survivors.length > 0 ? [`processes git's hooks or filters started, which may write there again: ${survivors.join(", ")}`] : [])
     ];
     if (remains.length === 0) return null;
     return remains.join(", ") + (failures.length === 0 ? "" : ` (${failures.join("; ")})`);
@@ -292,51 +308,6 @@ async function removeEmptyContainer(container: string): Promise<void> {
   }
 }
 
-/** How long a process left working in a worktree being discarded has to end after SIGTERM, and then after SIGKILL. */
-const LEFTOVER_STOP_GRACE_MS = 2_000;
-const LEFTOVER_KILL_CONFIRM_MS = 1_000;
-
-/**
- * End what a stopped checkout left running in its worktree. A hook's own
- * children outlive git and the hook — an install it started, say — and would
- * write into the directory as it is removed. They are found by working
- * directory, since their parent is gone. The directory's name was generated
- * for this checkout and given to nobody else, so whatever works in it came
- * from the checkout. Bounded, and best-effort: what a survivor writes shows
- * in the check that follows the removal.
- */
-async function endProcessesWorkingIn(directory: string): Promise<void> {
-  const startedAt = Date.now();
-  const signalled = new Set<string>();
-  for (;;) {
-    const pids = await processesWorkingIn(directory);
-    const waited = Date.now() - startedAt;
-    if (pids.length === 0 || waited > LEFTOVER_STOP_GRACE_MS + LEFTOVER_KILL_CONFIRM_MS) return;
-    const signal = waited < LEFTOVER_STOP_GRACE_MS ? "SIGTERM" : "SIGKILL";
-    for (const pid of pids) {
-      if (signalled.has(`${signal} ${pid}`)) continue;
-      signalled.add(`${signal} ${pid}`);
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // It ended between the read and the signal: the state wanted.
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-}
-
-/** The processes whose working directory is in `directory`; none where there is no `/proc` to read. */
-async function processesWorkingIn(directory: string): Promise<number[]> {
-  const names = await readdir("/proc").catch(() => []);
-  const found = await Promise.all(names.filter((name) => /^\d+$/.test(name)).map(async (name) => {
-    // Another user's process, or one that has just ended, cannot be read.
-    const cwd = await readlink(`/proc/${name}/cwd`).catch(() => null);
-    return cwd !== null && (cwd === directory || cwd.startsWith(`${directory}${path.sep}`)) ? [Number(name)] : [];
-  }));
-  return found.flat();
-}
-
 /** The state two successful reads establish: whether the tip moved, and whether files are left uncommitted. */
 function inspectedState(observed: { committed: boolean; uncommitted: boolean }): Exclude<WorktreeState, "unknown"> {
   if (observed.committed) {
@@ -348,7 +319,7 @@ function inspectedState(observed: { committed: boolean; uncommitted: boolean }):
 async function git(
   cwd: string,
   args: string[],
-  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt" | "signal">
+  options: Pick<LauncherCommandOptions, "timeoutMs" | "endsWithTerminalInterrupt" | "env" | "signal">
 ): Promise<string> {
   try {
     const { stdout } = await runLauncherCommand("git", args, { cwd, maxOutputBytes: 10 * 1024 * 1024, ...options });

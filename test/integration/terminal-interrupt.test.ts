@@ -119,13 +119,17 @@ for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-interrupt-"));
     const repo = path.join(directory, "repo");
     const installing = path.join(directory, "installing");
+    const wroteBack = path.join(directory, "wrote-back");
     const git = async (...args: string[]): Promise<string> => (await execFileAsync("git", ["-C", repo, ...args])).stdout;
     try {
       await mkdir(repo);
       await git("init", "--quiet");
       await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "initial");
       await executable(path.join(repo, ".git", "hooks", "post-checkout"), [
-        "mkdir node_modules", "echo 'installing dependencies...'", `touch '${installing}'`, "sleep 60", "touch node_modules/done"
+        "mkdir node_modules", 'wd="$PWD"', "echo 'installing dependencies...'",
+        // An install that works elsewhere, outlives an interrupt and then writes the worktree back.
+        `(trap '' INT; cd ..; touch '${installing}'; sleep 3; mkdir -p "$wd/node_modules"; touch '${wroteBack}') &`,
+        "wait"
       ]);
       const script = path.join(directory, "workflow.js");
       await writeFile(script, `export const meta = { name: "worktree-interrupt" };\nreturn await agent("repair", { engine: "codex", isolation: "worktree" });\n`);
@@ -152,8 +156,11 @@ for (const press of ["Ctrl-C", "SIGTERM to the launcher alone"] as const) {
       } else {
         child.kill("SIGTERM");
       }
+      const interruptedAt = Date.now();
       assert.equal(await exit, press === "Ctrl-C" ? 130 : 143, stderr);
+      await pause(interruptedAt + 3_500 - Date.now());
 
+      assert.equal(await exists(wroteBack), false, "the install went on after the run ended");
       assert.doesNotMatch(stderr, /\[worktree\]/);
       assert.equal((await git("worktree", "list")).trim().split("\n").length, 1);
       assert.equal(await git("for-each-ref", "refs/heads/ensemble-workflows"), "");

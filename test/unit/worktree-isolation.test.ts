@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -195,7 +195,7 @@ test("a finished worktree is kept when a git command stalls while it is inspecte
 });
 
 test("a worktree whose checkout or repository read stalls is not opened, and the error says git did not finish", async () => {
-  for (const [subcommand, limits] of [["worktree", { checkoutMs: 100 }], ["rev-parse", { commandMs: 100 }]] as const) {
+  for (const [subcommand, limits] of [["worktree", { checkoutMs: 100, commandMs: 2_000 }], ["rev-parse", { commandMs: 100 }]] as const) {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-stalled-"));
     const repo = path.join(directory, "repo");
     await initialiseRepo(repo);
@@ -528,6 +528,50 @@ test("a creation its caller stops takes away the checkout, its registration, its
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+/**
+ * A process a hook starts that writes the worktree back some time after git
+ * is stopped, by each way it can be hard to trace to the checkout.
+ */
+const LATE_WRITERS: Array<{ name: string; hook: (writer: string) => string[]; linked?: true }> = [
+  { name: "the hook itself, from the parent directory", hook: (writer) => ["cd ..", `. ${writer}`] },
+  { name: "a child working in the worktree through a linked container", hook: (writer) => [`sh ${writer}`], linked: true },
+  { name: "a child in the background that ignores the signals", hook: (writer) => [`(trap '' INT TERM; cd /; . ${writer}) &`, "wait"] },
+  { name: "a child in a session of its own", hook: (writer) => ["cd /", `setsid sh ${writer} &`, "wait"] },
+  { name: "a child with an empty environment", hook: (writer) => ["cd /", `env -i PATH="$PATH" wd="$wd" sh ${writer} &`, "wait"] }
+];
+for (const { name, hook, linked } of LATE_WRITERS) {
+  test(`a stopped creation is not written back by ${name}`, { timeout: 30_000 }, async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-late-"));
+    const repo = path.join(directory, "repo");
+    const container = `${repo}.ensemble-workflows-worktrees`;
+    const ready = path.join(directory, "ready");
+    const written = path.join(directory, "written");
+    const writer = path.join(directory, "writer.sh");
+    try {
+      await initialiseRepo(repo);
+      if (linked) {
+        await mkdir(path.join(directory, "elsewhere"));
+        await symlink(path.join(directory, "elsewhere"), container);
+      }
+      await writeFile(writer, `touch ${ready}\nsleep 3\nmkdir -p "$wd/node_modules"\ntouch ${written}\n`);
+      await postCheckoutHook(repo, ['wd="$PWD"', "export wd", ...hook(writer)]);
+      const ending = new AbortController();
+      const creating = new GitWorktreeIsolationManager().create(repo, { signal: ending.signal });
+      creating.catch(() => undefined);
+      await until(() => access(ready).then(() => true, () => false));
+      const readyAt = Date.now();
+      ending.abort();
+      await assert.rejects(creating, (error: unknown) => error instanceof WorktreeCreationError && error.left === null);
+      // Past when the writer would have written.
+      await new Promise((resolve) => setTimeout(resolve, readyAt + 3_500 - Date.now()));
+      await assert.rejects(access(written), { code: "ENOENT" });
+      assert.deepEqual(linked ? await readdir(container) : await leftIn(repo), linked ? [] : NOTHING_LEFT);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a failing post-checkout hook leaves nothing of the worktree it refused", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-worktree-hook-"));

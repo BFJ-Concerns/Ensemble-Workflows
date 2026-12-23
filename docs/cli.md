@@ -401,7 +401,7 @@ code. Other stdout errors remain failures.
   resume (see
   [Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
   A worktree still being made for a worker is given up: what git and its hooks
-  had made of it is removed, processes still working in it are ended, and the
+  had made of it is removed, the processes they started are ended, and the
   worker counts as cut short.
   A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.

@@ -1667,9 +1667,11 @@ signed in to, and the `agy` binary is found on the worker environment's
   agy returns `end_turn` while its shell commands are running, Ensemble keeps
   the worker open until agy reports that those commands have ended and the
   automatic follow-up has settled. The follow-up is the answer. The
-  attempt's delta text includes the interim messages, and an attempt that
-  ends without an answer keeps every message in its `raw_output`, each
-  starting on a line of its own. If agy sends no
+  attempt's delta text includes the interim messages, and an attempt whose
+  turn fails or is cut short keeps every message in its `raw_output`, each
+  starting on a line of its own. A turn that completes with nothing written
+  after its last tool call fails as `empty-output` with an empty `raw_output`;
+  its transcript holds what came before. If agy sends no
   session updates for 15 minutes during this wait, Ensemble cancels the
   attempt and records `agy.background-silence`. The call's own deadline
   still applies.

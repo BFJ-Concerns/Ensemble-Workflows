@@ -3,21 +3,19 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import test from "node:test";
-import { promisify } from "node:util";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { assertEach } from "./launcher.js";
 import { liveCodexModel, liveCodexScriptOptions, liveOpenCodeModel } from "./live-models.js";
 import { credentialRefusal } from "./worker-credentials.js";
-import { initialiseLiveRepository } from "./live-repository.js";
+import { initialiseLiveRepository, liveGit } from "./live-repository.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const codexModelSkip = liveCodexModel === undefined ? "ENSEMBLE_LIVE_CODEX_MODEL is unset" : false;
 const liveOptions = { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false };
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
-const execFileAsync = promisify(execFile);
 
 test("live CLI runs a fan-out then compiler workflow and splits stdout from stderr", liveOptions, async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-live-"));
@@ -611,8 +609,8 @@ for (const scenario of placementScenarios) {
         return { worktrees };
       `
     );
-    await git(repo, ["add", "README.md", "workflow.js"]);
-    await git(repo, ["commit", "-m", "initial"]);
+    await liveGit(repo, ["add", "README.md", "workflow.js"]);
+    await liveGit(repo, ["commit", "-m", "initial"]);
 
     const result = await runNode([bundledCliPath, script], {
       cwd: repo,
@@ -629,9 +627,9 @@ for (const scenario of placementScenarios) {
     assert.equal(worktree.changed, true);
     assert.equal(worktree.removed, false);
     assert.equal((await readFile(path.join(worktree.path, "worker-commit.txt"), "utf8")).trimEnd(), receipt);
-    assert.equal((await git(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"])).trim(), "");
+    assert.equal((await liveGit(worktree.path, ["status", "--porcelain=v1", "--untracked-files=all"])).trim(), "");
 
-    const tip = (await git(repo, ["rev-parse", worktree.branch])).trim();
+    const tip = (await liveGit(repo, ["rev-parse", worktree.branch])).trim();
     // The commit is read from the repository and the archive, not from the
     // worker's account of its branch and HEAD.
     assert.notEqual(tip, worktree.baseCommit);
@@ -754,9 +752,4 @@ async function runNode(
       else resolve({ code, stdout, stderr });
     });
   });
-}
-
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, { cwd });
-  return stdout;
 }

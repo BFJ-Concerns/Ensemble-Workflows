@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { createRuntime, resolveAmbientSettings } from "../../src/index.js";
@@ -12,13 +10,12 @@ import { validateJsonSchema } from "../../src/schema.js";
 import { archivedAgent, archivedAgents, assertEach, runLauncher } from "./launcher.js";
 import { liveCodexOptions, liveCodexScriptOptions } from "./live-models.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
-import { initialiseLiveRepository } from "./live-repository.js";
+import { initialiseLiveRepository, liveGit } from "./live-repository.js";
 
 import type { RuntimeEvent } from "../../src/types.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const liveOptions = { skip: !isLive ? "ENSEMBLE_LIVE must be 1" : false, timeout: 420_000 };
-const execFileAsync = promisify(execFile);
 
 const nestedSchema = {
   type: "object",
@@ -203,8 +200,8 @@ test("live worktree isolation gives autonomous writable agents separate git work
     await mkdir(repo);
     await initialiseLiveRepository(repo);
     await writeFile(path.join(repo, "README.md"), "temporary isolation fixture\n");
-    await git(repo, ["add", "README.md"]);
-    await git(repo, ["commit", "-m", "initial"]);
+    await liveGit(repo, ["add", "README.md"]);
+    await liveGit(repo, ["commit", "-m", "initial"]);
 
     const result = await run(
       `
@@ -240,9 +237,9 @@ test("live worktree isolation gives autonomous writable agents separate git work
     const bLeakedIntoA = aWorktree !== undefined && (await exists(path.join(aWorktree.path, "agent-b.txt")));
     const aLeakedIntoB = bWorktree !== undefined && (await exists(path.join(bWorktree.path, "agent-a.txt")));
     const aBranchHead =
-      aWorktree === undefined ? null : await gitOutput(repo, ["rev-parse", aWorktree.branch]).then((out) => out.trim(), () => null);
+      aWorktree === undefined ? null : await liveGit(repo, ["rev-parse", aWorktree.branch]).then((out) => out.trim(), () => null);
     const committed =
-      aWorktree === undefined ? null : await gitOutput(repo, ["show", `${aWorktree.branch}:agent-a.txt`]).then((out) => out.trim(), () => null);
+      aWorktree === undefined ? null : await liveGit(repo, ["show", `${aWorktree.branch}:agent-a.txt`]).then((out) => out.trim(), () => null);
     const checks: Array<[string, () => void]> = [
       ["the untouched worktree is recorded unchanged", () => assert.equal(cleanWorktree?.changed, false)],
       ["the untouched worktree is recorded removed", () => assert.equal(cleanWorktree?.removed, true)],
@@ -370,14 +367,6 @@ async function exists(file: string | undefined): Promise<boolean> {
     () => true,
     () => false
   );
-}
-
-async function git(cwd: string, args: string[]): Promise<void> {
-  await gitOutput(cwd, args);
-}
-
-async function gitOutput(cwd: string, args: string[]): Promise<string> {
-  return (await execFileAsync("git", args, { cwd })).stdout;
 }
 
 async function worktreeContaining(worktrees: Worktree[], filename: string): Promise<Worktree | undefined> {

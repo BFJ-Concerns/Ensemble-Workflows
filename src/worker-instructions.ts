@@ -21,12 +21,14 @@ import type { JsonSchema } from "./types.js";
  *   hands the schema to its backend sends no contract.
  * - **The previous-failure notice** (`previousFailureNotice`) goes to a
  *   worker that did not make the failed attempt: a retry on a fresh
- *   session, which holds none of the earlier conversation.
+ *   session, which holds none of the earlier conversation. It is given only
+ *   for a failure the worker can mend (`mendableAccount`).
  * - **The in-session correction** (`inSessionCorrection`) goes to the
  *   worker that did make it, in the session that still holds the task, the
  *   contract and the failed reply, so it says only what went wrong and what
  *   to do now. Restating the task there would spend the session's cache on
- *   what it already knows.
+ *   what it already knows. After a failure the worker cannot mend it says
+ *   that the turn did not complete, and nothing of why.
  *
  * Where a task is too long for its engine to send whole, the task goes to
  * a file and `taskFilePointer` stands in the message where the task would
@@ -74,14 +76,56 @@ export function schemaContract(schema: JsonSchema, turn: SchemaContractTurn): st
 export const CARRIED_FAILURE_MESSAGE_CHARACTERS = 2_000;
 
 /**
+ * The failures a worker can mend by doing its work differently, whose
+ * accounts are therefore repeated to it. Every other kind is the business of
+ * the person running Ensemble: a credential, an allowance, a provider or a
+ * process that was lost, the machine. Their accounts are written for that
+ * person, and can name where a credential is kept and ask for it to be
+ * corrected, so a worker is told neither the kind nor the message.
+ *
+ * A kind belongs here only when the harness words its message itself, or
+ * takes it from the worker's own answer. One whose message quotes a provider,
+ * a tool or an engine's diagnostic stays out, whatever caused it, because
+ * nothing bounds what such a quotation says.
+ */
+const MENDABLE_FAILURE_KINDS: ReadonlySet<string> = new Set([
+  "empty-output", "invalid-json", "schema-validation", "WhitespaceStreamError",
+  // The worker waited for an answer from a person, and nobody is there.
+  "claude-blocked",
+  // agy ended the turn at a token or request limit, or as a refusal.
+  "agy-stop-reason",
+  // The worker left a command of its own running that said nothing for minutes.
+  "agy-background-silence"
+]);
+
+/** The kinds an attempt that ran out the call's time limit is recorded under. */
+const TIME_LIMIT_KINDS: ReadonlySet<string> = new Set(["TurnTimeoutError", "claude-poll-timeout"]);
+
+/**
+ * The failure in the words a worker may be given, or null where it is not
+ * the worker's to mend. A turn that ran out of time is described by its
+ * limit alone, and one that ended on a failed tool by the tool alone, since
+ * the engine's account of either can quote a provider or a tool. A time
+ * limit recorded under any other kind passed while the engine was still
+ * being refused, which is no fault of the worker's pace.
+ */
+function mendableAccount(failure: PreviousAttemptFailure): string | null {
+  if (failure.turnLimitMs !== undefined && TIME_LIMIT_KINDS.has(failure.kind)) {
+    return `the turn ran past its time limit of ${durationInWords(failure.turnLimitMs)}`;
+  }
+  if (failure.failedTool !== undefined) return `the turn ended with no answer after its ${failure.failedTool} tool failed`;
+  return MENDABLE_FAILURE_KINDS.has(failure.kind) ? failure.message : null;
+}
+
+/**
  * The longest failure a retry can carry: the most characters of a message
  * a correction repeats, each of them three bytes in UTF-8 (the most one
- * UTF-16 code unit takes), with the ellipsis that marks the cut, under a
- * kind longer than any the runtime or an engine names. An engine judges
- * its prompt bound with this in the place of a real failure.
+ * UTF-16 code unit takes), with the ellipsis that marks the cut, under the
+ * longest kind a worker is told of. An engine judges its prompt bound with
+ * this in the place of a real failure.
  */
 export const LONGEST_CARRIED_FAILURE: PreviousAttemptFailure = {
-  kind: "x".repeat(64),
+  kind: [...MENDABLE_FAILURE_KINDS].reduce((longest, kind) => kind.length > longest.length ? kind : longest),
   message: "\uFFFF".repeat(CARRIED_FAILURE_MESSAGE_CHARACTERS + 1)
 };
 
@@ -92,9 +136,15 @@ export function carriedFailure(failure: PreviousAttemptFailure): PreviousAttempt
     : failure;
 }
 
-/** What a fresh worker is told of the attempt before it, which it cannot see. */
-export function previousFailureNotice(failure: PreviousAttemptFailure): string {
-  return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
+/**
+ * What a fresh worker is told of the attempt before it, which it cannot see,
+ * or null where there was none or the failure is not the worker's to mend:
+ * the worker then gets its task as a first attempt would.
+ */
+export function previousFailureNotice(failure: PreviousAttemptFailure | undefined): string | null {
+  if (failure === undefined) return null;
+  const account = mendableAccount(failure);
+  return account === null ? null : `A previous attempt failed (${failure.kind}): ${account}. Correct it this time.`;
 }
 
 /**
@@ -103,12 +153,14 @@ export function previousFailureNotice(failure: PreviousAttemptFailure): string {
  * (`timeLimitCorrection`), whatever kind the engine gives that ending. The
  * kinds named here are the other failures every engine shares: the three
  * answer failures the runtime's check returns, and the stop an engine makes
- * of a turn that streams only whitespace. Any other failure, an engine's
- * own kinds and a deadline that was not the call's limit included, is
- * reported as the harness observed it.
+ * of a turn that streams only whitespace. Any other failure the worker can
+ * mend is reported as the harness observed it. One it cannot mend, a
+ * deadline that was not the call's limit included, is told only as a turn
+ * that did not complete.
  */
 export function inSessionCorrection(failure: PreviousAttemptFailure): string {
   if (failure.turnLimitMs !== undefined) return timeLimitCorrection(failure.turnLimitMs);
+  const account = mendableAccount(failure);
   switch (failure.kind) {
     case "schema-validation":
       return (
@@ -129,7 +181,7 @@ export function inSessionCorrection(failure: PreviousAttemptFailure): string {
       );
     default:
       return (
-        `Your last turn did not complete (${failure.kind}: ${failure.message}). ` +
+        `Your last turn did not complete${account === null ? "" : ` (${failure.kind}: ${account})`}. ` +
         "Please complete the task and output your final answer now."
       );
   }
@@ -225,14 +277,15 @@ export interface WorkerPromptParts {
 
 /**
  * A session's first prompt on an engine whose only channel is the prompt:
- * the standing instructions, the turn's schema contract, the failure of an
- * earlier attempt this session never saw, then the task under a label of
+ * the standing instructions, the turn's schema contract, the notice of an
+ * earlier attempt this session never saw, where one is due, then the task under a label of
  * its own, so everything after `Task:` is the caller's.
  */
 export function openingPrompt(parts: WorkerPromptParts & { previousFailure?: PreviousAttemptFailure }): string {
   const lines = [WORKER_STANDING_INSTRUCTIONS];
   if (parts.schema !== undefined) lines.push(schemaContract(parts.schema, "opening"));
-  if (parts.previousFailure !== undefined) lines.push(previousFailureNotice(parts.previousFailure));
+  const notice = previousFailureNotice(parts.previousFailure);
+  if (notice !== null) lines.push(notice);
   lines.push("", "Task:", parts.task);
   return lines.join("\n");
 }

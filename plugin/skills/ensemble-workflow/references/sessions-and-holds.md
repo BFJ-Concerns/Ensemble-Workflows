@@ -77,10 +77,8 @@ opening prompt does. A turn that fails as `claude-valve-error` had a message
 that was never submitted: the follow-up itself, or a correction or a nudge
 sent after the worker had received the follow-up. The retry sends that
 message again in the same session, within the attempt bound, while the
-session and `tmux` remain available. A follow-up goes with a note of the
-failure after it; where the follow-up is a command, the note reaches it at
-the end of its arguments. A correction or a nudge is not sent again where
-the worker has finished its turn since: the retry takes that turn's answer
+session and `tmux` remain available. A correction or a nudge is not sent
+again where the worker has finished its turn since: the retry takes that turn's answer
 or failure. One cause is another terminal attaching to the worker's session:
 see *Another terminal on a worker's session* under `claude` in
 [engines.md](engines.md).

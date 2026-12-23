@@ -722,7 +722,7 @@ as a file instead:
   Every worker runs as that user and can read it.
 - The worker is sent the message it would otherwise get, with a short
   pointer to the file standing where the task would: the worker's
-  instructions, the turn's schema contract and a retry's notice of the
+  instructions, the turn's schema contract and any notice of an earlier
   failure stay in the message.
 - Each message is judged on its own. A retry or a later turn of a held
   session with a task too long to send points at the same file, which is
@@ -1276,7 +1276,8 @@ A Claude worker receives, in this order:
    which openings Claude Code takes as a command.
 3. **After the task, when present:** a blank line, then the schema contract
    (the instruction to end with a JSON value and the schema itself), then a
-   note naming the previous attempt's failure on a retry that relaunches.
+   note naming the previous attempt's failure on a retry that relaunches,
+   where the failure is one [the worker can mend](#retries).
    A task that ends in whitespace with neither to follow it is followed by a
    blank line and one closing line saying where the task ends, so Claude's
    trimming of the message's end leaves the task's own whitespace in place.
@@ -1333,8 +1334,25 @@ as text, put something before it.
 
 ### Retries
 
-Failed attempts are retried up to `maxAttempts`, with the failure fed back
-to the worker. These failures settle the call immediately:
+Failed attempts are retried up to `maxAttempts`. Only a failure the worker
+can mend by doing its work differently is described to it:
+
+- an answer that was empty, was not JSON or did not fit the schema
+- a turn that streamed only whitespace, or ran past `timeoutMs`
+- an opencode turn that ended with no answer after a tool of the worker's
+  failed, which names the tool without its diagnostic
+- a Claude worker left waiting for input
+- an agy turn that ended in a refusal, at a token or request limit or
+  cancelled, or that waited 15 minutes on a silent background command
+
+After any other failure, such as a refused credential, a spent allowance, a
+provider out of reach or a worker that was lost, the retry is not told what
+went wrong. A fresh worker gets its task as a first attempt does, and one asked
+again in its own session is told only that its last turn did not complete. The
+error on stderr and the [run record](run-records.md) keep the whole account,
+with the step that mends it.
+
+These failures settle the call immediately:
 
 - Codex rejects the output schema.
 - The provider rejects the reasoning level (`effort-rejected`).
@@ -1348,13 +1366,13 @@ a fresh session if the worker has stopped or tmux is unavailable for the
 correction. A held worker's turn fails with `ClaudeValveError` if tmux is
 unavailable for the correction. Opening delivery also requires tmux.
 
-opencode and one-shot Codex, agy and zcode calls retry with the task and the
-failure together: the failure follows the task on Codex and comes before it on
-the others. A held Codex session retries on its own thread. It is
-sent the failure alone, in words addressed to the worker that made it, once
-Codex has recorded the turn's prompt there, and the prompt with the failure
-appended until then, as when the thread failed to open or Codex refused the
-turn. Where a turn is given up while Codex had yet to answer the request that
+opencode and one-shot Codex, agy and zcode calls retry with the task and any
+note of the failure together: the note follows the task on Codex and comes
+before it on the others. A held Codex session retries on its own thread. It is
+sent a correction alone, in words addressed to the worker that made the
+attempt, once Codex has recorded the turn's prompt there, and the prompt with
+any note of the failure appended until then, as when the thread failed to open
+or Codex refused the turn. Where a turn is given up while Codex had yet to answer the request that
 started it, Codex is asked to stop it before the retry is sent. Ensemble does
 not wait to hear that it has, so the two can overlap, but nothing the given-up
 turn still does counts towards a later one: not its text, its spend, nor its
@@ -1486,12 +1504,9 @@ Two failures are told apart:
 - `claude-valve-error`: the message was never submitted. Nothing reached the
   worker. While the session and valve remain available, the retry sends the
   refused message again in the same session, within the call's
-  `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. A
-  follow-up turn is followed by a note naming the failed attempt's kind and
-  message; where the follow-up opens with a skill's command, that note reaches
-  the skill at the end of its arguments. A correction or a nudge goes
-  unchanged, so a correction still describes the failure it was written for,
-  not the valve error. Where the worker has finished its turn since a
+  `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. Each
+  goes unchanged, so a correction still describes the failure it was written
+  for, not the valve error. Where the worker has finished its turn since a
   correction or nudge was refused, the retry sends nothing and collects that
   turn's answer or failure. A one-shot call redispatches its task if the old
   session is gone or the valve is unavailable; a held
@@ -1507,9 +1522,8 @@ Two failures are told apart:
   size and digest of both. In a session, once a turn's text has been
   submitted without a verified receipt, the retry sends it again behind a
   preface telling the worker that an earlier copy did not arrive as sent
-  and is void, with the same note of the failed attempt after it. A one-shot call's retry dispatches its task afresh in a new
-  session, with a note naming the failed attempt's kind and message. A
-  reply to altered text is never returned as the turn's value.
+  and is void. A one-shot call's retry dispatches its task afresh in a new
+  session. A reply to altered text is never returned as the turn's value.
 
 Ensemble verifies the opening prompt's receipt before nudging a Claude worker.
 For a worker awaiting native input, it cancels the input dialog and waits for
@@ -1816,8 +1830,9 @@ signed in to, and the `agy` binary is found on the worker environment's
 - **Retries:** a one-shot call's worker is stopped when each attempt
   ends, so what that stop could not establish rides the attempt's
   `unestablishedStops`; a retry opens a fresh worker whose opening prompt
-  says what failed. A held session's retry corrects in the same session
-  while its process lives. It names only the failure where the session is
+  says what failed where [the worker can mend it](#retries). A held session's
+  retry corrects in the same session while its process lives. It sends the
+  correction alone where the session is
   known to hold the turn's task and the model was shown it: agy answered the
   turn after working on it, or, for a turn stopped before that, agy's own
   record of the conversation shows that very message. Otherwise it sends the

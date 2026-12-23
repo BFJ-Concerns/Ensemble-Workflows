@@ -1312,7 +1312,7 @@ test("built CLI uses the machine fallback map and honours both opt-outs", async 
   assert.match(optedOut.stderr, /codex login/);
 });
 
-test("built CLI names the entry and the file of a declared key the provider refused, and keeps the provider's words", async (t) => {
+test("built CLI names the entry and the file of a declared key the provider refused, keeps the provider's words, and tells the retried worker neither", async (t) => {
   const fixture = await createProcessFixture("declared-key-refused");
   t.after(() => fixture.cleanup());
   const directory = path.dirname(fixture.script);
@@ -1347,7 +1347,9 @@ test("built CLI names the entry and the file of a declared key the provider refu
   assert.deepEqual(agent.attempts.at(-1)?.failure, error);
   const turns = (await fixture.messages()).filter((message) => message.method === "turn/start");
   assert.equal(turns.length, 2);
-  assert.ok(JSON.stringify(turns[1]).includes(said), "the retry is told what the provider said");
+  const [first, retry] = turns.map((turn) => (turn.params as { input?: unknown }).input);
+  assert.ok(first !== undefined);
+  assert.deepEqual(retry, first, "the retry is given its task alone");
 });
 
 test("built CLI fails loudly for an unparseable machine config before opening a worker", async () => {
@@ -2460,7 +2462,7 @@ test("built CLI settles a live turn when its thread enters systemError and retri
     assert.equal(result.code, 0, `systemError did not settle before the test kill switch\n${result.stderr}`);
     // The dead thread's turn settled without waiting, and under the one
     // retry rule the thread-failed status is a spent attempt: the second
-    // attempt opened a fresh thread, carried the failure in its prompt, and
+    // attempt opened a fresh thread, was given the task alone, and
     // answered — so the call's value is the worker's answer and no failure
     // notice is owed.
     assert.equal(result.stdout, '"worker-ok"\n');
@@ -2468,10 +2470,7 @@ test("built CLI settles a live turn when its thread enters systemError and retri
     const messages = await fixture.messages();
     const turnStarts = messages.filter((message) => message.method === "turn/start");
     assert.equal(turnStarts.length, 2);
-    assert.match(
-      JSON.stringify(turnStarts[1]?.params),
-      /A previous attempt failed \(AppServerSystemError\): .*systemError without a diagnostic/
-    );
+    assert.doesNotMatch(JSON.stringify(turnStarts[1]?.params), /previous attempt|systemError/);
     assert.deepEqual(
       messages.find((message) => message.method === "turn/interrupt")?.params,
       { threadId: "thread-1", turnId: "turn-1" }

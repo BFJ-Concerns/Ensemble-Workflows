@@ -1281,7 +1281,7 @@ on the same target.
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in |
 | `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`) |
 | `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded (kind `agy-overloaded`) |
-| `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`) |
+| `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |
 | `agy.worker-lost` | `availability` | A one-shot agy worker's process ended before its turn did |
 | `agy.stop-reason` | `unclassified` | agy ended the turn other than normally: a refusal, a token or request limit, or a cancel it made itself |

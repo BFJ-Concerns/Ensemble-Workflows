@@ -59,8 +59,10 @@ The runtime declares the hooks below, `meta` and `require` in the body's own
 scope, so the body cannot declare any of those names again at its top level:
 `const log = …` there fails at load, before any worker spawns, with an error
 at the author's line saying the name is one the runtime provides and listing
-them all. A function or block nested in the body may still declare one, and
-shadows the runtime's within it.
+them all. A `var` fails the same way wherever it is written outside a nested
+function, because it belongs to the whole body. A `let`, `const`, `function`
+or `class` in a nested block, or any declaration inside a nested function, may
+still take one of those names and shadows the runtime's within it.
 
 A free identifier that is neither a Node global, a hook, nor a binding in the
 script fails at load, before any worker spawns, and the error names it. A
@@ -192,7 +194,9 @@ const review = await agent(prompt, { target: "reviewer", effort: "high" });
 Ensemble resolves the name before any worker spawns. The call runs on the
 binding's engine, with the binding's model where it names one; a binding
 without a model takes the script's `defaults` model for that engine, else the
-engine's own default. The `defaults` block for the bound engine supplies
+engine's own default on Codex, Claude and agy (opencode and zcode have no
+default model and refuse the call before it spawns). The `defaults` block for
+the bound engine supplies
 `effort` and `fallback` where the call leaves them unset, exactly as for a
 call naming that engine. See [Fallback chains](#fallback-chains) for the
 full order.
@@ -238,7 +242,9 @@ and `?` matches one character. Quote glob rules on the shell command line.
 
 A rule's destination is an `engine:model` pair or an `engine` alone. A
 destination without a model takes that engine's model from the script's
-`defaults`, or uses the engine's own default if the script has none. The
+`defaults`, or uses the engine's own default on Codex, Claude and agy if the
+script has none (opencode and zcode require a model and refuse the call before
+it spawns when neither the rule nor `defaults` gives one). The
 requested canonical effort carries over and is resolved under the
 destination's effort policy. If an opencode call requests a raw variant as
 its effort and a rule moves the call to another engine, Ensemble rejects the
@@ -728,10 +734,12 @@ agy asks its client to approve every tool call, and Ensemble grants each one,
 once where agy offers that, so no turn waits on an approval nobody will give.
 
 `strip` is the one opt-in restriction. It removes a named tool-surface
-capability — `"skills"` (the skill tool) or `"agents"` (subagent and
-agent-messaging tools) — and nothing else: stripping `agents` does not stop a
-worker running processes from a shell. A run-wide `--strip` and a call's own
-`strip` combine; a call can add strips but never lift a run-wide one.
+capability — `"skills"` (skill loading: the skill tool on Claude, opencode and
+zcode; the skill listing on Codex and agy, plus `$name` loading on Codex) or
+`"agents"` (subagent and agent-messaging tools) — and nothing else: stripping
+`agents` does not stop a worker running processes from a shell. A run-wide
+`--strip` and a call's own `strip` combine; a call can add strips but never
+lift a run-wide one.
 
 - **Codex** applies both through a per-thread configuration overlay when the
   thread starts. For `agents`, the overlay sets `agents.enabled` to `false`
@@ -1243,8 +1251,9 @@ fails the run. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
-`authentication-failure`, the engine's diagnostic and a sign-in step
-(`codex login`, `claude auth login`, `opencode auth login`, or configuring
+`authentication-failure`, the engine's diagnostic and a recovery step
+(`codex login` or checking the credentials configured for the model provider
+on Codex, `claude auth login`, `opencode auth login`, or configuring
 the provider's credentials in ZCode). For a lean opencode worker the step is
 to drop `lean`, since signing in may not supply what the lean start withheld.
 Their credential failures follow the
@@ -1907,10 +1916,12 @@ Feedback appears only once the raiser has polled and judged the answer. Until
 then the listing is as it was before the answer: `open` with no rejection
 fields for a first answer, and still `bounced` with the earlier rejection for
 one that corrects a rejected answer. Neither says that the new answer was
-accepted or rejected. A rejection belongs to the new answer only if its time —
-on the listing's `rejected:` line, and `answer_rejection.rejected_at` in
-`ensemble holds --json` — is later than the moment that answer was put in
-place. An accepted answer removes the hold. A hold can
+accepted or rejected. The rejection's time — on the listing's `rejected:`
+line, and `answer_rejection.rejected_at` in `ensemble holds --json` — has
+millisecond precision, so a rejection made in the same millisecond as the
+answer can carry the same timestamp: the time is a clue, and a changed
+`answer_rejection` record (a different timestamp, reason, or verdict) is what
+shows the new answer was judged. An accepted answer removes the hold. A hold can
 also go because its `timeoutMs` ran out, because the run ended, or because its
 raiser was found dead and the hold retired. Where the difference matters, read
 `hold_events` in the run's archive: an accepted answer has an `answered` entry

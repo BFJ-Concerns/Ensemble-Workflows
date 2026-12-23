@@ -60,9 +60,14 @@ return agent(`Write a one-paragraph overview from these summaries:\n\n${usable.j
   `function phase() { … }` and `class parallel { … }` all fail at load,
   before any worker spawns. The error points at the declaring line, says
   the name is one the runtime provides, and lists them all; choose another
-  name. A function or block nested in the body may declare one. There the
-  name is the script's own and shadows the runtime's, so the hook cannot be
-  called from inside that scope, and outside it the hook is untouched.
+  name. A `var` fails in the same way wherever it is written outside a
+  nested function, a nested block and a loop's head included, because a
+  `var` belongs to the whole function. Any other declaration in a nested
+  block (`let`, `const`, a function, a class) may take one of those names,
+  and so may any declaration, `var` included, inside a nested function.
+  There the name is the script's own and shadows the runtime's, so the hook
+  cannot be called from inside that scope, and outside it the hook is
+  untouched.
 - A free identifier that is neither a Node global, a hook, nor a binding in
   the script fails at load, and the error names it. A `typeof X` probe is
   fine. A syntax error is reported with the script's own line and column.

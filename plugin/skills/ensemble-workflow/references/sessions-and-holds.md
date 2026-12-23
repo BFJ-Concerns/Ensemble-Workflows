@@ -175,16 +175,19 @@ rejection for an answer that corrects a rejected one. Neither says that the
 new answer was accepted or rejected. A rejected answer is consumed, and the
 hold is then listed `bounced` with the reason. That rejection stays on the
 hold until a later one replaces it, so it is about the answer you wrote
-only if it was made after you put that answer in place. Note the time you
-rename a correction into place and compare it with the time on the
-listing's `rejected:` line, which is `answer_rejection.rejected_at` in
-`holds --json`.
+only if it is not the one the hold carried before you wrote. Before you
+rename a correction into place, read the hold's `answer_rejection` from
+`holds --json`; afterwards, a record that differs from it in any field is
+the judgement of your answer. Comparing `rejected_at`, the time on the plain
+listing's `rejected:` line, with the time you wrote is a clue and no more:
+that time is kept to the millisecond, so the rejection of your answer can
+carry the same time as your write and not a later one.
 
 An accepted answer removes the hold. A hold also goes when its `timeoutMs`
 runs out, when its run ends, and when the run that raised it is found dead
 and its holds are retired. So an answer has taken effect only once a later
-listing shows the hold changed: gone, or carrying a rejection made after
-the answer was put in place. A hold that has gone was not necessarily
+listing shows the hold changed: gone, or carrying a rejection it did not
+carry before the answer. A hold that has gone was not necessarily
 accepted, and the run's live status file cannot say which: it only stops
 listing a hold that has gone, whatever ended it. Where the difference
 matters, read `hold_events` in the run's archive

@@ -270,6 +270,9 @@ test("credential diagnoses preserve engine evidence and name each engine's sign-
     const failure = diagnoseAttemptFailure(input);
     assert.equal(failure.kind, "authentication-failure");
     assert.ok(failure.message.includes(remedy));
+    if (engine === "codex") {
+      assert.match(failure.message, /model provider/);
+    }
     assert.ok(failure.message.includes(input.failure.message));
     assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
   }

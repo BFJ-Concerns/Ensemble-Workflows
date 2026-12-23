@@ -30,7 +30,7 @@ admitted in the order they asked.
 | | `codex` | `claude` | `opencode` | `agy` | `zcode` |
 |---|---|---|---|---|---|
 | `model` | Optional | Optional | Required: a model the machine configuration declares | Optional: a base name `agy` lists | Required: `provider/model` |
-| `effort` with none given | Engine default | Engine default | Engine default | Engine default | The model's highest listed level |
+| `effort` with none given | Engine default | Engine default | Engine default | Engine default | The highest `effort` level the model lists; its last listed level where it lists none of them |
 | `schema` | Enforced by the backend, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked |
 | `strip` | Yes | Yes | Yes | Yes | Yes |
 | `lean` | Refused | Yes | Yes | Refused | Refused |
@@ -412,7 +412,10 @@ Each turn is one headless run of the ZCode CLI.
   `zcode models` prints, split at the first `/`. ZCode, not Ensemble,
   refuses a name it does not list.
 - **Effort:** clamped to the levels ZCode lists for the model. A call with
-  no `effort` runs at the model's highest listed level.
+  no `effort` runs at the highest level ZCode lists for the model that is
+  one of the `effort` levels, `none` to `max`. Where ZCode lists none of
+  those for it (only `disabled` and `enabled`, say), the call runs at the
+  last level ZCode lists.
 - **Prompt size:** ZCode takes the prompt as one command-line argument,
   which Linux bounds at 128 KiB. A task that would take the prompt past
   that is sent whole all the same: the runtime writes it to a temporary
@@ -456,10 +459,13 @@ dispatches as [rerouting.md](rerouting.md) describes.
 Both are opt-in. A worker asked for neither keeps its engine's whole tool
 surface and the operator's whole context.
 
-**`strip`** removes a named tool capability from a worker: `"skills"` (the
-tool that loads skills) or `"agents"` (the tools that spawn subagents and
+**`strip`** removes a named tool capability from a worker: `"skills"`
+(loading skills) or `"agents"` (the tools that spawn subagents and
 message other agents). Use it when a leg should do its work itself, with no
-delegating and no skill of the operator's steering it.
+delegating and no skill of the operator's steering it. On `claude`,
+`opencode` and `zcode` a `skills` strip withholds the tool that loads
+skills. `codex` and `agy` have no such tool: there the stripped worker is
+shown no skill listing, and on `codex` a `$name` mention loads no skill.
 
 - It is enforced through the engine's own configuration, never through the
   prompt, on every engine.

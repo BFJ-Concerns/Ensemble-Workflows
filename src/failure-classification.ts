@@ -163,7 +163,7 @@ function authenticationFailure({ engine, failure: { message: diagnostic }, lean 
         `or an external plugin supplies. Drop \`lean\` from the call. Engine diagnostic: ${diagnostic}`
     };
   }
-  const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude"
+  const remedy = engine === "codex" ? "Run `codex login`, or check the credentials configured for your model provider." : engine === "claude"
     ? "Run `claude auth login`." : engine === "zcode"
       ? "Configure the provider's credentials in ZCode for the provider the model names."
       : engine === "agy" ? "Run `agy` and sign in."

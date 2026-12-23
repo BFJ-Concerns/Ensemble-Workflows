@@ -461,7 +461,7 @@ Each turn is one headless run of the ZCode CLI.
 
 | What the failure says | What to do |
 |---|---|
-| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker it is a sign-in step: give it to the user, because signing in is the user's to do |
+| `authentication-failure`, or a sign-in is required | Do what the message names. For a lean `opencode` worker that is to drop `lean` from the call, which is yours to do. For any other worker give the step to the user, because credentials are the user's to mend: it is a sign-in, on `codex` a sign-in or a check of the model provider's credentials, and on `zcode` the provider's credentials in ZCode's own configuration |
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |

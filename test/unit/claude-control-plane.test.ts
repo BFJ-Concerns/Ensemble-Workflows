@@ -12,6 +12,7 @@ import {
   LEAN_START_FLAGS,
   WORKER_MARKER_VARIABLE
 } from "../../src/claude-control-plane.js";
+import { boundedEvidence } from "../../src/operator-diagnosis.js";
 import { SANDBOXED_WORKSPACE_VARIABLE } from "../../src/engine-environment.js";
 import { ClaudeDispatchError, ClaudeRegistrationTimeoutError, failedTurnResultOf } from "../../src/errors.js";
 import { SystemdWorkerScopes, containingSlice, type ScopePlacement, type WorkerScopes } from "../../src/worker-scopes.js";
@@ -1055,7 +1056,10 @@ for (const mode of ["attach", "C-g", "Enter", "editor-missing-pane-gone"] as con
   });
 }
 
-const OPEN_DRAFT = /^an editor is already open on the session's prompt \(.*\); Ensemble left it open and typed nothing\. Closing it lets the message through$/;
+/** A script's command line as a refusal quotes it: cut to a bound, which a long temporary directory passes on its own. */
+const quotedCommand = (...argv: string[]): string => `(${boundedEvidence(["/bin/sh", ...argv].join(" "), 200)})`;
+const openDraftAccount = (...argv: string[]): string =>
+  `an editor is already open on the session's prompt ${quotedCommand(...argv)}; Ensemble left it open and typed nothing. Closing it lets the message through`;
 
 test("a prompt Claude Code opens in another editor is taken back by attaching again, and an earlier draft is left open", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-valve-other-editor-"));
@@ -1105,8 +1109,7 @@ test("a window editor somebody has open on the prompt is named at once, before a
     assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
     assert.ok(!result.submitted);
     assert.equal(result.otherEditor, true);
-    assert.match(result.reason, OPEN_DRAFT);
-    assert.match(result.reason, /\(.*vi \+1 .*claude-prompt-draft\.md\)/);
+    assert.equal(result.reason, openDraftAccount(path.join(dir, "vi"), "+1", path.join(dir, "claude-prompt-draft.md")));
     const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8")).trim().split("\n")
       .map(line => (JSON.parse(line) as { argv: string[] }).argv);
     assert.ok(calls.every(argv => !argv.includes("send-keys")), "keys were sent at somebody's draft");
@@ -1118,7 +1121,7 @@ test("a window editor somebody has open on the prompt is named at once, before a
 });
 
 for (const [mode, account] of [
-  ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\/vi \+1 .*\), and did so again .*restarting Claude Code's daemon cleared it/],
+  ["other-editor", /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["editor-unstartable", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Dangling: ENOENT: .*\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["window-editor-missing", /^Claude Code came back from its prompt editor without the one Ensemble set having run \(it said: Couldn't open Code-missing: Executable not found in \$PATH: "code-missing"\), and did so again .*restarting Claude Code's daemon cleared it/],
   ["no-editor", /^Claude Code found no prompt editor to open, although Ensemble had set one, and did so again .*restarting Claude Code's daemon cleared it/]
@@ -1136,6 +1139,9 @@ for (const [mode, account] of [
       assert.ok(!result.submitted);
       assert.equal(result.otherEditor, true);
       assert.match(result.reason, account);
+      if (mode === "other-editor") {
+        assert.ok(result.reason.includes(quotedCommand(path.join(dir, "vi"), "+1", path.join(dir, "claude-prompt-0b1c-2d.md"))), result.reason);
+      }
       assert.deepEqual(await processesNaming(path.join(dir, "claude-prompt-0b1c-2d.md")), [], "the other editor was left running");
       assert.doesNotMatch(await readFile(stub.transcript, "utf8"), /never submitted/);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -1212,7 +1218,8 @@ test("an editor that hides the prompt file is known by the session's terminal, a
     assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
     assert.ok(!result.submitted);
     assert.equal(result.otherEditor, true);
-    assert.match(result.reason, /^Claude Code opened an editor other than the one Ensemble set for the prompt \(.*sleeper wrapped-editor\), and did so again/);
+    assert.ok(result.reason.startsWith(
+      `Claude Code opened an editor other than the one Ensemble set for the prompt ${quotedCommand(sleeper, "wrapped-editor")}, and did so again`), result.reason);
     assert.deepEqual(await processesNaming(`${sleeper}\0wrapped-editor`), [], "the other editor was left running");
     assert.equal((await processesNaming(`${sleeper}\0worker-tool`)).length, 1, "the worker's own tool was closed");
     assert.equal(session.exitCode ?? session.signalCode, null, "the session was closed");
@@ -1252,8 +1259,7 @@ test("an editor somebody has open in the session's terminal is named at once, wi
     assert.ok(Date.now() - started < 15_000, "the valve waited out its delivery bound");
     assert.ok(!result.submitted);
     assert.equal(result.otherEditor, true);
-    assert.match(result.reason, OPEN_DRAFT);
-    assert.match(result.reason, /vi claude-prompt-draft\.md\)/);
+    assert.equal(result.reason, openDraftAccount(vi, "claude-prompt-draft.md"));
     const calls = (await readFile(path.join(dir, "calls.jsonl"), "utf8").catch(() => "")).trim();
     assert.doesNotMatch(calls, /new-session|send-keys/, "the valve attached to a session whose terminal is lent out");
     assert.equal((await processesNaming(`${vi}\0claude-prompt-draft.md`)).length, 1, "somebody's editor was closed");

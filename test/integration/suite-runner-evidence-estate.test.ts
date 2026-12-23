@@ -274,11 +274,20 @@ for (const { fault, breakEvidence, env, skip } of [
 ]) {
   test(`a failed suite exits 1 and says so when ${fault} stops the pass over its evidence`, { skip, timeout: 30_000 }, async () => {
     await runSuite({ "failing.test.js": `
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
-test("fails", () => { ${breakEvidence} throw new Error("the tested fault"); });
+import { declareFailureEvidence, removeTestDirectory } from ${JSON.stringify(failureEvidence)};
+test("fails", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "probe-"));
+  declareFailureEvidence(path.join(directory, "engine.txt"));
+  for (const name of ["engine.txt", "settings.json"]) writeFileSync(path.join(directory, name), name);
+  await removeTestDirectory(directory, true);
+  ${breakEvidence}
+  throw new Error("the tested fault");
+});
 ` }, env, async (result, _directory, temporary) => {
       await runProcess("chmod", ["-R", "u+rwX", temporary]);
       assert.match(result.stdout, /^not ok 1 - fails/m);
@@ -292,9 +301,31 @@ test("fails", () => { ${breakEvidence} throw new Error("the tested fault"); });
       }
       const kept = await readdir(path.join(temporary, root!), { recursive: true });
       assert.ok(kept.includes(failureEvidenceMarker), "a later suite would clear what this one kept");
+      assert.deepEqual(kept.filter((entry) => /^(engine\.txt|settings\.json)$/.test(path.basename(entry))).map((entry) => path.basename(entry)), ["engine.txt"],
+        "the runner keeps what a failed test declared, and nothing private");
       const errors = kept.filter((entry) => path.basename(path.dirname(entry)) === "failures");
       assert.equal(errors.length, 1, kept.join("\n"));
       assert.match(await readFile(path.join(temporary, root!, errors[0]!), "utf8"), /the tested fault/);
     });
   });
 }
+
+test("a passing suite whose directory cannot be cleared exits 0 and says so", { skip: process.getuid?.() === 0, timeout: 30_000 }, async () => {
+  await runSuite({ "passing.test.js": `
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+test("passes", () => {
+  const directory = path.join(process.env.TMPDIR, "unreadable");
+  mkdirSync(directory);
+  writeFileSync(path.join(directory, "file"), "");
+  chmodSync(directory, 0);
+});
+` }, {}, async (result, _directory, temporary) => {
+    await runProcess("chmod", ["-R", "u+rwX", temporary]);
+    assert.match(result.stdout, /^ok 1 - passes/m);
+    assert.match(result.stderr, /Suite runner could not finish clearing /);
+    assert.equal(result.code, 0, result.stderr);
+  });
+});

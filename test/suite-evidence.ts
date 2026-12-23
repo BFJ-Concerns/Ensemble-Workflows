@@ -94,11 +94,26 @@ export async function reportFailureEvidence(suiteRoot: string, evidenceRoot: str
   }
 
   const retained = [...tests.values()].flatMap((test) => test.left);
-  const inside = (candidate: string, directory: string): boolean => candidate === directory || candidate.startsWith(directory + path.sep);
-  for (const directory of retained) if (inside(directory, suiteRoot)) declareFailureEvidence(directory);
-  const unclaimed = [...retained, ...(await runArchives(suiteRoot)).filter((archive) => !retained.some((directory) => inside(archive, directory)))]
+  for (const directory of retained) if (isInside(directory, suiteRoot)) declareFailureEvidence(directory);
+  const unclaimed = [...retained, ...(await runArchives(suiteRoot)).filter((archive) => !retained.some((directory) => isInside(archive, directory)))]
     .filter((directory) => !claimed.has(directory));
   for (const directory of unclaimed) say(`not traced to a failed test: ${directory}`);
+}
+
+/**
+ * Keep what the tests left when `reportFailureEvidence` could not finish:
+ * its own directory whole, and the private directories tests kept after
+ * failing. Anything else may hold a credential, so it is not named here.
+ */
+export async function declareUnreportedEvidence(suiteRoot: string, evidenceRoot: string): Promise<void> {
+  declareFailureEvidence(evidenceRoot);
+  for (const { left } of (await testDirectories(evidenceRoot)).values()) {
+    for (const directory of left) if (isInside(directory, suiteRoot)) declareFailureEvidence(directory);
+  }
+}
+
+function isInside(candidate: string, directory: string): boolean {
+  return candidate === directory || candidate.startsWith(directory + path.sep);
 }
 
 /** The tests a subtest is part of, nearest first. */

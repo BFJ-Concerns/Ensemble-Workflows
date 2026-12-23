@@ -1,5 +1,5 @@
-import { declareFailureEvidence, failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
-import { reportFailureEvidence } from "../dist/test/suite-evidence.js";
+import { failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
+import { declareUnreportedEvidence, reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
 
@@ -167,8 +167,8 @@ async function finish(code, signal) {
       await reportFailureEvidence(temporaryRoot, evidenceDirectory);
     } catch (error) {
       sayFault("could not finish reporting the failed tests' evidence", error);
-      // Unreported, it is kept whole wherever evidence is kept at all.
-      declareFailureEvidence(evidenceDirectory);
+      await declareUnreportedEvidence(temporaryRoot, evidenceDirectory)
+        .catch((fault) => sayFault("could not find everything the failed tests kept", fault));
     }
   }
   try {

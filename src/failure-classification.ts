@@ -504,7 +504,8 @@ function isOpenCodeToolFailure({ engine, failure }: AttemptFailureEvidence): boo
  * ordinary worker those are weaker evidence, since its credential was sent.
  */
 function isLeanCredentialRefusal(evidence: AttemptFailureEvidence): boolean {
-  if (!isLeanOpenCodeCondition(evidence)) return false;
+  // The refusal of a variant quotes the provider, the model and the variant, whose names can hold a credential's words.
+  if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
   const status = openCodeHttpStatus(evidence);
   if (status === 401 || status === 403 || status === 407) return true;
   // An account refused for its allowance or its rate is not refused for its credential.

@@ -1240,6 +1240,33 @@ for (const { rule, run } of unavailableOpenCodeRuns) {
   });
 }
 
+test("a provider's 403 advances the chain of a lean opencode worker and not of an ordinary one", async () => {
+  for (const lean of [true, false]) {
+    const runner = new FakeOpenCodeRunner({
+      runResults: [{
+        exitCode: 1,
+        stdout: JSON.stringify({ type: "error", sessionID: "ses_refused", error: { name: "APIError", data: { statusCode: 403, message: "blocked" } } })
+      }],
+      exportText: null,
+      runResult: { stdout: JSON.stringify({ type: "text", part: { type: "text", text: "backup answered" } }) }
+    });
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]),
+      defaultMaxAttempts: 1
+    });
+    try {
+      assert.equal(await runtime.agent("fallback", {
+        engine: "opencode", model: "glm-5.2", lean, fallback: [{ engine: "opencode", model: "glm-5.2" }]
+      }), lean ? "backup answered" : null);
+      const refused = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(refused?.failure?.kind, lean ? "authentication-failure" : "opencode-run-error");
+      assert.equal(/Drop `lean` from the call/.test(refused?.failure?.message ?? ""), lean);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
 test("opencode run parses final text, usage, transcript, and effort variant", async () => {
   const runner = new FakeOpenCodeRunner();
   const events: string[] = [];

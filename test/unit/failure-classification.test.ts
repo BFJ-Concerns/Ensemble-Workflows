@@ -529,4 +529,7 @@ test("a variant opencode 2 does not offer settles as an effort rejection", () =>
   const diagnosed = diagnoseAttemptFailure(evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.no-route" } } }));
   assert.deepEqual(diagnosed, { kind: "effort-rejected", message: failure.message });
   assert.equal(settlesWithoutRetry(diagnosed), true);
+  const named = { ...failure, message: "opencode run failed: Variant unavailable for auth-gateway/api-key-model: bogus" };
+  assert.deepEqual(diagnoseAttemptFailure(evidence({ engine: "opencode", failure: named, diagnostics: { opencode: { error_type: "provider.no-route" } }, lean: true })),
+    { kind: "effort-rejected", message: named.message }, "a name is not the provider speaking of a credential");
 });

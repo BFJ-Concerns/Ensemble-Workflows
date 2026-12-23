@@ -20139,7 +20139,7 @@ function isOpenCodeToolFailure({ engine, failure }) {
   return engine === "opencode" && failure.kind === "opencode-run-error" && /^opencode run failed: tool \S+ failed:/.test(failure.message);
 }
 function isLeanCredentialRefusal(evidence) {
-  if (!isLeanOpenCodeCondition(evidence)) return false;
+  if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
   const status = openCodeHttpStatus(evidence);
   if (status === 401 || status === 403 || status === 407) return true;
   const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });

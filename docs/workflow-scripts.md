@@ -1336,8 +1336,8 @@ are told apart:
   refused message again, unchanged, in the same session, within the call's
   `maxAttempts` limit: a follow-up turn, a correction or a nudge alike. A
   correction still describes the failure it was written for, not the valve
-  error. Where the turn has settled while its nudge was being refused, the
-  retry collects that turn's answer or failure and sends nothing. A
+  error. Where the worker has finished its turn since a correction or nudge
+  was refused, the retry sends nothing and collects that turn's answer or failure. A
   one-shot call redispatches its task if the old session is gone or the valve is unavailable; a held
   session is never restarted.
 - `claude-delivery-error`: the message was submitted, but the transcript

@@ -231,13 +231,16 @@ test("a workflow's agent is found whatever its prompt and answer read like, and 
   const other = "3903ed13-c5c6-43a8-b0da-b31fecd2bb69";
   const line = `- [agent:self] Look: done (b): "ok": done (${AGENT_ID}): "Tests: passed (unit), last run: done (${other})"`;
   const unchecked = asked(0) + said(1);
+  const first = "3bf88cc0-271c-4c22-8c1c-dfe5817e0c59";
   const recordOf = await records(t, {
-    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n${line}\nLog: x`) + said(3), [AGENT_ID]: unchecked, [other]: unchecked
+    [OWN]: asked(0) + toolCalled(1) + step(2, "SYSTEM_MESSAGE", `Workflow "d" completed.\nLogs:\n- [agent:self] First: done (${first}): "ok"\n${line}\nLog: x`) + said(3),
+    [first]: unchecked, [AGENT_ID]: unchecked, [other]: unchecked
   });
   for (const hooked of [true, false]) {
     const { guard, call } = await guarded();
     guard.sending(OWN);
     await call(OWN, 1);
+    await call(first, 1);
     if (hooked) await call(AGENT_ID, 1);
     await call(OWN, 2);
     assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", hooked ? /^proven$/ : /called its model without running the hook/);
@@ -252,6 +255,18 @@ test("a checked turn still running as agy replies does not hold the answer back"
   assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/, "an unchecked one does");
   await call(OWN, 2);
   assert.equal(await guard.unproven(recordOf, ANSWERED), null);
+  await appendFile(recordOf(OWN), toolCalled(3));
+  assert.equal(await guard.unproven(recordOf, ANSWERED), null, "nor once it has called a tool");
+});
+
+test("a cancelled message's response is not taken for the next message's answer", async (t) => {
+  const { guard, call } = await guarded();
+  const recordOf = await records(t, { [OWN]: asked(0) + said(1) });
+  guard.sending(OWN);
+  await call(OWN, 1);
+  guard.sending(OWN);
+  await call(OWN, 3);
+  assert.match((await guard.unproven(recordOf, ANSWERED))?.message ?? "proven", /does not show the answer's model call/);
 });
 
 test("a record that is there but cannot be read, an agent's or the worker's own, leaves the answer unproven", async (t) => {

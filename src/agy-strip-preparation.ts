@@ -168,14 +168,16 @@ export class AgyStripGuard {
   #ranUnder: number;
   /** For each conversation, how many steps it held as each model call let through began. */
   #passed = new Map<string, number[]>();
-  /** The last response of the worker's own conversation an earlier message was answered with. */
-  #provenStep = -1;
   /** Whether a call was found that the guard did not let through; it stays in the worker's conversation. */
   #broken = false;
   #pass: AgyGatePass | null = null;
   #watcher: AgyStripWatcher | null = null;
-  /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
-  #own: { conversation: string; lastTurn: "none" | "checking" | "stopped" | "ran" } | null = null;
+  /**
+   * The worker's own conversation, how the last turn agy started in it since
+   * the last message fared, and how many steps it held as the first call let
+   * through since then began: the message's answer is at that step or later.
+   */
+  #own: { conversation: string; lastTurn: "none" | "checking" | "stopped" | "ran"; from: number | null } | null = null;
 
   constructor(
     excluded: ReadonlySet<string>,
@@ -208,7 +210,7 @@ export class AgyStripGuard {
 
   /** Notes that a message is about to be sent. */
   sending(conversation: string): void {
-    this.#own = { conversation, lastTurn: "none" };
+    this.#own = { conversation, lastTurn: "none", from: null };
     this.#gatheredUnder.set(conversation, this.#excluded.size);
   }
 
@@ -255,7 +257,6 @@ export class AgyStripGuard {
     } catch (error) {
       return unreadable(recordOf(conversation), error);
     }
-    const last = own?.responses.at(-1)?.step ?? -1;
     const ended = this.#answerEnd(own);
     // A `swarm` worker, which agy's reply does not wait for, can start a turn that is still running once agy has replied.
     const nextLetThrough = (after: number): boolean => this.#passed.get(conversation)?.some((steps) => steps > after) === true;
@@ -277,7 +278,6 @@ export class AgyStripGuard {
       }
       for (const started of calls?.started ?? []) conversations.add(started);
     }
-    this.#provenStep = Math.max(this.#provenStep, last);
     return null;
   }
 
@@ -294,7 +294,8 @@ export class AgyStripGuard {
   /** The step of the response that ended the turn answering the last message, or null where a record of the worker's own conversation does not reach it. */
   #answerEnd(own: AgyModelCalls | null): number | null {
     const ended = own?.ended ?? null;
-    return ended !== null && ended > this.#provenStep ? ended : null;
+    const from = this.#own?.from ?? null;
+    return ended !== null && from !== null && ended >= from ? ended : null;
   }
 
   async #judge({ conversation, invocation, steps, workspaces }: AgyModelCall, gone: AbortSignal): Promise<boolean> {
@@ -337,6 +338,7 @@ export class AgyStripGuard {
 
   #letThrough(conversation: string, steps: number): true {
     this.#passed.set(conversation, [...this.#passed.get(conversation) ?? [], steps]);
+    if (this.#own?.conversation === conversation) this.#own.from ??= steps;
     return true;
   }
 }

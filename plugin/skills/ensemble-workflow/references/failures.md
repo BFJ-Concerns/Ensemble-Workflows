@@ -53,11 +53,12 @@ neither can pass unnoticed:
 One refusal can also come after the worker has started. Where a `skills`
 strip on `agy` is found not to hold while the worker runs, the call throws
 `CapabilityStripUnsupportedError`, whose message says the worker had
-started, or `AgySubstrateRefusedError` where `agy`'s skills could not be
-read. The worker may have done some work, and its answer is not used.
+started. Where `agy`'s skills could not be read, a remaining fallback entry
+takes the call, and otherwise it throws `AgySubstrateRefusedError`. The
+worker may have done some work, and its answer is not used.
 
-All of these pass through `parallel()` and `pipeline()`. Uncaught, one fails the
-run: exit code 1, with the partial-result envelope on stdout. A script may
+All of these pass through `parallel()` and `pipeline()`. Uncaught, one fails
+the run: exit code 1, with the partial-result envelope on stdout. A script may
 catch one where it has a real alternative, such as stopping a loop when the
 budget refuses.
 

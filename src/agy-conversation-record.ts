@@ -116,11 +116,11 @@ export interface AgyModelCalls {
   /** The conversation's own responses, without those it holds a copy of. */
   responses: AgyModelResponse[];
   /**
-   * The step of the response that ended the last turn, or null where that turn
-   * has not ended: agy ends one on a response that called no tool.
+   * The step of the last response to end a turn since the last sent message,
+   * or null where none has: agy ends a turn on a response that called no tool.
    */
   ended: number | null;
-  /** Whether a message of agy's own follows that response, so another turn has started. */
+  /** Whether a message of agy's own follows that response, so another turn has started and not ended. */
   followedUp: boolean;
   /** The conversations of those agents. */
   started: string[];
@@ -167,13 +167,18 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
     if (type === "USER_INPUT" && typeof at === "number") {
       after = at;
       calls.ended = null;
+      calls.followedUp = false;
     }
     if (type === "SYSTEM_MESSAGE") calls.followedUp = true;
     if (type === "PLANNER_RESPONSE" && typeof at === "number") {
       calls.responses.push({ step: at, after });
       after = at;
-      calls.ended = Array.isArray(tools) && tools.length > 0 ? null : at;
-      calls.followedUp = false;
+      if (!Array.isArray(tools) || tools.length === 0) {
+        calls.ended = at;
+        calls.followedUp = false;
+      } else if (!calls.followedUp) {
+        calls.ended = null;
+      }
     } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]!);

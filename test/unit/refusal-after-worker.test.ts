@@ -160,3 +160,27 @@ test("a later attempt's refusal of what the call asked for settles the call at o
     assert.deepEqual(kinds(runtime.lastAgentRecord()), ["Error", "CapabilityStripUnsupportedError"]);
   } finally { await runtime.close(); }
 });
+
+test("a refused attempt that is asked again is announced like any failed one", async () => {
+  const claude = new ScriptedEngine("claude", [answer("first"), refuses, answer("second")]);
+  const runtime = runtimeOver([claude]);
+  const announced: Array<[string, unknown]> = [];
+  runtime.onEvent(({ method, params }) => { if (method.endsWith("/attemptRetried")) announced.push([method, params.attempt]); });
+  const session = runtime.createWorkerSession({ engine: "claude" });
+  try {
+    await session.send("one");
+    assert.equal(await session.send("two"), "second");
+    assert.deepEqual(announced, [["claude/attemptRetried", 1]], "a refusal in the attempt itself");
+    announced.length = 0;
+  } finally { await session.close(); await runtime.close(); }
+
+  const first = new ScriptedEngine("claude", [claudeRefusal(429, "rate_limit_error")]);
+  const next = new ScriptedEngine("codex", [answer("from the chain")]);
+  next.refusedPreparations = 1;
+  const chained = runtimeOver([first, next]);
+  chained.onEvent(({ method, params }) => { if (method.endsWith("/attemptRetried")) announced.push([method, params.attempt]); });
+  try {
+    assert.equal(await chained.agent("go", { engine: "claude", fallback: [{ engine: "codex", model: "next" }] }), "from the chain");
+    assert.deepEqual(announced, [["codex/attemptRetried", 2]], "a refusal while the entry was prepared");
+  } finally { await chained.close(); }
+});

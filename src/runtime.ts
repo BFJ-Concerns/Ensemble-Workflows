@@ -2969,7 +2969,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
-      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
+      if (previousFailure !== undefined || lastThrown !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -3061,7 +3061,7 @@ export class EnsembleRuntime {
     let lastThrown: unknown;
 
     while (boundRemains(attempts.ledger)) {
-      if (previousFailure !== undefined) this.#announceRetry(engine, agentRecord);
+      if (previousFailure !== undefined || lastThrown !== undefined) this.#announceRetry(engine, agentRecord);
       const attempt = ++attempts.ledger.dispatched;
       lastThrown = undefined;
       this.progress.noteAttempt(agentId, attempt);
@@ -3382,6 +3382,7 @@ export class EnsembleRuntime {
         if (thrown.leaves) throw error;
         if (thrown.settles || !boundRemains(ledger)) return { outcome: { status: "failed", value: null, cause: error } };
         await this.#recordAttemptBeforeRetry(record, attempt, ledger);
+        this.#announceRetry(attempts.target.engine, record);
       }
     }
   }

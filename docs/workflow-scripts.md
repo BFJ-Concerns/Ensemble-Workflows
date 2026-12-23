@@ -1415,9 +1415,25 @@ signed in to, and the `agy` binary is found on the worker environment's
   availability; a turn agy itself ended other than normally — a refusal, a
   token or request limit (`agy-stop-reason`, `agy.stop-reason`) — is
   unclassified. Any other JSON-RPC error on a prompt (`agy-prompt-error`)
-  is recorded with `rule: null`: what a reached usage limit looks like has
-  not been observed. In a held session, a worker that is gone is
-  `session-lost`.
+  is recorded with `rule: null`. In a held session, a worker that is gone
+  is `session-lost`.
+- **A reached quota, and agy's other notices:** when a model request fails,
+  agy ends the turn normally and sends a notice of its own where the answer
+  would be: a line opening with `⚠`, such as `⚠ Individual quota reached. …
+  Resets in 3h12m5s.` or `⚠ You have exhausted your quota on this model.`
+  The attempt fails with the notice in its message, on text and schema
+  calls alike, and the notice is never the call's answer.
+  - A quota or prepaid balance used up (`agy-quota-reached`,
+    `agy.quota-reached`) is availability, so the call moves to its next
+    chain entry. With none left it retries within the attempt bound and
+    resolves its failure value.
+  - An overloaded provider (`agy-overloaded`, `agy.overloaded`) is
+    availability too.
+  - Any other notice (`agy-turn-error`, `agy.turn-error`) is unclassified
+    and retried on agy.
+
+  agy waits out a short rate limit itself, inside the turn. A held
+  session's retry sends the whole turn again, since agy never answered it.
 - **Prompt size:** agy (1.5.29 and 1.6.1) takes a prompt's text as one
   user request, wraps it in sections of its own (the local time, and the
   model on a first turn) and shows the worker at most 192,000 bytes of the

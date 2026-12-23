@@ -131,6 +131,13 @@ Each worker is one session of Google's Antigravity CLI.
   does not list throws before any prompt is sent, and the error names what
   `agy` offers.
 - **No `strip` and no `lean`:** both are refused before the worker spawns.
+- **A reached quota:** `agy` ends the turn normally and sends a notice of
+  its own in place of an answer, such as `⚠ Individual quota reached. …
+  Resets in 3h12m5s.` The runtime fails the attempt for availability as
+  `agy-quota-reached`, with the notice in the message, so the call moves to
+  its next fallback entry. The notice is never returned as the answer. An
+  overloaded provider does the same as `agy-overloaded`. Any other such
+  notice fails as `agy-turn-error` and is retried on `agy`.
 - **The answer** is the message text after the turn's last tool call. When
   `agy` ends a turn while its shell commands are still running, the runtime
   keeps the worker open until they end and takes the follow-up as the

@@ -61,6 +61,7 @@ import type { EngineCapabilityTable } from "./capability-stripping.js";
 import type {
   EngineAdapter,
   EngineAttemptContext,
+  EngineAttemptFailure,
   EngineAttemptResult,
   EngineInvocation,
   EngineSessionLoss,
@@ -103,6 +104,10 @@ import type { EngineTranscriptArtifact, JsonObject, JsonSchema, RuntimeEvent, To
  *   again as it is sent, and a turn agy's own record shows it cut fails
  *   rather than answering (`agy-prompt-cut`). A held session never corrects
  *   a turn whose message agy cut: its retry sends the turn again whole.
+ * - **agy's own notice is never the answer.** Where a model request fails,
+ *   a reached quota among the causes, agy ends the turn as it ends any
+ *   other and sends a notice in place of the reply. The turn fails with the
+ *   notice as its message (`noticeFailure`).
  */
 
 /** The command an operator knows the server by: it names the worker in errors and teardown reports. */
@@ -116,6 +121,12 @@ const FOLLOW_UP_SETTLE_MS = 250;
 
 /** Bound on silence after the prompt replies with outstanding shell commands. */
 const FOLLOW_UP_SILENCE_MS = 15 * 60_000;
+
+/**
+ * The form of agy's own notice, which it sends whole as one message chunk:
+ * a line opening with the sign, set off by a newline on each side.
+ */
+const AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
 
 /** A model id whose last segment names a canonical level: how a model with a single level spells it (`gpt-oss-120b-medium`). */
 const SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
@@ -453,6 +464,8 @@ interface AgyTurn {
   cancellationError?: AcpRequestError;
   /** The message text after the turn's last tool call. */
   finalText: string;
+  /** agy's own notice, where that is the turn's last message; null where the turn ends in anything else. */
+  notice: string | null;
   /** Every message chunk of the turn, in order. */
   allText: string;
   startedAt: number;
@@ -488,7 +501,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
-    reply: null, finalText: "", allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
+    reply: null, finalText: "", notice: null, allText: "", startedAt, firstDeltaAt: null, endedAt: startedAt,
     transcript: [JSON.stringify({ type: "prompt", at: new Date(startedAt).toISOString(), text: message })],
     stops: [],
     promptCut: null,
@@ -517,6 +530,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
   const followUp = Promise.withResolvers<AcpExit | null>();
   let waiting = false;
   let seen = false;
+  let messageId: unknown;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -530,6 +544,14 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.allText += text;
       turn.finalText += text;
       whitespace.observeText(text);
+      // A chunk that continues a message is the worker's own words, whatever they look like.
+      const opensMessage = update.body.messageId === undefined || update.body.messageId !== messageId;
+      messageId = update.body.messageId;
+      turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      // agy sends no usage after a notice that ends the automatic follow-up.
+      if (turn.notice !== null && waiting && stopping === null && commands.size === 0) {
+        settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
+      }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       clearTimeout(settleFollowUp);
       const { toolCallId, status } = update.body;
@@ -542,6 +564,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
         followUp.resolve(null);
       }
       turn.finalText = "";
+      turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
       clearTimeout(settleFollowUp);
@@ -561,6 +584,7 @@ async function runTurn(worker: AgyWorker, sent: DeliverableMessage, timeoutMs: n
       turn.transcript.push(JSON.stringify({ type: "reply", at: new Date().toISOString(), reply: reply.reply }));
       if (stopping === null && reply.stopReason === "end_turn" && commands.size > 0) {
         turn.finalText = "";
+        turn.notice = null;
         waiting = true;
         resetSilence();
       }
@@ -723,7 +747,9 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   const ending = turn.ending;
   switch (ending.kind) {
     case "replied":
-      if (turn.promptCut !== null) {
+      if (turn.notice !== null) {
+        evidence.attemptFailure = noticeFailure(turn.notice);
+      } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
@@ -760,6 +786,19 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
       return evidence;
     }
   }
+}
+
+/**
+ * What a turn that ended in agy's own notice failed with. The notices agy
+ * 1.6.2 gives for a used-up allowance name a quota, a prepaid balance or
+ * the provider's `RESOURCE_EXHAUSTED`; for an overloaded provider, high
+ * traffic or `UNAVAILABLE`.
+ */
+function noticeFailure(notice: string): EngineAttemptFailure {
+  const message = `agy reported a failure in place of an answer: ${notice}`;
+  if (/\bquota\b|\bprepaid balance\b|\bRESOURCE_EXHAUSTED\b/i.test(notice)) return { kind: "agy-quota-reached", message };
+  if (/\bhigh traffic\b|\bUNAVAILABLE\b/i.test(notice)) return { kind: "agy-overloaded", message };
+  return { kind: "agy-turn-error", message };
 }
 
 /** What a turn whose message agy cut failed with: what agy kept and cut, and where it says so. */
@@ -932,8 +971,10 @@ class AgyWorkerSession implements EngineWorkerSession {
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
-          // A message agy cut did not reach the worker whole: a retry sends it again rather than correcting it.
-          turnDelivered = ran.promptCut === null;
+          // A message agy cut did not reach the worker whole, and one that met
+          // agy's own notice got no answer: a retry sends either again rather
+          // than correcting a reply.
+          turnDelivered = ran.promptCut === null && ran.notice === null;
           this.#opened = true;
         }
         const gone = ran.ending.kind === "lost" || worker.closed;

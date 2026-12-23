@@ -19867,7 +19867,7 @@ function diagnoseAttemptFailure(evidence) {
   return failure;
 }
 function authenticationFailure(engine, diagnostic) {
-  const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : "Run `opencode auth login` for the provider you selected.";
+  const remedy = engine === "codex" ? "Run `codex login`." : engine === "claude" ? "Run `claude auth login`." : engine === "zcode" ? "Configure the provider's credentials in ZCode for the provider the model names." : engine === "agy" ? "Run `agy` and sign in." : "Run `opencode auth login` for the provider you selected.";
   return { kind: "authentication-failure", message: `${engine} authentication failed. ${remedy} Engine diagnostic: ${diagnostic}` };
 }
 var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
@@ -20001,6 +20001,12 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The worker's process ended mid-turn: the substrate lost it before it answered.
   ["agy-worker-lost", { class: "availability", rule: "agy.worker-lost" }],
   ["agy-invalid-prompt-reply", { class: "output", rule: "agy.invalid-prompt-reply" }],
+  // agy reported its account's quota used up in place of an answer.
+  ["agy-quota-reached", { class: "availability", rule: "agy.quota-reached" }],
+  // agy reported its provider overloaded, past its own retries.
+  ["agy-overloaded", { class: "availability", rule: "agy.overloaded" }],
+  // agy reported some other failure of its own in place of an answer.
+  ["agy-turn-error", { class: "unclassified", rule: "agy.turn-error" }],
   // agy ended the turn as a refusal, at a token or request limit, or cancelled it itself.
   ["agy-stop-reason", { class: "unclassified", rule: "agy.stop-reason" }],
   ["agy-background-silence", { class: "unclassified", rule: "agy.background-silence" }],
@@ -26197,6 +26203,7 @@ var AGY_ACP = "agy acp";
 var CANCEL_GRACE_MS = 1e4;
 var FOLLOW_UP_SETTLE_MS = 250;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
+var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 var AGY_AUTHENTICATION_REQUIRED = -32e3;
 var AGY_INVALID_PARAMS = -32602;
@@ -26440,6 +26447,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     ending: { kind: "lost", error: new Error("unsettled") },
     reply: null,
     finalText: "",
+    notice: null,
     allText: "",
     startedAt,
     firstDeltaAt: null,
@@ -26473,6 +26481,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const followUp = Promise.withResolvers();
   let waiting = false;
   let seen = false;
+  let messageId;
   worker.listen((update) => {
     turn.transcript.push(JSON.stringify({ type: "update", at: new Date(update.receivedAt).toISOString(), update: update.body }));
     if (!seen) {
@@ -26486,6 +26495,12 @@ async function runTurn(worker, sent, timeoutMs, context) {
       turn.allText += text;
       turn.finalText += text;
       whitespace.observeText(text);
+      const opensMessage = update.body.messageId === void 0 || update.body.messageId !== messageId;
+      messageId = update.body.messageId;
+      turn.notice = opensMessage && AGY_NOTICE.test(text) ? text.trim() : null;
+      if (turn.notice !== null && waiting && stopping === null && commands.size === 0) {
+        settleFollowUp = setTimeout(() => followUp.resolve(null), FOLLOW_UP_SETTLE_MS);
+      }
     } else if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       clearTimeout(settleFollowUp);
       const { toolCallId, status } = update.body;
@@ -26495,6 +26510,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
         followUp.resolve(null);
       }
       turn.finalText = "";
+      turn.notice = null;
       whitespace.observeActivity();
     } else if (update.kind === "agent_thought_chunk" || update.kind === "plan") {
       clearTimeout(settleFollowUp);
@@ -26512,6 +26528,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
       turn.transcript.push(JSON.stringify({ type: "reply", at: (/* @__PURE__ */ new Date()).toISOString(), reply: reply2.reply }));
       if (stopping === null && reply2.stopReason === "end_turn" && commands.size > 0) {
         turn.finalText = "";
+        turn.notice = null;
         waiting = true;
         resetSilence();
       }
@@ -26654,7 +26671,9 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
   const ending = turn.ending;
   switch (ending.kind) {
     case "replied":
-      if (turn.promptCut !== null) {
+      if (turn.notice !== null) {
+        evidence.attemptFailure = noticeFailure(turn.notice);
+      } else if (turn.promptCut !== null) {
         evidence.attemptFailure = { kind: "agy-prompt-cut", message: promptCutMessage(turn.promptCut) };
       } else if (ending.reply.stopReason !== "end_turn") {
         evidence.attemptFailure = { kind: "agy-stop-reason", message: `agy ended the turn with stop reason ${JSON.stringify(ending.reply.stopReason)}` };
@@ -26687,6 +26706,12 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       return evidence;
     }
   }
+}
+function noticeFailure(notice) {
+  const message = `agy reported a failure in place of an answer: ${notice}`;
+  if (/\bquota\b|\bprepaid balance\b|\bRESOURCE_EXHAUSTED\b/i.test(notice)) return { kind: "agy-quota-reached", message };
+  if (/\bhigh traffic\b|\bUNAVAILABLE\b/i.test(notice)) return { kind: "agy-overloaded", message };
+  return { kind: "agy-turn-error", message };
 }
 function promptCutMessage(cut) {
   return `agy showed the worker the first ${cut.keptBytes} bytes of this turn's message, its own wrapper included, and cut the last ${cut.cutBytes} without an error (its record ${cut.record} marks the step <truncated ${cut.cutBytes} bytes>), so the worker's reply was set aside; shorten the prompt, or dispatch it on an engine that takes longer prompts`;
@@ -26794,7 +26819,7 @@ var AgyWorkerSession = class {
         safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
         const ran = await runTurn(worker, sent, this.#options.options.timeoutMs, context);
         if (delivered(ran)) {
-          turnDelivered = ran.promptCut === null;
+          turnDelivered = ran.promptCut === null && ran.notice === null;
           this.#opened = true;
         }
         const gone = ran.ending.kind === "lost" || worker.closed;

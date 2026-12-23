@@ -10,10 +10,12 @@ import type { CapturedProviderRequest } from "../provider-capture.js";
  * showed its model.
  *
  * How current Codex presents the strippable capabilities to its model, read
- * off the wire on codex-cli 0.160.0 and 0.167.0:
+ * off the wire on codex-cli 0.177.1 and 0.179.0:
  *
- * - Agent spawning is a `namespace` tool (`multi_agent_v1`) in the request's
- *   `tools`, whose members include `spawn_agent`.
+ * - Agent spawning is a `namespace` tool in the request's `tools`, whose
+ *   members include `spawn_agent`: `multi_agent_v1`, or `collaboration` where
+ *   the `multi_agent_v2` feature is on. Beside it stands `list_agent_models`,
+ *   a plain function tool that lists the models `spawn_agent` accepts.
  * - There is no skill tool. Skills reach the model as context: a listing in
  *   a developer message's `<skills_instructions>` block, and — when the
  *   prompt mentions a skill as `$<name>` — the skill's whole `SKILL.md`
@@ -51,9 +53,10 @@ export const SEEDED_CODEX_SKILL: SeededCodexSkill = {
  * every thread to the capture provider at `providerBaseUrl` with no account
  * and no retries, and one seeded user skill. Nothing from the operator's own
  * Codex home is copied, so the worker's surface is Codex's defaults plus the
- * seed. The caller owns `root` and removes it.
+ * seed and any `features` the caller turns on. The caller owns `root` and
+ * removes it.
  */
-export async function seedCodexHome(root: string, providerBaseUrl: string): Promise<SeededCodexHome> {
+export async function seedCodexHome(root: string, providerBaseUrl: string, features: readonly string[] = []): Promise<SeededCodexHome> {
   const home = path.join(root, "home");
   const codexHome = path.join(home, ".codex");
   const skill = SEEDED_CODEX_SKILL;
@@ -72,6 +75,9 @@ export async function seedCodexHome(root: string, providerBaseUrl: string): Prom
       `requires_openai_auth = false`,
       `request_max_retries = 0`,
       `stream_max_retries = 0`,
+      ``,
+      `[features]`,
+      ...features.map((feature) => `${feature} = true`),
       ``
     ].join("\n")
   );
@@ -102,6 +108,23 @@ export interface CodexModelSurface {
   injectedSkills: string[];
   /** Every input text, joined; for prompt-marker and body-token checks. */
   inputText: string;
+}
+
+/**
+ * Agent tools Codex presents outside the namespace that holds `spawn_agent`.
+ * Codex registers `list_agent_models` only together with `spawn_agent`.
+ */
+const AGENT_TOOLS_OUTSIDE_NAMESPACE: readonly string[] = ["list_agent_models"];
+
+/**
+ * The tools of an unstripped worker that belong to spawning and messaging
+ * agents: every member of a namespace that offers `spawn_agent`, and the
+ * agent tools Codex presents outside it. A tool in neither set is unrelated
+ * to agents, so an `agents` strip must leave it.
+ */
+export function codexAgentTools(tools: readonly string[]): string[] {
+  const namespaces = tools.filter((tool) => tool.endsWith(".spawn_agent")).map((tool) => tool.slice(0, tool.indexOf(".") + 1));
+  return tools.filter((tool) => AGENT_TOOLS_OUTSIDE_NAMESPACE.includes(tool) || namespaces.some((namespace) => tool.startsWith(namespace)));
 }
 
 export function codexModelSurface(request: CapturedProviderRequest): CodexModelSurface {

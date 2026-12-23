@@ -24,9 +24,9 @@ function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unkn
     assert.equal(args[0], "--standalone", "a command without a server of its own answers for another environment");
     const { documents = [], agents, models = providerModel } = await answer(env);
     switch (args.slice(1).join(" ")) {
-      case "api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree": return { exitCode: 0, stdout: JSON.stringify(documents) };
-      case "debug agents": return { exitCode: 0, stdout: JSON.stringify(agents) };
-      case "models": return { exitCode: 0, stdout: `${models}\n` };
+      case "api get /api/config?location%5Bdirectory%5D=%2Fwork%2Fa+tree": return { stdout: JSON.stringify(documents) };
+      case "debug agents": return { stdout: JSON.stringify(agents) };
+      case "models": return { stdout: `${models}\n` };
       default: return assert.fail(`unexpected opencode command ${args.join(" ")}`);
     }
   };
@@ -96,10 +96,19 @@ test("an opencode 2 strip is refused while any agent can still use a stripped to
   }
 });
 
-test("opencode 2 refuses a strip or lean start when it cannot read its own answer", async () => {
-  const run = async () => ({ exitCode: 0, stdout: "not JSON" });
-  await assert.rejects(launch({ strip: ["skills"], run }), CapabilityStripUnsupportedError);
-  await assert.rejects(launch({ lean: true, run }), LeanStartUnsupportedError);
+test("opencode 2 refuses a strip or lean start on an answer it cannot read or a command that failed, and says which", async () => {
+  for (const [answer, expected] of [
+    [{ stdout: "not JSON" }, /succeeded, but what it printed is not a JSON list/],
+    [{ stdout: "[]" }, /was asked for its agents and named none/],
+    [{ failure: "`opencode debug agents` failed with exit code 1" }, /: `opencode debug agents` failed with exit code 1\. The worker was not dispatched/]
+  ] as const) {
+    for (const [asked, refusal] of [
+      [{ strip: ["skills"] }, CapabilityStripUnsupportedError], [{ lean: true }, LeanStartUnsupportedError]
+    ] as const) {
+      await assert.rejects(launch({ ...asked as Partial<OpenCodeLaunchRequest>, run: async () => answer }), (error: unknown) =>
+        error instanceof refusal && expected.test(error.message));
+    }
+  }
 });
 
 const operator = {

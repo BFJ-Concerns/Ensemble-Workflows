@@ -27789,479 +27789,15 @@ var AgyEngineAdapter = class {
 // src/opencode-engine.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID8 } from "node:crypto";
 
-// src/opencode-lean-profile.ts
-import { constants as constants3 } from "node:fs";
-import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
-import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path22 from "node:path";
-
-// src/opencode-json.ts
-function parseObject(text) {
-  const parsed = parseJson(text);
-  return isObject3(parsed) ? parsed : null;
-}
-function parseList(text) {
-  const parsed = parseJson(text);
-  return Array.isArray(parsed) ? parsed : null;
-}
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function object(value) {
-  return isObject3(value) ? value : {};
-}
-function list(value) {
-  return Array.isArray(value) ? value : [];
-}
-
-// src/opencode-lean-profile.ts
-var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
-var OWNER_FILENAME2 = "owner.json";
-async function sweepAbandonedOpenCodeProfiles() {
-  const uid = process.geteuid?.();
-  if (uid === void 0) return;
-  const root = tmpdir2();
-  const parent = await stat7(root).catch(() => null);
-  if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
-  const host = hostname4();
-  const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path22.join(root, entry.name);
-    try {
-      const profile = await lstat(directory);
-      if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path22.join(directory, OWNER_FILENAME2);
-      if (!(await lstat(recordPath)).isFile()) continue;
-      const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
-      let owner;
-      try {
-        if (!(await record.stat()).isFile()) continue;
-        owner = JSON.parse(await record.readFile("utf8"));
-      } finally {
-        await record.close();
-      }
-      if (await judgeOwnerGone(owner, "/proc", host) === "owner-process-gone") {
-        await rm8(directory, { recursive: true, force: true });
-      }
-    } catch {
-    }
-  }
-}
-async function createOpenCodeLeanProfile(procRoot = "/proc") {
-  const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path22.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path22.join(directory, "opencode.json");
-  let unnamed;
-  const close = async () => {
-    await unnamed?.close();
-    unnamed = void 0;
-    await rm8(directory, { recursive: true, force: true });
-  };
-  try {
-    await writeFile9(path22.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
-  } catch (error) {
-    await close();
-    throw error;
-  }
-  return {
-    directory,
-    configFile,
-    write: async (settings, credentials) => {
-      await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
-      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
-    },
-    close
-  };
-}
-async function writeUnnamed(file, text, procRoot) {
-  const handle = await open(file, "wx+", 384);
-  try {
-    await rm8(file);
-    await handle.writeFile(text);
-    await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
-    if (await readFile11(file, "utf8").catch(() => null) !== text) {
-      throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
-    }
-    return handle;
-  } catch (error) {
-    await handle.close();
-    throw error;
-  }
-}
-function resolvedConfigText(config) {
-  return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
-}
-
-// src/opencode-launch-config.ts
-var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
-function refuseOpenCodeLaunch({ lean, strip }, detail) {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
-}
-function permissionPatternCovers(pattern, tool) {
-  const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-  return new RegExp(`^${wildcard}$`, process.platform === "win32" ? "i" : "").test(tool);
-}
-async function prepareOpenCode1Launch(options) {
-  const { env, strip, lean, providerModel, run } = options;
-  if (!lean && strip.length === 0) return { env };
-  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
-  const readConfig = async (environment) => {
-    const result = await run(["debug", "config"], environment);
-    const config = result.exitCode === 0 ? parseObject(result.stdout) : null;
-    return config ?? refuse("opencode debug config did not return readable configuration");
-  };
-  const original = await readConfig(env);
-  if (!lean) {
-    if (list(original.plugin).length > 0 && !/^(1|true)$/i.test(env.OPENCODE_PURE ?? "")) {
-      refuse("active external plugins can change agent permissions after configuration is loaded");
-    }
-    const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
-    if (injected === null) return refuse("OPENCODE_CONFIG_CONTENT must be a JSONC object for a stripped worker");
-    const denied = withStrippedPermissions(original, strip);
-    const stripped = {
-      ...env,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify({
-        ...injected,
-        ...denied,
-        agent: overlayAgentPermissions(denied.agent, injected.agent),
-        ...denied.mode === void 0 ? {} : { mode: overlayAgentPermissions(denied.mode, injected.mode) }
-      }),
-      OPENCODE_PERMISSION: JSON.stringify(denied.permission)
-    };
-    verifyStrips(await readConfig(stripped), strip);
-    return { env: stripped };
-  }
-  const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
-  const operator = parseObject(await options.serve("/config", { ...env, ...withoutProject }) ?? "") ?? refuse("opencode serve did not return readable configuration");
-  if (holdsMask(operator.provider)) {
-    refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
-  }
-  const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
-  try {
-    await write({
-      $schema: "https://opencode.ai/config.json",
-      enabled_providers: original.enabled_providers,
-      disabled_providers: original.disabled_providers,
-      default_agent: original.default_agent,
-      ...withStrippedPermissions(original, strip, true)
-    }, {
-      $schema: "https://opencode.ai/config.json",
-      provider: operator.provider
-    });
-    const isolated = {
-      ...env,
-      XDG_CONFIG_HOME: directory,
-      OPENCODE_CONFIG_DIR: directory,
-      OPENCODE_CONFIG: configFile,
-      OPENCODE_CONFIG_CONTENT: void 0,
-      OPENCODE_PERMISSION: void 0,
-      OPENCODE_TEST_HOME: directory,
-      ...withoutProject,
-      OPENCODE_DISABLE_CLAUDE_CODE: "1",
-      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
-      OPENCODE_PURE: "1"
-    };
-    const resolved = await readConfig(isolated);
-    if (list(resolved.instructions).length > 0 || Object.values(object(resolved.mcp)).some((value) => object(value).enabled !== false) || Object.values(object(resolved.skills)).some((values) => list(values).length > 0) || Object.values(object(resolved.agent)).some((agent) => typeof object(agent).prompt === "string")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
-    }
-    verifyStrips(resolved, strip);
-    const provider = providerModel.slice(0, providerModel.indexOf("/"));
-    const models = await run(["models", provider], isolated);
-    if (models.exitCode !== 0 || !models.stdout.split(/\r?\n/).some((line) => line.trim() === providerModel)) {
-      refuse(`the isolated configuration cannot reach the registered model ${JSON.stringify(providerModel)}`);
-    }
-    return { env: isolated, close };
-  } catch (error) {
-    await close();
-    throw error;
-  }
-}
-var CREDENTIAL_MASK = "***";
-function holdsMask(value) {
-  return value === CREDENTIAL_MASK || typeof value === "object" && value !== null && Object.values(value).some(holdsMask);
-}
-function withStrippedPermissions(config, strip, lean = false) {
-  const permission = (value) => {
-    const rules = typeof value === "string" ? { "*": value } : { ...object(value) };
-    for (const capability of strip) {
-      const tool = OPENCODE_STRIP_TOOLS[capability];
-      delete rules[tool];
-      rules[tool] = "deny";
-    }
-    return rules;
-  };
-  return {
-    permission: permission(config.permission),
-    agent: Object.fromEntries(Object.entries(object(config.agent)).map(([name, value]) => {
-      const agent = object(value);
-      return [name, lean ? { mode: agent.mode, disable: agent.disable, hidden: agent.hidden, permission: permission(agent.permission) } : { permission: permission(agent.permission) }];
-    })),
-    ...!lean && Object.hasOwn(config, "mode") ? {
-      mode: Object.fromEntries(Object.entries(object(config.mode)).map(([name, value]) => {
-        const mode = object(value);
-        return [name, { permission: permission(mode.permission) }];
-      }))
-    } : {}
-  };
-}
-function overlayAgentPermissions(denies, injected) {
-  const base = object(injected);
-  return {
-    ...base,
-    ...Object.fromEntries(Object.entries(denies).map(([name, value]) => [
-      name,
-      { ...object(base[name]), ...object(value) }
-    ]))
-  };
-}
-function verifyStrips(config, strip) {
-  const globalRules = Object.entries(object(config.permission));
-  for (const capability of strip) {
-    const tool = OPENCODE_STRIP_TOOLS[capability];
-    const agentRules = Object.values(object(config.agent)).map((agent) => Object.entries(object(object(agent).permission)));
-    for (const rules of [globalRules, ...agentRules.map((rules2) => [...globalRules, ...rules2])]) {
-      const last = rules.findLast(([pattern]) => permissionPatternCovers(pattern, tool));
-      const action = last?.[1];
-      if (action === "deny") continue;
-      const patterns = Object.entries(object(action));
-      if (patterns.length === 1 && patterns[0]?.[0] === "*" && patterns[0]?.[1] === "deny") continue;
-      throw new CapabilityStripUnsupportedError(
-        "opencode",
-        capability,
-        `opencode's resolved configuration does not grant a blanket deny of ${tool}`
-      );
-    }
-  }
-}
-function parseConfigContent(text) {
-  const string = /"(?:[^"\\]|\\.)*"/g.source;
-  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
-  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
-  return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
-}
-
-// src/opencode-2-launch-config.ts
-var OPENCODE_2_STRIP_TOOLS = {
-  skills: ["skill"],
-  agents: [
-    "subagent",
-    "opencode_session_create",
-    "opencode_session_prompt",
-    "opencode_session_interrupt",
-    "automation_create",
-    "automation_update",
-    "automation_resume"
-  ]
-};
-async function prepareOpenCode2Launch(options) {
-  const { env, strip, lean, providerModel, cwd } = options;
-  if (!lean && strip.length === 0) return { env };
-  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
-  const read = async (args, environment, what) => {
-    const result = await options.run(["--standalone", ...args], environment);
-    const values = result.exitCode === 0 ? parseList(result.stdout) : null;
-    return values ?? refuse(`opencode did not return its ${what}`);
-  };
-  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
-  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
-  const readAgents = async (environment) => {
-    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
-    return agents2.length > 0 ? agents2 : refuse("opencode did not return its agents");
-  };
-  const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
-  if (!lean) {
-    const [agents2, injected] = await Promise.all([
-      readAgents(env),
-      env.OPENCODE_CONFIG_CONTENT ? readDocuments(env).then(injectedConfig) : Promise.resolve({})
-    ]);
-    const configured = object(injected.agents);
-    const stripped = {
-      ...env,
-      OPENCODE_CONFIG_CONTENT: resolvedConfigText({
-        ...injected,
-        permissions: [...list(injected.permissions), ...denials],
-        agents: {
-          ...configured,
-          ...Object.fromEntries(agents2.map(({ id }) => {
-            const agent = object(configured[id]);
-            return [id, { ...agent, permissions: [...list(agent.permissions), ...denials] }];
-          }))
-        }
-      })
-    };
-    verifyStrips2(await readAgents(stripped), strip);
-    return { env: stripped };
-  }
-  const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
-  const [documents, operatorDocuments, agents] = await Promise.all([
-    readDocuments(env),
-    readDocuments({ ...env, ...withoutProject }),
-    readAgents(env)
-  ]);
-  const configs = ownConfigs(documents);
-  const operatorConfigs = ownConfigs(operatorDocuments);
-  const { directory, write, close } = await createOpenCodeLeanProfile();
-  try {
-    await write({
-      default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
-      // Within a document the last matching policy decides, and between
-      // documents the earliest one does.
-      policies: [
-        ...configs.toReversed().flatMap((config) => list(config.policies)),
-        { action: "skill.use", resource: "*", effect: "deny" }
-      ],
-      agents: {
-        ...disabledAgents(configs, agents),
-        ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) => [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
-      }
-    }, {
-      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
-      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities)))
-    });
-    const isolated = {
-      ...env,
-      OPENCODE_CONFIG_DIR: directory,
-      OPENCODE_CONFIG: void 0,
-      OPENCODE_CONFIG_CONTENT: void 0,
-      ...withoutProject,
-      OPENCODE_DISABLE_CLAUDE_CODE: "1"
-    };
-    const [resolved, isolatedAgents, models] = await Promise.all([
-      readDocuments(isolated),
-      readAgents(isolated),
-      options.run(["--standalone", "models"], isolated)
-    ]);
-    if (resolved.some((entry) => carriesContext(object(entry.info))) || resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
-    }
-    verifyStrips2(isolatedAgents, strip);
-    if (models.exitCode !== 0 || !models.stdout.split(/\r?\n/).some((line) => line.trim() === providerModel)) {
-      refuse(`the isolated configuration cannot reach the registered model ${JSON.stringify(providerModel)}`);
-    }
-    return { env: isolated, close };
-  } catch (error) {
-    await close();
-    throw error;
-  }
-}
-function ownConfigs(documents) {
-  return documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
-}
-function injectedConfig(documents) {
-  return object(documents.find((entry) => entry.path === void 0 && entry.integrationID === void 0)?.info);
-}
-function disabledAgents(configs, resolved) {
-  const ids = configs.flatMap((config) => Object.entries(object(config.agents))).filter(([id, agent]) => object(agent).disabled === true && !resolved.some((entry) => entry.id === id)).map(([id]) => id);
-  return Object.fromEntries(ids.map((id) => [id, { disabled: true }]));
-}
-function mergeProviders(documents) {
-  return documents.reduce((merged, providers) => overlay(merged, providers), {});
-}
-function overlay(base, over) {
-  const merged = { ...base };
-  for (const [key, value] of Object.entries(over)) {
-    const existing = merged[key];
-    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
-  }
-  return merged;
-}
-function overlayVariants(base, over) {
-  const merged = [...base];
-  for (const variant of over.filter(isObject3)) {
-    const index = merged.findIndex((entry) => object(entry).id === variant.id);
-    if (index < 0) merged.push(variant);
-    else merged[index] = overlay(object(merged[index]), variant);
-  }
-  return merged;
-}
-function carriesContext(config) {
-  return list(config.instructions).length > 0 || list(config.skills).length > 0 || Object.values(object(object(config.mcp).servers)).some((server) => object(server).disabled !== true) || Object.values(object(config.agents)).some((agent) => typeof object(agent).system === "string");
-}
-function ruling(rules, action) {
-  let result = null;
-  for (const rule of rules.map(object)) {
-    if (typeof rule.action !== "string" || !permissionPatternCovers(rule.action, action)) continue;
-    if (rule.effect !== "deny") result = "granted";
-    else if (rule.resource === "*") result = "denied";
-  }
-  return result;
-}
-function verifyStrips2(agents, strip) {
-  for (const capability of strip) {
-    for (const tool of OPENCODE_2_STRIP_TOOLS[capability]) {
-      const agent = agents.find(({ permissions }) => ruling(permissions, tool) !== "denied");
-      if (agent === void 0) continue;
-      throw new CapabilityStripUnsupportedError(
-        "opencode",
-        capability,
-        `opencode's resolved agent ${JSON.stringify(agent.id)} is not denied every use of ${tool}`
-      );
-    }
-  }
-}
-
-// src/opencode-release.ts
-var OPENCODE_1 = {
-  runArguments: ({ providerModel, variant, cwd }) => [
-    "run",
-    "--auto",
-    "--format",
-    "json",
-    "--model",
-    providerModel,
-    "--dir",
-    cwd,
-    "--title",
-    "ensemble-worker",
-    ...variant === void 0 ? [] : ["--variant", variant]
-  ],
-  exportArguments: (sessionId) => ["export", sessionId],
-  prepareLaunch: prepareOpenCode1Launch
-};
-var OPENCODE_2 = {
-  // Every command starts a server. Of two that find no data store yet, one
-  // exits with "Standalone server exited before reporting readiness".
-  openingArguments: ["--standalone", "session", "list"],
-  runArguments: ({ providerModel, variant }) => [
-    "run",
-    "--standalone",
-    "--auto",
-    "--format",
-    "json",
-    "--model",
-    variant === void 0 ? providerModel : `${providerModel}#${variant}`,
-    "--title",
-    "ensemble-worker"
-  ],
-  exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
-  openTurns: {
-    // Told to end, opencode 2.6.7 exits in under a second, a running shell
-    // command that ignores SIGTERM included. Its server must outlive the
-    // cancellation: one ended first leaves the turn open.
-    cancelMs: 5e3,
-    cancelledExitCode: 143,
-    // A command without --standalone would start the service that resumes the turn.
-    deleteArguments: (sessionId) => ["--standalone", "session", "delete", sessionId]
-  },
-  prepareLaunch: prepareOpenCode2Launch
-};
-function openCodeReleaseOf(versionOutput) {
-  const major = /(?:^|[\sv])(\d+)\.\d+/.exec(versionOutput)?.[1];
-  return major === "1" ? OPENCODE_1 : OPENCODE_2;
-}
+// src/opencode-command-failure.ts
+import { stripVTControlCharacters } from "node:util";
 
 // src/streamed-command.ts
+function commandEnding({ exitCode, signal, deadlineExpired }, timeoutMs) {
+  if (deadlineExpired === true) return `was stopped at its deadline${timeoutMs === void 0 ? "" : ` of ${timeoutMs}ms`}`;
+  if (exitCode !== null) return `${exitCode === 0 ? "ended" : "failed"} with exit code ${exitCode}`;
+  return signal === null ? "ended with no exit code or signal" : `was ended by signal ${signal}`;
+}
 var MAX_ARGUMENT_BYTES = 128 * 1024;
 function fitsOneArgument(argument) {
   return Buffer.byteLength(argument, "utf8") + 1 <= MAX_ARGUMENT_BYTES;
@@ -28447,8 +27983,513 @@ function collectProcess(command, startedAt, options) {
   });
 }
 
+// src/opencode-command-failure.ts
+var SAFE_OPENINGS = [
+  /^Config file at .+? is not valid JSON\(C\)/,
+  /^Configuration is invalid at .+?(?=: |$)/,
+  // A system call that failed: `ENOTDIR: not a directory, mkdir '/home/a/.local/share/opencode'`.
+  /^E[A-Z0-9]+: [a-z -]+, [a-z]+ '[^']+'/,
+  // The same on opencode 2: `PlatformError: BadResource: FileSystem.makeDirectory (/home/a/.local/share/opencode/log)`.
+  /^PlatformError: \w+: FileSystem\.\w+ \([^)]+\)/,
+  /^Standalone server exited before reporting readiness/,
+  /^HTTP \d{3}\b/
+];
+function safeOpenCodeAccount(stderr) {
+  const line = stripVTControlCharacters(stderr).trimStart().split(/\r?\n/, 1)[0].replace(/^Error: /, "");
+  for (const opening of SAFE_OPENINGS) {
+    const account = opening.exec(line)?.[0];
+    if (account !== void 0) return account;
+  }
+  return null;
+}
+function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
+  const command = ["opencode", ...args].map((argument) => /^[\w@%+=:,./-]+$/.test(argument) ? argument : `'${argument}'`).join(" ");
+  const ending = `\`${command}\` ${commandEnding(result, timeoutMs)}`;
+  const account = safeOpenCodeAccount(result.stderr);
+  if (account !== null) return `${ending}: ${account}`;
+  if (result.stderr.trim().length === 0) return ending;
+  return `${ending}. What it wrote on standard error is withheld, because it can quote the configuration, keys included` + (rerunIn === void 0 ? "" : `; run the command in ${rerunIn} to read it`);
+}
+
+// src/opencode-lean-profile.ts
+import { constants as constants3 } from "node:fs";
+import { lstat, mkdtemp as mkdtemp6, open, readdir as readdir9, readFile as readFile11, rm as rm8, stat as stat7, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
+import path22 from "node:path";
+
+// src/opencode-json.ts
+function parseObject(text) {
+  const parsed = parseJson(text);
+  return isObject3(parsed) ? parsed : null;
+}
+function parseList(text) {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function object(value) {
+  return isObject3(value) ? value : {};
+}
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+// src/opencode-lean-profile.ts
+var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
+var OWNER_FILENAME2 = "owner.json";
+async function sweepAbandonedOpenCodeProfiles() {
+  const uid = process.geteuid?.();
+  if (uid === void 0) return;
+  const root = tmpdir2();
+  const parent = await stat7(root).catch(() => null);
+  if (parent === null || parent.uid !== uid && parent.uid !== 0 || (parent.mode & 18) !== 0 && (parent.mode & 512) === 0) return;
+  const host = hostname4();
+  const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
+    const directory = path22.join(root, entry.name);
+    try {
+      const profile = await lstat(directory);
+      if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
+      const recordPath = path22.join(directory, OWNER_FILENAME2);
+      if (!(await lstat(recordPath)).isFile()) continue;
+      const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+      let owner;
+      try {
+        if (!(await record.stat()).isFile()) continue;
+        owner = JSON.parse(await record.readFile("utf8"));
+      } finally {
+        await record.close();
+      }
+      if (await judgeOwnerGone(owner, "/proc", host) === "owner-process-gone") {
+        await rm8(directory, { recursive: true, force: true });
+      }
+    } catch {
+    }
+  }
+}
+async function createOpenCodeLeanProfile(procRoot = "/proc") {
+  const owner = await captureProcessOwner("/proc", hostname4());
+  const directory = await mkdtemp6(path22.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path22.join(directory, "opencode.json");
+  let unnamed;
+  const close = async () => {
+    await unnamed?.close();
+    unnamed = void 0;
+    await rm8(directory, { recursive: true, force: true });
+  };
+  try {
+    await writeFile9(path22.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return {
+    directory,
+    configFile,
+    write: async (settings, credentials) => {
+      await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
+      if (!Object.values(credentials).some((value) => isObject3(value) && Object.keys(value).length > 0)) return;
+      unnamed = await writeUnnamed(path22.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+    },
+    close
+  };
+}
+async function writeUnnamed(file, text, procRoot) {
+  const handle = await open(file, "wx+", 384);
+  try {
+    await rm8(file);
+    await handle.writeFile(text);
+    await symlink(`${procRoot}/${process.pid}/fd/${handle.fd}`, file);
+    if (await readFile11(file, "utf8").catch(() => null) !== text) {
+      throw new LeanStartUnsupportedError("opencode", "opencode's provider settings can hold a key, and this system has no Linux `/proc` through which Ensemble could pass them without leaving the key on disk if it is killed");
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+function resolvedConfigText(config) {
+  return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
+}
+
+// src/opencode-launch-config.ts
+var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
+function refuseOpenCodeLaunch({ lean, strip }, detail) {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
+  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
+}
+function openCodeAnswerText(request, answer) {
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
+}
+function requireListedModel(request, listing) {
+  const model = JSON.stringify(request.providerModel);
+  if ("failure" in listing) {
+    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`);
+  }
+  if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
+  refuseOpenCodeLaunch(request, `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. That configuration leaves out a provider, model or credential that only the project's opencode configuration or an external plugin supplies. If an ordinary worker cannot reach the model either, the provider may no longer offer it, have no credential, or be turned off in opencode's configuration`);
+}
+function permissionPatternCovers(pattern, tool) {
+  const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
+  return new RegExp(`^${wildcard}$`, process.platform === "win32" ? "i" : "").test(tool);
+}
+async function prepareOpenCode1Launch(options) {
+  const { env, strip, lean, run } = options;
+  if (!lean && strip.length === 0) return { env };
+  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
+  const readConfig = async (environment) => {
+    const text = openCodeAnswerText(options, await run(["debug", "config"], environment));
+    return parseObject(text) ?? refuse("`opencode debug config` succeeded, but what it printed is not a JSON object");
+  };
+  const original = await readConfig(env);
+  if (!lean) {
+    if (list(original.plugin).length > 0 && !/^(1|true)$/i.test(env.OPENCODE_PURE ?? "")) {
+      refuse("active external plugins can change agent permissions after configuration is loaded");
+    }
+    const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
+    if (injected === null) return refuse("OPENCODE_CONFIG_CONTENT must be a JSONC object for a stripped worker");
+    const denied = withStrippedPermissions(original, strip);
+    const stripped = {
+      ...env,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        ...injected,
+        ...denied,
+        agent: overlayAgentPermissions(denied.agent, injected.agent),
+        ...denied.mode === void 0 ? {} : { mode: overlayAgentPermissions(denied.mode, injected.mode) }
+      }),
+      OPENCODE_PERMISSION: JSON.stringify(denied.permission)
+    };
+    verifyStrips(await readConfig(stripped), strip);
+    return { env: stripped };
+  }
+  const withoutProject = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" };
+  const served = openCodeAnswerText(options, await options.serve("/config", { ...env, ...withoutProject }));
+  const operator = parseObject(served) ?? refuse("`opencode serve` answered, but its configuration is not a JSON object");
+  if (holdsMask(operator.provider)) {
+    refuse("opencode masks a credential in the provider settings it reports, so the isolated configuration cannot carry it");
+  }
+  const { directory, configFile, write, close } = await createOpenCodeLeanProfile();
+  try {
+    await write({
+      $schema: "https://opencode.ai/config.json",
+      enabled_providers: original.enabled_providers,
+      disabled_providers: original.disabled_providers,
+      default_agent: original.default_agent,
+      ...withStrippedPermissions(original, strip, true)
+    }, {
+      $schema: "https://opencode.ai/config.json",
+      provider: operator.provider
+    });
+    const isolated = {
+      ...env,
+      XDG_CONFIG_HOME: directory,
+      OPENCODE_CONFIG_DIR: directory,
+      OPENCODE_CONFIG: configFile,
+      OPENCODE_CONFIG_CONTENT: void 0,
+      OPENCODE_PERMISSION: void 0,
+      OPENCODE_TEST_HOME: directory,
+      ...withoutProject,
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
+      OPENCODE_PURE: "1"
+    };
+    const resolved = await readConfig(isolated);
+    if (list(resolved.instructions).length > 0 || Object.values(object(resolved.mcp)).some((value) => object(value).enabled !== false) || Object.values(object(resolved.skills)).some((values) => list(values).length > 0) || Object.values(object(resolved.agent)).some((agent) => typeof object(agent).prompt === "string")) {
+      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
+    }
+    verifyStrips(resolved, strip);
+    requireListedModel(options, await run(["models"], isolated));
+    return { env: isolated, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+var CREDENTIAL_MASK = "***";
+function holdsMask(value) {
+  return value === CREDENTIAL_MASK || typeof value === "object" && value !== null && Object.values(value).some(holdsMask);
+}
+function withStrippedPermissions(config, strip, lean = false) {
+  const permission = (value) => {
+    const rules = typeof value === "string" ? { "*": value } : { ...object(value) };
+    for (const capability of strip) {
+      const tool = OPENCODE_STRIP_TOOLS[capability];
+      delete rules[tool];
+      rules[tool] = "deny";
+    }
+    return rules;
+  };
+  return {
+    permission: permission(config.permission),
+    agent: Object.fromEntries(Object.entries(object(config.agent)).map(([name, value]) => {
+      const agent = object(value);
+      return [name, lean ? { mode: agent.mode, disable: agent.disable, hidden: agent.hidden, permission: permission(agent.permission) } : { permission: permission(agent.permission) }];
+    })),
+    ...!lean && Object.hasOwn(config, "mode") ? {
+      mode: Object.fromEntries(Object.entries(object(config.mode)).map(([name, value]) => {
+        const mode = object(value);
+        return [name, { permission: permission(mode.permission) }];
+      }))
+    } : {}
+  };
+}
+function overlayAgentPermissions(denies, injected) {
+  const base = object(injected);
+  return {
+    ...base,
+    ...Object.fromEntries(Object.entries(denies).map(([name, value]) => [
+      name,
+      { ...object(base[name]), ...object(value) }
+    ]))
+  };
+}
+function verifyStrips(config, strip) {
+  const globalRules = Object.entries(object(config.permission));
+  for (const capability of strip) {
+    const tool = OPENCODE_STRIP_TOOLS[capability];
+    const agentRules = Object.values(object(config.agent)).map((agent) => Object.entries(object(object(agent).permission)));
+    for (const rules of [globalRules, ...agentRules.map((rules2) => [...globalRules, ...rules2])]) {
+      const last = rules.findLast(([pattern]) => permissionPatternCovers(pattern, tool));
+      const action = last?.[1];
+      if (action === "deny") continue;
+      const patterns = Object.entries(object(action));
+      if (patterns.length === 1 && patterns[0]?.[0] === "*" && patterns[0]?.[1] === "deny") continue;
+      throw new CapabilityStripUnsupportedError(
+        "opencode",
+        capability,
+        `opencode's resolved configuration does not grant a blanket deny of ${tool}`
+      );
+    }
+  }
+}
+function parseConfigContent(text) {
+  const string = /"(?:[^"\\]|\\.)*"/g.source;
+  const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
+  const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
+  return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
+}
+
+// src/opencode-2-launch-config.ts
+var OPENCODE_2_STRIP_TOOLS = {
+  skills: ["skill"],
+  agents: [
+    "subagent",
+    "opencode_session_create",
+    "opencode_session_prompt",
+    "opencode_session_interrupt",
+    "automation_create",
+    "automation_update",
+    "automation_resume"
+  ]
+};
+async function prepareOpenCode2Launch(options) {
+  const { env, strip, lean, cwd } = options;
+  if (!lean && strip.length === 0) return { env };
+  const refuse = (detail) => refuseOpenCodeLaunch(options, detail);
+  const read = async (args, environment, what) => {
+    const text = openCodeAnswerText(options, await options.run(["--standalone", ...args], environment));
+    return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
+  };
+  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+  const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
+  const readAgents = async (environment) => {
+    const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
+    return agents2.length > 0 ? agents2 : refuse("opencode was asked for its agents and named none");
+  };
+  const denials = strip.flatMap((capability) => OPENCODE_2_STRIP_TOOLS[capability]).map((action) => ({ action, resource: "*", effect: "deny" }));
+  if (!lean) {
+    const [agents2, injected] = await Promise.all([
+      readAgents(env),
+      env.OPENCODE_CONFIG_CONTENT ? readDocuments(env).then(injectedConfig) : Promise.resolve({})
+    ]);
+    const configured = object(injected.agents);
+    const stripped = {
+      ...env,
+      OPENCODE_CONFIG_CONTENT: resolvedConfigText({
+        ...injected,
+        permissions: [...list(injected.permissions), ...denials],
+        agents: {
+          ...configured,
+          ...Object.fromEntries(agents2.map(({ id }) => {
+            const agent = object(configured[id]);
+            return [id, { ...agent, permissions: [...list(agent.permissions), ...denials] }];
+          }))
+        }
+      })
+    };
+    verifyStrips2(await readAgents(stripped), strip);
+    return { env: stripped };
+  }
+  const withoutProject = { OPENCODE_CONFIG_PROJECT_DISABLE: "1" };
+  const [documents, operatorDocuments, agents] = await Promise.all([
+    readDocuments(env),
+    readDocuments({ ...env, ...withoutProject }),
+    readAgents(env)
+  ]);
+  const configs = ownConfigs(documents);
+  const operatorConfigs = ownConfigs(operatorDocuments);
+  const { directory, write, close } = await createOpenCodeLeanProfile();
+  try {
+    await write({
+      default_agent: configs.findLast((config) => config.default_agent !== void 0)?.default_agent,
+      // Within a document the last matching policy decides, and between
+      // documents the earliest one does.
+      policies: [
+        ...configs.toReversed().flatMap((config) => list(config.policies)),
+        { action: "skill.use", resource: "*", effect: "deny" }
+      ],
+      agents: {
+        ...disabledAgents(configs, agents),
+        ...Object.fromEntries(agents.map(({ id, mode, hidden, permissions }) => [id, { mode, hidden, permissions: [...permissions, ...denials] }]))
+      }
+    }, {
+      providers: mergeProviders(operatorConfigs.map((config) => object(config.providers))),
+      identities: Object.assign({}, ...operatorConfigs.map((config) => object(config.identities)))
+    });
+    const isolated = {
+      ...env,
+      OPENCODE_CONFIG_DIR: directory,
+      OPENCODE_CONFIG: void 0,
+      OPENCODE_CONFIG_CONTENT: void 0,
+      ...withoutProject,
+      OPENCODE_DISABLE_CLAUDE_CODE: "1"
+    };
+    const [resolved, isolatedAgents, models] = await Promise.all([
+      readDocuments(isolated),
+      readAgents(isolated),
+      options.run(["--standalone", "models"], isolated)
+    ]);
+    if (resolved.some((entry) => carriesContext(object(entry.info))) || resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
+      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
+    }
+    verifyStrips2(isolatedAgents, strip);
+    requireListedModel(options, models);
+    return { env: isolated, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+function ownConfigs(documents) {
+  return documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
+}
+function injectedConfig(documents) {
+  return object(documents.find((entry) => entry.path === void 0 && entry.integrationID === void 0)?.info);
+}
+function disabledAgents(configs, resolved) {
+  const ids = configs.flatMap((config) => Object.entries(object(config.agents))).filter(([id, agent]) => object(agent).disabled === true && !resolved.some((entry) => entry.id === id)).map(([id]) => id);
+  return Object.fromEntries(ids.map((id) => [id, { disabled: true }]));
+}
+function mergeProviders(documents) {
+  return documents.reduce((merged, providers) => overlay(merged, providers), {});
+}
+function overlay(base, over) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    const existing = merged[key];
+    merged[key] = isObject3(existing) && isObject3(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+  }
+  return merged;
+}
+function overlayVariants(base, over) {
+  const merged = [...base];
+  for (const variant of over.filter(isObject3)) {
+    const index = merged.findIndex((entry) => object(entry).id === variant.id);
+    if (index < 0) merged.push(variant);
+    else merged[index] = overlay(object(merged[index]), variant);
+  }
+  return merged;
+}
+function carriesContext(config) {
+  return list(config.instructions).length > 0 || list(config.skills).length > 0 || Object.values(object(object(config.mcp).servers)).some((server) => object(server).disabled !== true) || Object.values(object(config.agents)).some((agent) => typeof object(agent).system === "string");
+}
+function ruling(rules, action) {
+  let result = null;
+  for (const rule of rules.map(object)) {
+    if (typeof rule.action !== "string" || !permissionPatternCovers(rule.action, action)) continue;
+    if (rule.effect !== "deny") result = "granted";
+    else if (rule.resource === "*") result = "denied";
+  }
+  return result;
+}
+function verifyStrips2(agents, strip) {
+  for (const capability of strip) {
+    for (const tool of OPENCODE_2_STRIP_TOOLS[capability]) {
+      const agent = agents.find(({ permissions }) => ruling(permissions, tool) !== "denied");
+      if (agent === void 0) continue;
+      throw new CapabilityStripUnsupportedError(
+        "opencode",
+        capability,
+        `opencode's resolved agent ${JSON.stringify(agent.id)} is not denied every use of ${tool}`
+      );
+    }
+  }
+}
+
+// src/opencode-release.ts
+var OPENCODE_1 = {
+  runArguments: ({ providerModel, variant, cwd }) => [
+    "run",
+    "--auto",
+    "--format",
+    "json",
+    "--model",
+    providerModel,
+    "--dir",
+    cwd,
+    "--title",
+    "ensemble-worker",
+    ...variant === void 0 ? [] : ["--variant", variant]
+  ],
+  exportArguments: (sessionId) => ["export", sessionId],
+  prepareLaunch: prepareOpenCode1Launch
+};
+var OPENCODE_2 = {
+  // Every command starts a server. Of two that find no data store yet, one
+  // exits with "Standalone server exited before reporting readiness".
+  openingArguments: ["--standalone", "session", "list"],
+  runArguments: ({ providerModel, variant }) => [
+    "run",
+    "--standalone",
+    "--auto",
+    "--format",
+    "json",
+    "--model",
+    variant === void 0 ? providerModel : `${providerModel}#${variant}`,
+    "--title",
+    "ensemble-worker"
+  ],
+  exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  openTurns: {
+    // Told to end, opencode 2.6.7 exits in under a second, a running shell
+    // command that ignores SIGTERM included. Its server must outlive the
+    // cancellation: one ended first leaves the turn open.
+    cancelMs: 5e3,
+    cancelledExitCode: 143,
+    // A command without --standalone would start the service that resumes the turn.
+    deleteArguments: (sessionId) => ["--standalone", "session", "delete", sessionId]
+  },
+  prepareLaunch: prepareOpenCode2Launch
+};
+function openCodeReleaseOf(versionOutput) {
+  const major = /(?:^|[\sv])(\d+)\.\d+/.exec(versionOutput)?.[1];
+  return major === "1" ? OPENCODE_1 : OPENCODE_2;
+}
+
 // src/opencode-engine.ts
 var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
+var OPENCODE_COMMAND_TIMEOUT_MS = 3e4;
 var OpenCodeCliRunner = class {
   #bin;
   #killGraceMs;
@@ -28480,14 +28521,16 @@ var OpenCodeCliRunner = class {
       await this.#profileSweep;
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
+      const env = this.#env;
       const launch = await release.prepareLaunch({
-        env: this.#env,
+        env,
         strip: options.strip ?? [],
         lean: options.lean === true,
         providerModel,
         cwd,
-        run: (command, env) => this.#command(command, cwd, options, env),
-        serve: (request, env) => this.#served(request, cwd, options, env)
+        // Run by hand, only a command under the worker's own environment meets the same configuration.
+        run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0),
+        serve: (request, asked) => this.#served(request, cwd, options, asked)
       });
       try {
         const result = await runStreamedCommand({
@@ -28543,7 +28586,13 @@ var OpenCodeCliRunner = class {
       result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
     } catch (error) {
       if (!(error instanceof SubstrateRefusedError)) throw error;
-      return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
+      const ending = workerExitStatusOf(error.cause);
+      return {
+        status: "command-failed",
+        exitCode: ending?.exitCode ?? null,
+        signal: ending?.signal ?? null,
+        stderr: error.message
+      };
     }
     if (result.exitCode !== 0) {
       return {
@@ -28580,8 +28629,12 @@ var OpenCodeCliRunner = class {
   async #openRelease(cwd, supervision) {
     const result = await this.#command(["--version"], cwd, supervision, this.#env);
     if (result.exitCode !== 0) {
-      const cause = result.stderr.trim() || `it ended with ${result.exitCode === null ? `signal ${result.signal ?? "unknown"}` : `exit code ${result.exitCode}`}`;
-      throw new SubstrateRefusedError(`\`opencode --version\` failed: ${cause}`);
+      const ending = `\`opencode --version\` ${commandEnding(result, OPENCODE_COMMAND_TIMEOUT_MS)}`;
+      const stderr = result.stderr.trim();
+      throw new SubstrateRefusedError(stderr.length === 0 ? ending : `${ending}: ${stderr}`, {
+        // On the cause, since it is the command's end and no worker's.
+        cause: attachWorkerExitStatus(new Error(ending), { exitCode: result.exitCode, signal: result.signal })
+      });
     }
     const release = openCodeReleaseOf(result.stdout);
     if (release.openingArguments !== void 0) {
@@ -28591,7 +28644,7 @@ var OpenCodeCliRunner = class {
     return this.#release = release;
   }
   /** One short opencode command, whose output is read whole. */
-  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = 3e4) {
+  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS) {
     return runStreamedCommand({
       label,
       file: this.#bin,
@@ -28605,6 +28658,11 @@ var OpenCodeCliRunner = class {
       onCommandStop: supervision.onCommandStop
     });
   }
+  /** A short command's output, or how it failed. */
+  async #answer(args, cwd, supervision, env, rerunIn) {
+    const result = await this.#command(args, cwd, supervision, env);
+    return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
+  }
   /**
    * One answer from an opencode 1 server, started for it and ended after it.
    * The server listens on this machine alone, behind a password made for it
@@ -28617,14 +28675,15 @@ var OpenCodeCliRunner = class {
     const finished = new AbortController();
     let printed = "";
     let answer;
-    await runStreamedCommand({
+    const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
+    const result = await runStreamedCommand({
       label: "opencode serve",
       file: this.#bin,
-      args: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
+      args,
       cwd,
       env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
       commands: this.#commands,
-      timeoutMs: 3e4,
+      timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS,
       killGraceMs: this.#killGraceMs,
       signal: supervision.signal,
       finished: finished.signal,
@@ -28633,10 +28692,13 @@ var OpenCodeCliRunner = class {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === void 0 || answer !== void 0) return;
-        answer = fetch(new URL(request, url), { headers }).then((response) => response.ok ? response.text() : null, () => null).catch(() => null).finally(() => finished.abort());
+        answer = fetch(new URL(request, url), { headers }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` })).finally(() => finished.abort());
       }
     });
-    return await answer ?? null;
+    if (answer === void 0 || result.deadlineExpired === true) {
+      return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
+    }
+    return answer;
   }
 };
 var OpenCodeEngineInvocation = class {
@@ -28746,12 +28808,12 @@ var OpenCodeEngineInvocation = class {
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
     reportUsage(sessionId, streamUsage);
-    const fallback = run.whitespaceLimitReached || run.brokenRetryPromise !== void 0 ? parsedRun.events.map(runTextPart).join("") : fallbackText(parsedRun.events);
+    const streamedText = parsedRun.events.map(runTextPart).join("");
     const stopped = this.#abortController.signal.aborted || wasStopped(run);
     if (stopped) await this.#deleteOpenTurn(run, parsedRun.sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
@@ -28770,28 +28832,28 @@ var OpenCodeEngineInvocation = class {
       );
       const evidence = this.#attemptEvidence(parsedRun, null, sessionId, streamUsage);
       attachFailedTurnResult(error, {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         workerExit,
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
         ...evidence
       });
-      throw attachWorkerExitStatus(attachPartialWorkerText(error, fallback), workerExit);
+      throw attachWorkerExitStatus(attachPartialWorkerText(error, streamedText), workerExit);
     }
     if (run.brokenRetryPromise !== void 0) {
       const retried = lastRetriedError(parsedRun.events);
       return {
-        text: fallback,
+        text: streamedText,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: "opencode-retry-promise-broken",
           message: `opencode ${run.brokenRetryPromise}: ${retried?.message ?? "no diagnostic reported"}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: fallback,
+        deltaText: streamedText,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -28810,7 +28872,7 @@ var OpenCodeEngineInvocation = class {
         exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
       } catch (error) {
         if (error instanceof Error) {
-          attachPartialWorkerText(error, fallback);
+          attachPartialWorkerText(error, streamedText);
         }
         throw error;
       } finally {
@@ -28835,16 +28897,21 @@ var OpenCodeEngineInvocation = class {
     }
     if (this.#abortController.signal.aborted) {
       throw attachWorkerExitStatus(
-        attachPartialWorkerText(new EngineShutdownError("opencode"), fallback),
+        attachPartialWorkerText(new EngineShutdownError("opencode"), streamedText),
         { exitCode: run.exitCode, signal: run.signal }
       );
     }
-    let text = fallback;
-    if (exportData !== null) {
-      const exportedText = finalAssistantText2(exportData);
-      if (exportedText.trim().length > 0) {
-        text = exportedText;
-      } else {
+    const exported = assistantMessages(exportData);
+    const exportedText = exported.map(({ text }) => text).join("");
+    let written;
+    let answer;
+    if (exportedText.trim().length > 0) {
+      answer = answerText(exported.filter(({ fields }) => fields.summary !== true));
+      written = exportedText;
+    } else {
+      answer = streamedAnswer(parsedRun.events);
+      written = streamedText || answer;
+      if (exportData !== null) {
         exportDiagnostic = { status: "unusable", error: "export did not contain assistant text" };
       }
     }
@@ -28853,18 +28920,18 @@ var OpenCodeEngineInvocation = class {
     const usage2 = exportData === null ? streamUsage : { breakdown: usageFromExport(exportData), cost: exportData.info?.cost ?? null };
     reportUsage(sessionId, usage2);
     const { tokenUsageEvents, transcripts } = this.#attemptEvidence(parsedRun, exportEvent, sessionId, usage2);
-    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, text);
-    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && text.trim().length === 0;
+    const reportedFailure = reportedRunFailure(run, parsedRun.events, exportData, answer);
+    const lostBeforeAnswer = run.signal !== null && reportedFailure === null && answer.trim().length === 0;
     if (run.exitCode !== 0 || reportedFailure !== null) {
       return {
-        text,
+        text: written,
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
           message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}`
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
-        deltaText: text,
+        deltaText: written,
         durationMs: run.durationMs,
         firstDeltaMs: null,
         items: {},
@@ -28878,10 +28945,12 @@ var OpenCodeEngineInvocation = class {
         }
       };
     }
+    const onlyNarrated = answer.trim().length === 0 && written.trim().length > 0;
     return {
-      text,
+      text: onlyNarrated ? written : answer,
       resolvedModel: this.#providerModel,
-      deltaText: text,
+      ...onlyNarrated ? { attemptFailure: { kind: "empty-output", message: "opencode's final message had no text, so the worker gave no answer" } } : {},
+      deltaText: written,
       durationMs: run.durationMs,
       firstDeltaMs: null,
       items: {},
@@ -29055,54 +29124,48 @@ function assistantMessages(exportData) {
   return messages.flatMap((message) => {
     const fields = isRecord(message.info) ? message.info : message;
     if ((fields.role ?? fields.type) !== "assistant") return [];
-    const parts = message.parts ?? message.content;
-    return [{ fields, parts: Array.isArray(parts) ? parts.filter(isRecord) : [] }];
+    const content = message.parts ?? message.content;
+    const parts = Array.isArray(content) ? content.filter(isRecord) : [];
+    const text = parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("");
+    return [{ fields, parts, text, finish: fields.finish }];
   });
 }
-function finalAssistantText2(exportData) {
-  return assistantMessages(exportData).map(({ parts }) => parts.map((part) => part.type === "text" && typeof part.text === "string" ? part.text : "").join("")).findLast((text) => text.trim().length > 0) ?? "";
+function answerText(messages) {
+  const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
+  if (last === void 0 || last.finish === "tool-calls") return "";
+  return last === messages.at(-1) || last.finish === "stop" ? last.text : "";
 }
 function runTextPart(event) {
   if (!isRecord(event) || event.type !== "text" || !isRecord(event.part)) return null;
   return event.part.type === "text" && typeof event.part.text === "string" ? event.part.text : null;
 }
-function fallbackText(events) {
-  let currentStepText = null;
-  let finalStoppedStepText = "";
+function streamedMessages(events) {
+  const messages = [];
+  let open2 = null;
+  const begin = () => {
+    const message = { text: "", finish: void 0 };
+    messages.push(message);
+    return message;
+  };
   for (const event of events) {
-    if (!isRecord(event) || !isRecord(event.part)) {
-      continue;
-    }
-    if (event.type === "step_start" && event.part.type === "step-start") {
-      currentStepText = [];
-      continue;
-    }
+    if (!isRecord(event) || !isRecord(event.part)) continue;
     const text = runTextPart(event);
-    if (text !== null) {
-      if (currentStepText === null && finalStoppedStepText.length > 0) {
-        continue;
-      }
-      currentStepText ??= [];
-      currentStepText.push(text);
-      continue;
-    }
-    if (event.type === "step_finish" && event.part.type === "step-finish") {
-      if (event.part.reason === "stop" && currentStepText !== null) {
-        const stoppedStepText = currentStepText.join("");
-        if (stoppedStepText.trim().length > 0) {
-          finalStoppedStepText = stoppedStepText;
-        }
-      }
-      currentStepText = null;
+    if (event.type === "step_start" && event.part.type === "step-start") {
+      open2 = begin();
+    } else if (text !== null) {
+      if (open2 === null && answerText(messages).length > 0) continue;
+      open2 ??= begin();
+      open2.text += text;
+    } else if (event.type === "step_finish" && event.part.type === "step-finish") {
+      if (open2 !== null) open2.finish = event.part.reason;
+      open2 = null;
     }
   }
-  if (finalStoppedStepText.length > 0) {
-    return finalStoppedStepText;
-  }
-  const inProgressText = currentStepText?.join("") ?? "";
-  if (inProgressText.length > 0) {
-    return inProgressText;
-  }
+  return messages;
+}
+function streamedAnswer(events) {
+  const messages = streamedMessages(events);
+  if (messages.length > 0) return answerText(messages);
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!isRecord(event)) {
@@ -29118,7 +29181,9 @@ function fallbackText(events) {
   return "";
 }
 function usageFromExport(exportData) {
-  return aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens)) ?? aggregateOpenCodeUsage([exportData.info?.tokens]);
+  const messages = aggregateOpenCodeUsage(assistantMessages(exportData).map(({ fields }) => fields.tokens));
+  const session = aggregateOpenCodeUsage([exportData.info?.tokens]);
+  return (session?.totalTokens ?? 0) >= (messages?.totalTokens ?? 0) ? session ?? messages : messages;
 }
 function usageFromStream(events) {
   const stepTokens = [];
@@ -29174,9 +29239,11 @@ function aggregateOpenCodeUsage(tokenSnapshots) {
       continue;
     }
     sawUsage = true;
-    cachedInputTokens = snapshot.cachedInputTokens;
-    cacheCreationInputTokens = snapshot.cacheCreationInputTokens;
-    inputTokens = snapshot.inputTokens;
+    cachedInputTokens += snapshot.cachedInputTokens;
+    if (snapshot.cacheCreationInputTokens !== void 0) {
+      cacheCreationInputTokens = (cacheCreationInputTokens ?? 0) + snapshot.cacheCreationInputTokens;
+    }
+    inputTokens += snapshot.inputTokens;
     outputTokens += snapshot.outputTokens;
     reasoningOutputTokens += snapshot.reasoningOutputTokens;
     if (!snapshot.hasCategorisedTokens && snapshot.reportedTotal !== null) {
@@ -29205,7 +29272,7 @@ function openCodeFailureMessage(run, events) {
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
-  return `opencode run failed with exit code ${run.exitCode ?? `signal ${run.signal ?? "unknown"}`}`;
+  return `opencode run ${commandEnding(run)}`;
 }
 function conditionDiagnostics({ status, type }) {
   return {

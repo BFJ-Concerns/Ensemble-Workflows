@@ -473,7 +473,9 @@ ceiling, counts every token class an engine reports, cached input included:
   one-line answer from a fresh worker spends tens of thousands of budget
   tokens.
 - **opencode** counts input, cache reads and writes, output and reasoning,
-  plus any total a step reports without a breakdown.
+  summed over the worker's steps, each of which is a call to the provider
+  charged for its own input, plus any total a step reports without a
+  breakdown. The calls of a worker's own subagents are not counted.
 - **agy** uses the `totalTokens` reported in each turn's
   `session/prompt` reply.
 - **zcode** counts the run's own `totalTokens`: input, which includes cached
@@ -577,8 +579,8 @@ fallback advance and no claim that the rejected level was served.
 The run record shows what each engine actually served: `resolved_model` and
 `resolved_effort` come from the engine's own report — Codex's answer when the
 thread starts, Claude Code's transcript — and are `null` when it reports none.
-opencode reports no served model, so its `resolved_model` is the configured
-`provider_model`. agy reports the model and thought level its session is set
+opencode reports no served model or effort, so its `resolved_model` is the
+configured `provider_model` and its `resolved_effort` is `null`. agy reports the model and thought level its session is set
 to; a model with a single level offers no level setting, and its
 `resolved_effort` is that level where the model's name spells it
 (`gpt-oss-120b-medium`) and `null` otherwise. zcode names the provider and
@@ -873,6 +875,19 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
+  A refusal says which of these it was. One that says the isolated
+  configuration cannot reach the registered model means that opencode listed
+  its models there and yours was not among them: only the project's
+  configuration or an external plugin supplies its provider, definition or
+  credential, or no opencode worker can reach it, because the provider no
+  longer offers it, has no credential or is turned off. opencode 2 passes
+  over a configuration file it cannot parse, and any provider in it.
+  Where one of the opencode commands Ensemble asks failed, for a strip as for
+  a lean start, the refusal names the command and its exit code, signal or
+  deadline. Of what the command wrote on standard error it shows only an
+  opening known to hold nothing from your configuration, such as the file
+  that is not valid JSON; opencode can print a configuration whole, keys
+  included, so the rest is withheld and the refusal says so.
   A lean worker reaches its provider with the credential an ordinary worker
   would use: a key in your opencode configuration, one kept by
   `opencode auth login`, or one the provider finds in your environment or home
@@ -1242,6 +1257,14 @@ An engine error reported with exit status zero also records an opencode run
 error. If a worker ends empty after a failed tool call, the failure names
 the tool and its diagnostic instead of reporting only `empty-output`.
 A tool error followed by a recovered answer does not fail the attempt.
+
+An opencode worker's answer is the text of the message that ended its turn.
+What it wrote beside its tool calls is narration: a worker whose final
+message has no text gave an empty answer, and the attempt fails as
+`empty-output`. A message with nothing to add after a finished answer
+leaves that answer standing. An attempt that ends without an answer,
+however it ends, keeps in its `raw_output` all the text opencode reported
+the worker had written, narration included.
 
 A message Ensemble sends into a live Claude session — a follow-up turn, a
 correction, a nudge to a blocked worker — counts as delivered only when the

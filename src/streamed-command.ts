@@ -65,6 +65,15 @@ export interface StreamedCommandResult {
   brokenRetryPromise?: string | undefined;
 }
 
+/** How a command ended, worded to follow its name. `timeoutMs` is the deadline it was given. */
+export function commandEnding(
+  { exitCode, signal, deadlineExpired }: Pick<StreamedCommandResult, "exitCode" | "signal" | "deadlineExpired">, timeoutMs?: number
+): string {
+  if (deadlineExpired === true) return `was stopped at its deadline${timeoutMs === undefined ? "" : ` of ${timeoutMs}ms`}`;
+  if (exitCode !== null) return `${exitCode === 0 ? "ended" : "failed"} with exit code ${exitCode}`;
+  return signal === null ? "ended with no exit code or signal" : `was ended by signal ${signal}`;
+}
+
 /**
  * The most bytes Linux passes in one command-line argument
  * (`MAX_ARG_STRLEN`, 32 pages), its terminating NUL included. A longer

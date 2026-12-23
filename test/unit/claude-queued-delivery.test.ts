@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { ClaudeControlPlane, ClaudeDispatchOptions, ClaudeSessionHandle, ClaudeSessionStatus, ValveSubmission } from "../../src/claude-control-plane.js";
-import { ClaudeEngineAdapter } from "../../src/engines.js";
+import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import type { EngineAttemptResult } from "../../src/engines.js";
+import { EnsembleRuntime } from "../../src/runtime.js";
 
 /** How long a receipt may take here; a queued message outlasts it several times over. */
 const RECEIPT_MS = 40;
@@ -243,4 +244,27 @@ test("a queued message opening with a command that runs no skill fails naming th
     assert.equal(result.kind, "claude-command-not-skill");
     assert.match(result.message ?? "", /\/nonesuch/);
   });
+});
+
+test("a held worker still busy at its call's limit is told the turn ran out of time, and answers in the same session", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-claude-time-limit-"));
+  const plane = new ScriptedSession(dir, async (session, message, index) => {
+    if (index === 0) return session.write(says("running it", "tool_use"));
+    await session.write(enqueued(message), ...absorbed(message), says("the answer"));
+    session.status = IDLE;
+  });
+  const runtime = new EnsembleRuntime({
+    engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: plane, config: { pollIntervalMs: 2, receiptTimeoutMs: RECEIPT_MS } })]),
+    cwd: dir, defaultMaxAttempts: 2
+  });
+  const session = runtime.createWorkerSession({ engine: "claude", timeoutMs: SHORT_TURN_MS });
+  try {
+    assert.equal(await session.send("the task"), "the answer");
+    assert.equal(plane.messages.length, 2);
+    assert.match(plane.messages[1]!, new RegExp(`^Your last turn ran out of time: its limit of ${SHORT_TURN_MS} milliseconds passed .*A command you started may still be running`));
+  } finally {
+    await session.close();
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

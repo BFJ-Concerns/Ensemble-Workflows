@@ -2099,7 +2099,8 @@ for (const position of ["opening", "follow-up"] as const) {
       if (position === "follow-up") assert.equal(await session.send("go"), "first");
       const answer = await session.send("TASKMARK");
       const { kind, message } = runtime.lastAgentRecord()!.attempts[0]!.failure!;
-      assert.equal(answer, resent ? whole("TASKMARK", { kind, message }) : inSessionCorrection({ kind, message }));
+      assert.equal(answer, resent ? whole("TASKMARK", { kind, message })
+        : inSessionCorrection({ kind, message, ...(timeoutMs !== undefined ? { turnLimitMs: timeoutMs } : {}) }));
     });
   }
 }

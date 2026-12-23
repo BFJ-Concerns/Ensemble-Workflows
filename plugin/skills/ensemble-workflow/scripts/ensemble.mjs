@@ -21889,6 +21889,7 @@ function previousFailureNotice(failure) {
   return `A previous attempt failed (${failure.kind}): ${failure.message}. Correct it this time.`;
 }
 function inSessionCorrection(failure) {
+  if (failure.turnLimitMs !== void 0) return timeLimitCorrection(failure.turnLimitMs);
   switch (failure.kind) {
     case "schema-validation":
       return `Your final JSON did not satisfy the required schema. Validation errors: ${failure.message}. Reply with a corrected JSON value that conforms to the schema. You may surround the value with prose or markdown fences.`;
@@ -21898,11 +21899,29 @@ function inSessionCorrection(failure) {
       return "Your last turn produced no final answer. Please complete the task and output your final answer now.";
     case "WhitespaceStreamError":
       return "Your last turn was stopped because it had streamed nothing but whitespace for two minutes. The work you had already done stands. Please continue the task from where it stopped and output your final answer.";
-    case "TurnTimeoutError":
-      return `Your last turn was stopped at its time limit before it gave a final answer (${failure.message}). The work you had already done stands. Please finish what remains and output your final answer; this turn has the same limit.`;
     default:
       return `Your last turn did not complete (${failure.kind}: ${failure.message}). Please complete the task and output your final answer now.`;
   }
+}
+function timeLimitCorrection(turnLimitMs) {
+  const limit = durationInWords(turnLimitMs);
+  return `Your last turn ran out of time: its limit of ${limit} passed before you gave a final answer. The work you have already done stands. A command you started may still be running, so check on it before you start it again. This message begins a new turn with the same limit of ${limit}: finish what remains and give your final answer within it.`;
+}
+var DURATION_UNITS = [
+  ["hour", 36e5],
+  ["minute", 6e4],
+  ["second", 1e3],
+  ["millisecond", 1]
+];
+function durationInWords(milliseconds) {
+  const parts = [];
+  let rest = milliseconds;
+  for (const [name, size] of DURATION_UNITS) {
+    const count = Math.floor(rest / size);
+    rest -= count * size;
+    if (count > 0) parts.push(`${count} ${name}${count === 1 ? "" : "s"}`);
+  }
+  return parts.length === 0 ? "0 milliseconds" : parts.join(" ");
 }
 function taskFilePointer(file) {
   return [

@@ -1307,6 +1307,13 @@ its worker lives (see [agy workers](#agy-workers)). A held zcode worker
 retries in its resumed session. On both, the retry includes the task and its
 schema, if any, unless the session is known to hold them.
 
+A worker whose own turn ran past `timeoutMs`, and which is asked again in the
+session that already holds its task, is told so: that the limit passed before
+it answered, that its work stands, that a command it started may still be
+running, and that the new turn has the same limit, which the message gives.
+Ensemble ends a Codex, agy or zcode turn at the limit. On Claude it only stops
+waiting, so the message can reach the worker while it is still at work.
+
 An opencode model absent from the machine registry, a missing model, or an
 unsupported registry variant is refused before worker admission: the call
 throws, leaves no agent record, and adds nothing to the worker tally.

@@ -13,6 +13,7 @@ import {
   MultiTurnUnsupportedError,
   SessionBusyError,
   SessionClosedError,
+  TurnTimeoutError,
   UnrecognisedAgentOptionError
 } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -233,6 +234,24 @@ test("a codex session's later turn is retried with its own prompt until the thre
   assert.match(resent!, /^second prompt\n\nA previous attempt failed \(.*\): .*turn\/start refused/);
   assert.match(corrected!, /^Your last turn did not complete \(.*the stream ended early\)/);
   assert.ok(!corrected!.includes("second prompt"));
+  await runtime.close();
+});
+
+test("a held codex worker is told its turn ran out of time only where the call's own limit ended it", async () => {
+  const limit = 90_000;
+  const transport = new ScriptedTransport([
+    { fails: new TurnTimeoutError("turn on thread-1 timed out", { kind: "turn", timeoutMs: limit, threadId: "thread-1" }), promptRecorded: true },
+    { fails: new TurnTimeoutError("turn/start request 7 timed out", { kind: "request", timeoutMs: 500, method: "turn/start" }), promptRecorded: true },
+    turnResult("the answer")
+  ]);
+  const runtime = codexRuntime(transport);
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 3, timeoutMs: limit });
+
+  assert.equal(await session.send("the task"), "the answer");
+
+  const [, timedOut, unanswered] = transport.turns.map((turn) => turn.prompt);
+  assert.match(timedOut!, /^Your last turn ran out of time: its limit of 1 minute 30 seconds passed .* new turn with the same limit of 1 minute 30 seconds: /);
+  assert.match(unanswered!, /^Your last turn did not complete \(TurnTimeoutError: turn\/start request 7 timed out\)/);
   await runtime.close();
 });
 

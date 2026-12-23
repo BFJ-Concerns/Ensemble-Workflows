@@ -96,11 +96,14 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   // ZCode names a credential failure by its own reason or code, which
   // also classes it availability: it is diagnosed before that return.
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(diagnostics)) {
-    return authenticationFailure(engine, failure.message);
+    return authenticationFailure(evidence);
+  }
+  if (isLeanCredentialRefusal(evidence)) {
+    return authenticationFailure(evidence);
   }
   // opencode 2 names one too, where no request went out to be refused.
   if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(engine, failure.message, evidence.lean);
+    return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence);
@@ -118,7 +121,7 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
     apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
     /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
   if (authentication) {
-    return authenticationFailure(engine, failure.message, evidence.lean);
+    return authenticationFailure(evidence);
   }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
@@ -135,8 +138,8 @@ export function diagnoseAttemptFailure(evidence: AttemptFailureEvidence): Attemp
   return failure;
 }
 
-function authenticationFailure(engine: AttemptFailureEvidence["engine"], diagnostic: string, lean = false): AttemptFailureEvidence["failure"] {
-  if (engine === "opencode" && lean) {
+function authenticationFailure({ engine, failure: { message: diagnostic }, lean }: AttemptFailureEvidence): AttemptFailureEvidence["failure"] {
+  if (engine === "opencode" && lean === true) {
     // A good key can be missing here, so signing in is not the first remedy.
     return {
       kind: "authentication-failure",
@@ -466,6 +469,26 @@ function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefi
 
 /** The failures whose diagnostics carry the condition the provider reported. */
 const OPENCODE_CONDITION_KINDS = new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
+
+/** How providers and their client libraries speak of a credential that is missing or refused. */
+const CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\baccess denied\b|\bforbidden\b/i;
+
+/**
+ * Whether a lean opencode worker's failure can come from a credential its
+ * lean start withheld. Providers answer a request that carries none in many
+ * ways: a 401, a 403 or 407, a 400 or a gateway's 500 that says so in words,
+ * or no answer where the client library finds nothing to send. For an
+ * ordinary worker those are weaker evidence, since its credential was sent.
+ */
+function isLeanCredentialRefusal(evidence: AttemptFailureEvidence): boolean {
+  if (evidence.lean !== true || evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return false;
+  const status = openCodeHttpStatus(evidence);
+  if (status === 401 || status === 403 || status === 407) return true;
+  // A provider that refuses an account for its allowance has accepted the credential.
+  const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });
+  if (condition === "opencode.usage-limit" || condition === "opencode.rate-limit") return false;
+  return objectField(evidence.diagnostics?.opencode, "error_type") === "provider.auth" || CREDENTIAL_WORDS.test(evidence.failure.message);
+}
 
 function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefined {
   if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return undefined;

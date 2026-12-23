@@ -1148,7 +1148,10 @@ The fields present throughout a record's lifetime are:
   `<engine>.model-not-found`. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`. An explicit
   provider HTTP 401 remains `authentication-failure` when the
-  retry-promise bound of Codex or opencode wraps that diagnostic. `rule` names
+  retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
+  opencode worker, whose credential may have been withheld, an HTTP 403 or 407
+  is one too, and so is any other refusal that speaks of a credential, save an
+  exhausted allowance or a rate limit. `rule` names
   the classifier rule that matched (see
   [Failure classification rules](#failure-classification-rules)) and is `null`
   only when no rule recognised the diagnostic — a sign that an engine's error wording is not

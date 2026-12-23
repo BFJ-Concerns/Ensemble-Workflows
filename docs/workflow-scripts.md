@@ -878,7 +878,8 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   `opencode auth login`, or one the provider finds in your environment or home
   directory, such as an AWS profile or Google application credentials. A
   credential that only the project's opencode configuration or an external
-  plugin supplies does not reach it; the provider's refusal is then recorded
+  plugin supplies does not reach it. Any answer that can come from that, a
+  403 or a 400 that speaks of a key as well as a 401, is then recorded
   as `authentication-failure` with advice to drop `lean`.
   opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
   yours from an `opencode serve` it starts for the purpose on 127.0.0.1,

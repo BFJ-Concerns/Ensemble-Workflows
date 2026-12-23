@@ -48,6 +48,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timeout: NodeJS.Timeout;
+  onAnswer: ((answer: RpcMessage) => void) | undefined;
 }
 
 export interface RpcErrorPayload {
@@ -73,12 +74,23 @@ export interface TurnProgressObserver {
   onUsage?: (event: TokenUsageEvent) => void;
 }
 
+/** One server notification about a thread's turn, with when it arrived. */
+interface TurnFrame {
+  method: string;
+  params: JsonObject;
+  receivedAt: number;
+}
+
 interface TurnState {
   whitespace: WhitespaceStream;
   progress: TurnProgressObserver;
   threadId: string;
-  /** Learned from turn/start or the first turn-correlated inbound frame; ephemeral threads run one turn. */
+  /** Learned from turn/start, the item recording the turn's own prompt, or the first turn-correlated inbound frame. */
   turnId: string | undefined;
+  /** What the app-server has said to this turn's `turn/start`: nothing yet, that it started, or that it did not. */
+  start: "unanswered" | "accepted" | "refused";
+  /** Frames that may be this turn's or an unnamed earlier turn's, kept until this turn is named (`#ownerUndecided`). */
+  undecided: TurnFrame[];
   startedAt: number;
   firstDeltaAt: number | null;
   /** Whether the supervisor-facing first-output callback has fired for this turn. */
@@ -316,6 +328,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
   readonly #threadIdentity = new Map<string, Pick<ThreadTranscript, "resolvedModel" | "resolvedEffort">>();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = new Set<string>();
+  /**
+   * Each thread's turns given up while their `turn/start` was unanswered.
+   * Codex may be running one, under an id nothing has said yet, so until a
+   * later turn on the thread is named, a frame there could be either's.
+   */
+  #unnamedTurns = new Map<string, Set<TurnState>>();
+  /** What to do with the answer to a request that outlived its own deadline, by request id. */
+  #lateAnswers = new Map<number, (answer: RpcMessage) => void>();
   #stderrTail: string[] = [];
   #exitStatus: WorkerExitStatus | null = null;
   #hasExited = false;
@@ -720,11 +740,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
         params,
         recordedAt: new Date().toISOString()
       });
-      const result = asJsonObject(await this.#request("turn/start", params));
-      const startedTurn = asJsonObject(result?.turn);
-      if (typeof startedTurn?.id === "string") {
-        state.turnId = startedTurn.id;
-      }
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) =>
+        this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
       // A turn/start request failure is a terminal path like any other.
@@ -796,7 +813,17 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#sendNotification("initialized", {});
   }
 
-  #request(method: string, params: JsonObject, timeoutMs = this.#requestTimeoutMs): Promise<unknown> {
+  /**
+   * `onAnswer` is handed the app-server's answer as it is read, before any
+   * frame behind it, and also where the answer comes after the deadline
+   * has already rejected the request.
+   */
+  #request(
+    method: string,
+    params: JsonObject,
+    timeoutMs = this.#requestTimeoutMs,
+    onAnswer?: (answer: RpcMessage) => void
+  ): Promise<unknown> {
     const id = this.#nextId + 1;
     this.#nextId = id;
 
@@ -805,6 +832,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     return new Promise<unknown>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.#pending.delete(id);
+        if (onAnswer !== undefined) this.#lateAnswers.set(id, onAnswer);
         reject(
           new TurnTimeoutError(`${method} request ${id} timed out after ${timeoutMs}ms`, {
             kind: "request",
@@ -814,7 +842,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         );
       }, timeoutMs);
 
-      this.#pending.set(id, { method, resolve, reject, timeout });
+      this.#pending.set(id, { method, resolve, reject, timeout, onAnswer });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error: unknown) => {
         this.#pending.delete(id);
@@ -967,11 +995,15 @@ export class CodexAppServerTransport implements RuntimeTransport {
   #handleResponse(id: number, message: RpcMessage): void {
     const pending = this.#pending.get(id);
     if (pending === undefined) {
+      const late = this.#lateAnswers.get(id);
+      this.#lateAnswers.delete(id);
+      late?.(message);
       return;
     }
 
     this.#pending.delete(id);
     clearTimeout(pending.timeout);
+    pending.onAnswer?.(message);
 
     if (message.error !== undefined) {
       pending.reject(appServerErrorFromPayload(pending.method, asRpcError(message.error)));
@@ -998,15 +1030,37 @@ export class CodexAppServerTransport implements RuntimeTransport {
 
     const turn = this.#turns.get(threadId);
     if (turn === undefined) {
+      // No turn is live here, so an id this frame names is a given-up one's.
+      const turnId = turnIdFromParams(params);
+      if (turnId !== undefined && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
+      return;
+    }
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+  }
+
+  #applyToTurn(threadId: string, turn: TurnState, frame: TurnFrame): void {
+    const { method, params, receivedAt: now } = frame;
+    const turnId = turnIdFromParams(params);
+    if (turn.turnId === undefined && turnId !== undefined && recordsPromptOf(turn, params)) {
+      this.#nameTurn(threadId, turn, turnId);
+      if (this.#turns.get(threadId) !== turn) return;
+    }
+    if (this.#ownerUndecided(threadId, turn)) {
+      // A frame naming no turn is about the thread, and Codex answers
+      // `turn/start` before it says anything of the turn it starts, so
+      // until then the thread's news is the earlier turn's.
+      if (turnId !== undefined && !this.#settledTurnIds.has(turnId)) turn.undecided.push(frame);
+      return;
+    }
+    if (this.#namesAnotherTurn(threadId, turn, turnId)) {
       return;
     }
 
-    // Correlation is consulted where identity decides the outcome — the
-    // silence clock, the turn's settlement, and its served-model stamp — and
-    // nowhere else. Text, usage, and item accounting still take every frame
-    // on the thread: a gate ahead of all handlers was tried and silently
-    // dropped those on any identity mismatch, so each handler that cares
-    // reads `speaksForTurn` itself.
+    // A frame known to be another turn's has gone. One whose id merely
+    // differs from the live turn's still counts for text, usage and item
+    // accounting, which would otherwise be lost silently on any identity
+    // mismatch; the silence clock, the turn's settlement and its
+    // served-model stamp ask for an exact match through `speaksForTurn`.
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
     if (speaksForTurn) {
       this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -1021,7 +1075,6 @@ export class CodexAppServerTransport implements RuntimeTransport {
       }
     }
 
-    const now = Date.now();
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
@@ -1075,10 +1128,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
         if (speaksForTurn) turn.whitespace.observeText(item.text);
       }
       // Codex emits the prompt as a userMessage item once it has written it
-      // to the thread's history, whatever then becomes of the turn. The
-      // prompt's own id decides whose it is: a turn whose start request timed
-      // out was never named, so its late frames can pass for the live turn's.
-      if (itemType === "userMessage" && turn.promptId !== undefined && item?.clientId === turn.promptId) {
+      // to the thread's history, whatever then becomes of the turn.
+      if (recordsPromptOf(turn, params)) {
         try { turn.onPromptRecorded?.(); } catch { /* An observer cannot fail a turn. */ }
       }
       return;
@@ -1169,11 +1220,15 @@ export class CodexAppServerTransport implements RuntimeTransport {
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
-   * transport has already settled is never learned: a straggler arriving in
-   * that window would otherwise teach the live turn the abandoned turn's
-   * identity, and every later straggler would correlate.
+   * transport has already settled is never learned, and nor is any id while
+   * an unnamed earlier turn could own it (`#ownerUndecided`): a straggler
+   * arriving in that window would otherwise teach the live turn the
+   * abandoned turn's identity, and every later straggler would correlate.
    */
   #correlatesWithTurn(turn: TurnState, params: JsonObject): boolean {
+    if (this.#ownerUndecided(turn.threadId, turn)) {
+      return false;
+    }
     const turnId = turnIdFromParams(params);
     if (turnId === undefined) {
       return true;
@@ -1189,17 +1244,86 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   /** Remember a settled turn's id so its stragglers can never be learned as a later turn's identity. */
-  #rememberSettledTurn(turn: TurnState): void {
-    if (turn.turnId === undefined) {
+  #rememberSettledTurn(turnId: string | undefined): void {
+    if (turnId === undefined) {
       return;
     }
-    this.#settledTurnIds.add(turn.turnId);
+    this.#settledTurnIds.add(turnId);
     if (this.#settledTurnIds.size > MAX_REMEMBERED_SETTLED_TURN_IDS) {
       const oldest = this.#settledTurnIds.values().next().value;
       if (oldest !== undefined) {
         this.#settledTurnIds.delete(oldest);
       }
     }
+  }
+
+  /**
+   * Whether a frame on this thread could be the live turn's or an earlier
+   * turn's that was given up unnamed. Only the live turn's own name settles
+   * it: its `turn/start` answer, or the item recording its prompt.
+   */
+  #ownerUndecided(threadId: string, turn: TurnState): boolean {
+    return turn.turnId === undefined && turn.start === "unanswered" && this.#unnamedTurns.has(threadId);
+  }
+
+  /** Whether an id names a turn other than the live one: one already settled, or, on a thread with an unnamed earlier turn, any other. */
+  #namesAnotherTurn(threadId: string, turn: TurnState, turnId: string | undefined): boolean {
+    if (turnId === undefined || turnId === turn.turnId) return false;
+    if (this.#settledTurnIds.has(turnId)) return true;
+    if (turn.turnId === undefined || !this.#unnamedTurns.has(threadId)) return false;
+    this.#stopGivenUpTurn(threadId, turnId);
+    return true;
+  }
+
+  /** Give the live turn its id, and judge the frames that were waiting for it. */
+  #nameTurn(threadId: string, turn: TurnState, turnId: string | undefined): void {
+    if (turnId !== undefined) turn.turnId = turnId;
+    for (const frame of turn.undecided.splice(0)) {
+      if (this.#turns.get(threadId) !== turn) return;
+      this.#applyToTurn(threadId, turn, frame);
+    }
+  }
+
+  /**
+   * The answer to a turn's `turn/start`, in time or late. It names the live
+   * turn. For one already given up it is the first word that the turn runs,
+   * so the turn is stopped by name.
+   */
+  #turnStartAnswered(threadId: string, turn: TurnState, answer: RpcMessage): void {
+    turn.start = answer.error === undefined ? "accepted" : "refused";
+    const id = asJsonObject(asJsonObject(answer.result)?.turn)?.id;
+    const turnId = typeof id === "string" ? id : undefined;
+    if (this.#turns.get(threadId) === turn) {
+      if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
+      return;
+    }
+    const unnamed = this.#unnamedTurns.get(threadId);
+    if (unnamed?.delete(turn) !== true) return;
+    if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
+    if (turnId !== undefined) this.#stopGivenUpTurn(threadId, turnId);
+  }
+
+  /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
+  #stopGivenUpTurn(threadId: string, turnId: string): void {
+    // Codex adds a prompt sent during a turn to that turn. Where the given-up
+    // turn took in the live turn's prompt, the two are one turn, and the live
+    // one is waiting for it.
+    if (this.#settledTurnIds.has(turnId) || this.#turns.get(threadId)?.turnId === turnId) return;
+    this.#rememberSettledTurn(turnId);
+    this.#interruptTurn(threadId, turnId);
+  }
+
+  /**
+   * Ask Codex to stop a turn, best-effort: neither write completion nor the
+   * app-server's answer may delay the turn's failure and its replacement.
+   * `#writeLine` enters stdin.write synchronously, so the request goes ahead
+   * of any later `turn/start`. An empty id stops whichever turn the thread
+   * is running (observed on codex-cli 0.177.1, which refuses a wrong id).
+   */
+  #interruptTurn(threadId: string, turnId: string): void {
+    void this.#sendUnacknowledgedRequest("turn/interrupt", { threadId, turnId }).catch(() => {
+      // The original turn failure remains the terminal cause.
+    });
   }
 
   /** Resolves an inbound frame's params to the live turn they speak for, if any. */
@@ -1352,23 +1476,21 @@ export class CodexAppServerTransport implements RuntimeTransport {
       });
     }
     this.#transcripts.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
+    turn.undecided = [];
     if (turn.turnId !== undefined) {
-      // #writeLine enters stdin.write synchronously, preserving wire order;
-      // neither write completion nor the app-server response may delay the
-      // original rejection and its replacement attempt.
-      void this.#sendUnacknowledgedRequest("turn/interrupt", {
-        threadId,
-        turnId: turn.turnId
-      }).catch(() => {
-        // Interruption is best-effort. The original turn failure remains the
-        // terminal cause and replacement attempts must still be able to run.
-      });
+      this.#interruptTurn(threadId, turn.turnId);
+    } else if (turn.start !== "refused") {
+      // Codex may be running this turn under an id it has not told us.
+      if (turn.start === "unanswered") {
+        this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? new Set<TurnState>()).add(turn));
+      }
+      this.#interruptTurn(threadId, "");
     }
     turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaText.length > 0
       ? turn.deltaText : turn.itemText ?? turn.deltaText));
@@ -1376,7 +1498,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
 
   #completeTurn(threadId: string, turn: TurnState): void {
     this.#turns.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -1465,6 +1587,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       whitespace: new WhitespaceStream(startedAt, () => this.#rejectTurn(threadId, state, new WhitespaceStreamError())),
       threadId,
       turnId: undefined,
+      start: "unanswered",
+      undecided: [],
       startedAt,
       firstDeltaAt: null,
       firstOutputSeen: false,
@@ -1575,6 +1699,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
     }
     this.#turns.clear();
     this.#transcripts.clear();
+    this.#unnamedTurns.clear();
+    this.#lateAnswers.clear();
   }
 }
 
@@ -1695,6 +1821,12 @@ function isTurnProgressNotification(method: string): boolean {
     // promise/heartbeat alternation defeat the consecutive-promise bound.
     (method.startsWith("item/") && method !== "item/mcpToolCall/progress")
   );
+}
+
+/** Whether a frame is the item by which Codex records this turn's prompt, known by the id the prompt was sent under. */
+function recordsPromptOf(turn: TurnState, params: JsonObject): boolean {
+  const item = asJsonObject(params.item);
+  return turn.promptId !== undefined && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
 
 /**

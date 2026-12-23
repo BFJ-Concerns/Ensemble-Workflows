@@ -33,7 +33,7 @@ import { presentOperationalError } from "./operator-diagnosis.js";
 import { createOpenCodeModelRegistry, defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { Scheduler } from "./scheduler.js";
 import { normaliseForCodexOutputSchema } from "./schema.js";
-import { previousFailureNotice } from "./worker-instructions.js";
+import { inSessionCorrection, previousFailureNotice } from "./worker-instructions.js";
 import {
   defaultClaudeConcurrency,
   defaultCodexConcurrency,
@@ -633,7 +633,7 @@ class CodexWorkerSession implements EngineWorkerSession {
     // not open, or Codex refused the turn — and the failure alone would then
     // reach a worker never told its task.
     const message = promptRecorded && context.previousFailure !== undefined
-      ? previousFailureNotice(context.previousFailure)
+      ? inSessionCorrection(context.previousFailure)
       : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {

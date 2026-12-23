@@ -1274,9 +1274,12 @@ unavailable for the correction. Opening delivery also requires tmux.
 opencode and one-shot Codex, agy and zcode calls retry with the task and the
 failure together: the failure follows the task on Codex and comes before it on
 the others. A held Codex session retries on its own thread. It is
-sent the failure alone once Codex has recorded the turn's prompt there, and
-the prompt with the failure appended until then, as when the thread failed to
-open or Codex refused the turn. A held agy session corrects in place while
+sent the failure alone, in words addressed to the worker that made it, once
+Codex has recorded the turn's prompt there, and the prompt with the failure
+appended until then, as when the thread failed to open or Codex refused the
+turn. A turn given up while Codex had yet to answer the request that started
+it is stopped before the retry is sent, and nothing it still does counts
+towards a later turn: not its text, its spend, nor its ending. A held agy session corrects in place while
 its worker lives (see [agy workers](#agy-workers)). A held zcode worker
 retries in its resumed session. On both, the retry includes the task and its
 schema, if any, unless the session is known to hold them.

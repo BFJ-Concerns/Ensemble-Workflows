@@ -192,7 +192,7 @@ test("a session turn's schema failure corrects in-session, on the same thread", 
   assert.equal(transport.openedThreads.length, 1);
   assert.equal(transport.turns.length, 2);
   assert.equal(transport.turns[1]?.threadId, "thread-1");
-  assert.match(transport.turns[1]?.prompt ?? "", /invalid-json/);
+  assert.match(transport.turns[1]?.prompt ?? "", /^Your last final message was not valid JSON for the required schema\./);
   assert.ok(!(transport.turns[1]?.prompt ?? "").includes("produce the flag"));
   await runtime.close();
 });
@@ -208,7 +208,7 @@ test("a codex session whose thread fails to open sends its task when a retry ope
   assert.equal(transport.turns.length, 2);
   assert.match(transport.turns[0]!.prompt, /^produce the flag\n\nA previous attempt failed \(.*\): .*no such luck.* Correct it this time\.$/);
   // The thread now holds the task, so the next correction names only the failure.
-  assert.match(transport.turns[1]!.prompt, /^A previous attempt failed \(invalid-json\)/);
+  assert.match(transport.turns[1]!.prompt, /^Your last final message was not valid JSON for the required schema\./);
   assert.ok(!transport.turns[1]!.prompt.includes("produce the flag"));
   await runtime.close();
 });
@@ -231,7 +231,7 @@ test("a codex session's later turn is retried with its own prompt until the thre
   assert.equal(first, "first prompt");
   assert.equal(refused, "second prompt");
   assert.match(resent!, /^second prompt\n\nA previous attempt failed \(.*\): .*turn\/start refused/);
-  assert.match(corrected!, /^A previous attempt failed \(.*\): .*the stream ended early/);
+  assert.match(corrected!, /^Your last turn did not complete \(.*the stream ended early\)/);
   assert.ok(!corrected!.includes("second prompt"));
   await runtime.close();
 });

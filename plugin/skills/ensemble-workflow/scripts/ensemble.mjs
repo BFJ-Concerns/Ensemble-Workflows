@@ -24832,6 +24832,14 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #threadIdentity = /* @__PURE__ */ new Map();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = /* @__PURE__ */ new Set();
+  /**
+   * Each thread's turns given up while their `turn/start` was unanswered.
+   * Codex may be running one, under an id nothing has said yet, so until a
+   * later turn on the thread is named, a frame there could be either's.
+   */
+  #unnamedTurns = /* @__PURE__ */ new Map();
+  /** What to do with the answer to a request that outlived its own deadline, by request id. */
+  #lateAnswers = /* @__PURE__ */ new Map();
   #stderrTail = [];
   #exitStatus = null;
   #hasExited = false;
@@ -25178,11 +25186,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         params,
         recordedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      const result = asJsonObject(await this.#request("turn/start", params));
-      const startedTurn = asJsonObject(result?.turn);
-      if (typeof startedTurn?.id === "string") {
-        state.turnId = startedTurn.id;
-      }
+      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) => this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
       if (this.#turns.get(threadId) === state) {
@@ -25242,13 +25246,19 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     }
     this.#sendNotification("initialized", {});
   }
-  #request(method, params, timeoutMs = this.#requestTimeoutMs) {
+  /**
+   * `onAnswer` is handed the app-server's answer as it is read, before any
+   * frame behind it, and also where the answer comes after the deadline
+   * has already rejected the request.
+   */
+  #request(method, params, timeoutMs = this.#requestTimeoutMs, onAnswer) {
     const id = this.#nextId + 1;
     this.#nextId = id;
     const payload = JSON.stringify({ id, method, params });
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.#pending.delete(id);
+        if (onAnswer !== void 0) this.#lateAnswers.set(id, onAnswer);
         reject(
           new TurnTimeoutError(`${method} request ${id} timed out after ${timeoutMs}ms`, {
             kind: "request",
@@ -25257,7 +25267,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
           })
         );
       }, timeoutMs);
-      this.#pending.set(id, { method, resolve, reject, timeout });
+      this.#pending.set(id, { method, resolve, reject, timeout, onAnswer });
       this.#updateLiveness();
       this.#writeLine(payload).catch((error) => {
         this.#pending.delete(id);
@@ -25382,10 +25392,14 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #handleResponse(id, message) {
     const pending = this.#pending.get(id);
     if (pending === void 0) {
+      const late = this.#lateAnswers.get(id);
+      this.#lateAnswers.delete(id);
+      late?.(message);
       return;
     }
     this.#pending.delete(id);
     clearTimeout(pending.timeout);
+    pending.onAnswer?.(message);
     if (message.error !== void 0) {
       pending.reject(appServerErrorFromPayload(pending.method, asRpcError(message.error)));
       return;
@@ -25406,6 +25420,24 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     });
     const turn = this.#turns.get(threadId);
     if (turn === void 0) {
+      const turnId = turnIdFromParams(params);
+      if (turnId !== void 0 && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
+      return;
+    }
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+  }
+  #applyToTurn(threadId, turn, frame) {
+    const { method, params, receivedAt: now } = frame;
+    const turnId = turnIdFromParams(params);
+    if (turn.turnId === void 0 && turnId !== void 0 && recordsPromptOf(turn, params)) {
+      this.#nameTurn(threadId, turn, turnId);
+      if (this.#turns.get(threadId) !== turn) return;
+    }
+    if (this.#ownerUndecided(threadId, turn)) {
+      if (turnId !== void 0 && !this.#settledTurnIds.has(turnId)) turn.undecided.push(frame);
+      return;
+    }
+    if (this.#namesAnotherTurn(threadId, turn, turnId)) {
       return;
     }
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
@@ -25420,7 +25452,6 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         }
       }
     }
-    const now = Date.now();
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
@@ -25465,7 +25496,7 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         turn.itemText = item.text;
         if (speaksForTurn) turn.whitespace.observeText(item.text);
       }
-      if (itemType === "userMessage" && turn.promptId !== void 0 && item?.clientId === turn.promptId) {
+      if (recordsPromptOf(turn, params)) {
         try {
           turn.onPromptRecorded?.();
         } catch {
@@ -25542,11 +25573,15 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
-   * transport has already settled is never learned: a straggler arriving in
-   * that window would otherwise teach the live turn the abandoned turn's
-   * identity, and every later straggler would correlate.
+   * transport has already settled is never learned, and nor is any id while
+   * an unnamed earlier turn could own it (`#ownerUndecided`): a straggler
+   * arriving in that window would otherwise teach the live turn the
+   * abandoned turn's identity, and every later straggler would correlate.
    */
   #correlatesWithTurn(turn, params) {
+    if (this.#ownerUndecided(turn.threadId, turn)) {
+      return false;
+    }
     const turnId = turnIdFromParams(params);
     if (turnId === void 0) {
       return true;
@@ -25561,17 +25596,76 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     return turn.turnId === turnId;
   }
   /** Remember a settled turn's id so its stragglers can never be learned as a later turn's identity. */
-  #rememberSettledTurn(turn) {
-    if (turn.turnId === void 0) {
+  #rememberSettledTurn(turnId) {
+    if (turnId === void 0) {
       return;
     }
-    this.#settledTurnIds.add(turn.turnId);
+    this.#settledTurnIds.add(turnId);
     if (this.#settledTurnIds.size > MAX_REMEMBERED_SETTLED_TURN_IDS) {
       const oldest = this.#settledTurnIds.values().next().value;
       if (oldest !== void 0) {
         this.#settledTurnIds.delete(oldest);
       }
     }
+  }
+  /**
+   * Whether a frame on this thread could be the live turn's or an earlier
+   * turn's that was given up unnamed. Only the live turn's own name settles
+   * it: its `turn/start` answer, or the item recording its prompt.
+   */
+  #ownerUndecided(threadId, turn) {
+    return turn.turnId === void 0 && turn.start === "unanswered" && this.#unnamedTurns.has(threadId);
+  }
+  /** Whether an id names a turn other than the live one: one already settled, or, on a thread with an unnamed earlier turn, any other. */
+  #namesAnotherTurn(threadId, turn, turnId) {
+    if (turnId === void 0 || turnId === turn.turnId) return false;
+    if (this.#settledTurnIds.has(turnId)) return true;
+    if (turn.turnId === void 0 || !this.#unnamedTurns.has(threadId)) return false;
+    this.#stopGivenUpTurn(threadId, turnId);
+    return true;
+  }
+  /** Give the live turn its id, and judge the frames that were waiting for it. */
+  #nameTurn(threadId, turn, turnId) {
+    if (turnId !== void 0) turn.turnId = turnId;
+    for (const frame of turn.undecided.splice(0)) {
+      if (this.#turns.get(threadId) !== turn) return;
+      this.#applyToTurn(threadId, turn, frame);
+    }
+  }
+  /**
+   * The answer to a turn's `turn/start`, in time or late. It names the live
+   * turn. For one already given up it is the first word that the turn runs,
+   * so the turn is stopped by name.
+   */
+  #turnStartAnswered(threadId, turn, answer) {
+    turn.start = answer.error === void 0 ? "accepted" : "refused";
+    const id = asJsonObject(asJsonObject(answer.result)?.turn)?.id;
+    const turnId = typeof id === "string" ? id : void 0;
+    if (this.#turns.get(threadId) === turn) {
+      if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
+      return;
+    }
+    const unnamed = this.#unnamedTurns.get(threadId);
+    if (unnamed?.delete(turn) !== true) return;
+    if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
+    if (turnId !== void 0) this.#stopGivenUpTurn(threadId, turnId);
+  }
+  /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
+  #stopGivenUpTurn(threadId, turnId) {
+    if (this.#settledTurnIds.has(turnId) || this.#turns.get(threadId)?.turnId === turnId) return;
+    this.#rememberSettledTurn(turnId);
+    this.#interruptTurn(threadId, turnId);
+  }
+  /**
+   * Ask Codex to stop a turn, best-effort: neither write completion nor the
+   * app-server's answer may delay the turn's failure and its replacement.
+   * `#writeLine` enters stdin.write synchronously, so the request goes ahead
+   * of any later `turn/start`. An empty id stops whichever turn the thread
+   * is running (observed on codex-cli 0.177.1, which refuses a wrong id).
+   */
+  #interruptTurn(threadId, turnId) {
+    void this.#sendUnacknowledgedRequest("turn/interrupt", { threadId, turnId }).catch(() => {
+    });
   }
   /** Resolves an inbound frame's params to the live turn they speak for, if any. */
   #turnCorrelatedBy(params) {
@@ -25701,24 +25795,26 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       });
     }
     this.#transcripts.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
+    turn.undecided = [];
     if (turn.turnId !== void 0) {
-      void this.#sendUnacknowledgedRequest("turn/interrupt", {
-        threadId,
-        turnId: turn.turnId
-      }).catch(() => {
-      });
+      this.#interruptTurn(threadId, turn.turnId);
+    } else if (turn.start !== "refused") {
+      if (turn.start === "unanswered") {
+        this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? /* @__PURE__ */ new Set()).add(turn));
+      }
+      this.#interruptTurn(threadId, "");
     }
     turn.reject(attachPartialWorkerText(error, error instanceof WhitespaceStreamError && turn.deltaText.length > 0 ? turn.deltaText : turn.itemText ?? turn.deltaText));
   }
   #completeTurn(threadId, turn) {
     this.#turns.delete(threadId);
-    this.#rememberSettledTurn(turn);
+    this.#rememberSettledTurn(turn.turnId);
     clearTimeout(turn.timeout);
     turn.whitespace.clear();
     this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -25788,6 +25884,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
       whitespace: new WhitespaceStream(startedAt, () => this.#rejectTurn(threadId, state, new WhitespaceStreamError())),
       threadId,
       turnId: void 0,
+      start: "unanswered",
+      undecided: [],
       startedAt,
       firstDeltaAt: null,
       firstOutputSeen: false,
@@ -25890,6 +25988,8 @@ ${this.#stderrTail.join("\n")}` : "";
     }
     this.#turns.clear();
     this.#transcripts.clear();
+    this.#unnamedTurns.clear();
+    this.#lateAnswers.clear();
   }
 };
 function appServerErrorFromPayload(method, errorPayload) {
@@ -25976,6 +26076,10 @@ function isTurnProgressNotification(method) {
   // resuming — the reset set's rationale. Counting it would let a
   // promise/heartbeat alternation defeat the consecutive-promise bound.
   method.startsWith("item/") && method !== "item/mcpToolCall/progress";
+}
+function recordsPromptOf(turn, params) {
+  const item = asJsonObject(params.item);
+  return turn.promptId !== void 0 && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
 function isOutputBearingTurnFrame(method) {
   return method !== "turn/started";
@@ -31650,7 +31754,7 @@ var CodexWorkerSession = class {
     const threadId = await this.#ensureThread();
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
-    const message = promptRecorded && context.previousFailure !== void 0 ? previousFailureNotice(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
+    const message = promptRecorded && context.previousFailure !== void 0 ? inSessionCorrection(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
     try {
       return await this.#transport.runTurn(threadId, message, {
         onPromptRecorded,

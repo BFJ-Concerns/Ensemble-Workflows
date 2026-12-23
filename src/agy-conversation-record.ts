@@ -107,7 +107,7 @@ export async function readAgyConversationRecord(record: string, judged: number):
 /** One model response in agy's record of a conversation. */
 export interface AgyModelResponse {
   step: number;
-  /** The step of the response before it, or -1: the call that gave this one began after that. */
+  /** The step of the response or sent message before it, or -1: the call that gave this one began after that. */
   after: number;
 }
 
@@ -115,21 +115,30 @@ export interface AgyModelResponse {
 export interface AgyModelCalls {
   /** The conversation's own responses, without those it holds a copy of. */
   responses: AgyModelResponse[];
+  /**
+   * The step after which the call for a response still due began, or null where
+   * none is due. One is due where the last response called a tool or a message
+   * follows it: agy ends a turn on a response that called none.
+   */
+  due: number | null;
   /** The conversations of those agents. */
   started: string[];
 }
 
 /** What agy heads a tool's result with, before an `invoke_subagent` result or a `swarm` one that added a worker. */
 const AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
-/** What agy reports of a finished `run_workflow`, whose log then names each agent it ran. */
+/** What agy reports of a finished `run_workflow`, whose log then has a line for each agent it ran. */
 const WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 /** What agy tells a `swarm` worker started from another's conversation, after the copy of that conversation's steps. */
 const COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-const WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*: \w+ \(([\w-]+)\)/gm;
+const WORKFLOW_AGENT = /^- \[agent:.*/gm;
+/** The conversation such a line names. Its label or answer can read the same, so each match may be the one; a name that is no conversation has no record. */
+const WORKFLOW_CONVERSATION = /: \w+ \(([\w-]+)\)/g;
 
 /**
  * Reads every model call a conversation's record shows, whether or not agy
- * ran a hook for it, or null where there is no record to read. agy 1.6.2
+ * ran a hook for it, or null where there is no record. Rejects where there
+ * is one that cannot be read, since that shows nothing. agy 1.6.2
  * keeps one `PLANNER_RESPONSE` step for each response, written within a few
  * milliseconds of sending its text. Every agent a turn starts has a
  * conversation and a record of its own.
@@ -138,10 +147,11 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
   let text: string;
   try {
     text = await readFile(record, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
-  const calls: AgyModelCalls = { responses: [], started: [] };
+  const calls: AgyModelCalls = { responses: [], due: null, started: [] };
   let after = -1;
   // A line still being written is left for a later read.
   for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
@@ -152,15 +162,21 @@ export async function readAgyModelCalls(record: string): Promise<AgyModelCalls |
       continue;
     }
     if (typeof step !== "object" || step === null) continue;
-    const { type, content, step_index: at } = step as { type?: unknown; content?: unknown; step_index?: unknown };
+    const { type, content, step_index: at, tool_calls: tools } = step as { type?: unknown; content?: unknown; step_index?: unknown; tool_calls?: unknown };
+    // agy counts a sent message before it asks the hook, and one of its own after: a call begun before a sent message was for an earlier one.
+    if (type === "USER_INPUT" && typeof at === "number") after = at;
+    if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") calls.due = after;
     if (type === "PLANNER_RESPONSE" && typeof at === "number") {
       calls.responses.push({ step: at, after });
       after = at;
+      calls.due = Array.isArray(tools) && tools.length > 0 ? at : null;
     } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]!);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]!));
+      if (WORKFLOW_ENDED.test(content)) {
+        for (const [line] of content.matchAll(WORKFLOW_AGENT)) calls.started.push(...[...line.matchAll(WORKFLOW_CONVERSATION)].map((match) => match[1]!));
+      }
     }
   }
   return calls;

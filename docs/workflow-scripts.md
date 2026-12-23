@@ -836,9 +836,9 @@ worker running processes from a shell. A run-wide `--strip` and a call's own
   when its hook does not run, so Ensemble also checks before it takes an
   answer: agy's own record of the conversation, and of each subagent, `swarm`
   worker or workflow agent it started, must show no model call the hook did
-  not ask about. An answer with an unchecked turn behind it is refused, and so
-  is one whose record cannot be read. In a held session every later message
-  is refused too, because the unchecked turn stays in the conversation. The
+  not ask about. An answer whose record cannot be read is refused, and so is
+  one with an unchecked turn behind it. In a held session every message after
+  an unchecked turn is refused too, because it stays in the conversation. The
   error for a strip that fails while a worker runs says the worker had
   started.
 

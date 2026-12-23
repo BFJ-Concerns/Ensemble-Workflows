@@ -170,6 +170,8 @@ export class AgyStripGuard {
   #passed = new Map<string, number[]>();
   /** The last response of the worker's own conversation an earlier message was answered with. */
   #provenStep = -1;
+  /** Whether a call was found that the guard did not let through; it stays in the worker's conversation. */
+  #broken = false;
   #pass: AgyGatePass | null = null;
   #watcher: AgyStripWatcher | null = null;
   /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
@@ -197,8 +199,9 @@ export class AgyStripGuard {
     return this.#pass?.env ?? {};
   }
 
-  /** How the strip has been enforced so far, naming every skill the worker's turns ran without. */
+  /** How the strip has been enforced so far, naming every skill the worker's turns ran without; empty once one is known to have run unchecked. */
   get enforcement(): StripEnforcement {
+    if (this.#broken) return {};
     // Names are only ever added, so the set's order is the order they were excluded in.
     return this.#enforcementOf([...this.#excluded].slice(0, this.#ranUnder));
   }
@@ -241,20 +244,33 @@ export class AgyStripGuard {
   async unproven(recordOf: (conversation: string) => string, { answered, metered }: AgyRepliedTurn): Promise<Error | null> {
     if (this.#own === null) return null;
     const { conversation, lastTurn } = this.#own;
-    const unchecked = refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
-    if (lastTurn === "none" && (answered || metered)) return unchecked;
-    const own = await this.#ownCalls(recordOf(conversation), answered);
+    const unchecked = (): Error => {
+      this.#broken = true;
+      return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
+    };
+    if (lastTurn === "none" && (answered || metered)) return unchecked();
+    let own: AgyModelCalls | null;
+    try {
+      own = await this.#ownCalls(recordOf(conversation), answered);
+    } catch (error) {
+      return unreadable(recordOf(conversation), error);
+    }
     const last = own?.responses.at(-1)?.step ?? -1;
-    if (answered && last <= this.#provenStep) {
+    if (answered && !this.#showsAnswer(own) && !this.#dueLetThrough(conversation, own)) {
       return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = new Set([conversation, ...this.#passed.keys()]);
     // The set grows as it is read: an agent can start agents of its own.
     for (const each of conversations) {
-      // An agent with no record beside the worker's own has called no model.
-      const calls = each === conversation ? own : await readAgyModelCalls(recordOf(each));
+      let calls = own;
+      try {
+        // An agent with no record beside the worker's own has called no model.
+        if (each !== conversation) calls = await readAgyModelCalls(recordOf(each));
+      } catch (error) {
+        return unreadable(recordOf(each), error);
+      }
       for (const response of calls?.responses ?? []) {
-        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked;
+        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked();
       }
       for (const started of calls?.started ?? []) conversations.add(started);
     }
@@ -267,9 +283,24 @@ export class AgyStripGuard {
     const until = Date.now() + RECORD_MS;
     for (;;) {
       const calls = await readAgyModelCalls(record);
-      if (!answered || (calls?.responses.at(-1)?.step ?? -1) > this.#provenStep || Date.now() >= until) return calls;
+      if (!answered || this.#showsAnswer(calls) || Date.now() >= until) return calls;
       await delay(20);
     }
+  }
+
+  /** Whether a record of the worker's own conversation reaches the end of the turn that answered its last message. */
+  #showsAnswer(own: AgyModelCalls | null): boolean {
+    return own !== null && own.due === null && (own.responses.at(-1)?.step ?? -1) > this.#provenStep;
+  }
+
+  /**
+   * Whether the guard let through the call for the response a record still
+   * lacks: a `swarm` worker, which agy's reply does not wait for, can start a
+   * turn that is still running once agy has replied.
+   */
+  #dueLetThrough(conversation: string, own: AgyModelCalls | null): boolean {
+    const due = own?.due ?? null;
+    return due !== null && this.#passed.get(conversation)?.some((steps) => steps > due) === true;
   }
 
   async #judge({ conversation, invocation, steps, workspaces }: AgyModelCall, gone: AbortSignal): Promise<boolean> {
@@ -465,7 +496,9 @@ export class AgyStripPreparer {
       await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
-      if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
+      // The look's own process speaks of itself as a worker that never started.
+      if (error instanceof CapabilityStripUnsupportedError) throw found === "while-running" ? error.whileRunning() : error;
+      if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
       throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : undefined);
     }
@@ -573,6 +606,11 @@ function unsupported(strip: readonly StrippableCapability[], detail: string, fou
 /** A `skills` strip found not to have held for a worker that had started. */
 function refusedWhileRunning(detail: string): CapabilityStripUnsupportedError {
   return unsupported(["skills"], detail, "while-running");
+}
+
+function unreadable(record: string, error: unknown): CapabilityStripUnsupportedError {
+  return refusedWhileRunning(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` +
+    (error instanceof Error ? error.message : String(error)));
 }
 
 /** A definition with an empty body. JSON values are YAML, and quote any path. */

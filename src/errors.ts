@@ -906,12 +906,17 @@ export type StripRefusalPoint = "before-dispatch" | "while-running";
  * no-op the options invariant exists to prevent.
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
-  constructor(engine: string, capability: string, detail: string, found: StripRefusalPoint = "before-dispatch") {
+  constructor(readonly engine: string, readonly capability: string, readonly detail: string, found: StripRefusalPoint = "before-dispatch") {
     super(
       `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` +
         (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") +
         "Remove the strip request, or use an engine that can enforce it."
     );
+  }
+
+  /** The same refusal, met for a worker that had started. */
+  whileRunning(): CapabilityStripUnsupportedError {
+    return new CapabilityStripUnsupportedError(this.engine, this.capability, this.detail, "while-running");
   }
 }
 

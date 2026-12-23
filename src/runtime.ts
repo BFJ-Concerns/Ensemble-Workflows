@@ -1644,20 +1644,23 @@ export class EnsembleRuntime {
     };
     const attempts = { target, ledger, chainRemains };
     let outcome: AgentExecutionOutcome;
-    if (turn.schema !== undefined) {
-      outcome = await this.#runSchemaAgent(
-        state.engine.name,
-        invocation,
-        { ...sharedOptions, schema: turn.schema },
-        agentId,
-        agentRecord,
-        attempts
-      );
-    } else {
-      outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    try {
+      if (turn.schema !== undefined) {
+        outcome = await this.#runSchemaAgent(
+          state.engine.name,
+          invocation,
+          { ...sharedOptions, schema: turn.schema },
+          agentId,
+          agentRecord,
+          attempts
+        );
+      } else {
+        outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+      }
+    } finally {
+      // A later turn's record opens with what the worker is known to run without, a turn that threw included.
+      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     }
-    // A later turn's record opens with what the worker is known to run without.
-    if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (outcome.status === "refused") {
       // The refused target's held worker is not this session's: close it
       // so the next target creates its own, fresh — no session state

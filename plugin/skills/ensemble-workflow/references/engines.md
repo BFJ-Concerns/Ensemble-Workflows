@@ -188,9 +188,9 @@ Each worker is one session of Google's Antigravity CLI.
   confirmed again as each turn starts, `agy`'s automatic follow-ups and
   subagents included, which adds about a second. A skill added during the
   run is hidden, or the call is refused if `agy` cannot hide it. The call is
-  also refused, and the answer dropped, where `agy`'s own record shows a turn
-  that ran without the check or cannot be read; a held session is then
-  refused every later message, so open a new one. An `agents`
+  also refused, and the answer dropped, where `agy`'s own record cannot be
+  read or shows a turn that ran without the check. After such a turn a held
+  session is refused every later message, so open a new one. An `agents`
   strip also takes away the skills `agy` itself ships.
 - **A reached quota:** `agy` ends the turn normally and sends a notice of
   its own in place of an answer, such as `⚠ Individual quota reached. …
@@ -285,7 +285,9 @@ delegating and no skill of the operator's steering it.
 - It removes the tool, not the ability: a worker stripped of `agents` can
   still start processes from its shell.
 - Where the runtime cannot confirm the capability is gone, the call is
-  refused before the worker spawns. It never runs unstripped in silence.
+  refused before the worker spawns. On `agy` a `skills` strip can also be
+  refused after the worker has started, and may then have done some work. It
+  never runs unstripped in silence.
 - A run-wide `--strip` and a call's own `strip` add together. A call cannot
   lift a run-wide strip.
 

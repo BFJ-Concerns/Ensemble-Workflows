@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -696,6 +696,44 @@ test("a notice whose words are still being looked up when its turn ends does not
   assert.equal((await second).text, "Two.");
 });
 
+test("a notice still being looked up when its wait ends does not cancel the message that takes up a stopped turn", async (t) => {
+  const { agent, adapter, record } = await recordedAgent(t);
+  const pipe = path.join(path.dirname(record), "pipe");
+  execFileSync("mkfifo", [pipe]);
+  await link(pipe, record);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const { guard, preparedStrip, watcher } = scriptedGuard();
+  const pending = adapter.createInvocation("go", { cwd: process.cwd(), strip: ["skills"], preparedStrip }).runAttempt({ attempt: 1 });
+  await untilPrompted(agent);
+  agent.update(command("long"));
+  agent.prompts[0]?.answer("end_turn");
+  await flush();
+  agent.update(notice("Nearly there.").update);
+  await flush();
+  t.mock.timers.tick(250);
+  let writer: number | undefined;
+  await until(() => {
+    try { writer ??= openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK); } catch { /* Nobody reads it yet. */ }
+    return writer !== undefined;
+  });
+  await rm(record);
+  await writeFile(record, "");
+  agent.update(ended("long"));
+  await flush();
+  watcher().onTurnStart();
+  guard.leftStopped = true;
+  watcher().onTurnStopped();
+  t.mock.timers.tick(2_000);
+  await until(() => agent.prompts.length === 2);
+  closeSync(writer!);
+  await readFile(record);
+  for (let turns = 0; turns < 20; turns += 1) await flush();
+  assert.equal(agent.cancels(), 0);
+  agent.update(say("Done.").update);
+  agent.prompts[1]?.answer("end_turn");
+  assert.equal((await pending).text, "Done.");
+});
+
 for (const restarts of [false, true]) {
   test(`a follow-up stopped after agy's reply ${restarts ? "is agy's to start again" : "is taken up by a blank message where agy leaves it"}`, async (t) => {
     const agent = inProcessAgent(t);
@@ -797,8 +835,37 @@ for (const [kind, script, messages] of [
       && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message));
     assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} }, "the record claims no strip");
     await assert.rejects(session.send("again"), CapabilityStripUnsupportedError, "the unguarded turn is still in the conversation");
+    assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} });
   });
 }
+
+test("a worker lost after its strip was refused is not recorded as stripped", async (t) => {
+  const { runtime, dir } = await scriptedRuntime(t, { unhooked: [1], turns: [[say("guarded")], [say("unguarded")]] });
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
+  t.after(() => session.close());
+  assert.equal(await session.send("one"), "guarded");
+  await assert.rejects(session.send("two"), CapabilityStripUnsupportedError);
+  // The scripted agent names a session after its own process.
+  const [conversation] = await readdir(path.join(dir, ".gemini", "antigravity-cli", "brain"));
+  process.kill(Number(conversation!.split("-")[1]), "SIGKILL");
+  await until(() => session.lost);
+  assert.equal(await session.send("three"), null);
+  assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["skills"], enforcement: {} });
+});
+
+test("a strip that cannot be looked at again while a worker runs says the worker had started", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { turns: [[say("one")], [say("two")]] });
+  const preparedStrip = await adapter.prepareStrip(["skills"], { cwd: dir }) as PreparedAgyStrip;
+  const session = adapter.createSession({ cwd: dir, strip: ["skills"], preparedStrip }, { onLost: () => undefined });
+  t.after(() => session.close());
+  assert.equal((await session.beginTurn("one", {}).runAttempt({ attempt: 1 })).text, "one");
+  const { directory, marker } = preparedStrip.customisation;
+  const skills = path.join(directory, ".agents", "skills");
+  await Promise.all([skills, path.join(skills, marker)].map((sealed) => chmod(sealed, 0o700)));
+  await rm(path.join(skills, marker), { recursive: true });
+  await assert.rejects(session.beginTurn("two", {}).runAttempt({ attempt: 1 }), (error: unknown) => error instanceof CapabilityStripUnsupportedError
+    && /did not show the strip loaded/.test(error.message) && /The worker had started/.test(error.message) && !/not dispatched/.test(error.message));
+});
 
 test("a stripped agy worker's answer is refused where agy's record does not show its model call", async (t) => {
   const { runtime } = await scriptedRuntime(t, { keepsNoRecord: true, turns: [[say("who knows")]] });

@@ -14610,11 +14610,21 @@ var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
     );
   }
 };
-var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
+var CapabilityStripUnsupportedError = class _CapabilityStripUnsupportedError extends AgentOptionRejectedError {
   constructor(engine, capability, detail, found = "before-dispatch") {
     super(
       `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. ` + (found === "before-dispatch" ? "The worker was not dispatched. " : "The worker had started, and no answer was taken from it. ") + "Remove the strip request, or use an engine that can enforce it."
     );
+    this.engine = engine;
+    this.capability = capability;
+    this.detail = detail;
+  }
+  engine;
+  capability;
+  detail;
+  /** The same refusal, met for a worker that had started. */
+  whileRunning() {
+    return new _CapabilityStripUnsupportedError(this.engine, this.capability, this.detail, "while-running");
   }
 };
 var RemovedAgentOptionError = class extends AgentOptionRejectedError {
@@ -14995,17 +15005,17 @@ function assertValidAgentOptions(options) {
     }
   }
   const values = options;
-  const unreadable = /* @__PURE__ */ Symbol("unreadable option");
+  const unreadable2 = /* @__PURE__ */ Symbol("unreadable option");
   const read = (key, expected) => {
     try {
       return values[key];
     } catch (error) {
       errors.push(new UnreadableAgentOptionError(key, expected, error));
-      return unreadable;
+      return unreadable2;
     }
   };
   const cwd = read("cwd", "a string path");
-  if (cwd !== unreadable) {
+  if (cwd !== unreadable2) {
     collect(() => {
       if (cwd !== void 0 && typeof cwd !== "string") {
         throw new InvalidAgentOptionValueError("cwd", cwd, "a string path");
@@ -15013,7 +15023,7 @@ function assertValidAgentOptions(options) {
     });
   }
   const isolation = read("isolation", 'exactly "worktree"');
-  if (isolation !== unreadable) {
+  if (isolation !== unreadable2) {
     collect(() => {
       if (isolation !== void 0 && isolation !== "worktree") {
         throw new InvalidAgentOptionValueError("isolation", isolation, 'exactly "worktree"');
@@ -15021,22 +15031,22 @@ function assertValidAgentOptions(options) {
     });
   }
   const target = read("target", "a target name");
-  if (target !== unreadable) {
+  if (target !== unreadable2) {
     collect(() => assertValidTargetName(target));
   }
   const engine = read("engine", "an engine name");
   const effort = read("effort", `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`);
-  if (effort !== unreadable && (effort === "ultra" || engine !== unreadable && engine !== "opencode" && target === void 0)) {
+  if (effort !== unreadable2 && (effort === "ultra" || engine !== unreadable2 && engine !== "opencode" && target === void 0)) {
     collect(() => assertCanonicalEffortSupported(effort));
   }
   for (const key of ["timeoutMs", "maxAttempts"]) {
     const value = read(key, "a positive integer");
-    if (value !== unreadable) {
+    if (value !== unreadable2) {
       collect(() => assertPositiveIntegerOption({ [key]: value }, key, key === "timeoutMs" ? MAX_TIMER_DELAY_MS : void 0));
     }
   }
   const identity = read("identity", "a boolean");
-  if (identity !== unreadable) {
+  if (identity !== unreadable2) {
     collect(() => {
       if (identity !== void 0 && typeof identity !== "boolean") {
         throw new InvalidAgentOptionValueError("identity", identity, "a boolean");
@@ -15044,7 +15054,7 @@ function assertValidAgentOptions(options) {
     });
   }
   const lean = read("lean", "a boolean");
-  if (lean !== unreadable) {
+  if (lean !== unreadable2) {
     collect(() => {
       if (lean !== void 0 && typeof lean !== "boolean") {
         throw new InvalidAgentOptionValueError("lean", lean, "a boolean");
@@ -15052,11 +15062,11 @@ function assertValidAgentOptions(options) {
     });
   }
   const strip = read("strip", "a list of capabilities");
-  if (strip !== unreadable && strip !== void 0) {
+  if (strip !== unreadable2 && strip !== void 0) {
     collect(() => assertValidStripOption(strip));
   }
   const fallback = read("fallback", "a valid fallback chain");
-  if (fallback !== unreadable) {
+  if (fallback !== unreadable2) {
     collect(() => assertValidFallbackOption(fallback));
   }
   if (errors.length === 1) {
@@ -26152,15 +26162,17 @@ async function readAgyConversationRecord(record, judged) {
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
 var COPY_ENDS = /\n<SYSTEM_MESSAGE>\nYou are @\S+\. Everything before this turn is @\S+'s memory, copied when you were started/;
-var WORKFLOW_AGENT = /^- \[agent:[^\]]*\] .*: \w+ \(([\w-]+)\)/gm;
+var WORKFLOW_AGENT = /^- \[agent:.*/gm;
+var WORKFLOW_CONVERSATION = /: \w+ \(([\w-]+)\)/g;
 async function readAgyModelCalls(record) {
   let text;
   try {
     text = await readFile10(record, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
   }
-  const calls = { responses: [], started: [] };
+  const calls = { responses: [], due: null, started: [] };
   let after = -1;
   for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) {
     let step;
@@ -26170,15 +26182,20 @@ async function readAgyModelCalls(record) {
       continue;
     }
     if (typeof step !== "object" || step === null) continue;
-    const { type, content, step_index: at2 } = step;
+    const { type, content, step_index: at2, tool_calls: tools } = step;
+    if (type === "USER_INPUT" && typeof at2 === "number") after = at2;
+    if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") calls.due = after;
     if (type === "PLANNER_RESPONSE" && typeof at2 === "number") {
       calls.responses.push({ step: at2, after });
       after = at2;
+      calls.due = Array.isArray(tools) && tools.length > 0 ? at2 : null;
     } else if ((type === "GENERIC" || type === "SYSTEM_MESSAGE") && typeof content === "string") {
       const agent = type === "GENERIC" ? AGENT_STARTED.exec(content) : null;
       if (agent !== null) calls.started.push(agent[1]);
       if (type === "SYSTEM_MESSAGE" && COPY_ENDS.test(content)) calls.responses = [];
-      if (WORKFLOW_ENDED.test(content)) calls.started.push(...[...content.matchAll(WORKFLOW_AGENT)].map((match) => match[1]));
+      if (WORKFLOW_ENDED.test(content)) {
+        for (const [line2] of content.matchAll(WORKFLOW_AGENT)) calls.started.push(...[...line2.matchAll(WORKFLOW_CONVERSATION)].map((match) => match[1]));
+      }
     }
   }
   return calls;
@@ -26328,6 +26345,8 @@ var AgyStripGuard = class {
   #passed = /* @__PURE__ */ new Map();
   /** The last response of the worker's own conversation an earlier message was answered with. */
   #provenStep = -1;
+  /** Whether a call was found that the guard did not let through; it stays in the worker's conversation. */
+  #broken = false;
   #pass = null;
   #watcher = null;
   /** The worker's own conversation, and how the last turn agy started in it since the last message fared. */
@@ -26347,8 +26366,9 @@ var AgyStripGuard = class {
   get env() {
     return this.#pass?.env ?? {};
   }
-  /** How the strip has been enforced so far, naming every skill the worker's turns ran without. */
+  /** How the strip has been enforced so far, naming every skill the worker's turns ran without; empty once one is known to have run unchecked. */
   get enforcement() {
+    if (this.#broken) return {};
     return this.#enforcementOf([...this.#excluded].slice(0, this.#ranUnder));
   }
   /** Notes that a message is about to be sent. */
@@ -26384,18 +26404,31 @@ var AgyStripGuard = class {
   async unproven(recordOf, { answered, metered }) {
     if (this.#own === null) return null;
     const { conversation, lastTurn } = this.#own;
-    const unchecked = refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
-    if (lastTurn === "none" && (answered || metered)) return unchecked;
-    const own = await this.#ownCalls(recordOf(conversation), answered);
+    const unchecked = () => {
+      this.#broken = true;
+      return refusedWhileRunning("agy called its model without running the hook that stops a turn listing a skill added during the run");
+    };
+    if (lastTurn === "none" && (answered || metered)) return unchecked();
+    let own;
+    try {
+      own = await this.#ownCalls(recordOf(conversation), answered);
+    } catch (error) {
+      return unreadable(recordOf(conversation), error);
+    }
     const last = own?.responses.at(-1)?.step ?? -1;
-    if (answered && last <= this.#provenStep) {
+    if (answered && !this.#showsAnswer(own) && !this.#dueLetThrough(conversation, own)) {
       return refusedWhileRunning(`agy's record of the conversation (${recordOf(conversation)}) does not show the answer's model call, so nothing shows that the hook ran for it`);
     }
     const conversations = /* @__PURE__ */ new Set([conversation, ...this.#passed.keys()]);
     for (const each of conversations) {
-      const calls = each === conversation ? own : await readAgyModelCalls(recordOf(each));
+      let calls = own;
+      try {
+        if (each !== conversation) calls = await readAgyModelCalls(recordOf(each));
+      } catch (error) {
+        return unreadable(recordOf(each), error);
+      }
       for (const response of calls?.responses ?? []) {
-        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked;
+        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked();
       }
       for (const started of calls?.started ?? []) conversations.add(started);
     }
@@ -26407,9 +26440,22 @@ var AgyStripGuard = class {
     const until = Date.now() + RECORD_MS;
     for (; ; ) {
       const calls = await readAgyModelCalls(record);
-      if (!answered || (calls?.responses.at(-1)?.step ?? -1) > this.#provenStep || Date.now() >= until) return calls;
+      if (!answered || this.#showsAnswer(calls) || Date.now() >= until) return calls;
       await delay3(20);
     }
+  }
+  /** Whether a record of the worker's own conversation reaches the end of the turn that answered its last message. */
+  #showsAnswer(own) {
+    return own !== null && own.due === null && (own.responses.at(-1)?.step ?? -1) > this.#provenStep;
+  }
+  /**
+   * Whether the guard let through the call for the response a record still
+   * lacks: a `swarm` worker, which agy's reply does not wait for, can start a
+   * turn that is still running once agy has replied.
+   */
+  #dueLetThrough(conversation, own) {
+    const due = own?.due ?? null;
+    return due !== null && this.#passed.get(conversation)?.some((steps) => steps > due) === true;
   }
   async #judge({ conversation, invocation, steps, workspaces }, gone) {
     if (invocation > 0) return this.#letThrough(conversation, steps);
@@ -26562,7 +26608,8 @@ var AgyStripPreparer = class {
       await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
-      if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
+      if (error instanceof CapabilityStripUnsupportedError) throw found === "while-running" ? error.whileRunning() : error;
+      if (error instanceof AgySubstrateRefusedError && found === "before-dispatch") throw error;
       const reason = signal.aborted ? `it did not answer within ${timeoutMs}ms` : error instanceof Error ? error.message : String(error);
       throw new AgySubstrateRefusedError(`agy's tools and skills could not be read for a stripped worker${found === "while-running" ? ", which had started and gave no answer" : ""}: ${reason}`, error instanceof Error ? error : void 0);
     }
@@ -26661,6 +26708,9 @@ function unsupported(strip, detail, found) {
 }
 function refusedWhileRunning(detail) {
   return unsupported(["skills"], detail, "while-running");
+}
+function unreadable(record, error) {
+  return refusedWhileRunning(`agy's record of a conversation (${record}) could not be read, so nothing shows that the hook ran for its model calls: ` + (error instanceof Error ? error.message : String(error)));
 }
 function frontmatter(fields) {
   return `---
@@ -32062,19 +32112,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
     };
     const attempts = { target, ledger, chainRemains };
     let outcome;
-    if (turn.schema !== void 0) {
-      outcome = await this.#runSchemaAgent(
-        state.engine.name,
-        invocation,
-        { ...sharedOptions, schema: turn.schema },
-        agentId,
-        agentRecord,
-        attempts
-      );
-    } else {
-      outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    try {
+      if (turn.schema !== void 0) {
+        outcome = await this.#runSchemaAgent(
+          state.engine.name,
+          invocation,
+          { ...sharedOptions, schema: turn.schema },
+          agentId,
+          agentRecord,
+          attempts
+        );
+      } else {
+        outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+      }
+    } finally {
+      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     }
-    if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (outcome.status === "refused") {
       const refused2 = state.engineSession;
       state.engineSession = null;

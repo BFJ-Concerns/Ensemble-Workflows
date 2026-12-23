@@ -28,7 +28,7 @@ async function hookRunner(t: TestContext): Promise<(env: Record<string, string>,
   };
 }
 
-test("the hook lets a turn go on only where its judge says so, and asks only at the turn's first model call", async (t) => {
+test("the hook lets a turn go on only where its judge says so, and can stop it only at its first model call", async (t) => {
   const run = await hookRunner(t);
   const gate = new AgyTurnGate();
   t.after(() => gate.close());
@@ -49,7 +49,7 @@ test("a judge is told of every model call and how far the conversation had got",
   assert.deepEqual(calls, [0, 1].map((invocation) => ({ conversation: "c", invocation, steps: 7, workspaces: ["/work", "/work"] })));
 });
 
-test("a judge learns that the hook went before its answer, and not that it went after", async (t) => {
+test("a judge learns that the hook went before its answer, and not that it went after", { timeout: 10_000 }, async (t) => {
   const gate = new AgyTurnGate();
   t.after(() => gate.close());
   const signals: AbortSignal[] = [];

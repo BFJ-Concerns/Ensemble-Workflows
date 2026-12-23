@@ -47,6 +47,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (${JSON.stringify(mode)} === "silent-startup") ready();
       else send({ id: message.id, result: {} });
     }, 100);
+  } else if (message.method === "config/read") {
+    send({ id: message.id, result: { config: {}, origins: {} } });
   } else if (message.method === "thread/start") {
     send({ id: message.id, result: { thread: { id: "thread-" + ++thread } } });
   } else if (message.method === "turn/start") {

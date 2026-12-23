@@ -442,16 +442,23 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   async openThread(options: ThreadStartOptions): Promise<string> {
+    const cwd = options.cwd ?? this.cwd;
     const config = threadStartConfig(options);
-    const requestParams = {
-      cwd: options.cwd ?? this.cwd,
-      approvalPolicy: "never",
-      sandbox: "danger-full-access",
-      ephemeral: true,
-      ...(options.model !== undefined ? { model: options.model } : {}),
-      ...(config !== undefined ? { config } : {})
+    const start = async (developerInstructions?: string) => {
+      const requestParams = {
+        cwd,
+        approvalPolicy: "never",
+        sandbox: "danger-full-access",
+        ephemeral: true,
+        ...(options.model !== undefined ? { model: options.model } : {}),
+        ...(developerInstructions !== undefined ? { developerInstructions } : {}),
+        ...(config !== undefined ? { config } : {})
+      };
+      return { requestParams, result: await this.#request("thread/start", requestParams) };
     };
-    const result = await this.#request("thread/start", requestParams);
+    const { requestParams, result } = options.standingInstructions === undefined
+      ? await start()
+      : await this.#startInstructed(options.standingInstructions, cwd, start);
 
     const resultObject = asJsonObject(result);
     const directThreadId = resultObject?.threadId;
@@ -496,6 +503,49 @@ export class CodexAppServerTransport implements RuntimeTransport {
       message: "response did not contain result.thread.id or result.threadId",
       data: result
     });
+  }
+
+  /**
+   * Starts a thread whose developer instructions are the ones Codex's
+   * configuration gives it for `cwd`, then `standing`. `thread/start`'s field
+   * replaces the configured ones, so they are read first and sent with it.
+   *
+   * Codex marks a project it has not met as trusted when a thread starts
+   * there, and only then takes the project's own configuration. That can
+   * change what is configured, so where the first reading left a project's
+   * file out it is read again, and a thread started with other instructions
+   * is left unused for one that has them. No turn has been sent by then.
+   */
+  async #startInstructed<Started>(standing: string, cwd: string, start: (instructions: string) => Promise<Started>): Promise<Started> {
+    const before = await this.#configuredInstructions(cwd);
+    const withStanding = (configured: string | null) => configured === null ? standing : `${configured}\n\n${standing}`;
+    const started = await start(withStanding(before.instructions));
+    if (!before.projectLeftOut) return started;
+    const after = await this.#configuredInstructions(cwd);
+    return after.instructions === before.instructions ? started : start(withStanding(after.instructions));
+  }
+
+  /** The `developer_instructions` Codex's configuration files set for `cwd`, and whether Codex left a project's file out. */
+  async #configuredInstructions(cwd: string): Promise<{ instructions: string | null; projectLeftOut: boolean }> {
+    const { config, layers } = await this.#readConfiguration({ cwd, includeLayers: true });
+    const instructions = config.developer_instructions;
+    return {
+      instructions: typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null,
+      projectLeftOut: Array.isArray(layers) && layers.map(asJsonObject).some((layer) =>
+        asJsonObject(layer?.name)?.type === "project" && typeof layer?.disabledReason === "string")
+    };
+  }
+
+  async #readConfiguration(params: { cwd: string; includeLayers?: boolean }): Promise<{ config: JsonObject; origins: JsonObject | null; layers: unknown }> {
+    const result = asJsonObject(await this.#request("config/read", params));
+    const config = asJsonObject(result?.config);
+    if (config === null) {
+      throw new AppServerRequestError("config/read", {
+        code: "invalid_response",
+        message: "response omitted the configuration"
+      });
+    }
+    return { config, origins: asJsonObject(result?.origins), layers: result?.layers };
   }
 
   onTermination(listener: (error: Error) => void): () => void {
@@ -562,21 +612,13 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   async readThreadAgentSettings(threadId: string, cwd = this.cwd): Promise<CodexThreadAgentSettings> {
-    const [features, configuration] = await Promise.all([
+    const [features, { config, origins }] = await Promise.all([
       this.#requestEveryPage("experimentalFeature/list", { threadId }),
-      this.#request("config/read", { cwd })
+      this.#readConfiguration({ cwd })
     ]);
     const multiAgentV2 = features.map(asJsonObject).find((feature) => feature?.name === "multi_agent_v2")?.enabled;
-    const result = asJsonObject(configuration);
-    const config = asJsonObject(result?.config);
-    if (config === null) {
-      throw new AppServerRequestError("config/read", {
-        code: "invalid_response",
-        message: "response omitted the configuration"
-      });
-    }
     const agentsEnabled = asJsonObject(config.agents)?.enabled;
-    const layer = asJsonObject(asJsonObject(asJsonObject(result?.origins)?.["agents.enabled"])?.name)?.type;
+    const layer = asJsonObject(asJsonObject(origins?.["agents.enabled"])?.name)?.type;
     return {
       multiAgentV2: typeof multiAgentV2 === "boolean" ? multiAgentV2 : null,
       agentsEnabled:
@@ -1947,8 +1989,8 @@ function parseRpcMessage(line: string): RpcMessage | null {
 /**
  * The `thread/start` config overlay: the dispatch's capability-stripping
  * overlay plus the requested effort as `model_reasoning_effort`. Built only
- * when a dispatch asks for either, so a plain worker's thread/start stays
- * byte-identical to the machine's own defaults.
+ * when a dispatch asks for either, so a plain worker's thread keeps the
+ * machine's own configuration.
  */
 function threadStartConfig(options: ThreadStartOptions): Record<string, unknown> | undefined {
   if (options.threadConfig === undefined && options.effort === undefined) {

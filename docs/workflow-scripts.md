@@ -618,6 +618,15 @@ model each model request went to, recorded as `provider/model`, and its
 `resolved_effort` is the level a request reports as effective, `null` while
 every request reports it as `unknown`.
 
+A Codex worker gets Ensemble's standing instructions apart from its task, as
+developer instructions (`thread/start`'s `developerInstructions`), once for its
+thread, so a held session's later turns and its retries on that thread do not
+repeat them. They are [the ones a Claude worker gets](#claude-opening-delivery).
+Any `developer_instructions` that Codex's own configuration sets for the
+worker's directory, the project's included where Codex trusts it, come first and
+still hold. Ensemble reads them from Codex (`config/read`) before it opens the
+thread, and a configuration Codex cannot read fails the attempt.
+
 Ensemble sends Codex a copy of the schema as `turn/start.outputSchema`.
 In that copy, Ensemble adds every key from `properties` to `required`,
 including in nested objects. Ensemble validates the reply against the
@@ -1778,8 +1787,9 @@ gone.
 
 Codex has the same rule: an app-server that never started, or is already gone
 when a thread is opened, refuses the dispatch with
-`CodexSubstrateRefusedError`. A `thread/start` that the running server
-rejects, such as for an unknown model, is the attempt's own failure.
+`CodexSubstrateRefusedError`. A `config/read` or `thread/start` that the
+running server rejects, such as for a configuration file it cannot read or an
+unknown model, is the attempt's own failure.
 
 ### Claude background tasks
 
@@ -1966,7 +1976,10 @@ signed in to, and the `agy` binary is found on the worker environment's
     or 422 whose words or name refuse the credential itself.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
-    the runtime knows on every engine, such as a refused sign-in.
+    the runtime knows on every engine, such as a refused sign-in. Where
+    the log gives a status, words that only speak of a credential, such as
+    `Your API key is missing the required permissions for this model`, are
+    not one.
 
   A notice can leave out the provider's status and the name of its error, as
   it does for a model gateway's JSON error. Ensemble reads both from the log

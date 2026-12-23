@@ -602,6 +602,12 @@ export interface ThreadStartOptions {
    */
   effort?: string;
   /**
+   * What the thread's worker is told apart from its turns' prompts, given
+   * once for the thread. Sent as `developerInstructions`, after any
+   * `developer_instructions` Codex's own configuration sets for `cwd`.
+   */
+  standingInstructions?: string;
+  /**
    * Per-thread configuration overlay, sent as `thread/start`'s `config`
    * field. The app server applies it over the machine's own `config.toml`
    * for this one thread — sibling threads on the same process are
@@ -609,8 +615,8 @@ export interface ThreadStartOptions {
    * directions. The Codex capability-stripping route rides this
    * (`agents` turns off Codex's agent tools; `skills` disables bundled
    * skills and denies every name from the app-server's stabilised discovery
-   * result); it is sent only when a dispatch asks for it, so an unstripped worker's thread/start stays byte-identical
-   * and keeps the machine's own default tool surface.
+   * result); it is sent only when a dispatch asks for it, so an unstripped
+   * worker keeps the machine's own default tool surface.
    */
   threadConfig?: Record<string, unknown>;
 }

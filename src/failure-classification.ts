@@ -167,10 +167,13 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return { kind: "effort-rejected", message: failure.message };
   }
   // An explicit status outranks incidental error words in a gateway message.
-  // agy's notice is read for them whatever status its log gives.
-  const authentication = status != null && engine !== "agy" ? status === 401 :
-    status === 401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-    /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication|\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message);
+  // agy's notice can refuse a credential under a server error's status, so
+  // there its words count where they name a 401 or refuse the credential.
+  const names401 = /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication/i.test(failure.message);
+  const authentication = status === 401 || (status != null
+    ? engine === "agy" && isServerErrorStatus(status) && (names401 || saysCredentialRefused(evidence))
+    : names401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
+      /\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message));
   if (authentication) {
     return authenticationFailure(evidence);
   }

@@ -32,6 +32,7 @@ import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.
 import type { EngineAdapter, EngineAttemptResult } from "../../src/engines.js";
 import type { OpenCodeRunner } from "../../src/opencode-engine.js";
 import type { FallbackTarget, RuntimeTransport, ThreadStartOptions, TurnResult, TurnStartOptions } from "../../src/types.js";
+import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 
 const ignoreAttemptStart: RunRecordWriter["recordAttemptStart"] = async () => undefined;
 const ignoreAttemptEnd: RunRecordWriter["recordAttemptEnd"] = async () => undefined;
@@ -168,6 +169,8 @@ test("a codex session holds one thread across turns, and each turn rides it", as
   // thread/start (whose answer confirms the served level), the model pin
   // rides every turn as well.
   assert.equal(transport.openedThreads[0]?.effort, "low");
+  // The thread holds the standing instructions, so neither turn's prompt does.
+  assert.equal(transport.openedThreads[0]?.standingInstructions, WORKER_STANDING_INSTRUCTIONS);
   for (const turn of transport.turns) {
     assert.equal(turn.options.model, "gpt-5.6-terra");
   }

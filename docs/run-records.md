@@ -1103,7 +1103,10 @@ The fields present throughout a record's lifetime are:
     manager did not report the scope's processes; the process group's
     membership could not be read; or the command was cut short where no
     scope held it, so a process it had started outside its process group
-    was never visible. `reason` is a description, not a fixed vocabulary.
+    was never visible. An opencode 2 session whose turn was cut off, and
+    which could not be deleted, is listed here too, even when the run's own
+    ending cut it short: `owner` names the session and `reason` gives the
+    command that clears it. `reason` is a description, not a fixed vocabulary.
     The key is absent when the attempt has
     no such stop. It does not change the attempt's `status` or the run's
     outcome. A command the run's own ending cut short is reported by the
@@ -1145,7 +1148,12 @@ The fields present throughout a record's lifetime are:
   `<engine>.model-not-found`. Both keep the engine's
   diagnostic and add a recovery step to `failure.message`. An explicit
   provider HTTP 401 remains `authentication-failure` when the
-  retry-promise bound of Codex or opencode wraps that diagnostic. `rule` names
+  retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
+  opencode worker, whose credential may have been withheld, an HTTP 403 or 407
+  is one too, and so is any other refusal that speaks of a credential, save an
+  exhausted allowance or a rate limit. Every other failure of a lean opencode run,
+  its deadline included, keeps its kind and rule and ends with the advice to
+  drop `lean`, save a failed tool, a refused variant and a whitespace stream. `rule` names
   the classifier rule that matched (see
   [Failure classification rules](#failure-classification-rules)) and is `null`
   only when no rule recognised the diagnostic — a sign that an engine's error wording is not

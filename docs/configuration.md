@@ -270,7 +270,10 @@ descendants that left the group cannot be confirmed stopped.
 Stopping a scope ends every process in it, including one a worker started in
 a session of its own or one reparented away from the worker. Each scope gets
 SIGTERM, then SIGKILL two seconds later, and three more seconds to be seen
-empty. The run reads the scope's own cgroup to confirm that nothing is left.
+empty. An opencode 2 worker is first given up to five seconds to cancel its
+turn (see
+[Stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers)).
+The run reads the scope's own cgroup to confirm that nothing is left.
 A scope still holding processes after that, or one the user manager would not
 report on, is a teardown failure: stderr names the unit and what was
 observed, and the run ends `failed` (see

@@ -33,7 +33,8 @@ function opencode(answer: (env: NodeJS.ProcessEnv) => Promise<{ documents?: unkn
 }
 
 function launch(request: Partial<OpenCodeLaunchRequest> & Pick<OpenCodeLaunchRequest, "run">) {
-  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree", ...request });
+  return prepareOpenCode2Launch({ env: {}, strip: [], lean: false, providerModel, cwd: "/work/a tree",
+    serve: async () => assert.fail("opencode 2 answers for itself"), ...request });
 }
 
 /** opencode's own resolution: the global rules, then the agent's. */
@@ -144,7 +145,9 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
     run: opencode(async (probe) => {
       if (probe.OPENCODE_CONFIG_DIR === undefined) return operatorAnswer(probe);
       const file = path.join(probe.OPENCODE_CONFIG_DIR!, "opencode.json");
-      const profile = JSON.parse(await readFile(file, "utf8")) as JsonObject & { agents: Record<string, Agent> };
+      const profile = {
+        ...JSON.parse(await readFile(file, "utf8")), ...JSON.parse(await readFile(`${file}c`, "utf8"))
+      } as JsonObject & { agents: Record<string, Agent> };
       return {
         documents: [{ type: "document", path: file, info: profile }],
         agents: [{ ...profile.agents.build!, id: "build" }]
@@ -153,10 +156,13 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
   });
   const directory = prepared.env.OPENCODE_CONFIG_DIR!;
   const file = path.join(directory, "opencode.json");
-  const text = await readFile(file, "utf8");
+  const settings = await readFile(file, "utf8");
+  const text = await readFile(`${file}c`, "utf8");
   assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal((await stat(`${file}c`)).mode & 0o777, 0o600);
+  assert.doesNotMatch(settings, /file:key|identities/, "what can hold a credential stays out of the named file");
   assert.doesNotMatch(text, /\{file:/, "a value opencode already resolved must not be expanded again");
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual({ ...JSON.parse(settings), ...JSON.parse(text) }, {
     providers: { gateway: { settings: { baseURL: "https://example.invalid", apiKey: "a {file:key}" }, models: {
       proof: { cost: [{ input: 1 }], variants: [{ id: "low", body: { a: 1, b: 2 } }, { id: "high" }] },
       variants: { name: "V" }

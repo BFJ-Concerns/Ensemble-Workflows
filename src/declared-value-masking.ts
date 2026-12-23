@@ -25,6 +25,8 @@ export function maskDeclaredValues<T>(engine: EngineName, value: T, evidence: "f
 
 interface Masking {
   pattern: RegExp;
+  /** The values no ordinary identifier would hold, which are replaced inside one too; null where there are none. */
+  unmistakable: RegExp | null;
   markers: ReadonlyMap<string, string>;
 }
 
@@ -34,10 +36,21 @@ const SHORTEST_IN_TRANSCRIPTS = 4;
 /** The length from which a likely credential is replaced inside a longer word, and not only standing by itself. */
 const DISTINCTIVE_LENGTH = 8;
 
-/** The fields by which records are told apart and models identified. A provider does not quote a key in one. */
+/** The length from which a likely credential is unmistakable though it holds no digit. */
+const UNMISTAKABLE_LENGTH = 16;
+
+/**
+ * The fields by which records are told apart. A declared value can be the
+ * very word one holds (`result`), so an identifier there loses only an
+ * unmistakable key. Anything else in one is a provider's text.
+ */
 const STRUCTURAL_FIELDS: ReadonlySet<string> = new Set([
-  "type", "subtype", "method", "status", "role", "kind", "code", "name", "reason", "model", "modelID", "providerID",
-  "resolvedModel", "resolvedEffort", "engine", "source", "filename", "format"
+  "type", "subtype", "method", "status", "role", "kind", "code", "name", "reason", "source"
+]);
+
+/** The fields that say what ran, whose value can also be a declared setting, such as a model's name. */
+const IDENTITY_FIELDS: ReadonlySet<string> = new Set([
+  "model", "modelID", "providerID", "resolvedModel", "resolvedEffort", "engine", "filename", "format"
 ]);
 
 const maskings = new Map<string, { readings: number; masking: Masking | null }>();
@@ -48,6 +61,7 @@ function maskingFor(engine: EngineName, evidence: "failed" | "transcript"): Mask
   if (kept?.readings === readings.size) return kept.masking;
   const markers = new Map<string, string>();
   const distinctive = new Set<string>();
+  const unmistakable = new Set<string>();
   // The engine's own entries last, so that its entry names a value several engines share.
   for (const own of [false, true]) {
     for (const reading of readings.values()) {
@@ -58,22 +72,36 @@ function maskingFor(engine: EngineName, evidence: "failed" | "transcript"): Mask
         const once = JSON.stringify(plain).slice(1, -1);
         for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {
           markers.set(form, `<${reading.entry}>`);
-          if (reading.likely && plain.length >= DISTINCTIVE_LENGTH) distinctive.add(form);
+          if (!reading.likely || plain.length < DISTINCTIVE_LENGTH) continue;
+          distinctive.add(form);
+          if (plain.length >= UNMISTAKABLE_LENGTH || /\d/.test(plain)) unmistakable.add(form);
         }
       }
     }
   }
-  const forms = [...markers.keys()].sort((a, b) => b.length - a.length).map((form) => {
-    const literal = form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  const longestFirst = [...markers.keys()].sort((a, b) => b.length - a.length);
+  const literalOf = (form: string) => form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  const forms = longestFirst.map((form) => {
+    const literal = literalOf(form);
     return distinctive.has(form) ? literal : `(?<![A-Za-z0-9_])${literal}(?![A-Za-z0-9_])`;
   });
-  const masking = forms.length === 0 ? null : { pattern: new RegExp(forms.join("|"), "g"), markers };
+  const masking = forms.length === 0 ? null : {
+    pattern: new RegExp(forms.join("|"), "g"),
+    unmistakable: unmistakable.size === 0 ? null :
+      new RegExp(longestFirst.filter((form) => unmistakable.has(form)).map(literalOf).join("|"), "g"),
+    markers
+  };
   maskings.set(`${engine} ${evidence}`, { readings: readings.size, masking });
   return masking;
 }
 
 function maskText(text: string, { pattern, markers }: Masking): string {
   return text.replace(pattern, (form) => markers.get(form) ?? form);
+}
+
+/** An identifier loses only a key that cannot be the identifier itself. */
+function maskIdentifier(text: string, { unmistakable, markers }: Masking): string {
+  return unmistakable === null ? text : text.replace(unmistakable, (form) => markers.get(form) ?? form);
 }
 
 /** JSON, whole or one value to a line, is masked as data, so that its structure survives. */
@@ -126,10 +154,14 @@ function mask(value: unknown, masking: Masking, seen: Map<object, unknown>): unk
   if (prototype !== Object.prototype && prototype !== null) return value;
   const copy: Record<string, unknown> = {};
   seen.set(value, copy);
-  for (const [key, item] of Object.entries(value)) copy[key] = maskField(key, item, masking, seen);
+  for (const [key, item] of Object.entries(value)) copy[maskIdentifier(key, masking)] = maskField(key, item, masking, seen);
   return copy;
 }
 
 function maskField(key: string, value: unknown, masking: Masking, seen: Map<object, unknown>): unknown {
-  return typeof value === "string" && STRUCTURAL_FIELDS.has(key) ? value : mask(value, masking, seen);
+  if (typeof value === "string") {
+    if (IDENTITY_FIELDS.has(key) && !/\s/.test(value)) return value;
+    if (STRUCTURAL_FIELDS.has(key) && /^[\w./@-]*$/.test(value)) return maskIdentifier(value, masking);
+  }
+  return mask(value, masking, seen);
 }

@@ -31833,6 +31833,7 @@ function maskDeclaredValues(engine, value, evidence) {
 }
 var SHORTEST_IN_TRANSCRIPTS = 4;
 var DISTINCTIVE_LENGTH = 8;
+var UNMISTAKABLE_LENGTH = 16;
 var STRUCTURAL_FIELDS = /* @__PURE__ */ new Set([
   "type",
   "subtype",
@@ -31843,13 +31844,15 @@ var STRUCTURAL_FIELDS = /* @__PURE__ */ new Set([
   "code",
   "name",
   "reason",
+  "source"
+]);
+var IDENTITY_FIELDS = /* @__PURE__ */ new Set([
   "model",
   "modelID",
   "providerID",
   "resolvedModel",
   "resolvedEffort",
   "engine",
-  "source",
   "filename",
   "format"
 ]);
@@ -31860,6 +31863,7 @@ function maskingFor(engine, evidence) {
   if (kept?.readings === readings2.size) return kept.masking;
   const markers = /* @__PURE__ */ new Map();
   const distinctive = /* @__PURE__ */ new Set();
+  const unmistakable = /* @__PURE__ */ new Set();
   for (const own of [false, true]) {
     for (const reading of readings2.values()) {
       if (reading.engine === engine !== own || evidence === "transcript" && !reading.likely) continue;
@@ -31868,21 +31872,32 @@ function maskingFor(engine, evidence) {
         const once = JSON.stringify(plain).slice(1, -1);
         for (const form of [plain, once, JSON.stringify(once).slice(1, -1)]) {
           markers.set(form, `<${reading.entry}>`);
-          if (reading.likely && plain.length >= DISTINCTIVE_LENGTH) distinctive.add(form);
+          if (!reading.likely || plain.length < DISTINCTIVE_LENGTH) continue;
+          distinctive.add(form);
+          if (plain.length >= UNMISTAKABLE_LENGTH || /\d/.test(plain)) unmistakable.add(form);
         }
       }
     }
   }
-  const forms = [...markers.keys()].sort((a, b) => b.length - a.length).map((form) => {
-    const literal2 = form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  const longestFirst = [...markers.keys()].sort((a, b) => b.length - a.length);
+  const literalOf = (form) => form.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  const forms = longestFirst.map((form) => {
+    const literal2 = literalOf(form);
     return distinctive.has(form) ? literal2 : `(?<![A-Za-z0-9_])${literal2}(?![A-Za-z0-9_])`;
   });
-  const masking = forms.length === 0 ? null : { pattern: new RegExp(forms.join("|"), "g"), markers };
+  const masking = forms.length === 0 ? null : {
+    pattern: new RegExp(forms.join("|"), "g"),
+    unmistakable: unmistakable.size === 0 ? null : new RegExp(longestFirst.filter((form) => unmistakable.has(form)).map(literalOf).join("|"), "g"),
+    markers
+  };
   maskings.set(`${engine} ${evidence}`, { readings: readings2.size, masking });
   return masking;
 }
 function maskText(text, { pattern, markers }) {
   return text.replace(pattern, (form) => markers.get(form) ?? form);
+}
+function maskIdentifier(text, { unmistakable, markers }) {
+  return unmistakable === null ? text : text.replace(unmistakable, (form) => markers.get(form) ?? form);
 }
 function maskString(text, masking) {
   const masked = maskText(text, masking);
@@ -31927,11 +31942,15 @@ function mask(value, masking, seen) {
   if (prototype !== Object.prototype && prototype !== null) return value;
   const copy = {};
   seen.set(value, copy);
-  for (const [key, item] of Object.entries(value)) copy[key] = maskField(key, item, masking, seen);
+  for (const [key, item] of Object.entries(value)) copy[maskIdentifier(key, masking)] = maskField(key, item, masking, seen);
   return copy;
 }
 function maskField(key, value, masking, seen) {
-  return typeof value === "string" && STRUCTURAL_FIELDS.has(key) ? value : mask(value, masking, seen);
+  if (typeof value === "string") {
+    if (IDENTITY_FIELDS.has(key) && !/\s/.test(value)) return value;
+    if (STRUCTURAL_FIELDS.has(key) && /^[\w./@-]*$/.test(value)) return maskIdentifier(value, masking);
+  }
+  return mask(value, masking, seen);
 }
 
 // src/runtime.ts

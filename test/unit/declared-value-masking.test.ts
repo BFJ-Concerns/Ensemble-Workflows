@@ -126,6 +126,26 @@ test("the key in a configuration given as JSON is masked, and the words of a set
     "<worker_environment.opencode.OPENCODE_CONFIG_CONTENT> @ai-sdk/openai-compatible {env:OTHER} RESOURCE_EXHAUSTED");
 });
 
+test("a key quoted in any field of a provider's JSON is masked, and a record's own names are not", () => {
+  const key = "kept-with-the-gateway-1";
+  for (const engine of ["codex", "claude", "opencode", "agy", "zcode"] as const) {
+    readWorkerVariables(engine, { FIELD_KEY: key, BRIEF_KEY: "brf7", WORD_KEY: "provider" });
+    const [marker, brief] = [`<worker_environment.${engine}.FIELD_KEY>`, `<worker_environment.${engine}.BRIEF_KEY>`];
+    for (const field of ["type", "subtype", "method", "status", "role", "kind", "code", "name", "reason", "source", "model", "engine", "param", "detail"]) {
+      for (const evidence of ["failed", "transcript"] as const) {
+        const body = JSON.stringify({ error: { [field]: `Rejected key ${key}, not brf7` } });
+        const masked = maskDeclaredValues(engine, { data: { responseBody: body }, line: JSON.stringify({ responseBody: body }) }, evidence);
+        const expected = JSON.stringify({ error: { [field]: `Rejected key ${marker}, not ${brief}` } });
+        assert.deepEqual(masked, { data: { responseBody: expected }, line: JSON.stringify({ responseBody: expected }) }, `${engine} ${field}`);
+      }
+    }
+    for (const field of ["code", "reason", "name"]) assert.deepEqual(maskDeclaredValues(engine, { [field]: key }, "failed"), { [field]: marker });
+    assert.deepEqual(maskDeclaredValues(engine, { [key]: "rejected" }, "failed"), { [marker]: "rejected" });
+    const own = { type: "provider", kind: "provider-run-error", engine, model: "provider/brf7", provider: 1 };
+    assert.deepEqual(maskDeclaredValues(engine, own, "failed"), own);
+  }
+});
+
 test("masking leaves the structure of JSON whole, and a transcript the words of an ordinary setting", () => {
   readWorkerVariables("zcode", { LEVEL: "assistant", GATEWAY_KEY: "result" });
   const line = JSON.stringify({ type: "result", role: "assistant", result: 'said "result"', model: "result" });

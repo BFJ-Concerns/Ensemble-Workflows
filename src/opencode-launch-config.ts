@@ -4,6 +4,7 @@ import path from "node:path";
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError, LeanStartUnsupportedError } from "./errors.js";
 import { list, object, parseObject } from "./opencode-json.js";
+import { passedOverAccount } from "./opencode-passed-over-configuration.js";
 import { createOpenCodeLeanProfile } from "./opencode-lean-profile.js";
 import type { JsonObject } from "./types.js";
 
@@ -16,7 +17,7 @@ export interface OpenCodeLaunchConfig {
 }
 
 /** What opencode answered one command or request, or how that failed, worded for the operator and free of what a configuration holds. */
-export type OpenCodeAnswer = { stdout: string } | { failure: string };
+export type OpenCodeAnswer = { stdout: string; stderr?: string } | { failure: string };
 
 export interface OpenCodeLaunchRequest {
   env: NodeJS.ProcessEnv;
@@ -31,28 +32,44 @@ export interface OpenCodeLaunchRequest {
   serve: (request: string, env: NodeJS.ProcessEnv) => Promise<OpenCodeAnswer>;
 }
 
-/** Refuse the worker before its prompt is sent, naming what it asked for. */
-export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string): never {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0]!, detail);
+/**
+ * Refuse the worker before its prompt is sent, naming what it asked for.
+ * `advice` replaces the refusal's own, which is to take that request away.
+ */
+export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string, advice?: string): never {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
+  throw new CapabilityStripUnsupportedError("opencode", strip[0]!, detail, advice);
 }
+
+/** An ordinary worker can meet the same fault, so no change to the call is offered as its remedy. */
+const NO_CALL_CHANGE_HELPS = "";
 
 /** The text of an answer. A command that failed refuses the worker with how it ended. */
 export function openCodeAnswerText(request: OpenCodeLaunchRequest, answer: OpenCodeAnswer): string {
-  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
 }
 
-/** Refuse a lean worker whose model is not in what `opencode models` lists under its isolated configuration. */
-export function requireListedModel(request: OpenCodeLaunchRequest, listing: OpenCodeAnswer): void {
+/**
+ * Refuse a lean worker whose model is not in what `opencode models` lists
+ * under its isolated configuration. `passedOver` names the configuration
+ * files opencode could not parse, on a release that carries on without them.
+ */
+export async function requireListedModel(
+  request: OpenCodeLaunchRequest, listing: OpenCodeAnswer, passedOver: () => Promise<readonly string[]> = async () => []
+): Promise<void> {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
     refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, ` +
-      `because opencode's model listing failed: ${listing.failure}`);
+      `because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
-  refuseOpenCodeLaunch(request, `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. ` +
-    "That configuration leaves out a provider, model or credential that only the project's opencode configuration or an external plugin supplies. " +
-    "If an ordinary worker cannot reach the model either, the provider may no longer offer it, have no credential, or be turned off in opencode's configuration");
+  const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
+  const files = await passedOver();
+  if (files.length > 0) refuseOpenCodeLaunch(request, unreached + passedOverAccount(files), NO_CALL_CHANGE_HELPS);
+  refuseOpenCodeLaunch(request, unreached +
+    "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; " +
+    "or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, " +
+    "or is defined in a configuration file opencode could not read", "Removing the lean request helps only in the first case.");
 }
 
 /** Whether a permission rule's pattern (`*` and `?` wildcards) covers a tool. */
@@ -141,7 +158,7 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
     }
     verifyStrips(resolved, strip);
     // Asked for one provider, opencode fails where it has none of that name, as it does for any other fault.
-    requireListedModel(options, await run(["models"], isolated));
+    await requireListedModel(options, await run(["models"], isolated));
     return { env: isolated, close };
   } catch (error) {
     await close();

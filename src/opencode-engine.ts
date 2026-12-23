@@ -15,11 +15,12 @@ import {
   partialWorkerTextOf,
   workerExitStatusOf
 } from "./errors.js";
-import { openCodeCommandFailure } from "./opencode-command-failure.js";
+import { openCodeCommandFailure, openCodeConfigurationFault } from "./opencode-command-failure.js";
 import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { object } from "./opencode-json.js";
+import { passedOverAccount, passedOverConfigurations } from "./opencode-passed-over-configuration.js";
 import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
 import type { SubagentSessions } from "./opencode-subagent-sessions.js";
 import { addUsage, subtractUsage } from "./usage-summary.js";
@@ -87,6 +88,8 @@ export interface OpenCodeRunResult extends StreamedCommandResult {
    * turn, and when its private server died, which leaves the turn open.
    */
   turnMayBeOpen?: boolean;
+  /** The configuration files opencode could not parse and carried on without, asked for where the run failed for want of its model. */
+  passedOverConfigurations?: string[];
 }
 
 export interface OpenCodeEngineInvocationOptions {
@@ -233,7 +236,9 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
         const { openTurns } = release;
         if (openTurns === undefined || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
-        return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
+        if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
+        const passedOver = modelUnavailable(result.stdout) ? await this.#passedOverConfigurations(release, cwd, options, launch.env) : [];
+        return { ...result, turnMayBeOpen: true, ...(passedOver.length === 0 ? {} : { passedOverConfigurations: passedOver }) };
       } finally {
         // The run's result names a session that may need deleting, so it is
         // not lost to a profile that stays. A later launcher sweeps that up.
@@ -243,6 +248,20 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       if (signal?.aborted) return stoppedBeforeLaunch();
       this.#forgetRelease();
       throw error;
+    }
+  }
+
+  /** The files opencode carried on without under a worker's environment; none where it does not say. */
+  async #passedOverConfigurations(
+    release: OpenCodeRelease, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv
+  ): Promise<string[]> {
+    if (release.configurationLogArguments === undefined) return [];
+    try {
+      const read = await this.#answer(release.configurationLogArguments(cwd), cwd, supervision, env, undefined);
+      return "failure" in read ? [] : passedOverConfigurations(read.stderr ?? "");
+    } catch {
+      // The worker has already failed, and its failure stands without this.
+      return [];
     }
   }
 
@@ -365,7 +384,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   ): Promise<OpenCodeAnswer> {
     const result = await this.#command(args, cwd, supervision, env);
     return result.exitCode === 0 && result.deadlineExpired !== true
-      ? { stdout: result.stdout }
+      ? { stdout: result.stdout, stderr: result.stderr }
       : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
 
@@ -696,7 +715,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
           kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
           message: reportedFailure === null
             ? openCodeFailureMessage(run, parsedRun.events)
-            : `opencode run failed: ${reportedFailure.message}`
+            : `opencode run failed: ${reportedFailure.message}` +
+              (run.passedOverConfigurations === undefined ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`)
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -1183,7 +1203,8 @@ function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[]): stri
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  const stderr = run.stderr.trim();
+  // opencode 1 prints a configuration file it cannot parse whole, keys included.
+  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
@@ -1217,6 +1238,11 @@ function streamedFailure(events: unknown[]): OpenCodeReportedFailure | null {
 
 function lastRetriedError(events: unknown[]): OpenCodeReportedFailure | null {
   return errorFromEvent(events.findLast(isRetryEvent));
+}
+
+/** Whether a run failed because opencode 2 knows no such model, as where the file that defines it was passed over. */
+function modelUnavailable(stdout: string): boolean {
+  return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
 }
 
 /**

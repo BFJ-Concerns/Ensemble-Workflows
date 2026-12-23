@@ -934,11 +934,17 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   its models there and yours was not among them: only the project's
   configuration or an external plugin supplies its provider, definition or
   credential, or no opencode worker can reach it, because the provider no
-  longer offers it, has no credential or is turned off. opencode 2 passes
-  over a configuration file it cannot parse, and any provider in it.
+  longer offers it, has no credential or is turned off, or because opencode
+  could not read the configuration file that defines it.
+  opencode 1 stops at a configuration file it cannot parse. opencode 2 carries
+  on without it, and without any provider in it, and says so only in its log.
+  Ensemble reads that log where opencode 2 lacks a worker's model, so on both
+  releases the refusal of a lean start, or the failed attempt of any other
+  worker, names the file. Correct the file: a change to the call does not help.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
   a lean start, the refusal names the command and its exit code, signal or
-  deadline. Where the command's standard error begins with an opening known to
+  deadline, and does not advise dropping `lean` or the strip, since an ordinary
+  worker can meet the same fault. Where the command's standard error begins with an opening known to
   hold nothing from your configuration, such as the file that is not valid
   JSON, the refusal shows that opening and does not mention any text after it.
   Any other text there is withheld whole, since opencode can print a

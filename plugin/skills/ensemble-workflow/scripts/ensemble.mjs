@@ -14606,17 +14606,15 @@ var EffortBoundsUnservedError = class extends AgentOptionRejectedError {
   }
 };
 var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, detail) {
-    super(
-      `the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. Remove the lean request, or use an engine that can withhold the operator's context.`
-    );
+  /** `advice` is the refusal's last sentence; empty where nothing the author could change in the call would help. */
+  constructor(engine, detail, advice = "Remove the lean request, or use an engine that can withhold the operator's context.") {
+    super(`the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
   }
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  constructor(engine, capability, detail) {
-    super(
-      `the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. Remove the strip request, or use an engine that can enforce it.`
-    );
+  /** `advice` is as for `LeanStartUnsupportedError`. */
+  constructor(engine, capability, detail, advice = "Remove the strip request, or use an engine that can enforce it.") {
+    super(`the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
     this.engine = engine;
     this.capability = capability;
     this.detail = detail;
@@ -28697,9 +28695,12 @@ function collectProcess(command, startedAt, options) {
 }
 
 // src/opencode-command-failure.ts
-var SAFE_OPENINGS = [
+var CONFIGURATION_FAULTS = [
   /^Config file at .+? is not valid JSON\(C\)/,
-  /^Configuration is invalid at .+?(?=: |$)/,
+  /^Configuration is invalid at .+?(?=: |$)/
+];
+var SAFE_OPENINGS = [
+  ...CONFIGURATION_FAULTS,
   // A system call that failed: `ENOTDIR: not a directory, mkdir '/home/a/.local/share/opencode'`.
   /^E[A-Z0-9]+: [a-z -]+, [a-z]+ '[^']+'/,
   // The same on opencode 2: `PlatformError: BadResource: FileSystem.makeDirectory (/home/a/.local/share/opencode/log)`.
@@ -28708,8 +28709,14 @@ var SAFE_OPENINGS = [
   /^HTTP \d{3}\b/
 ];
 function safeOpenCodeAccount(stderr) {
+  return openingOf(stderr, SAFE_OPENINGS);
+}
+function openCodeConfigurationFault(stderr) {
+  return openingOf(stderr, CONFIGURATION_FAULTS);
+}
+function openingOf(stderr, openings) {
   const line = stripVTControlCharacters2(stderr).trimStart().split(/\r?\n/, 1)[0].replace(/^Error: /, "");
-  for (const opening of SAFE_OPENINGS) {
+  for (const opening of openings) {
     const account = opening.exec(line)?.[0];
     if (account !== void 0) return account;
   }
@@ -28836,24 +28843,55 @@ function resolvedConfigText(config) {
   return JSON.stringify(config).replace(/\{(?=(?:env|file):)/g, "\\u007b");
 }
 
+// src/opencode-passed-over-configuration.ts
+function configurationLogArguments(cwd) {
+  return ["--standalone", "--print-logs", "api", "get", configurationRequest(cwd)];
+}
+function configurationRequest(cwd) {
+  return `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+}
+var REJECTED_DOCUMENT = /\bsource=("(?:[^"\\]|\\.)*"|\S+) path=\$ kind=\S+ action="rejected /;
+function passedOverConfigurations(log) {
+  const sources = log.split(/\r?\n/).flatMap((line) => {
+    const source = REJECTED_DOCUMENT.exec(line)?.[1];
+    return source === void 0 ? [] : [unquoted(source)];
+  });
+  return [...new Set(sources)];
+}
+function unquoted(value) {
+  if (!value.startsWith('"')) return value;
+  try {
+    return String(JSON.parse(value));
+  } catch {
+    return value;
+  }
+}
+function passedOverAccount(files) {
+  return `opencode could not parse ${files.join(" or ")} and carried on without what is defined there, which can include the model's provider; correct that configuration first`;
+}
+
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
 import path24 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
-function refuseOpenCodeLaunch({ lean, strip }, detail) {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail);
+function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
+  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail, advice);
 }
+var NO_CALL_CHANGE_HELPS = "";
 function openCodeAnswerText(request, answer) {
-  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
 }
-function requireListedModel(request, listing) {
+async function requireListedModel(request, listing, passedOver = async () => []) {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
-    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`);
+    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
-  refuseOpenCodeLaunch(request, `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. That configuration leaves out a provider, model or credential that only the project's opencode configuration or an external plugin supplies. If an ordinary worker cannot reach the model either, the provider may no longer offer it, have no credential, or be turned off in opencode's configuration`);
+  const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
+  const files = await passedOver();
+  if (files.length > 0) refuseOpenCodeLaunch(request, unreached + passedOverAccount(files), NO_CALL_CHANGE_HELPS);
+  refuseOpenCodeLaunch(request, unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read", "Removing the lean request helps only in the first case.");
 }
 function permissionPatternCovers(pattern, tool) {
   const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
@@ -28925,7 +28963,7 @@ async function prepareOpenCode1Launch(options) {
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips(resolved, strip);
-    requireListedModel(options, await run(["models"], isolated));
+    await requireListedModel(options, await run(["models"], isolated));
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -29031,7 +29069,7 @@ async function prepareOpenCode2Launch(options) {
     const text = openCodeAnswerText(options, await options.run(["--standalone", ...args], environment));
     return parseList(text) ?? refuse(`opencode was asked for its ${what} and succeeded, but what it printed is not a JSON list`);
   };
-  const configPath = `/api/config?${new URLSearchParams({ "location[directory]": cwd })}`;
+  const configPath = configurationRequest(cwd);
   const readDocuments = async (environment) => (await read(["api", "get", configPath], environment, "configuration")).filter(isObject3).filter((entry) => entry.type === "document");
   const readAgents = async (environment) => {
     const agents2 = (await read(["debug", "agents"], environment, "agents")).filter(isObject3).flatMap(({ id, mode, hidden, permissions }) => typeof id === "string" ? [{ id, mode, hidden, permissions: list(permissions) }] : []);
@@ -29104,7 +29142,10 @@ async function prepareOpenCode2Launch(options) {
       refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
     }
     verifyStrips2(isolatedAgents, strip);
-    requireListedModel(options, models);
+    await requireListedModel(options, models, async () => {
+      const read2 = await options.run(configurationLogArguments(cwd), env);
+      return "failure" in read2 ? [] : passedOverConfigurations(read2.stderr ?? "");
+    });
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -29255,6 +29296,7 @@ var OPENCODE_2 = {
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],
+  configurationLogArguments,
   subagentSessions: openCode2SubagentSessions,
   openTurns: {
     // Told to end, opencode 2.6.7 exits in under a second, a running shell
@@ -29345,7 +29387,9 @@ var OpenCodeCliRunner = class {
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
         const { openTurns } = release;
         if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
-        return result.exitCode === null || stopped ? { ...result, turnLeftOpen: true } : { ...result, turnMayBeOpen: true };
+        if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
+        const passedOver = modelUnavailable(result.stdout) ? await this.#passedOverConfigurations(release, cwd, options, launch.env) : [];
+        return { ...result, turnMayBeOpen: true, ...passedOver.length === 0 ? {} : { passedOverConfigurations: passedOver } };
       } finally {
         await launch.close?.().catch(() => void 0);
       }
@@ -29353,6 +29397,16 @@ var OpenCodeCliRunner = class {
       if (signal?.aborted) return stoppedBeforeLaunch();
       this.#forgetRelease();
       throw error;
+    }
+  }
+  /** The files opencode carried on without under a worker's environment; none where it does not say. */
+  async #passedOverConfigurations(release, cwd, supervision, env) {
+    if (release.configurationLogArguments === void 0) return [];
+    try {
+      const read = await this.#answer(release.configurationLogArguments(cwd), cwd, supervision, env, void 0);
+      return "failure" in read ? [] : passedOverConfigurations(read.stderr ?? "");
+    } catch {
+      return [];
     }
   }
   /**
@@ -29460,7 +29514,7 @@ var OpenCodeCliRunner = class {
   /** A short command's output, or how it failed. */
   async #answer(args, cwd, supervision, env, rerunIn) {
     const result = await this.#command(args, cwd, supervision, env);
-    return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
+    return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout, stderr: result.stderr } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
   /**
    * What `converse` learns from an opencode 1 server, started for it and ended
@@ -29744,7 +29798,7 @@ var OpenCodeEngineInvocation = class {
         resolvedModel: this.#providerModel,
         attemptFailure: {
           kind: lostBeforeAnswer ? "opencode-worker-lost" : "opencode-run-error",
-          message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}`
+          message: reportedFailure === null ? openCodeFailureMessage(run, parsedRun.events) : `opencode run failed: ${reportedFailure.message}` + (run.passedOverConfigurations === void 0 ? "" : `. ${passedOverAccount(run.passedOverConfigurations)}`)
         },
         workerExit: { exitCode: run.exitCode, signal: run.signal },
         deltaText: written,
@@ -30114,7 +30168,7 @@ function openCodeFailureMessage(run, events) {
   if (reported !== null) {
     return `opencode run failed: ${reported.message}`;
   }
-  const stderr = run.stderr.trim();
+  const stderr = openCodeConfigurationFault(run.stderr) ?? run.stderr.trim();
   if (stderr.length > 0) {
     return `opencode run failed: ${stderr}`;
   }
@@ -30134,6 +30188,9 @@ function streamedFailure(events) {
 }
 function lastRetriedError(events) {
   return errorFromEvent(events.findLast(isRetryEvent));
+}
+function modelUnavailable(stdout) {
+  return streamedFailure(parseRunEvents(stdout).events)?.type === "provider.no-route";
 }
 function turnFailureRecorded(events, exportData) {
   const printed = errorFromEvent(events.findLast((event) => isRecord(event) && event.type === "error"));

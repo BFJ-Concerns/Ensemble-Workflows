@@ -197,9 +197,9 @@ through, so nested runs still share it.
 
 A declared variable is given to the worker whatever account the engine is
 signed in to, so signing in does not change a key declared here. Where a
-provider refuses a worker's credentials and the engine has a key declared
-here, the `authentication-failure` names the declaration before any other
-step. It takes one of two forms:
+provider refuses a worker's credentials and the engine has an entry
+declared here that is its key or could be, the `authentication-failure`
+names the declaration before any other step. It takes one of two forms:
 
 ```text
 claude authentication failed. Its workers are given the credential declared in Ensemble's configuration as worker_environment.claude.<VARIABLE> (read from <path>). Correct it there: signing in does not change it. Engine diagnostic: …
@@ -207,28 +207,50 @@ codex authentication failed. Its workers are given worker_environment.codex.<VAR
 ```
 
 The message names each entry with the file its value is read from, or
-`written inline` for a value in the configuration itself. It never holds
+`written inline` for a value in the configuration itself, and never with
 the value. A wrong key is the operator's to correct, so give the user each
 entry and where it is kept, as the message has them. A key does not show
 why it was refused, so do not print the file or the inline value to look.
+
+A provider can quote the key it refuses, in the words the message carries
+after `Engine diagnostic:`. Ensemble puts the entry's name there in place
+of the value, as in `Invalid API key: <worker_environment.codex.<VARIABLE>>`,
+and does the same in the record of the failed attempt and in the
+transcripts it archives. Read that marker as the place where the provider
+quoted the key: the worker was sent the real value, not the marker. The
+marker names the entry whose value the provider quoted, so point the user
+to that entry first. A value shorter than 8 characters is not replaced, so
+a diagnostic can still show a short key. Do not copy one into anything you
+write.
 
 Which entries the message names, and what follows them, depends on the
 engine:
 
 - **`claude`:** Claude Code fixes the names of the variables it signs
   with: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY` and
-  `AWS_BEARER_TOKEN_BEDROCK`. A declared one of those is what the worker
-  signed with, so the message names it and offers no sign-in. Do not
-  offer one either.
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`,
+  `ANTHROPIC_FOUNDRY_AUTH_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`. A
+  declared one of those is what the worker signed with, so the message
+  names it and offers no sign-in. Do not offer one either. The message
+  also names `ANTHROPIC_CUSTOM_HEADERS` where its value is kept in a file
+  or holds an authorisation, API key or token header. Claude Code sends
+  those headers beside whatever it signs with, so the headers may not be
+  what the provider refused. Where the headers are the only entry named,
+  the message still offers no sign-in: give the user the entry, and say
+  that Claude Code's own sign-in went with the headers and may be what
+  was refused.
 - **Every other engine:** the model provider's own configuration chooses
   the variable it reads, and the runtime cannot see which. The message
-  names every declared variable whose name ends in `KEY`, `TOKEN`,
-  `SECRET` or `PASSWORD`. One of them may be for a worker's tools, and
-  the provider may read none of them, so the engine's sign-in step
-  follows after `Otherwise:`. Give the user both in the message's order:
-  the entries, then the sign-in step for a provider that reads none of
-  them.
+  names every declared entry that could hold a credential: one whose
+  value is kept in a file, one with a word such as `KEY`, `TOKEN`,
+  `SECRET`, `PASSWORD` or `AUTH` in its name, and one whose inline value
+  has 16 or more characters and is no URL, path, number or boolean. Being
+  named does not make an entry a key. It may be for a worker's tools or
+  an ordinary setting, and the provider may read none of them, so the
+  engine's sign-in step follows after `Otherwise:`. Give the user both in
+  the message's order: the entries, as the places a key may be declared
+  and not as keys known to be wrong, then the sign-in step for a provider
+  that reads none of them.
 - **A lean `opencode` worker:** what follows `Otherwise:` is to drop
   `lean`, and no sign-in step is named. The entries still come first. A
   declared variable reaches a worker lean or not, so dropping `lean`

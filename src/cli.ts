@@ -31,6 +31,7 @@ import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { AmbientSettings } from "./ambient-settings.js";
 import type { ResourceRequirement } from "./resource-preflight.js";
 import type { RunProgress } from "./progress.js";
+import type { AttemptTallyEntry } from "./attempt-tally.js";
 import type { CompletedAgentOutput, EnsembleRuntime, ShutdownTally, UnfinishedLeg } from "./runtime.js";
 import type { StrippableCapability } from "./capability-stripping.js";
 import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
@@ -645,16 +646,19 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         // one reads as the record's own kind and message, bounded here.
         const diagnosis = typeof event.params.diagnosis === "string" ? event.params.diagnosis : null;
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
-        // A chain that reached past the call's own target reads as the
-        // last target's own failure beside how many targets were tried.
+        // A chain that reached past the call's own target reads as how its
+        // attempts ended and the failures of its first and last targets.
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
         const account = diagnosis ?? `${kind}: ${message}`;
-        const answered = typeof event.params.answeredAttempts === "number" ? event.params.answeredAttempts : attempts;
-        const refused = typeof event.params.refusedTargets === "number" ? event.params.refusedTargets : 0;
-        const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused} refused target${refused === 1 ? "" : "s"}`;
+        const endings = (Array.isArray(event.params.attemptEndings) ? event.params.attemptEndings as AttemptTallyEntry[] : [])
+          .map(({ attempts: ended, ending }) => `${ended} ${ending}`).join(", ");
+        const first = event.params.firstTarget as { target?: unknown; failure?: { kind?: unknown; message?: unknown } | null } | null | undefined;
+        const firstKind = typeof first?.failure?.kind === "string" ? boundedEvidence(first.failure.kind) : "unknown";
+        const firstMessage = typeof first?.failure?.message === "string" ? boundedFailure(first.failure.message, recordFileOf(event)) : "";
         const outcome =
           targetsTried !== null && targetsTried > 1
-            ? `${chainCount} across ${targetsTried} chain targets — the last target's failure: ${account}`
+            ? `${count} (${endings}) across ${targetsTried} chain targets — ` +
+              `the first target's failure, on ${targetName(first?.target)}: ${firstKind}: ${firstMessage}; the last target's failure: ${account}`
             : `${count} — ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}\n`);
         return;
@@ -1424,7 +1428,7 @@ function reportLegsUnfinishedAtReturn(runtime: EnsembleRuntime, stderr: Writable
 
 /**
  * Says on stderr, at the run's end, that every worker resolved onto one
- * model family, and returns that judgement for the manifest; null, with
+ * model family at dispatch, before any fallback step, and returns that judgement for the manifest; null, with
  * nothing said, where the workers spanned families, none ran, or a
  * worker's family is unknown. A doer and its reviewer on one family have
  * lost the cross-check the run was written for, and a binding mistake that
@@ -1435,7 +1439,7 @@ function reportSingleFamily(runtime: EnsembleRuntime | null, stderr: Writable): 
   const judgement = (runtime as { singleFamily?: () => SingleFamilyJudgement | null } | null)?.singleFamily?.() ?? null;
   if (judgement !== null) {
     const workers = judgement.workers === 1 ? "1 worker" : `all ${judgement.workers} workers`;
-    stderr.write(`[single-family] ${workers} resolved onto one model family: ${judgement.family}\n`);
+    stderr.write(`[single-family] ${workers} resolved onto one model family at dispatch: ${judgement.family}\n`);
   }
   return judgement;
 }

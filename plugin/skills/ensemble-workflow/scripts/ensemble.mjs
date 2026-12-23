@@ -20515,6 +20515,25 @@ function resolveLeanStart(engine, support) {
   return { route: support.route, detail: support.detail };
 }
 
+// src/attempt-tally.ts
+function tallyAttempts(attempts) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const attempt of attempts) {
+    const word = attemptTallyWord(attempt);
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  return [...counts].map(([ending, count]) => ({ ending, attempts: count }));
+}
+function attemptTallyWord({ status, failure, classification }) {
+  if (status === "complete") return "answered";
+  const kind = failure?.kind ?? "";
+  if (isTimeoutFailureKind(kind)) return "timed out";
+  if (isWorkerLossFailureKind(kind) || kind === "AppServerExitedError") return "lost";
+  if (kind === "empty-output" || isWhitespaceStreamFailureKind(kind)) return "ended with no answer";
+  if (classification?.class === "output") return "answered";
+  return classification?.class === "availability" ? "refused" : "failed";
+}
+
 // src/failure-classification.ts
 var SESSION_LOST_KIND = "session-lost";
 var HARNESS_OBSERVED_KINDS = /* @__PURE__ */ new Set([
@@ -34471,7 +34490,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       await this.#recordSettlementSafely(agentId, agentRecord);
       if (this.#crossesSpawnBoundary(error, worker) || agentRecord.attempts.length === 0 && !worker.spawned) {
         if (agentRecord.attempts.at(-1)?.chainDecision === "exhausted") {
-          this.#announceFailure(engineName, identity, agentId, agentRecord, error, true);
+          this.#announceFailure(engineName, identity, agentId, agentRecord, error);
         }
         if (error instanceof Error && this.#runSettlementCause(error) !== null) {
           markRunEnding(error);
@@ -34527,16 +34546,15 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /**
    * The failure notice. Under a declared chain it also carries how many
    * targets the call reached — the call's own target and one more per
-   * advance, read from the attempts' own decisions — so an exhausted chain
-   * reads as the last target's failure beside the count, never as a new
-   * failure of its own. Null where no chain was declared. `unanswered`
-   * marks a call leaving as the refusal of its last target, which spent no
-   * attempt.
+   * advance, read from the attempts' own decisions — and, once the chain
+   * advanced, how the call's own target was lost, so an exhausted chain
+   * reads as its first and last targets' failures beside the count, never
+   * as a new failure of its own. Both are null where no chain was declared.
    */
-  #announceFailure(engine, identity, agentId, agentRecord, thrown, unanswered = false) {
+  #announceFailure(engine, identity, agentId, agentRecord, thrown) {
     const failure = settledFailureAccount(agentRecord);
     const diagnosis = thrown === void 0 ? null : presentOperationalError(thrown, this.agentRecordFile(agentId));
-    const refusedTargets = advancesOf(agentRecord).length + (unanswered && thrown instanceof SubstrateRefusedError ? 1 : 0);
+    const [declared] = advancesOf(agentRecord);
     this.#emitEvent({
       method: `${engine}/agentFailed`,
       params: {
@@ -34545,9 +34563,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
         phase: identity.phase,
         status: agentRecord.status,
         attempts: agentRecord.attempts.length,
-        answeredAttempts: agentRecord.attempts.length - refusedTargets,
-        refusedTargets,
+        attemptEndings: tallyAttempts(agentRecord.attempts),
         targetsTried: agentRecord.fallback === null ? null : targetsTriedOf(agentRecord),
+        firstTarget: declared === void 0 ? null : { target: declared.target, failure: declared.failure },
         failure: { kind: failure.kind, message: failure.message },
         diagnosis
       },
@@ -43585,10 +43603,11 @@ async function runEnsembleCli(argv, options = {}) {
         const count = `${attempts} attempt${attempts === 1 ? "" : "s"}`;
         const targetsTried = typeof event.params.targetsTried === "number" ? event.params.targetsTried : null;
         const account = diagnosis ?? `${kind}: ${message}`;
-        const answered = typeof event.params.answeredAttempts === "number" ? event.params.answeredAttempts : attempts;
-        const refused2 = typeof event.params.refusedTargets === "number" ? event.params.refusedTargets : 0;
-        const chainCount = `${answered} answered attempt${answered === 1 ? "" : "s"}, ${refused2} refused target${refused2 === 1 ? "" : "s"}`;
-        const outcome = targetsTried !== null && targetsTried > 1 ? `${chainCount} across ${targetsTried} chain targets \u2014 the last target's failure: ${account}` : `${count} \u2014 ${account}`;
+        const endings = (Array.isArray(event.params.attemptEndings) ? event.params.attemptEndings : []).map(({ attempts: ended, ending: ending2 }) => `${ended} ${ending2}`).join(", ");
+        const first = event.params.firstTarget;
+        const firstKind = typeof first?.failure?.kind === "string" ? boundedEvidence(first.failure.kind) : "unknown";
+        const firstMessage = typeof first?.failure?.message === "string" ? boundedFailure(first.failure.message, recordFileOf(event)) : "";
+        const outcome = targetsTried !== null && targetsTried > 1 ? `${count} (${endings}) across ${targetsTried} chain targets \u2014 the first target's failure, on ${targetName(first?.target)}: ${firstKind}: ${firstMessage}; the last target's failure: ${account}` : `${count} \u2014 ${account}`;
         stderr.write(`[${engine}] agent ${agentId}${label} failed after ${outcome}
 `);
         return;
@@ -44064,7 +44083,7 @@ function reportSingleFamily(runtime, stderr) {
   const judgement = runtime?.singleFamily?.() ?? null;
   if (judgement !== null) {
     const workers = judgement.workers === 1 ? "1 worker" : `all ${judgement.workers} workers`;
-    stderr.write(`[single-family] ${workers} resolved onto one model family: ${judgement.family}
+    stderr.write(`[single-family] ${workers} resolved onto one model family at dispatch: ${judgement.family}
 `);
   }
   return judgement;

@@ -16,8 +16,8 @@ failed worker:
 [codex] agent 3 (scan) failed after 3 attempts — <cause>
 ```
 
-A call that had a fallback chain reports its answered attempts, its refused
-targets, and the last target's failure.
+A call whose fallback chain moved on reports how many of its attempts ended
+each way, and the first and the last target's failures.
 
 To read the failure inside the script, pass `identity: true`: the call then
 resolves an envelope whose `failure` is `{ kind, message }`, where `kind` is

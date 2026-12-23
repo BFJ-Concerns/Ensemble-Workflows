@@ -270,7 +270,7 @@ name the runtime cannot place. A model placed by neither has the family
 - After a call, `answeredBy.family` gives the family that answered,
   fallback steps included.
 - At the run's end, when every worker resolved onto one family, stderr says
-  `[single-family] all <n> workers resolved onto one model family: <family>`.
+  `[single-family] all <n> workers resolved onto one model family at dispatch: <family>`.
   The notice judges each worker on the target it was first dispatched to,
   so a checker that fell back onto its doer's family is not reported there;
   `answeredBy` shows it. The notice stays silent when any worker's family

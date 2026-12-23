@@ -149,8 +149,9 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   When a chain reaches an opencode entry, Ensemble verifies its resolved
   configuration. When it reaches a ZCode entry with a strip, Ensemble checks
   the installed CLI's help for `--disallowed-tools`. If verification refuses
-  a strip or lean start, the call throws before launching that worker. An
-  uncaught refusal fails the run.
+  a strip or lean start, that worker is not launched: the call throws, and an
+  uncaught refusal fails the run, unless an earlier entry had a worker, when
+  the refusal is a failed attempt (see [What a call returns](#what-a-call-returns)).
 - An entry with no `effort` inherits the call's effort. If the call uses a raw
   opencode variant name, a Codex, Claude, agy or ZCode entry uses its
   engine's default.
@@ -1099,8 +1100,9 @@ a failed attempt: it is recorded with its account, and the call moves along
 its chain or resolves `null`. An engine or resource refusal is retried within
 `maxAttempts`. A refusal of what the call asked for, such as a strip that
 turns out not to be enforceable, settles the call, since a retry would ask
-the same again. Stderr, the agent record and the sentinel's count of failed
-workers show each such call. A budget refusal always throws, and so does
+the same again. The agent record keeps each refusal. A call that resolves
+`null` after one also has its line on stderr and its place in the sentinel's
+count of failed workers. A budget refusal always throws, and so does
 `send()` on a session that is closed or still mid-turn.
 
 A schema value of JSON `null` that validates is a successful answer, not a
@@ -1300,9 +1302,11 @@ the others. A held Codex session retries on its own thread. It is
 sent the failure alone, in words addressed to the worker that made it, once
 Codex has recorded the turn's prompt there, and the prompt with the failure
 appended until then, as when the thread failed to open or Codex refused the
-turn. A turn given up while Codex had yet to answer the request that started
-it is stopped before the retry is sent, and nothing it still does counts
-towards a later turn: not its text, its spend, nor its ending. A held agy session corrects in place while
+turn. Where a turn is given up while Codex had yet to answer the request that
+started it, Codex is asked to stop it before the retry is sent. Ensemble does
+not wait to hear that it has, so the two can overlap, but nothing the given-up
+turn still does counts towards a later one: not its text, its spend, nor its
+ending. A held agy session corrects in place while
 its worker lives (see [agy workers](#agy-workers)). A held zcode worker
 retries in its resumed session. On both, the retry includes the task and its
 schema, if any, unless the session is known to hold them.
@@ -1320,8 +1324,9 @@ throws, leaves no agent record, and adds nothing to the worker tally.
 
 Missing or rejected credentials advance the chain if an entry remains. If
 agy refuses to open a session because it is signed out and the chain is
-exhausted, the call throws `AgySubstrateRefusedError`. An uncaught refusal
-fails the run. If agy refuses a prompt for lack of sign-in, it records
+exhausted, a call that has had no worker throws `AgySubstrateRefusedError`,
+which fails the run if uncaught, and one that has had a worker resolves
+`null`. If agy refuses a prompt for lack of sign-in, it records
 `agy-sign-in-required` and the usual attempt bound applies when the chain
 is exhausted. Both errors carry agy's diagnostic and direct the operator
 to sign in through `agy`. Codex, Claude, opencode and zcode record
@@ -1405,8 +1410,9 @@ message to the turn that is running, or opens a turn with it once that one
 ends, and the transcript shows either as a receipt. A queued message has
 arrived, so the receipt deadline does not apply to it: the attempt waits for
 the worker to take it in, bounded by the call's `timeoutMs`. What the worker
-writes before that point answers earlier work, and only what follows is
-collected as this message's answer. An attempt that times out with its
+writes before it takes in a follow-up or a correction answers earlier work,
+and only what follows is collected as that message's answer. A nudge asks
+nothing new, so the answer to the turn it freed counts whenever it comes. An attempt that times out with its
 message still queued says so, and in a session the retry waits for the same
 message rather than sending another.
 
@@ -1680,9 +1686,10 @@ signed in to, and the `agy` binary is found on the worker environment's
 - **Before any prompt:** a model agy does not list throws
   `InvalidAgentOptionValueError` naming what agy offers. A server that
   will not start or initialise, a missing sign-in, or a session agy will
-  not open throws `AgySubstrateRefusedError`, a substrate refusal recorded
+  not open is an `AgySubstrateRefusedError`, a substrate refusal recorded
   as `agy.substrate-refused` (availability), which advances a remaining
-  chain entry without spending an attempt.
+  chain entry without spending an attempt. With none, it throws where the
+  call has had no worker.
 - **Effort:** when agy's listing supplies the model's canonical levels
   for [effort resolution](#per-engine-behaviour), Ensemble clamps the
   request to the nearest listed level within the machine bounds. It

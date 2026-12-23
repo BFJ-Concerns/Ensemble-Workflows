@@ -482,7 +482,8 @@ Each turn is one headless run of the ZCode CLI.
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.
 The two refused `opencode` starts throw there as well, whatever fallback
-chain the call has. The other rows are availability failures. A fallback
+chain the call has, unless an earlier entry of that chain had a worker: the
+call then resolves `null`. The other rows are availability failures. A fallback
 chain with an entry remaining moves past one, and with none the call fails
 or throws as [failures.md](failures.md) describes. When the user cannot
 repair an engine now and the run should proceed on another, move the

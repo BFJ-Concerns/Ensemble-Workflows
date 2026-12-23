@@ -13,8 +13,14 @@ type Step = () => Promise<EngineAttemptResult>;
 /** Records what each attempt was told of the failure before it. */
 class ScriptedEngine extends ChainEngine {
   readonly told: Array<string | undefined> = [];
+  /** How many times the engine refuses to prepare a worker before it will. */
+  refusedPreparations = 0;
 
   override createInvocation(prompt: string, options: EngineTurnOptions): ReturnType<ChainEngine["createInvocation"]> {
+    if (this.refusedPreparations > 0) {
+      this.refusedPreparations -= 1;
+      throw new SubstrateRefusedError("no worker could be prepared");
+    }
     const invocation = super.createInvocation(prompt, options);
     return {
       runAttempt: (context: { attempt: number; previousFailure?: PreviousAttemptFailure }) => {
@@ -88,6 +94,21 @@ test("a refusal met by a later attempt moves the call along its chain", async ()
     assert.deepEqual(kinds(record), ["Error", "SubstrateRefusedError", null]);
     assert.equal(record?.attempts[1]?.chainDecision, "advanced");
   } finally { await runtime.close(); }
+});
+
+test("a chain entry refused while it is being prepared is asked again within the bound, once an earlier entry had a worker", async () => {
+  for (const [refusals, expected] of [[1, "from the chain"], [Infinity, null]] as const) {
+    const claude = new ScriptedEngine("claude", [claudeRefusal(429, "rate_limit_error")]);
+    const codex = new ScriptedEngine("codex", [answer("from the chain")]);
+    codex.refusedPreparations = refusals;
+    const runtime = runtimeOver([claude, codex]);
+    try {
+      assert.equal(await runtime.agent("go", { engine: "claude", fallback: [{ engine: "codex", model: "next" }] }), expected);
+      const [first, ...later] = kinds(runtime.lastAgentRecord());
+      assert.equal(first, "claude-worker-diagnostic");
+      assert.deepEqual(later, expected === null ? Array(3).fill("SubstrateRefusedError") : ["SubstrateRefusedError", null]);
+    } finally { await runtime.close(); }
+  }
 });
 
 test("the last chain entry's refusal is a value once an earlier entry had a worker, and throws where none did", async () => {

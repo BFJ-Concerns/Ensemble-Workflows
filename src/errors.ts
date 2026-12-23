@@ -76,10 +76,10 @@ export class TallyRejectedError extends PreSpawnAuthorError {}
  * out of the run — so a fan-out whose every call meets the same refusal
  * cannot end `complete` with an array of nulls and no worker ever run. A
  * call, or a held session, that has had a worker is owed a value: the
- * refusal spends an attempt and is retried within the bound, and the call
- * resolves `null`. The run still shows each of those, in the failure notice
- * on stderr, on the attempt's record and in the sentinel's count of failed
- * workers. Members name the substrate that refused.
+ * refusal spends an attempt, kept on the agent's record, and is retried
+ * within the bound. Where no later attempt answers, the call resolves
+ * `null`, and the failure notice on stderr and the sentinel's count of
+ * failed workers show it. Members name the substrate that refused.
  */
 export class SubstrateRefusedError extends PreSpawnAuthorError {}
 

@@ -1288,8 +1288,8 @@ on the same target.
 | `agy.background-silence` | `unclassified` | agy sent no session updates for 15 minutes while Ensemble waited for a background command or its automatic follow-up |
 | `agy.prompt-cut` | `unclassified` | agy's own record of the conversation shows it cut the turn's message, so the reply answered part of the prompt (kind `agy-prompt-cut`) |
 | `agy.message-too-long` | `unclassified` | The attempt's message had grown past what agy shows whole since the call was admitted, and was not sent (kind `agy-message-too-long`) |
-| `agy.strip-refused` | `unclassified` | agy listed a skill it cannot hide as a turn of a stripped worker started, and that turn was stopped (kind `agy-strip-refused`) |
-| `agy.strip-unread` | `availability` | agy's skills could not be read again as a turn of a stripped worker started, and that turn was stopped (kind `agy-strip-unread`) |
+| `agy.strip-refused` | `unclassified` | As a turn of a stripped worker started, agy still offered what the strip removes, such as a skill it cannot hide, and that turn was stopped (kind `agy-strip-refused`) |
+| `agy.strip-unread` | `availability` | The check of what agy offers could not be completed as a turn of a stripped worker started, and that turn was stopped (kind `agy-strip-unread`) |
 | `agy.strip-unchecked` | `unclassified` | A stripped worker's answer was set aside: agy's record shows a turn that ran without its check, cannot be read, or does not show the answer's model call (kind `agy-strip-unchecked`) |
 | `agy.deadline` | `unclassified` | The call's `timeoutMs` cancelled the turn |
 | `null` | `unclassified` | No rule recognised the failure |

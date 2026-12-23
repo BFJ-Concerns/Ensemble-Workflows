@@ -859,12 +859,15 @@ lift a run-wide one.
   `null` when the attempts are spent. The worker's text is kept on the
   attempt's record and is never the answer:
 
-  - `agy-strip-refused` (`agy.strip-refused`, unclassified): agy cannot hide
-    a skill added while the worker ran. The turn was stopped, and the message
-    names the skill.
-  - `agy-strip-unread` (`agy.strip-unread`, availability): agy's skills could
-    not be read as a turn started, and the turn was stopped. The call moves
-    to its next chain entry where one remains.
+  - `agy-strip-refused` (`agy.strip-refused`, unclassified): as a turn
+    started, agy still offered what the strip removes, such as a skill added
+    while the worker ran that agy cannot hide. The turn was stopped, and the
+    message names what was offered.
+  - `agy-strip-unread` (`agy.strip-unread`, availability): the check could
+    not be completed as a turn started, because agy's skills could not be
+    read, agy did not load the restrictions or a skill could not be written
+    to `skills.json`. The turn was stopped. The call moves to its next chain
+    entry where one remains.
   - `agy-strip-unchecked` (`agy.strip-unchecked`, unclassified): the worker
     answered, but agy's record shows a turn that ran without the check,
     cannot be read, or does not yet show the answer's model call. Ensemble

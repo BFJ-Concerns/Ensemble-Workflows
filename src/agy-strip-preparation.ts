@@ -126,7 +126,7 @@ export interface AgyStripWatcher {
   onTurnStart(): void;
   /** That turn stopped before its model was called, for agy to start again or the next message to take up. */
   onTurnStopped(): void;
-  /** The strip can no longer be delivered: agy lists a skill it cannot hide, or could not be read. */
+  /** The turn was stopped: agy still offers what the strip removes, or could not be shown not to. */
   onRefused(failure: EngineAttemptFailure): void;
 }
 
@@ -159,7 +159,7 @@ const RECORD_MS = 1_000;
  */
 export class AgyStripGuard {
   #excluded: ReadonlySet<string>;
-  #confirm: (workspaces: readonly string[]) => Promise<void>;
+  #confirm: (workspaces: readonly string[]) => Promise<CapabilityStripUnsupportedError | null>;
   #enforcementOf: (excluded: Iterable<string>) => StripEnforcement;
   /** How many names were excluded when the worker started: the fewest any of its turns gathered under. */
   #excludedAtStart: number;
@@ -182,7 +182,7 @@ export class AgyStripGuard {
 
   constructor(
     excluded: ReadonlySet<string>,
-    confirm: (workspaces: readonly string[]) => Promise<void>,
+    confirm: (workspaces: readonly string[]) => Promise<CapabilityStripUnsupportedError | null>,
     enforcementOf: (excluded: Iterable<string>) => StripEnforcement
   ) {
     this.#excluded = excluded;
@@ -326,10 +326,16 @@ export class AgyStripGuard {
       if (news !== undefined) tell(news);
     };
     tellOwn("checking", (turn) => turn.onTurnStart());
+    const refuse = (failure: EngineAttemptFailure): false => {
+      tell((turn) => turn.onRefused(failure));
+      tellOwn("stopped", (turn) => turn.onTurnStopped());
+      return false;
+    };
     try {
-      await untilGone(this.#confirm(workspaces), gone);
+      const refusal = await untilGone(this.#confirm(workspaces), gone);
+      if (refusal !== null) return refuse(stillOffered(refusal));
     } catch (error) {
-      if (!(error instanceof EngineShutdownError)) tell((turn) => turn.onRefused(stoppedTurn(error)));
+      if (!(error instanceof EngineShutdownError)) return refuse(uncompletedCheck(error));
       tellOwn("stopped", (turn) => turn.onTurnStopped());
       return false;
     }
@@ -357,14 +363,14 @@ export class AgyStripGuard {
   }
 }
 
-/** Waits for `work`, or for the signal where that comes first. */
-async function untilGone(work: Promise<void>, gone: AbortSignal): Promise<void> {
-  const left = Promise.withResolvers<void>();
-  const leave = (): void => left.resolve();
+/** Waits for `work`, or for the signal where that comes first, which gives null. */
+async function untilGone<T>(work: Promise<T>, gone: AbortSignal): Promise<T | null> {
+  const left = Promise.withResolvers<null>();
+  const leave = (): void => left.resolve(null);
   if (gone.aborted) leave();
   gone.addEventListener("abort", leave, { once: true });
   try {
-    await Promise.race([work, left.promise]);
+    return await Promise.race([work, left.promise]);
   } finally {
     gone.removeEventListener("abort", leave);
   }
@@ -429,7 +435,7 @@ export class AgyStripPreparer {
     } else {
       strip = await made;
       // What a worker can call is fixed by its agent; only the skills agy lists change.
-      if (strip.excludedSkills !== null) await this.#confirm(strip);
+      if (strip.excludedSkills !== null) throwRefusal(await this.#confirm(strip));
     }
     const { excludedSkills, customisation } = strip;
     return {
@@ -461,17 +467,17 @@ export class AgyStripPreparer {
       customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
       excludedSkills: requested.includes("skills") ? new Set() : null
     };
-    await Promise.all([this.#confirm(strip), ...(strip.excludedSkills === null ? [] : [this.#proveStop(strip)])]);
+    await Promise.all([this.#confirm(strip).then(throwRefusal), ...(strip.excludedSkills === null ? [] : [this.#proveStop(strip)])]);
     return strip;
   }
 
   /**
    * Looks at what agy sends a model under the strip, excludes each skill it
    * finds and looks again, until nothing was excluded since agy gathered
-   * its skills; then refuses the strip if anything it should have removed is
-   * still there.
+   * its skills; then gives the strip's refusal if anything it should have
+   * removed is still there, or null. Rejects where that could not be told.
    */
-  #confirm(strip: AgyStrip, workspaces: readonly string[] = []): Promise<void> {
+  #confirm(strip: AgyStrip, workspaces: readonly string[] = []): Promise<CapabilityStripUnsupportedError | null> {
     const further = [...new Set(workspaces)].filter((directory) => directory !== strip.cwd && directory !== strip.customisation.directory);
     return this.#bounded(async (signal) => {
       for (;;) {
@@ -480,10 +486,7 @@ export class AgyStripPreparer {
         if (surface === null) throw unsupported(strip.requested, "agy sent no model request whose tools could be read");
         if (strip.excludedSkills !== null) await this.#exclude(strip.excludedSkills, surface, strip);
         // Another worker's look may have excluded what this one still lists.
-        if (strip.excludedSkills?.size === before) {
-          refuseWhatIsLeft(strip.requested, surface);
-          return;
-        }
+        if (strip.excludedSkills?.size === before) return refusalOfWhatIsLeft(strip.requested, surface);
       }
     });
   }
@@ -499,11 +502,11 @@ export class AgyStripPreparer {
   }
 
   /** Runs looks within one bound, and says why where they fail. */
-  async #bounded(looks: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  async #bounded<T>(looks: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const timeoutMs = this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(timeoutMs)]);
     try {
-      await looks(signal);
+      return await looks(signal);
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("agy");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof AgySubstrateRefusedError) throw error;
@@ -595,34 +598,41 @@ function enforcementOf(customisation: AgyCustomisation, excluded: Iterable<strin
   };
 }
 
-function refuseWhatIsLeft(strip: readonly StrippableCapability[], surface: AgyPromptSurface): void {
+function throwRefusal(refusal: CapabilityStripUnsupportedError | null): void {
+  if (refusal !== null) throw refusal;
+}
+
+function refusalOfWhatIsLeft(strip: readonly StrippableCapability[], surface: AgyPromptSurface): CapabilityStripUnsupportedError | null {
   const agentTools = surface.tools.filter((tool) => (AGENT_TOOLS as readonly string[]).includes(tool));
   if (strip.includes("agents") && agentTools.length > 0) {
-    throw unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
+    return unsupported(["agents"], `agy still offers ${agentTools.join(", ")} under an agent that does not list them`);
   }
   if (strip.includes("skills") && surface.listsSkills) {
     const left = surface.skillDirectories.length > 0 ? surface.skillDirectories.join(", ") : "skills this version of Ensemble cannot read";
-    throw unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ` +
+    return unsupported(["skills"], `agy still lists ${left}: its exclusions do not reach skills in ~/.gemini/antigravity-cli/skills, ` +
       "~/.gemini/skills or a plugin, and do reach those in ~/.gemini/config/skills, ~/.agents/skills and the project");
   }
+  return null;
 }
 
 function unsupported(strip: readonly StrippableCapability[], detail: string): CapabilityStripUnsupportedError {
   return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
 }
 
-/** What an attempt failed with where a look at agy, made as one of its turns started, had the turn stopped. */
-function stoppedTurn(error: unknown): EngineAttemptFailure {
-  if (error instanceof CapabilityStripUnsupportedError) {
-    return {
-      kind: "agy-strip-refused",
-      message: `the ${JSON.stringify(error.capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${error.detail}`
-    };
-  }
+/** What an attempt failed with where agy was seen, as one of its turns started, to offer what the strip removes. */
+function stillOffered({ capability, detail }: CapabilityStripUnsupportedError): EngineAttemptFailure {
+  return {
+    kind: "agy-strip-refused",
+    message: `the ${JSON.stringify(capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
+  };
+}
+
+/** What an attempt failed with where that could not be told as one of agy's turns started. */
+function uncompletedCheck(error: unknown): EngineAttemptFailure {
+  const reason = error instanceof CapabilityStripUnsupportedError ? error.detail : error instanceof Error ? error.message : String(error);
   return {
     kind: "agy-strip-unread",
-    message: "the strip could not be checked as a turn of the agy worker started, so the turn was stopped and no answer was taken from it: " +
-      (error instanceof Error ? error.message : String(error))
+    message: "the strip could not be checked as a turn of the agy worker started, so the turn was stopped and no answer was taken from it: " + reason
   };
 }
 

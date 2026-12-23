@@ -366,9 +366,9 @@ Each worker is one session of Google's Antigravity CLI.
   subagents included, which adds about a second. A skill added during the
   run is hidden, or the attempt fails if `agy` cannot hide it. The attempt
   also fails, and the answer is dropped, where `agy`'s own record cannot be
-  read or shows a turn that ran without the check. Where `agy`'s skills
-  could not be read as a turn started, a remaining fallback entry takes the
-  call. A held session is lost after a turn that ran without the check, so
+  read or shows a turn that ran without the check. Where the
+  check could not be completed as a turn started, a remaining fallback entry
+  takes the call. A held session is lost after a turn that ran without the check, so
   open a new one; only where that was its first message does the session go
   on, with a new worker. An `agents` strip also takes away the skills `agy`
   itself ships.

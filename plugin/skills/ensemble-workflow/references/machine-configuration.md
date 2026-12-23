@@ -222,6 +222,13 @@ marker. Where the key is one part of a value, as in a header, a URL or
 JSON, the marker can stand for that part alone, and the entry it names
 holds the whole.
 
+Replacing a key the provider quotes is a best effort: the replacement
+finds a declared value as written, the same value without the spaces
+around it, and a key that is one part of a value, as in a header, a URL
+or JSON, but it never takes the words `true` or `false` for a key, and
+it replaces a short value under a name that says nothing only in a
+failed attempt, and there only where the value stands as a word by
+itself.
 In a failed attempt the replacement covers every declared value that
 could be a key, whatever its length, and an ordinary setting's value can
 be one of those. A marker is therefore a quoted key only where the

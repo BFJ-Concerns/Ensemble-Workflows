@@ -1942,10 +1942,11 @@ Each entry shows the hold's id, state, scope, verdicts, a ready
 `holds answer` command for each verdict, the JSON and decision path for
 answering by hand, content, the latest rejection's reason and time, and the
 raising run's workflow name, phase, archive path, and agent counts as of the
-raise. A listed hold is `open` or `bounced`
-(a rejected answer is waiting to be corrected). A hold whose raiser is
-provably dead is retired by whichever listing or run observes it and reported
-as `retired`, so the listing only shows holds that can still be answered.
+raise. The archive path is left out where the run has none, as with recording
+off. A listed hold is `open` or `bounced` (a rejected answer is waiting to be
+corrected). A hold whose raiser is provably dead is retired by whichever
+listing or run observes it and reported as `retired`, so the listing only
+shows holds that can still be answered.
 
 Every raise, answer, rejected answer, and timeout is recorded in the raising
 run's `hold_events`, including who answered; accepted answers also carry their note. A retirement is

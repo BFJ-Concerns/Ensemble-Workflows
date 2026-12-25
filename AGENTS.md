@@ -23,8 +23,9 @@ the usage reference.
   `provider/model`) and skip while it is unset.
 
 `scripts/run-test-suite.mjs` runs every compiled test pattern it is given
-(the whole suite by default) and refuses to start if any pattern names no
-file. It withholds the calling shell's run settings (`ENSEMBLE_HOLD_SCOPE`,
+(the whole suite by default). It refuses to start if any pattern names no
+file, and fails a run in which no test ran, as when a `--test-name-pattern`
+in `NODE_OPTIONS` matches none. It withholds the calling shell's run settings (`ENSEMBLE_HOLD_SCOPE`,
 `ENSEMBLE_STATUS_DIR` and the rest of the environment layer) and its `GIT_*`
 variables from the tests, so a test that needs one declares it.
 

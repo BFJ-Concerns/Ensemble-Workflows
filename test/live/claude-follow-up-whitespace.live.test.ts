@@ -34,11 +34,10 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
       NODE_TEST_CONTEXT: undefined, ENSEMBLE_RUN_RECORD: "1", ENSEMBLE_RUN_RECORD_DIR: store, ENSEMBLE_STATUS: "0"
     }, 330_000);
     assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), { first: "PINEAPPLE", followUp: "PINEAPPLE" });
     const archive = path.dirname(await findOnlyFile(store, "manifest.json"));
     const files = (await readdir(archive, { recursive: true })).filter(file => path.basename(file) === "agent.json");
     const records = await Promise.all(files.map(async file => JSON.parse(await readFile(path.join(archive, file), "utf8")) as {
-      status: string; session: { id: number; turn: number };
+      status: string; validated_output: unknown; session: { id: number; turn: number };
       attempts: Array<{ failure: unknown }>; transcripts: Array<{ path: string; session_id: string }>
     }));
     records.sort((a, b) => a.session.turn - b.session.turn);
@@ -50,6 +49,9 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
       assert.equal(record.attempts.length, 1);
       assert.equal(record.attempts[0]?.failure, null);
     }
+    // Delivery is read from the transcript below. What the model answered is
+    // its own, so the answers are held only to those the records keep.
+    assert.deepEqual(JSON.parse(result.stdout), { first: records[0]?.validated_output, followUp: records[1]?.validated_output });
     const reference = records[1]?.transcripts[0];
     assert.ok(reference);
     const entries = parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8"));

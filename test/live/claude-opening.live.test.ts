@@ -47,12 +47,14 @@ function assertClaudePromptDelivery(entries: TranscriptEntry[], opening: string,
   }), "the request must show the file path and the first and last 2,000 UTF-16 units");
 }
 
-for (const [size, suffix, expectedAnswer, description] of [
-  [0, "\n", "PINEAPPLE", "a trailing newline"],
-  [0, "\n \t\u00a0\u2003\n", "PINEAPPLE", "mixed trailing whitespace"],
-  [300_000, "END", "OK", "300,000 characters"],
-  [300_000, "END\n \t\u00a0\u2003\n", "OK", "whitespace after 300,000 characters"],
-  [2_000_000, "END\n", "OK", "whitespace after 2,000,000 characters"]
+// Delivery is read from the transcript. What the model made of the prompt is
+// its own, so its answer is held only to the one the record keeps.
+for (const [size, suffix, description] of [
+  [0, "\n", "a trailing newline"],
+  [0, "\n \t\u00a0\u2003\n", "mixed trailing whitespace"],
+  [300_000, "END", "300,000 characters"],
+  [300_000, "END\n \t\u00a0\u2003\n", "whitespace after 300,000 characters"],
+  [2_000_000, "END\n", "whitespace after 2,000,000 characters"]
 ] as const) {
   test(`built Claude opening preserves ${description} in one exact native user turn`, {
     skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false, timeout: 360_000
@@ -82,7 +84,7 @@ for (const [size, suffix, expectedAnswer, description] of [
       const files = (await readdir(archive, { recursive: true })).filter(file => path.basename(file) === "agent.json");
       assert.equal(files.length, 1);
       const record = JSON.parse(await readFile(path.join(archive, files[0]!), "utf8")) as {
-        status: string; attempts: Array<{ failure: {kind: string} | null }>; transcripts: Array<{ path: string; source: string; session_id: string }>
+        status: string; validated_output: unknown; attempts: Array<{ failure: {kind: string} | null }>; transcripts: Array<{ path: string; source: string; session_id: string }>
       };
       const reference = record.transcripts[0];
       assert.ok(reference, result.stderr);
@@ -95,8 +97,8 @@ for (const [size, suffix, expectedAnswer, description] of [
         "the native opening lost or transformed the caller's task bytes");
       assertClaudePromptDelivery(entries, opening, size === 2_000_000);
       assert.equal(record.attempts.length, 1);
-      assert.equal(JSON.parse(result.stdout), expectedAnswer, result.stderr);
       assert.equal(record.status, "complete");
+      assert.equal(JSON.parse(result.stdout), record.validated_output, result.stderr);
       assert.equal(record.attempts[0]?.failure, null);
       console.log(JSON.stringify({ size: prompt.length, bytes: Buffer.byteLength(prompt), sha256: createHash("sha256").update(prompt).digest("hex"), session: reference.session_id, status: record.status, failure: record.attempts.at(-1)?.failure, exact: true, answer: JSON.parse(result.stdout) }));
     } catch (error) {

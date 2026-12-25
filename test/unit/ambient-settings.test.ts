@@ -329,7 +329,8 @@ test("opencode_models declares the opencode catalogue from the config file alone
         family: "vendor",
         vision: true,
         billing: "pay-as-you-go",
-        variants: ["fast", "thorough"]
+        variants: ["fast", "thorough"],
+        stale_after_minutes: 5
       },
       "bare-model": { provider_model: "local/Bare-Model" }
     }
@@ -349,7 +350,8 @@ test("opencode_models declares the opencode catalogue from the config file alone
         family: "vendor",
         capabilities: { vision: true },
         billing: { mode: "pay-as-you-go" },
-        variants: ["fast", "thorough"]
+        variants: ["fast", "thorough"],
+        staleAfterMs: 300_000
       },
       // Only the route is required: the display name falls back to the key,
       // and undeclared metadata stays absent rather than guessed.
@@ -393,6 +395,7 @@ test("opencode_models fails loud on malformed declarations", async () => {
     { models: { m: { provider_model: "a/b", vision: "yes" } }, pattern: /opencode_models\.m\.vision.*boolean/ },
     { models: { m: { provider_model: "a/b", billing: "free" } }, pattern: /opencode_models\.m\.billing.*pay-as-you-go \| self-hosted/ },
     { models: { m: { provider_model: "a/b", variants: ["x", "x"] } }, pattern: /opencode_models\.m\.variants.*distinct/ },
+    { models: { m: { provider_model: "a/b", stale_after_minutes: 0 } }, pattern: /opencode_models\.m\.stale_after_minutes .*at least 1/ },
     {
       models: { first: { provider_model: "a/shared" }, second: { provider_model: "a/shared" } },
       pattern: /opencode_models.*"a\/shared" names both "first" and "second"/

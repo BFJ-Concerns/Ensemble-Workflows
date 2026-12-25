@@ -1347,7 +1347,7 @@ export class EnsembleRuntime {
    * with engine, model, and effort fixed for its life. Creation spawns
    * nothing — validation and strip enforcement run here, pre-spawn, and the
    * worker itself starts at the first `send()`. An engine that does not
-   * hold sessions (opencode) throws before any worker exists.
+   * hold sessions throws before any worker exists.
    */
   createWorkerSession(options: WorkerSessionOptions & { identity: true }): WorkerSession<true>;
   createWorkerSession(options: WorkerSessionOptions & { identity?: false }): WorkerSession<false>;
@@ -3451,9 +3451,10 @@ export class EnsembleRuntime {
    * stale, or null where none applies. Claude's is the cliff at its
    * subscription cache TTL, Codex's the measured coin-flip idle point,
    * agy's the five-minute cache lifetime its operator reports — each
-   * overridable as a library-level runtime option; opencode holds no
-   * sessions; zcode's is the threshold declared for the model's provider,
-   * and a provider with none leaves its workers unmarked.
+   * overridable as a library-level runtime option; opencode's is the
+   * threshold the model's registry entry declares and zcode's the one
+   * declared for the model's provider, and where none is declared the
+   * worker is unmarked.
    */
   #sessionStaleAfterMs(engine: EngineName, model: string | undefined): number | null {
     switch (engine) {
@@ -3462,8 +3463,9 @@ export class EnsembleRuntime {
       case "agy":
         return this.#agySessionStaleAfterMs;
       case "codex":
-      case "opencode":
         return this.#codexSessionStaleAfterMs;
+      case "opencode":
+        return (model === undefined ? undefined : this.openCodeModelRegistry?.get(model)?.staleAfterMs) ?? null;
       case "zcode": {
         const provider = model?.slice(0, Math.max(0, model.indexOf("/")));
         return provider !== undefined && provider.length > 0 && Object.hasOwn(this.#zcodeSessionStaleAfterMs, provider)

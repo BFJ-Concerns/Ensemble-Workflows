@@ -307,6 +307,11 @@ Logs and diagnostics go to stderr. These lines are written there:
   — a session's engine found its worker gone for good, reported when the
   engine observes it; `during turn <n>` replaces the idle clause when a turn
   was running. See [lost workers](workflow-scripts.md#multi-turn-sessions).
+- `[opencode] opencode session <id>: … could not be deleted: <reason>. …`
+  — a held opencode 2 worker closed with a turn left open in its session, and
+  Ensemble could not delete the session. The line ends with the command that
+  clears it. See
+  [stopped opencode 2 workers](workflow-scripts.md#stopped-opencode-2-workers).
 - `[single-family] all <n> workers resolved onto one model family at dispatch: <family>`
   (`1 worker resolved …` for a run of one) — at the run's end, every worker
   resolved onto one

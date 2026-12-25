@@ -31,8 +31,7 @@ await builder.close();
 `session(options)` returns a handle; `handle.send(prompt, { schema? })` runs
 one turn on the same worker each time. A later turn reaches a worker that
 still holds everything from its earlier turns, where a fresh `agent()` call
-would have to be briefed again. Sessions run on `codex`, `claude`, `agy` and
-`zcode`. `opencode` refuses them.
+would have to be briefed again. Sessions run on all five engines.
 
 - **Fixed at creation:** `engine` or `target`, `model`, `effort`,
   `fallback`, `cwd`, `isolation`, `timeoutMs`, `maxAttempts`, `label`,
@@ -56,9 +55,9 @@ would have to be briefed again. Sessions run on `codex`, `claude`, `agy` and
 
 **Staleness.** `handle.stale` becomes `true` once the session has sat idle
 long enough that its next turn will probably pay to re-read its whole
-context: an hour on `claude` and `codex`, five minutes on `agy`, and on
-`zcode` whatever the machine configuration declares for the model's
-provider, with no mark where it declares nothing. `handle.idleMs` gives the
+context: an hour on `claude` and `codex`, five minutes on `agy`, and
+whatever the machine configuration declares for the model on `opencode` and
+for the model's provider on `zcode`, with no mark where it declares nothing. `handle.idleMs` gives the
 idle time and `handle.staleAfterMs` the threshold. The mark is advisory. A
 send to a stale session still runs, and the script decides whether to pay
 for the re-read or start a fresh worker with a new briefing.

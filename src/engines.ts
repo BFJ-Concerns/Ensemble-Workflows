@@ -29,6 +29,7 @@ import {
 } from "./errors.js";
 import { AgyEngineAdapter } from "./agy-engine.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation } from "./opencode-engine.js";
+import { OpenCodeWorkerSession } from "./opencode-worker-session.js";
 import { ZCodeCliRunner, ZCodeEngineAdapter } from "./zcode-engine.js";
 import { presentOperationalError } from "./operator-diagnosis.js";
 import { createOpenCodeModelRegistry, defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
@@ -341,8 +342,7 @@ export interface EngineAdapter {
    * Open a multi-turn worker session. Optional by design: an adapter
    * that does not implement it holds its engine at the one-shot surface,
    * and the runtime fails a session request loud before any worker spawns
-   * (opencode, which is held at the one-shot surface, and any future engine
-   * that never considered sessions, are safe by construction).
+   * (any engine that never considered sessions is safe by construction).
    * `options.schema` is ignored here — schema is per-turn, carried by each
    * `beginTurn`. `observer` is the session's own, for its whole life: an
    * engine whose held worker can be lost reports the loss through it.
@@ -948,7 +948,7 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
   #runner: OpenCodeRunner;
   #modelRegistry: OpenCodeModelRegistry;
   #onEvent: ((event: RuntimeEvent) => void) | undefined;
-  #activeInvocations = new Set<OpenCodeEngineInvocation>();
+  #active = new Set<OpenCodeEngineInvocation | OpenCodeWorkerSession>();
   #closed = false;
 
   constructor(options: OpenCodeEngineAdapterOptions = {}) {
@@ -993,6 +993,28 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
       // register into a set nothing will ever cancel again.
       throw new EngineShutdownError(this.name);
     }
+    const invocation = new OpenCodeEngineInvocation({
+      prompt,
+      ...this.#worker(options),
+      onClose: (closed) => this.#active.delete(closed)
+    });
+    this.#active.add(invocation);
+    return invocation;
+  }
+
+  createSession(options: EngineTurnOptions, observer: EngineSessionObserver): EngineWorkerSession {
+    if (this.#closed) throw new EngineShutdownError(this.name);
+    const session = new OpenCodeWorkerSession({
+      ...this.#worker(options),
+      observer,
+      onClose: (closed) => this.#active.delete(closed)
+    });
+    this.#active.add(session);
+    return session;
+  }
+
+  /** What a one-shot and a held worker are started with alike, once the model and its effort are judged. */
+  #worker(options: EngineTurnOptions) {
     if (options.model === undefined) {
       throw new OpenCodeModelRequiredError(this.#modelRegistry);
     }
@@ -1013,24 +1035,20 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
           : `absent — the registry entry for ${model.key} declares no served variants`
       );
     }
-    const invocation = new OpenCodeEngineInvocation({
-      prompt,
+    return {
       cwd: options.cwd ?? this.#cwd,
       providerModel: model.providerModel,
       modelKey: model.key,
       options,
       runner: this.#runner,
-      ...(this.#onEvent !== undefined ? { onEvent: this.#onEvent } : {}),
-      onClose: (closed) => this.#activeInvocations.delete(closed)
-    });
-    this.#activeInvocations.add(invocation);
-    return invocation;
+      ...(this.#onEvent !== undefined ? { onEvent: this.#onEvent } : {})
+    };
   }
 
   async close(): Promise<void> {
     this.#closed = true;
     this.#scheduler.close(new EngineShutdownError(this.name));
-    await Promise.allSettled([...this.#activeInvocations].map((invocation) => invocation.close()));
+    await Promise.allSettled([...this.#active].map((worker) => worker.close()));
   }
 }
 

@@ -16,6 +16,7 @@ import { programNameFor, runEnsembleCli as runCli } from "../../src/cli.js";
 import { CompletionSentinel } from "../../src/completion-sentinel.js";
 import { hermeticEstateEnvironment } from "../integration/estate-process.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import { openTurnAccount } from "../../src/opencode-engine.js";
 import { AppServerExitedError, AppServerSystemError, ClaudeDispatchError, CodexSubstrateRefusedError, EngineShutdownError, InvalidAgentOptionValueError, StopUnconfirmedError } from "../../src/errors.js";
 import { HoldManager, enumerateHolds } from "../../src/holds.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -701,6 +702,27 @@ test("CLI names the commit of a detached finished worktree", async () => {
       cwd: directory, stdout: new CaptureStream(), stderr, runRecordDir: null, createRuntime: async () => runtime
     }), 0);
     assert.equal(stderr.text(), "[worktree] committed /repo/worker (detached at abc123)\n");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("CLI names a held opencode session that could not be deleted, and the command that clears it", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-opencode-session-"));
+  const prevented = `the store is locked ${"x".repeat(1_000)}`;
+  try {
+    const runtime = fakeRuntime();
+    runtime.onEvent = (listener) => {
+      listener({ method: "opencode/sessionNotDeleted", params: openTurnAccount("ses_a", false, prevented), receivedAt: 0 });
+      return () => {};
+    };
+    const stderr = new CaptureStream();
+    assert.equal(await runEnsembleCli(["agent", "--engine=codex", "work"], {
+      cwd: directory, stdout: new CaptureStream(), stderr, runRecordDir: null, createRuntime: async () => runtime
+    }), 0);
+    assert.equal(stderr.text(), "[opencode] opencode session ses_a: opencode did not record that its turn ended and it could not be deleted: " +
+      `${prevented}. opencode's background service may resume it when it next starts, unless ` +
+      "`opencode --standalone session delete ses_a` is run first\n");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

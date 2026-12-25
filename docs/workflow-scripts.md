@@ -182,8 +182,8 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   configuration does not bind, or one naming a `target` beside an `engine`
   or `model`, throws `NamedTargetRejectedError`. Static `defaults` chains
   are checked before the script body runs.
-- An opencode entry can be used in a one-shot call. A held session's chain
-  requires every entry to support `session()`.
+- Every entry of a held session's chain needs an engine that supports
+  `session()`. All five do.
 
 Every step is a dispatch Ensemble makes and records itself. The run record
 shows each attempt's target and which entry answered, and stderr says when a
@@ -605,8 +605,8 @@ lists the accepted type names, and invalid `properties` asks for a JSON object.
 | `timeoutMs` | Ends the turn | Ends the wait for the session | Kills the subprocess | Cancels the turn, including any background follow-up. Ensemble stops the worker unless agy confirms within ten seconds with a prompt reply or, after the original reply, a failed update for the last outstanding background command | Kills the subprocess |
 | `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Enforced through a custom agent and agy's skill exclusions, confirmed before the worker spawns | Enforced by withholding zcode's tools for the run |
 | `lean` | Not supported: throws before the worker spawns | Custom context disabled with safe mode at dispatch | Isolated configuration with provider settings and permissions | Not supported: throws before the worker spawns | Not supported: throws before the worker spawns |
-| `fallback` entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
-| `session()` | Yes | Yes | No: throws before the worker spawns | Yes | Yes |
+| `fallback` entry | Yes | Yes | Yes | Yes | Yes |
+| `session()` | Yes | Yes | Yes | Yes | Yes |
 
 Effort resolves for each dispatch target, including a fallback entry and a
 held session's first turn. Capability discovery passes the engine's resource
@@ -1404,7 +1404,7 @@ a fresh session if the worker has stopped or tmux is unavailable for the
 correction. A held worker's turn fails with `ClaudeValveError` if tmux is
 unavailable for the correction. Opening delivery also requires tmux.
 
-opencode and one-shot Codex, agy and zcode calls retry with the task and any
+One-shot Codex, opencode, agy and zcode calls retry with the task and any
 note of the failure together: the note follows the task on Codex and comes
 before it on the others. A held Codex session retries on its own thread. It is
 sent a correction alone, in words addressed to the worker that made the
@@ -1417,7 +1417,10 @@ turn still does counts towards a later one: not its text, its spend, nor its
 ending. A held agy session corrects in place while
 its worker lives (see [agy workers](#agy-workers)). A held zcode worker
 retries in its resumed session. On both, the retry includes the task and its
-schema, if any, unless the session is known to hold them.
+schema, if any, unless the session is known to hold them. A held opencode
+worker retries in its own session. It is sent the correction alone where the
+session holds the turn's prompt, and otherwise the prompt with any note of the
+failure before it.
 
 A worker whose own turn ran past `timeoutMs`, and which is asked again in the
 session that already holds its task, is told so: that the limit passed before
@@ -1692,6 +1695,14 @@ is deleted too. The attempt keeps the text, stream and any
 export it had already read. If the deletion fails,
 `diagnostics.unestablishedStops` and stderr name the session and the command
 that clears it.
+
+A worker held by `session()` keeps its session after an attempt that left a
+turn open, since the next turn continues it. Ensemble deletes that session
+when the worker closes, and only then: a background service that starts while
+the worker is idle can resume the open turn. If the deletion fails, stderr
+names the session and the command that clears it. A held worker whose every
+turn ended cleanly leaves its session in opencode's list, as a one-shot worker
+does.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its
@@ -2080,9 +2091,9 @@ worker's output. See [How a run ends](cli.md#how-a-run-ends).
 
 ## Multi-turn sessions
 
-`session(options)` creates a persistent worker on `"claude"`, `"codex"`,
-`"agy"` or `"zcode"` and returns a handle whose `send(prompt, { schema? })`
-runs one turn against the same worker each time. A follow-up turn reaches a worker that still holds the
+`session(options)` creates a persistent worker on any engine and returns a
+handle whose `send(prompt, { schema? })` runs one turn against the same worker
+each time. A follow-up turn reaches a worker that still holds the
 context of its earlier turns, rather than a fresh worker that has to be
 briefed again.
 
@@ -2106,8 +2117,7 @@ await builder.close();
 - **Per turn:** only `schema`. Each turn has the same contract as a one-shot
   `agent()` call — a validated value, the reply text, or `null` — and a failed
   turn leaves the session usable unless its worker was lost. Creating a session spawns nothing; the
-  worker starts at the first `send()`. opencode sessions throw before any
-  worker spawns.
+  worker starts at the first `send()`.
 - **Identified turns:** `identity: true` at creation makes every `send()`
   resolve `{ label, phase, output, failure, answeredBy }`. `failure` is `null` for a
   successful answer, including a valid JSON `null`; a failed turn carries
@@ -2132,10 +2142,11 @@ await builder.close();
 - **Staleness:** `handle.stale` becomes `true` once the idle time since the
   last turn reaches the threshold — one idle hour on Claude, 60 idle minutes on
   Codex, five idle minutes on agy, the prompt-cache lifetime its operator
-  reports, and on zcode the threshold the machine configuration declares for
-  the model's provider in
-  [`zcode_providers`](configuration.md#zcode_providers), with no mark where
-  it declares none — and `handle.idleMs` gives the idle time. It is advisory: a send to a
+  reports, and on opencode and zcode the threshold the machine configuration
+  declares, for the model in
+  [`opencode_models`](configuration.md#opencode_models) or for the model's
+  provider in [`zcode_providers`](configuration.md#zcode_providers), with no
+  mark where it declares none — and `handle.idleMs` gives the idle time. It is advisory: a send to a
   stale session still runs, and the script decides whether to pay for the
   re-read or start a fresh worker. `stalenessMark: false` turns the mark off
   for that session. `handle.stalenessMark` reports whether the mark is enabled,
@@ -2182,6 +2193,17 @@ await builder.close();
   alive. The archive is settled and the completion sentinel is written.
   On zcode, a session is lost when a turn's resume finds it gone (`Session
   not found`); nothing runs between turns, so loss is observed at a send.
+  opencode runs nothing between turns either. Ensemble reads the worker's
+  session before each later turn, and the session is lost when opencode no
+  longer has it.
+- **opencode turns:** each turn is an `opencode run` that continues the
+  session the first one opened. Ensemble exports the session before a later
+  turn as well as after it, which adds about a second a turn on opencode 1 and
+  less on opencode 2. If opencode cannot export the session beforehand, for a
+  reason other than its being gone, the turn is not sent and the attempt fails
+  as an opencode run error. opencode 1 can cut a long session's export short,
+  from a few hundred kilobytes; the turn then runs, and its answer and usage
+  come from the run's own output stream.
 - **Lifetime:** `await handle.close()` ends a session early, once any turn in
   flight has settled, and every session is closed when the run ends. A session cannot outlive its run or be reattached
   by a later run.

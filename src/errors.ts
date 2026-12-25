@@ -99,14 +99,15 @@ export class HoldTimeoutError extends EnsembleError {
 /**
  * A multi-turn worker session requested on an engine that does not hold
  * sessions open across turns. Pre-spawn by the options invariant: an engine
- * held at its one-shot surface (opencode, deliberately) must throw before any
- * worker spawns rather than silently dispatch a fresh session per send.
+ * without `createSession` must throw before any worker spawns rather than
+ * silently dispatch a fresh session per send. Every engine Ensemble ships
+ * holds sessions, so this reaches a library caller's own adapter alone.
  */
 export class MultiTurnUnsupportedError extends AgentOptionRejectedError {
   constructor(engine: string) {
     super(
       `engine '${engine}' does not support multi-turn worker sessions — ` +
-        "create the session on 'claude' or 'codex', or use one-shot agent() calls"
+        "create the session on an engine that does, or use one-shot agent() calls"
     );
   }
 }

@@ -21,6 +21,12 @@ export interface OpenCodeModelRegistryEntry {
    * source's native name, even when this listing omits it.
    */
   variants: readonly string[];
+  /**
+   * The idle gap, in milliseconds, at which a held worker on this model reads
+   * stale. The worker's prompt cache is its provider's, and none is assumed:
+   * without a threshold the worker is never marked.
+   */
+  staleAfterMs?: number;
 }
 
 /**

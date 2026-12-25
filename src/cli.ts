@@ -565,6 +565,12 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
+      if (event.method === "opencode/sessionNotDeleted") {
+        const owner = boundedEvidence(String(event.params.owner ?? "a held worker's opencode session"));
+        // This line is the account's only copy, and it ends with the command that clears the session.
+        stderr.write(`[opencode] ${owner}: ${boundedFailure(String(event.params.reason ?? "unknown reason"), null)}\n`);
+        return;
+      }
       if (event.method === "codex/workerScopePlacement") {
         if (event.params.kind === "refused" && event.params.reason !== "every process to place had already exited") {
           const pid = typeof event.params.pid === "number" ? event.params.pid : "?";

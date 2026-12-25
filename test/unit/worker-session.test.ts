@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { ClaudeEngineAdapter, CodexEngineAdapter, EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import { ClaudeEngineAdapter, CodexEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import {
   BudgetExceededError,
   agentIdentityOf,
@@ -30,7 +30,6 @@ import type {
 import { RunRecordWriter } from "../../src/run-record.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
 import type { EngineAdapter, EngineAttemptResult } from "../../src/engines.js";
-import type { OpenCodeRunner } from "../../src/opencode-engine.js";
 import type { FallbackTarget, RuntimeTransport, ThreadStartOptions, TurnResult, TurnStartOptions } from "../../src/types.js";
 import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 
@@ -700,25 +699,15 @@ test("a disabled staleness mark has no active threshold on its handle", async ()
   await runtime.close();
 });
 
-test("an opencode session request fails loud before any worker spawns", async () => {
-  const runnerCalls: string[] = [];
-  const runner = {
-    run: async () => {
-      runnerCalls.push("run");
-      throw new Error("never reached");
-    },
-    exportSession: async () => {
-      runnerCalls.push("export");
-      throw new Error("never reached");
-    }
-  } as unknown as OpenCodeRunner;
-  const runtime = new EnsembleRuntime({
-    engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner })]),
-    defaultMaxAttempts: 1
-  });
-
-  assert.throws(() => runtime.createWorkerSession({ engine: "opencode" }), MultiTurnUnsupportedError);
-  assert.deepEqual(runnerCalls, []);
+test("a session on an adapter that holds none fails loud before any worker spawns", async () => {
+  const oneShot: EngineAdapter = {
+    name: "opencode", concurrency: 1,
+    schedule: () => assert.fail("nothing is scheduled"),
+    createInvocation: () => assert.fail("no worker is created"),
+    close: async () => undefined
+  };
+  const runtime = new EnsembleRuntime({ engines: new EngineRegistry([oneShot]), defaultMaxAttempts: 1 });
+  assert.throws(() => runtime.createWorkerSession({ engine: "opencode", model: "any" }), MultiTurnUnsupportedError);
   await runtime.close();
 });
 

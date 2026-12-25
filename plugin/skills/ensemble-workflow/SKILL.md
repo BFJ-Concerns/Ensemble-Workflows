@@ -280,7 +280,7 @@ neither throws before any worker spawns.
 |---|---|---|---|---|---|---|
 | `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
 | `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
-| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | No | Yes | Yes |
+| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | Yes | Yes | Yes |
 | `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | Yes | No |
 | `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
 
@@ -471,7 +471,7 @@ check is real is the script's doing.
 `session(options)` creates a worker that keeps its context across turns:
 each `send(prompt)` runs one turn on the same worker, under the same
 contract as an `agent()` call. Use one when later turns build on earlier
-ones (plan, then implement, then fix). opencode has no sessions.
+ones (plan, then implement, then fix).
 
 `await hold({ content, verdicts })` pauses the run until someone outside it
 answers with one of the listed verdicts, and resolves `{ verdict, note }`.

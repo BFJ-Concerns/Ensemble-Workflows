@@ -1309,8 +1309,9 @@ session is removed; one is marked `partial: true` unless its last reply is
 the model's own, stopped with `end_turn` or `stop_sequence`, and no
 background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
-run --format json` event stream plus the session export when available, and
-are marked `partial: true` where opencode reported that the turn failed,
+run --format json` event stream plus the session export when available, a
+held worker's cut down to what the turn added, and are marked
+`partial: true` where opencode reported that the turn failed,
 or its last tool call failed and no answer followed, and where the turn was
 cut off before it was over or with a call still being retried, or ended on a
 tool call the model never answered or on a reply that finished with `length`

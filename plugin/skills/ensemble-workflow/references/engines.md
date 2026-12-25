@@ -206,8 +206,12 @@ Each attempt is one run of the opencode CLI.
   none.
 - **A stopped worker:** on opencode 2 a worker the runtime stops, at an
   interrupt, a deadline, a stall or a failed run's teardown, stays
-  stopped. The runtime cannot see to that when it is itself killed
-  outright, as by SIGKILL. A worker whose processes outlive it runs on to
+  stopped. The one exception is a `session()` worker whose stopped turn
+  opencode did not cancel in time: its opencode session is kept for the
+  next turn and deleted when the session closes, and until then opencode's
+  background service can resume that turn if it starts. The runtime cannot
+  keep a worker stopped when it is itself killed outright, as by SIGKILL.
+  A worker whose processes outlive it runs on to
   the end of its turn. One that dies with it, or whose processes are ended
   by force afterwards, leaves a session with its turn still open, and
   opencode's background service resumes every such session when it next

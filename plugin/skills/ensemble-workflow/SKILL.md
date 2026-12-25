@@ -471,7 +471,7 @@ check is real is the script's doing.
 `session(options)` creates a worker that keeps its context across turns:
 each `send(prompt)` runs one turn on the same worker, under the same
 contract as an `agent()` call. Use one when later turns build on earlier
-ones (plan, then implement, then fix). opencode has no sessions.
+ones (plan, then implement, then fix).
 
 `await hold({ content, verdicts })` pauses the run until someone outside it
 answers with one of the listed verdicts, and resolves `{ verdict, note }`.

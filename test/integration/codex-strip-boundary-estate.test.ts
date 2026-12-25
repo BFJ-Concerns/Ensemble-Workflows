@@ -89,6 +89,9 @@ test("a Codex worker stripped of agents loses every agent tool and no other, whi
 
 test("a Codex worker stripped of agents loses every agent tool where the operator's configuration turns multi_agent_v2 on", (context) => {
   context.diagnostic(evidenceSummary(withMultiAgentV2));
+  // The feature's own tool, by name: another set of agent tools here would leave this strip unproved.
+  const offered = withMultiAgentV2.arms["control-before"].surface.tools;
+  assert.ok(offered.includes("collaboration.spawn_agent"), `positive control: multi_agent_v2 offered no collaboration.spawn_agent\n${evidenceSummary(withMultiAgentV2)}`);
   assertAgentStrip(withMultiAgentV2, "stripped-agents");
 });
 

@@ -26,6 +26,7 @@ import {
   AppServerStartupTimeoutError,
   AppServerSystemError,
   AppServerTurnEndedError,
+  CapabilityStripUnsupportedError,
   CodexSchemaSubsetUnsupportedError,
   TurnTimeoutError,
   WhitespaceStreamError,
@@ -2274,6 +2275,31 @@ test("agent settings Codex leaves out read as unreported, and a configuration it
     }
   }
 });
+
+for (const [cause, enabled, configuration, message] of [
+  ["Codex reports multi_agent_v2 on", true, { config: {}, origins: {} }, /multi_agent_v2 feature still on/],
+  ["Codex does not report multi_agent_v2", null, { config: {}, origins: {} }, /does not report/],
+  ["a layer Ensemble does not know turns agents on", false, {
+    config: { agents: { enabled: true } },
+    origins: { "agents.enabled": { name: { type: "layerOfALaterCodex" }, version: "1" } }
+  }, /\(layerOfALaterCodex\)/]
+] as const) {
+  test(`a Codex worker stripped of agents is given no prompt where ${cause}`, async (t) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-codex-agent-strip-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const capturePath = path.join(directory, "requests.jsonl");
+    const codexBin = await fakeCodexTurnServer({
+      capturePath, configuration, featurePages: [enabled === null ? [] : [{ name: "multi_agent_v2", enabled }]]
+    });
+    const runtime = await createRuntime({ cwd: directory, codexBin, defaultMaxAttempts: 3 });
+    t.after(() => runtime.close());
+    await assert.rejects(runtime.agent("never given", { engine: "codex", strip: ["agents"] }), (error: unknown) =>
+      error instanceof CapabilityStripUnsupportedError && message.test(error.message));
+    const methods = (await readFile(capturePath, "utf8")).trim().split("\n").map((line) => (JSON.parse(line) as { method: string }).method);
+    assert.ok(methods.includes("thread/start"));
+    assert.ok(!methods.includes("turn/start"));
+  });
+}
 
 /** A fake app-server that answers the handshake, opens threads, and completes one text turn per thread. */
 async function fakeCodexTurnServer(

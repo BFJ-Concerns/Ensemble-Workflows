@@ -430,6 +430,7 @@ the entry by its route. A key or route that would name two entries is invalid.
 | `vision` | No | Whether the model accepts image input; defaults to `false` |
 | `billing` | No | `pay-as-you-go` or `self-hosted` |
 | `variants` | No | The served variants the model accepts as `effort` |
+| `stale_after_minutes` | No | A whole number of idle minutes after which a held worker on this model is marked stale (see [Sessions](workflow-scripts.md#multi-turn-sessions)). Prompt-cache lifetimes differ from provider to provider, so Ensemble assumes none: without this its held workers are never marked |
 
 With no `variants` declared, a raw variant request on that model throws before the
 worker spawns. Take variants from the provider's own listing: opencode 1
@@ -660,7 +661,7 @@ These options have no flag or environment variable:
 | `agySessionStaleAfterMs` | 5 minutes | When a held agy session is marked stale |
 | `zcodeSessionStaleAfterMs` | None | When a held zcode session is marked stale, in milliseconds keyed by the model's provider; a provider absent from it leaves its sessions unmarked. Pass the resolved [`zcode_providers`](#zcode_providers) thresholds explicitly |
 | `workerEnvironment` | None | Per-engine variables injected above inherited values, each a string or `{ file }` naming a file Ensemble reads when it dispatches; pass the resolved `worker_environment` map explicitly |
-| `openCodeModels` | None | The models opencode workers may name, in the registry entry shape; the library reads no machine configuration, so without this option every opencode call is refused |
+| `openCodeModels` | None | The models opencode workers may name, in the registry entry shape; the library reads no machine configuration, so without this option every opencode call is refused. An entry's `staleAfterMs` is when a held worker on that model is marked stale; without it the worker is never marked |
 | `effortPolicy` | None | Machine effort policy `{ section, source }`, with the [effort](#effort) section and the file it came from; pass it explicitly because the library reads no machine configuration |
 | `modelFamilies` | None | The [`model_families`](#model_families) map, outranking Ensemble's grouping of model names wherever a family is judged |
 | `namedTargets` | None | The names calls may give as `target`: `{ bindings, source }`, where `bindings` is the `targets` map and `source` the file it came from, which every refusal names. Without it, every named target is refused as unbound |

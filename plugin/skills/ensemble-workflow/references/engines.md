@@ -34,8 +34,8 @@ admitted in the order they asked.
 | `schema` | Enforced by the backend, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked |
 | `strip` | Yes | Yes | Yes | Yes | Yes |
 | `lean` | Refused | Yes | Yes | Refused | Refused |
-| `session()` | Yes | Yes | Refused | Yes | Yes |
-| Fallback chain entry | Yes | Yes | Yes, for one-shot calls | Yes | Yes |
+| `session()` | Yes | Yes | Yes | Yes | Yes |
+| Fallback chain entry | Yes | Yes | Yes | Yes | Yes |
 | Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input; the runtime sets no limit | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
 
 "Refused" means the call throws before its worker spawns. A task sent as a
@@ -192,8 +192,8 @@ Each attempt is one run of the opencode CLI.
 - **Model:** required. Give a declared key or its `provider/model` route.
 - **Effort:** a canonical level, or one of the raw variant names the
   model's declaration lists.
-- **No sessions.** `session()` on `opencode` is refused. An opencode entry
-  can sit in a one-shot call's fallback chain, never in a session's.
+- **Sessions:** each turn of a `session()` is an opencode run that
+  continues the session the first turn opened. Nothing runs between turns.
 - **Prompt size:** every prompt reaches opencode on its standard input, so
   it may be any length and begin with any character, a `-` included. The
   runtime sets no limit.

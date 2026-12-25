@@ -11,6 +11,16 @@ export interface OpenCodeRunSelection {
   providerModel: string;
   variant?: string | undefined;
   cwd: string;
+  /** The session to continue. Absent, the run opens one of its own. */
+  sessionId?: string | undefined;
+}
+
+/**
+ * The session a run works in. opencode 2 opens a session under an id it does
+ * not find, so what continues one has to know that it is there.
+ */
+function sessionArguments(sessionId: string | undefined): string[] {
+  return sessionId === undefined ? ["--title", "ensemble-worker"] : ["--session", sessionId];
 }
 
 /**
@@ -51,8 +61,8 @@ export interface OpenCodeRelease {
 }
 
 export const OPENCODE_1: OpenCodeRelease = {
-  runArguments: ({ providerModel, variant, cwd }) => [
-    "run", "--auto", "--format", "json", "--model", providerModel, "--dir", cwd, "--title", "ensemble-worker",
+  runArguments: ({ providerModel, variant, cwd, sessionId }) => [
+    "run", "--auto", "--format", "json", "--model", providerModel, "--dir", cwd, ...sessionArguments(sessionId),
     ...(variant === undefined ? [] : ["--variant", variant])
   ],
   exportArguments: (sessionId) => ["export", sessionId],
@@ -70,9 +80,9 @@ export const OPENCODE_2: OpenCodeRelease = {
   // Every command starts a server. Of two that find no data store yet, one
   // exits with "Standalone server exited before reporting readiness".
   openingArguments: ["--standalone", "session", "list"],
-  runArguments: ({ providerModel, variant }) => [
+  runArguments: ({ providerModel, variant, sessionId }) => [
     "run", "--standalone", "--auto", "--format", "json",
-    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, "--title", "ensemble-worker"
+    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],

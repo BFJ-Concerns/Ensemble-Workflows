@@ -192,9 +192,10 @@ interface OpenCodeModelDeclaration {
   vision?: boolean;
   billing?: OpenCodeBillingMode;
   variants?: string[];
+  stale_after_minutes?: number;
 }
 
-const OPENCODE_MODEL_DECLARATION_KEYS = ["provider_model", "display_name", "family", "vision", "billing", "variants"];
+const OPENCODE_MODEL_DECLARATION_KEYS = ["provider_model", "display_name", "family", "vision", "billing", "variants", "stale_after_minutes"];
 const OPENCODE_BILLING_MODES: readonly OpenCodeBillingMode[] = ["pay-as-you-go", "self-hosted"];
 
 const ENGINES = ["codex", "claude", "opencode", "agy", "zcode"] as const satisfies readonly EngineName[];
@@ -539,6 +540,7 @@ function validateOpenCodeModelDeclaration(key: string, declaration: unknown, con
       throw fileValueError(configFile, `${qualified}.variants`, "must be an array of distinct non-empty strings");
     }
   }
+  validateOptionalPositiveInteger(declaration, "stale_after_minutes", configFile, qualified);
 }
 
 /**
@@ -640,7 +642,8 @@ function openCodeModelEntries(
     ...(declaration.family !== undefined ? { family: declaration.family } : {}),
     capabilities: { vision: declaration.vision ?? false },
     ...(declaration.billing !== undefined ? { billing: { mode: declaration.billing } } : {}),
-    variants: declaration.variants ?? []
+    variants: declaration.variants ?? [],
+    ...(declaration.stale_after_minutes !== undefined ? { staleAfterMs: declaration.stale_after_minutes * 60_000 } : {})
   }));
 }
 

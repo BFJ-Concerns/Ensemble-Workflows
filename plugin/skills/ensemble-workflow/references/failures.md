@@ -35,7 +35,7 @@ the script was written or in the machine it runs on, and they throw so that
 neither can pass unnoticed:
 
 - an unrecognised option, an invalid option value, or an option the named
-  engine cannot honour (`lean` on `codex`, `session()` on `opencode`);
+  engine cannot honour (`lean` on `codex`);
 - a `strip` or `lean` the engine could not arrange on this machine
   (`CapabilityStripUnsupportedError`, `LeanStartUnsupportedError`). The
   refusal says what stood in the way. For `opencode`, where the cause can

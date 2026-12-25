@@ -14338,7 +14338,7 @@ var HoldTimeoutError = class extends EnsembleError {
 var MultiTurnUnsupportedError = class extends AgentOptionRejectedError {
   constructor(engine) {
     super(
-      `engine '${engine}' does not support multi-turn worker sessions \u2014 create the session on 'claude' or 'codex', or use one-shot agent() calls`
+      `engine '${engine}' does not support multi-turn worker sessions \u2014 create the session on an engine that does, or use one-shot agent() calls`
     );
   }
 };
@@ -16146,7 +16146,7 @@ var AmbientConfigError = class extends Error {
     this.name = new.target.name;
   }
 };
-var OPENCODE_MODEL_DECLARATION_KEYS = ["provider_model", "display_name", "family", "vision", "billing", "variants"];
+var OPENCODE_MODEL_DECLARATION_KEYS = ["provider_model", "display_name", "family", "vision", "billing", "variants", "stale_after_minutes"];
 var OPENCODE_BILLING_MODES = ["pay-as-you-go", "self-hosted"];
 var ENGINES = ["codex", "claude", "opencode", "agy", "zcode"];
 function isConfiguredEngine(value) {
@@ -16408,6 +16408,7 @@ function validateOpenCodeModelDeclaration(key, declaration, configFile) {
       throw fileValueError(configFile, `${qualified}.variants`, "must be an array of distinct non-empty strings");
     }
   }
+  validateOptionalPositiveInteger(declaration, "stale_after_minutes", configFile, qualified);
 }
 function validateNamedTargetBindings(section, configFile) {
   if (section === void 0) {
@@ -16496,7 +16497,8 @@ function openCodeModelEntries(section) {
     ...declaration.family !== void 0 ? { family: declaration.family } : {},
     capabilities: { vision: declaration.vision ?? false },
     ...declaration.billing !== void 0 ? { billing: { mode: declaration.billing } } : {},
-    variants: declaration.variants ?? []
+    variants: declaration.variants ?? [],
+    ...declaration.stale_after_minutes !== void 0 ? { staleAfterMs: declaration.stale_after_minutes * 6e4 } : {}
   }));
 }
 function validateOptionalPositiveInteger(section, key, configFile, prefix = "") {
@@ -30936,8 +30938,11 @@ function verifyStrips2(agents, strip) {
 }
 
 // src/opencode-release.ts
+function sessionArguments(sessionId) {
+  return sessionId === void 0 ? ["--title", "ensemble-worker"] : ["--session", sessionId];
+}
 var OPENCODE_1 = {
-  runArguments: ({ providerModel, variant, cwd }) => [
+  runArguments: ({ providerModel, variant, cwd, sessionId }) => [
     "run",
     "--auto",
     "--format",
@@ -30946,8 +30951,7 @@ var OPENCODE_1 = {
     providerModel,
     "--dir",
     cwd,
-    "--title",
-    "ensemble-worker",
+    ...sessionArguments(sessionId),
     ...variant === void 0 ? [] : ["--variant", variant]
   ],
   exportArguments: (sessionId) => ["export", sessionId],
@@ -30958,7 +30962,7 @@ var OPENCODE_2 = {
   // Every command starts a server. Of two that find no data store yet, one
   // exits with "Standalone server exited before reporting readiness".
   openingArguments: ["--standalone", "session", "list"],
-  runArguments: ({ providerModel, variant }) => [
+  runArguments: ({ providerModel, variant, sessionId }) => [
     "run",
     "--standalone",
     "--auto",
@@ -30966,8 +30970,7 @@ var OPENCODE_2 = {
     "json",
     "--model",
     variant === void 0 ? providerModel : `${providerModel}#${variant}`,
-    "--title",
-    "ensemble-worker"
+    ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   apiArguments: (request) => ["--standalone", "api", "get", request],
@@ -31049,7 +31052,7 @@ var OpenCodeCliRunner = class {
         const result = await runStreamedCommand({
           label: "opencode run",
           file: this.#bin,
-          args: release.runArguments({ providerModel, variant, cwd }),
+          args: release.runArguments({ providerModel, variant, cwd, sessionId: options.sessionId }),
           // As an argument, a prompt can be too long for the system or read as a flag.
           stdin: options.prompt,
           cwd,
@@ -31246,7 +31249,10 @@ var OpenCodeCliRunner = class {
   }
 };
 var OpenCodeEngineInvocation = class {
-  #prompt;
+  /** Assembles the run's prompt from the ids of the prompts its session holds and the failure before it. */
+  #message;
+  /** Set for a held worker's turn alone. */
+  #turn;
   #cwd;
   #providerModel;
   #modelKey;
@@ -31262,7 +31268,8 @@ var OpenCodeEngineInvocation = class {
   #settlement = null;
   #onClose;
   constructor(options) {
-    this.#prompt = options.prompt;
+    this.#turn = options.turn;
+    this.#message = options.turn === void 0 ? (_prompts, previousFailure) => this.#openingPrompt(options.prompt, previousFailure) : options.turn.message.bind(options.turn);
     this.#cwd = options.cwd;
     this.#providerModel = options.providerModel;
     this.#modelKey = options.modelKey;
@@ -31309,7 +31316,10 @@ var OpenCodeEngineInvocation = class {
     const syntheticSessionId = this.#syntheticSessionId();
     let identityPublished = false;
     const publishEvent = (event) => {
-      if (!identityPublished && sessionIdFromEvent(event) !== null) {
+      const named = sessionIdFromEvent(event);
+      if (named !== null) this.#turn?.opened(named);
+      if (isProgressEvent(event)) this.#turn?.atWork();
+      if (!identityPublished && named !== null) {
         identityPublished = true;
         context.onIdentity?.({ resolvedModel: this.#providerModel, resolvedEffort: null });
       }
@@ -31337,10 +31347,14 @@ var OpenCodeEngineInvocation = class {
         reportUsage(streamSessionId ?? syntheticSessionId, usageFromStream(streamEvents));
       }
     };
+    const continued = this.#turn?.sessionId ?? null;
+    const before = continued === null ? null : await this.#sessionBefore(continued, onCommandStop);
+    if (before !== null && "unsent" in before) return before.unsent;
     const run = await this.#runner.run({
-      prompt: this.#buildPrompt(context.previousFailure),
+      prompt: this.#message(before === null ? [] : before.session === null ? null : promptIds(before.session), context.previousFailure),
       cwd: this.#cwd,
       providerModel: this.#providerModel,
+      ...continued === null ? {} : { sessionId: continued },
       ...this.#options.strip === void 0 ? {} : { strip: this.#options.strip },
       ...this.#options.lean === true ? { lean: true } : {},
       ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
@@ -31350,7 +31364,8 @@ var OpenCodeEngineInvocation = class {
       onCommandStop,
       signal: this.#abortController.signal
     });
-    const parsedRun = parseRunEvents(run.stdout);
+    const printed = parseRunEvents(run.stdout);
+    const parsedRun = { ...printed, sessionId: printed.sessionId ?? continued };
     const sessionId = parsedRun.sessionId ?? syntheticSessionId;
     for (const event of parsedRun.events.slice(streamEvents.length)) publishEvent(event);
     const streamUsage = usageFromStream(parsedRun.events);
@@ -31422,21 +31437,16 @@ var OpenCodeEngineInvocation = class {
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
-        const exportResult = await this.#runner.exportSession(parsedRun.sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
-        if (exportResult.status === "command-failed") {
-          exportDiagnostic = {
-            status: "command-failed",
-            exit_code: exportResult.exitCode,
-            signal: exportResult.signal,
-            stderr: exportResult.stderr
-          };
-        } else {
-          const parsedExport = parseExport(exportResult.stdout);
-          if (parsedExport.ok) {
-            exportData = parsedExport.data;
-            exportDiagnostic = { status: "available" };
+        ({ session: exportData, diagnostic: exportDiagnostic } = await this.#readSession(parsedRun.sessionId, onCommandStop));
+        if (exportData !== null && before !== null) {
+          if (before.session === null) {
+            exportData = null;
+            exportDiagnostic = {
+              status: "unusable",
+              error: "the session could not be read before this turn, so its export does not show which part is the turn's"
+            };
           } else {
-            exportDiagnostic = { status: "parse-failed", error: parsedExport.error };
+            exportData = exportSince(exportData, before.session);
           }
         }
         if (exportData === null || writtenText(exportData).length === 0 || startedSubagent(parsedRun.events, exportData)) {
@@ -31533,6 +31543,54 @@ var OpenCodeEngineInvocation = class {
       }
     };
   }
+  async #readSession(sessionId, onCommandStop) {
+    const read = await this.#runner.exportSession(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
+    if (read.status === "command-failed") {
+      return {
+        session: null,
+        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr }
+      };
+    }
+    const parsed2 = parseExport(read.stdout);
+    return parsed2.ok ? { session: parsed2.data, diagnostic: { status: "available" } } : { session: null, diagnostic: { status: "parse-failed", error: parsed2.error } };
+  }
+  /**
+   * The held worker's session as it stands before a run continues it: what the
+   * run adds is told from it, and that it is there at all. opencode 2 opens a
+   * new, empty session under an id it does not find, and that worker would
+   * answer with none of its context. `session` is null where opencode has the
+   * session and what it printed of it cannot be read: opencode 1 can cut a
+   * long one short.
+   */
+  async #sessionBefore(sessionId, onCommandStop) {
+    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    if (this.#abortController.signal.aborted) {
+      const cancelled = new EngineShutdownError("opencode");
+      markUndispatched(cancelled);
+      throw cancelled;
+    }
+    if (diagnostic.status !== "command-failed" || diagnostic.exit_code === null && diagnostic.signal === null) return { session };
+    const unsent = (kind, message) => ({
+      unsent: {
+        text: "",
+        resolvedModel: this.#providerModel,
+        deltaText: "",
+        durationMs: null,
+        firstDeltaMs: null,
+        items: {},
+        tokenUsageEvents: [],
+        attemptFailure: { kind, message },
+        diagnostics: { opencode: { session_export: diagnostic } }
+      }
+    });
+    if (diagnostic.stderr.includes(`Session not found: ${sessionId}`)) {
+      const reason = `opencode no longer has the worker's session ${sessionId}`;
+      this.#turn?.lost(reason);
+      return unsent("session-lost", reason);
+    }
+    const account = diagnostic.stderr.trim();
+    return unsent("opencode-run-error", `the turn was not sent, because opencode could not read the worker's session ${sessionId} first` + (account.length === 0 ? "" : `: ${account}`));
+  }
   /**
    * A cancelled worker's shutdown, with what it had written and, where its
    * subagents were asked after, what they spent. Without them the runtime's
@@ -31597,18 +31655,15 @@ var OpenCodeEngineInvocation = class {
     }
     const { value: read, cutShort } = await this.#readWithinStop(stopped, (signal) => this.#runner.subagentSessions(sessionId, this.#cwd, signal, onCommandStop));
     const failure = read.failure !== void 0 && cutShort ? `the worker was being stopped, and opencode had not told of all its subagents within ${STOPPED_SUBAGENT_READ_MS / 1e3} seconds` : read.failure;
-    if (read.sessions.length === 0) {
+    const subagents = read.sessions.map((session) => {
+      const session_id = typeof session.id === "string" ? session.id : null;
+      return { session_id, model: sessionModel(session), tokens: session.tokens, ...this.#subagentAccount(session_id, session) };
+    }).filter(({ tokens, usage: usage2, booked }) => !booked || usage2 === null || usage2.totalTokens > 0 || !isWholeTokenAccount(tokens));
+    if (subagents.length === 0) {
       return { events: [], ...failure === void 0 ? {} : { diagnostic: { status: "unavailable", error: failure } } };
     }
-    const subagents = read.sessions.map((session) => ({
-      session_id: typeof session.id === "string" ? session.id : null,
-      model: sessionModel(session),
-      tokens: session.tokens,
-      cost: session.cost
-    }));
-    const spent = subagents.flatMap(({ session_id, model, tokens, cost }) => {
-      const breakdown = aggregateOpenCodeUsage([tokens]);
-      const event = breakdown === null ? null : this.#usageEvent(session_id ?? this.#syntheticSessionId(), breakdown, breakdown, cost ?? null, { model });
+    const spent = subagents.flatMap(({ session_id, model, usage: usage2, cost }) => {
+      const event = usage2 === null ? null : this.#usageEvent(session_id ?? this.#syntheticSessionId(), usage2, usage2, cost, { model });
       return event === null ? [] : [event];
     });
     for (const event of spent) {
@@ -31622,14 +31677,33 @@ var OpenCodeEngineInvocation = class {
     };
   }
   /**
+   * What a subagent's session has spent that no turn of this worker has booked,
+   * which this books. A held worker can put a subagent to work again, in the
+   * same session, on a later turn.
+   */
+  #subagentAccount(sessionId, { tokens, cost }) {
+    const usage2 = aggregateOpenCodeUsage([tokens]);
+    const books = this.#turn?.subagents;
+    if (sessionId === null || usage2 === null || books === void 0) return { usage: usage2, cost: cost ?? null, booked: false };
+    const booked = books.get(sessionId);
+    books.set(sessionId, { usage: usage2, cost });
+    return booked === void 0 ? { usage: usage2, cost: cost ?? null, booked: false } : { usage: subtractUsage(usage2, booked.usage), cost: costSince(cost, booked.cost), booked: true };
+  }
+  /**
    * Deletes the session of a turn opencode would otherwise resume later,
    * outside any run. One that stays is disclosed with the attempt's stops,
    * with the command that clears it. So is one whose worker never named its
    * session, unless SIGTERM ended the worker's process: opencode handles that
-   * signal from before it opens a session.
+   * signal from before it opens a session. A held worker that is not being
+   * let go keeps its session, which its next turn needs.
    */
   async #deleteOpenTurn(run, sessionId, onCommandStop) {
     if (run.turnLeftOpen !== true && (run.turnMayBeOpen !== true || sessionId === null)) return;
+    if (sessionId !== null && this.#turn !== void 0) {
+      const kept = !this.#abortController.signal.aborted;
+      this.#turn.leftOpen(kept);
+      if (kept) return;
+    }
     let owner;
     let reason;
     if (sessionId === null) {
@@ -31639,9 +31713,7 @@ var OpenCodeEngineInvocation = class {
     } else {
       const prevented = await this.#runner.deleteSession(sessionId, this.#cwd, onCommandStop, STOP_HOLD_MS - this.#stopHeldMs);
       if (prevented === null) return;
-      owner = `opencode session ${sessionId}`;
-      const [state, resumption] = run.turnLeftOpen === true ? ["its turn was cut off", "will resume it"] : ["opencode did not record that its turn ended", "may resume it"];
-      reason = `${state} and it could not be deleted: ${prevented}. opencode's background service ${resumption} when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`;
+      ({ owner, reason } = openTurnAccount(sessionId, run.turnLeftOpen === true, prevented));
     }
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
@@ -31720,14 +31792,21 @@ var OpenCodeEngineInvocation = class {
     };
     return event;
   }
-  #buildPrompt(previousFailure) {
+  #openingPrompt(task, previousFailure) {
     return openingPrompt({
-      task: this.#prompt,
+      task,
       ...this.#options.schema !== void 0 ? { schema: this.#options.schema } : {},
       ...previousFailure !== void 0 ? { previousFailure } : {}
     });
   }
 };
+function openTurnAccount(sessionId, cutOff, prevented) {
+  const [state, resumption] = cutOff ? ["its turn was cut off", "will resume it"] : ["opencode did not record that its turn ended", "may resume it"];
+  return {
+    owner: `opencode session ${sessionId}`,
+    reason: `${state} and it could not be deleted: ${prevented}. opencode's background service ${resumption} when it next starts, unless \`opencode --standalone session delete ${sessionId}\` is run first`
+  };
+}
 function wasStopped(run) {
   return run.deadlineExpired === true || run.whitespaceLimitReached === true || run.brokenRetryPromise !== void 0;
 }
@@ -31781,10 +31860,43 @@ function parseExport(output) {
     return { ok: false, error: messageOf3(error) };
   }
 }
+function messageFields(message) {
+  return isRecord2(message.info) ? message.info : message;
+}
+function messagesOf(exportData) {
+  return Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2) : [];
+}
+function promptIds(session) {
+  return messagesOf(session).map(messageFields).flatMap(({ role, type, id }) => (role ?? type) === "user" && typeof id === "string" ? [id] : []);
+}
+function exportSince(session, before) {
+  const held = new Set(messagesOf(before).map((message) => messageFields(message).id));
+  held.delete(void 0);
+  return {
+    ...session,
+    info: { ...session.info, tokens: tokensSince(session.info?.tokens, before.info?.tokens), cost: costSince(session.info?.cost, before.info?.cost) },
+    messages: messagesOf(session).filter((message) => !held.has(messageFields(message).id))
+  };
+}
+function tokensSince(tokens, before) {
+  if (!isWholeTokenAccount(tokens) || !isWholeTokenAccount(before)) return void 0;
+  const [total, spent] = [object(tokens), object(before)];
+  const since = (key, from = total, less = spent) => Number(from[key]) - Number(less[key]);
+  const [cache, spentCache] = [object(total.cache), object(spent.cache)];
+  return {
+    input: since("input"),
+    output: since("output"),
+    reasoning: since("reasoning"),
+    cache: { read: since("read", cache, spentCache), write: since("write", cache, spentCache) }
+  };
+}
+function costSince(cost, before) {
+  const total = numberValue(cost);
+  return total === null ? null : total - (numberValue(before) ?? 0);
+}
 function assistantMessages(exportData) {
-  const messages = Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2) : [];
-  return messages.flatMap((message) => {
-    const fields = isRecord2(message.info) ? message.info : message;
+  return messagesOf(exportData).flatMap((message) => {
+    const fields = messageFields(message);
     if ((fields.role ?? fields.type) !== "assistant") return [];
     const content = message.parts ?? message.content;
     const parts = Array.isArray(content) ? content.filter(isRecord2) : [];
@@ -32162,6 +32274,136 @@ function openCodeRetrySign(line) {
   if (isRetryEvent(event)) return "promise";
   return isProgressEvent(event) ? "progress" : null;
 }
+
+// src/opencode-worker-session.ts
+var OpenCodeWorkerSession = class {
+  #settings;
+  #state = { sessionId: null, opened: false, leftOpen: false, lost: null, subagents: /* @__PURE__ */ new Map() };
+  #current = null;
+  #closing = null;
+  constructor(settings) {
+    this.#settings = settings;
+  }
+  beginTurn(prompt, { schema }) {
+    const turn = new HeldTurn(this.#state, prompt, schema, (loss) => this.#noteLost(loss));
+    return { runAttempt: (context) => this.#runAttempt(turn, context) };
+  }
+  async #runAttempt(turn, context) {
+    if (this.#state.lost !== null) {
+      return {
+        text: "",
+        deltaText: "",
+        durationMs: null,
+        firstDeltaMs: null,
+        items: {},
+        tokenUsageEvents: [],
+        attemptFailure: { kind: "session-lost", message: this.#state.lost.reason }
+      };
+    }
+    if (this.#closing !== null) throw new EngineShutdownError("opencode");
+    const { cwd, providerModel, modelKey, options, runner, onEvent } = this.#settings;
+    const invocation = new OpenCodeEngineInvocation({
+      turn,
+      cwd,
+      providerModel,
+      modelKey,
+      options,
+      runner,
+      ...onEvent === void 0 ? {} : { onEvent }
+    });
+    this.#current = invocation;
+    try {
+      return await invocation.runAttempt(context);
+    } finally {
+      this.#current = null;
+    }
+  }
+  #noteLost(loss) {
+    if (this.#closing !== null || this.#state.lost !== null) return;
+    this.#state.lost = loss;
+    try {
+      this.#settings.observer.onLost(loss);
+    } catch {
+    }
+  }
+  close() {
+    this.#closing ??= (async () => {
+      try {
+        await this.#current?.close();
+        await this.#deleteOpenWork();
+      } finally {
+        this.#settings.onClose(this);
+      }
+    })();
+    return this.#closing;
+  }
+  /** No attempt is left to disclose a session that stays, so it is announced to the run. */
+  async #deleteOpenWork() {
+    const { sessionId, leftOpen, lost } = this.#state;
+    if (!leftOpen || sessionId === null || lost !== null) return;
+    const prevented = await this.#settings.runner.deleteSession(sessionId, this.#settings.cwd);
+    if (prevented === null) return;
+    this.#settings.onEvent?.({
+      method: "opencode/sessionNotDeleted",
+      params: openTurnAccount(sessionId, false, prevented),
+      receivedAt: Date.now()
+    });
+  }
+};
+var HeldTurn = class {
+  #state;
+  #prompt;
+  #schema;
+  #onLost;
+  /** The prompts the session held as the turn began; null where they could not be read, undefined before the first attempt. */
+  #heldBefore;
+  /** A run of this turn has been seen at work. */
+  #seenAtWork = false;
+  constructor(state, prompt, schema, onLost) {
+    this.#state = state;
+    this.#prompt = prompt;
+    this.#schema = schema;
+    this.#onLost = onLost;
+  }
+  get sessionId() {
+    return this.#state.sessionId;
+  }
+  get subagents() {
+    return this.#state.subagents;
+  }
+  /**
+   * What the session itself holds decides what it still has to be told: a run
+   * can fail once opencode has opened the session and before the prompt is in
+   * it. Where the session cannot be read, the runs' own streams decide.
+   */
+  message(prompts, previousFailure) {
+    if (this.#heldBefore === void 0) this.#heldBefore = prompts === null ? null : new Set(prompts);
+    const before = this.#heldBefore;
+    const parts = { task: this.#prompt, ...this.#schema === void 0 ? {} : { schema: this.#schema } };
+    const opened = prompts === null ? this.#state.opened : prompts.length > 0;
+    if (!opened) return openingPrompt({ ...parts, ...previousFailure === void 0 ? {} : { previousFailure } });
+    const holdsPrompt = prompts === null || before === null ? this.#seenAtWork : prompts.some((id) => !before.has(id));
+    if (holdsPrompt && previousFailure !== void 0) return inSessionCorrection(previousFailure);
+    const notice = previousFailureNotice(previousFailure);
+    const later = laterTurnPrompt(parts);
+    return notice === null ? later : `${notice}
+
+${later}`;
+  }
+  opened(sessionId) {
+    this.#state.sessionId = sessionId;
+  }
+  atWork() {
+    this.#seenAtWork = true;
+    this.#state.opened = true;
+  }
+  leftOpen(open2) {
+    this.#state.leftOpen = open2;
+  }
+  lost(reason) {
+    this.#onLost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
+  }
+};
 
 // src/zcode-engine.ts
 import { randomUUID as randomUUID10 } from "node:crypto";
@@ -33868,7 +34110,7 @@ var OpenCodeEngineAdapter = class {
   #runner;
   #modelRegistry;
   #onEvent;
-  #activeInvocations = /* @__PURE__ */ new Set();
+  #active = /* @__PURE__ */ new Set();
   #closed = false;
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? defaultOpenCodeConcurrency();
@@ -33905,6 +34147,26 @@ var OpenCodeEngineAdapter = class {
     if (this.#closed) {
       throw new EngineShutdownError(this.name);
     }
+    const invocation = new OpenCodeEngineInvocation({
+      prompt,
+      ...this.#worker(options),
+      onClose: (closed) => this.#active.delete(closed)
+    });
+    this.#active.add(invocation);
+    return invocation;
+  }
+  createSession(options, observer) {
+    if (this.#closed) throw new EngineShutdownError(this.name);
+    const session = new OpenCodeWorkerSession({
+      ...this.#worker(options),
+      observer,
+      onClose: (closed) => this.#active.delete(closed)
+    });
+    this.#active.add(session);
+    return session;
+  }
+  /** What a one-shot and a held worker are started with alike, once the model and its effort are judged. */
+  #worker(options) {
     if (options.model === void 0) {
       throw new OpenCodeModelRequiredError(this.#modelRegistry);
     }
@@ -33918,23 +34180,19 @@ var OpenCodeEngineAdapter = class {
         model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `absent \u2014 the registry entry for ${model.key} declares no served variants`
       );
     }
-    const invocation = new OpenCodeEngineInvocation({
-      prompt,
+    return {
       cwd: options.cwd ?? this.#cwd,
       providerModel: model.providerModel,
       modelKey: model.key,
       options,
       runner: this.#runner,
-      ...this.#onEvent !== void 0 ? { onEvent: this.#onEvent } : {},
-      onClose: (closed) => this.#activeInvocations.delete(closed)
-    });
-    this.#activeInvocations.add(invocation);
-    return invocation;
+      ...this.#onEvent !== void 0 ? { onEvent: this.#onEvent } : {}
+    };
   }
   async close() {
     this.#closed = true;
     this.#scheduler.close(new EngineShutdownError(this.name));
-    await Promise.allSettled([...this.#activeInvocations].map((invocation) => invocation.close()));
+    await Promise.allSettled([...this.#active].map((worker) => worker.close()));
   }
 };
 async function createDefaultEngineRegistry(options) {
@@ -36474,9 +36732,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * stale, or null where none applies. Claude's is the cliff at its
    * subscription cache TTL, Codex's the measured coin-flip idle point,
    * agy's the five-minute cache lifetime its operator reports — each
-   * overridable as a library-level runtime option; opencode holds no
-   * sessions; zcode's is the threshold declared for the model's provider,
-   * and a provider with none leaves its workers unmarked.
+   * overridable as a library-level runtime option; opencode's is the
+   * threshold the model's registry entry declares and zcode's the one
+   * declared for the model's provider, and where none is declared the
+   * worker is unmarked.
    */
   #sessionStaleAfterMs(engine, model) {
     switch (engine) {
@@ -36485,8 +36744,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       case "agy":
         return this.#agySessionStaleAfterMs;
       case "codex":
-      case "opencode":
         return this.#codexSessionStaleAfterMs;
+      case "opencode":
+        return (model === void 0 ? void 0 : this.openCodeModelRegistry?.get(model)?.staleAfterMs) ?? null;
       case "zcode": {
         const provider = model?.slice(0, Math.max(0, model.indexOf("/")));
         return provider !== void 0 && provider.length > 0 && Object.hasOwn(this.#zcodeSessionStaleAfterMs, provider) ? this.#zcodeSessionStaleAfterMs[provider] ?? null : null;
@@ -44447,6 +44707,12 @@ async function runEnsembleCli(argv, options = {}) {
           `[claude] launch ${name} not reclaimed: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; a session under that name is left for the operator
 `
         );
+        return;
+      }
+      if (event.method === "opencode/sessionNotDeleted") {
+        const owner = boundedEvidence(String(event.params.owner ?? "a held worker's opencode session"));
+        stderr.write(`[opencode] ${owner}: ${boundedFailure(String(event.params.reason ?? "unknown reason"), null)}
+`);
         return;
       }
       if (event.method === "codex/workerScopePlacement") {

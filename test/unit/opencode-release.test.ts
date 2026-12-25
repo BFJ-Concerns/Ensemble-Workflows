@@ -28,6 +28,13 @@ test("each opencode release is told apart by its version line and given the argu
   ]);
   assert.ok(!OPENCODE_1.runArguments({ ...selection, variant: undefined }).includes("--variant"));
   assert.ok(OPENCODE_2.runArguments({ ...selection, variant: undefined }).includes("gateway/proof"));
+  // A run that continues a session keeps the title the session has.
+  assert.deepEqual(OPENCODE_1.runArguments({ ...selection, sessionId: "ses_a" }), [
+    "run", "--auto", "--format", "json", "--model", "gateway/proof", "--dir", "/work", "--session", "ses_a", "--variant", "low"
+  ]);
+  assert.deepEqual(OPENCODE_2.runArguments({ ...selection, sessionId: "ses_a" }), [
+    "run", "--standalone", "--auto", "--format", "json", "--model", "gateway/proof#low", "--session", "ses_a"
+  ]);
   assert.deepEqual(OPENCODE_1.exportArguments("ses_a"), ["export", "ses_a"]);
   assert.deepEqual(OPENCODE_2.exportArguments("ses_a"), ["--standalone", "session", "export", "ses_a"]);
 });

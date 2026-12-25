@@ -119,6 +119,7 @@ name a call passes as `model`; a call may also give the entry's route.
 | `provider_model` | Yes | The `provider/model` route opencode takes |
 | `family` | No | The entry's model family |
 | `variants` | No | The raw variant names the model accepts as `effort`, beside the canonical levels |
+| `stale_after_minutes` | No | The idle minutes after which a held session on the model is marked stale |
 | `display_name`, `vision`, `billing` | No | A display name; whether the model takes images; `pay-as-you-go` or `self-hosted` |
 
 Declaring a model is the operator's choice of what the machine may spend

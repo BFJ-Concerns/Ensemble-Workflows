@@ -146,8 +146,8 @@ export type LiteralWorkerSessionOptions = WorkerSessionCallOptions & { engine: E
 
 /**
  * Every `session()` option but where it dispatches, which is declared one of
- * two ways: a literal `engine` (`claude` or `codex`; an engine held at its
- * one-shot surface throws before spawn) with an optional `model`, or a named
+ * two ways: a literal `engine` (one that does not hold sessions throws
+ * before spawn) with an optional `model`, or a named
  * `target` resolved as for `agent()`. Never both: naming both is refused
  * before spawn.
  */

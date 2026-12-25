@@ -223,8 +223,8 @@ export function assertValidWorkerSessionOptions(options: object): void {
   }
   // Same canonical-effort judgement as agent(): sessions fix effort at
   // creation, so an out-of-domain level must fail before the held worker
-  // spawns. opencode sessions are refused pre-spawn elsewhere; the
-  // exemption here keeps the two rejections from racing to name the error.
+  // spawns. opencode also takes a model's raw variant names, so its effort
+  // is judged against the model's registry entry, as for agent().
   // A session naming a target is judged once the name resolves.
   assertValidTargetName(values.target);
   if (values.engine !== "opencode" && values.target === undefined) {

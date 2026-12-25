@@ -112,19 +112,22 @@ test("invalid release versions are refused before any files change", async (t) =
   }
 });
 
-test("release read-back hashes downloaded bytes and rejects drafts, missing assets and corrupt checksums", async (t) => {
+test("read-back and make-latest refuse drafts, missing assets and corrupt checksums, and only make-latest edits the release", async (t) => {
   const root = await checkout(t);
   const bin = path.join(root, "bin");
   await mkdir(bin);
   const bytes = Buffer.from("published launcher\n\u0000\ufffd");
   const hash = createHash("sha256").update(bytes).digest("hex");
   await writeFile(path.join(bin, "gh"), `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
 import process from 'node:process';
 const args = process.argv.slice(2);
 if (args.at(-2) !== '--repo' || args.at(-1) !== 'BFJ-Concerns/Ensemble-Workflows') process.exit(8);
 if (process.env.RELEASE_TEST_MODE === 'absent') process.exit(1);
 if (args[1] === 'view') {
-  process.stdout.write(JSON.stringify({ tagName: args[2], isDraft: process.env.RELEASE_TEST_MODE === 'draft' }));
+  process.stdout.write(JSON.stringify({ tagName: args[2], isDraft: process.env.RELEASE_TEST_MODE === 'draft', isPrerelease: true }));
+} else if (args[1] === 'edit') {
+  appendFileSync(process.env.RELEASE_TEST_EDITS, JSON.stringify(args.slice(2, -2)) + '\\n');
 } else if (args[1] === 'download') {
   const name = args[args.indexOf('--pattern') + 1];
   if (process.env.RELEASE_TEST_MODE === 'missing') process.exit(1);
@@ -132,7 +135,9 @@ if (args[1] === 'view') {
     (process.env.RELEASE_TEST_MODE === 'corrupt' ? 'corrupt checksum' : '${hash}  ensemble.mjs\\n'));
 } else process.exit(9);
 `, { mode: 0o755 });
-  const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, RELEASE_TAG: "v2.3.4" };
+  const edits = path.join(root, "edits");
+  await writeFile(edits, "");
+  const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, RELEASE_TAG: "v2.3.4", RELEASE_TEST_EDITS: edits };
   const good = run(root, "release-artifact.mjs", ["read"], env);
   assert.equal(good.status, 0, good.stderr);
   assert.equal(good.stdout, `${hash}\n`);
@@ -140,8 +145,50 @@ if (args[1] === 'view') {
   assert.equal(local.status, 0, local.stderr);
   assert.equal(local.stdout, `${createHash("sha256").update(await readFile(path.join(root, launcherPath))).digest("hex")}\n`);
   for (const mode of ["draft", "absent", "missing", "corrupt"]) {
-    const result = run(root, "release-artifact.mjs", ["read"], { ...env, RELEASE_TEST_MODE: mode });
-    assert.equal(result.status, 1, mode);
-    assert.equal(result.stdout, "", mode);
+    for (const command of ["read", "make-latest"]) {
+      const result = run(root, "release-artifact.mjs", [command], { ...env, RELEASE_TEST_MODE: mode });
+      assert.equal(result.status, 1, `${command} ${mode}`);
+      assert.equal(result.stdout, "", `${command} ${mode}`);
+    }
+  }
+  assert.equal(await readFile(edits, "utf8"), "");
+  const promoted = run(root, "release-artifact.mjs", ["make-latest", "v2.3.4"], env);
+  assert.equal(promoted.status, 0, promoted.stderr);
+  assert.equal(promoted.stdout, "v2.3.4 is now the latest release\n");
+  assert.equal(await readFile(edits, "utf8"), `${JSON.stringify(["v2.3.4", "--prerelease=false", "--latest"])}\n`);
+});
+
+test("release notes are the tag message without its subject and closing evidence", async (t) => {
+  const root = await checkout(t);
+  const git = (args: string[], input = "") => {
+    const result = spawnSync("git", [
+      "-c", "user.name=Release", "-c", "user.email=release@example.invalid",
+      "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", ...args
+    ], { cwd: root, input, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const tag = (name: string, message: string) => git(["tag", "-a", name, "--cleanup=verbatim", "-F", "-"], message);
+  const notes = (name: string) => run(root, "release-notes.mjs", [name]);
+  git(["init", "--quiet"]);
+  git(["commit", "--quiet", "--allow-empty", "-m", "commit subject", "-m", "commit body"]);
+
+  const written = "**Breaking changes**\n\n- One.\n\n### Fixes\n\nVerified: a note in the middle stays.\n\n- Two.";
+  tag("v1.0.0", `release: 1.0.0\n\n${written}\n\nVerified: this commit; just verify;\n  exit 0\nNot-verified: macOS; no machine\n`);
+  const evidenced = notes("v1.0.0");
+  assert.equal(evidenced.status, 0, evidenced.stderr);
+  assert.equal(evidenced.stdout, `${written}\n`);
+  // A last paragraph that only looks like trailers is still a note.
+  tag("v1.0.1", "release: 1.0.1\n\nFixes.\n\nNote: restart open sessions.\n");
+  assert.equal(notes("v1.0.1").stdout, "Fixes.\n\nNote: restart open sessions.\n");
+
+  tag("v1.0.2", "release: 1.0.2\n\nVerified: this commit; just verify; exit 0\n");
+  git(["tag", "v1.0.3"]);
+  for (const [name, reason] of [
+    ["v1.0.2", /no release notes/], ["v1.0.3", /not an annotated tag/], ["v9.9.9", /there is no tag/]
+  ] as const) {
+    const result = notes(name);
+    assert.equal(result.status, 1, name);
+    assert.equal(result.stdout, "", name);
+    assert.match(result.stderr, reason);
   }
 });

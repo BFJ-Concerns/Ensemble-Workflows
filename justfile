@@ -53,6 +53,14 @@ version-check:
 version-bump version:
     node scripts/release-version.mjs bump {{quote(version)}}
 
+# Pushing v<x.y.z> publishes a pre-release (.github/workflows/release.yml). This
+# is the separate step after its files have been tried: it checks the published
+# launcher against its checksum, then changes only the release's status, keeping
+# its tag, files and notes. It needs gh signed in.
+# Make a published pre-release the latest release, the one the README downloads.
+release-latest tag:
+    node scripts/release-artifact.mjs make-latest {{quote(tag)}}
+
 # The live tests, which reach real engines. Not part of the gate. Legs that
 # must name a model read it from ENSEMBLE_LIVE_CODEX_MODEL or
 # ENSEMBLE_LIVE_OPENCODE_MODEL (a key from the machine config's

@@ -69,7 +69,9 @@ node ensemble.mjs agent --engine codex --model gpt-6-luna 'Say hello in one sent
 
 `sha256sum --check` prints `ensemble.mjs: OK` when the file matches, and
 fails otherwise. To fetch a particular version instead, replace
-`latest/download` with `download/<tag>`, for example `download/v0.1.0`.
+`latest/download` with `download/<tag>`, for example `download/v0.1.0`. A
+version marked *Pre-release* on the releases page has not been made the latest
+yet: `latest/download` passes over it, and its tag fetches it.
 
 The answer is printed on stdout as JSON. Illustrative output:
 

@@ -5,12 +5,17 @@ import path from "node:path";
 import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
+import { resolveAmbientSettings } from "../../src/ambient-settings.js";
+import { CapabilityStripUnsupportedError } from "../../src/errors.js";
 import { createRuntime } from "../../src/index.js";
 import { liveAgyModel } from "./live-models.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
 
 const isLive = process.env.ENSEMBLE_LIVE === "1";
 const skip = !isLive ? "ENSEMBLE_LIVE must be 1" : liveAgyModel === undefined ? "ENSEMBLE_LIVE_AGY_MODEL is unset" : false;
+
+/** The variables this machine declares for its workers, as the operator's own runs give them to agy. */
+const machineWorkerEnvironment = () => resolveAmbientSettings({ env: process.env, cwd: process.cwd() }).workerEnvironment;
 
 // Every turn here spends the operator's own agy subscription, so the leg is
 // two turns of one held worker at `low`. Assertions read the records, never
@@ -19,7 +24,7 @@ test("a held agy worker answers on the named model and level, remembers its firs
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
   let passed = false;
   t.after(() => removeTestDirectory(dir, !passed));
-  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2 });
+  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2, workerEnvironment: machineWorkerEnvironment() });
   t.after(() => runtime.close());
   const explain = explainMissingCredentials(runtime);
   const session = runtime.createWorkerSession({ engine: "agy", model: liveAgyModel!, effort: "low" });
@@ -46,25 +51,41 @@ test("a held agy worker answers on the named model and level, remembers its firs
   }
 });
 
-// One turn, whose reply is not read: the preparation confirms the surface on
-// what agy sends a model, and refuses the call where agy no longer honours it.
-test("agy delivers a strip of skills and agents to a worker that answers", { skip, timeout: 120_000 }, async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
-  let passed = false;
-  t.after(() => removeTestDirectory(dir, !passed));
-  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2 });
-  t.after(() => runtime.close());
-  const explain = explainMissingCredentials(runtime);
-  try {
-    const answer = await runtime.agent("Reply with the single word: ready.", {
-      engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills", "agents"]
-    });
-    assert.equal(typeof answer, "string");
-    const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
-    assert.equal(enforcement?.skills?.route, "config");
-    assert.equal(enforcement?.agents?.route, "config");
-    passed = true;
-  } catch (error) {
-    throw explain(error);
-  }
-});
+/**
+ * The skills a refused strip names, where every one is in a place agy's
+ * exclusions do not reach; null for any other failure. Refusing then is what
+ * Ensemble promises, so it shows no fault, and nothing of the strip either.
+ */
+function skillsNoStripCanHide(error: unknown): string | null {
+  if (!(error instanceof CapabilityStripUnsupportedError)) return null;
+  const listed = /^agy still lists (.+): its exclusions/.exec(error.detail)?.[1];
+  const outOfReach = /\/\.gemini\/(?:antigravity-cli\/skills|skills|(?:.+\/)?plugins\/.+)\//;
+  return listed?.split(", ").every((directory) => outOfReach.test(directory)) === true ? listed : null;
+}
+
+// One turn each, whose reply is not read: the preparation confirms the surface
+// on what agy sends a model, and refuses the call where agy no longer honours it.
+for (const strip of [["agents"], ["skills", "agents"]] as const) {
+  test(`agy delivers a strip of ${strip.join(" and ")} to a worker that answers`, { skip, timeout: 120_000 }, async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
+    let passed = false;
+    t.after(() => removeTestDirectory(dir, !passed));
+    const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 2, workerEnvironment: machineWorkerEnvironment() });
+    t.after(() => runtime.close());
+    const explain = explainMissingCredentials(runtime);
+    try {
+      const answer = await runtime.agent("Reply with the single word: ready.", {
+        engine: "agy", model: liveAgyModel!, effort: "low", strip: [...strip]
+      });
+      assert.equal(typeof answer, "string");
+      const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
+      for (const capability of strip) assert.equal(enforcement?.[capability]?.route, "config", capability);
+      passed = true;
+    } catch (error) {
+      const unhideable = skillsNoStripCanHide(error);
+      if (unhideable === null) throw explain(error);
+      passed = true;
+      t.skip(`this machine's agy has skills no strip can hide, so the worker was refused as documented: ${unhideable}`);
+    }
+  });
+}

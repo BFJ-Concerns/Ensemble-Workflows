@@ -153,6 +153,60 @@ test("each agy worker is launched with what its value file then holds", async (t
   }
 });
 
+/** An app-server's body for `keyFixture`: it notes its key at each turn, and `dir/starts` gains a line as it starts. */
+const APP_SERVER = `
+if (args[0] !== "app-server") process.exit(2);
+appendFileSync(dir + "/starts", "started\\n");
+let threads = 0;
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: {} });
+  else if (method === "config/read") send({ id, result: { config: {}, origins: {} } });
+  else if (method === "thread/start") send({ id, result: { thread: { id: "thread-" + ++threads }, model: "fixture" } });
+  else if (method === "turn/start") {
+    note();
+    const { threadId } = params;
+    send({ id, result: {} });
+    send({ method: "turn/started", params: { threadId } });
+    send({ method: "item/completed", params: { threadId, item: { itemType: "agentMessage", text: "done" } } });
+    send({ method: "turn/completed", params: { threadId } });
+  } else if (id !== undefined) send({ id, error: { code: -32601, message: "no " + method } });
+});`;
+
+test("Codex workers are given the key their file holds, and the shared app-server keeps the one it started with", async (t) => {
+  const { dir, key, bin, declared, seen } = await keyFixture(t, APP_SERVER);
+  const runtime = await createRuntime({ cwd: dir, codexBin: bin, workerEnvironment: { codex: declared } });
+  t.after(() => runtime.close());
+  assert.equal(await runtime.agent("work", { engine: "codex", maxAttempts: 1 }), "done");
+  assert.deepEqual(await seen(), ["first-key"]);
+  await writeFile(key, "second-key\n");
+  assert.equal(await runtime.agent("work", { engine: "codex", maxAttempts: 1 }), "done");
+  assert.deepEqual(await seen(), ["first-key", "first-key"]);
+  assert.equal(await readFile(path.join(dir, "starts"), "utf8"), "started\n");
+});
+
+test("a held worker's later turn is refused, with no prompt sent, once its key file has gone", async (t) => {
+  const { dir, key, bin, declared, seen } = await keyFixture(t, APP_SERVER);
+  const runtime = await createRuntime({ cwd: dir, codexBin: bin, workerEnvironment: { codex: declared } });
+  t.after(() => runtime.close());
+  const session = runtime.createWorkerSession({ engine: "codex", maxAttempts: 2 });
+  t.after(() => session.close());
+  assert.equal(await session.send("one"), "done");
+  assert.equal(await session.send("two"), "done");
+  await rm(key);
+  assert.equal(await session.send("three"), null);
+  assert.equal((await seen()).length, 2, "the refused turn reached the worker");
+  const { attempts } = runtime.lastAgentRecord()!;
+  assert.equal(attempts.length, 2, "the refusal spends the turn's attempts");
+  for (const { failure } of attempts) {
+    assert.equal(failure?.kind, "SubstrateRefusedError");
+    assert.ok(failure.message.includes(`worker_environment.codex.GATEWAY_KEY takes its value from ${key}, which does not exist`), failure.message);
+  }
+  await writeFile(key, "back\n");
+  assert.equal(await session.send("four"), "done", "the session takes turns again once the file is back");
+});
+
 test("each Claude dispatch reads the key file, and a session it owns is stopped after the file has gone", async (t) => {
   const { dir, key, bin, declared, seen } = await keyFixture(t, `
 if (args[0] === "--bg") {

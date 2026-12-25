@@ -67,6 +67,7 @@ export interface ArchivedAttempt {
   status: string;
   started_at: string | null;
   ended_at: string | null;
+  resolved_model: string | null;
   token_usage_events: Array<{ last?: { totalTokens?: number }; total?: { totalTokens?: number } }>;
 }
 

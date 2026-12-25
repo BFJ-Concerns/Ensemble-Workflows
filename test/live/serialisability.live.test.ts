@@ -7,8 +7,11 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
+import { modelFamilyOf } from "../../src/model-family.js";
+import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
 import { inlineCredentialEntries } from "../../src/worker-variables.js";
 import { removeTestDirectory } from "../failure-evidence.js";
+import { archivedAgent } from "./launcher.js";
 import { liveCodexModel, liveCodexScriptOptions } from "./live-models.js";
 import { assertWorkersHadCredentials } from "./worker-credentials.js";
 
@@ -50,10 +53,15 @@ function withoutUnpinnedNotice(stderr: string): string {
   return stderr.replace(notice, "");
 }
 
-function withoutSingleFamilyNotice(stderr: string): string {
-  const notice = /^\[single-family\] 1 worker resolved onto one model family at dispatch: [^\r\n]*\S[^\r\n]*\n/gm;
-  const matches = stderr.match(notice) ?? [];
-  assert.equal(matches.length, 1, `expected exactly one single-family notice, got:\n${stderr}`);
+// The one worker's family is announced where the machine leaves the notice on
+// and the model it asked for, or the one Codex served, belongs to a known one.
+function withoutSingleFamilyNotice(stderr: string, served: string | null): string {
+  const { singleFamilyNotice, modelFamilies, openCodeModels } = resolveAmbientSettings({ env: process.env, cwd: process.cwd() });
+  const family = singleFamilyNotice
+    ? modelFamilyOf({ engine: "codex", requested: liveCodexModel ?? null, served }, modelFamilies, createOpenCodeModelRegistry(openCodeModels))
+    : null;
+  const notice = /^\[single-family\] 1 worker resolved onto one model family at dispatch: ([^\r\n]+)\n/gm;
+  assert.deepEqual([...stderr.matchAll(notice)].map((match) => match[1]), family === null ? [] : [family], `unexpected single-family notices in:\n${stderr}`);
   return stderr.replace(notice, "");
 }
 
@@ -110,8 +118,10 @@ test(
       assertWorkersHadCredentials(result.stderr);
 
       assert.equal(result.code, 1, result.stderr);
+      const worker = await archivedAgent(dataHome, "live-serialisability-worker");
+      const served = worker.attempts[0]?.resolved_model ?? null;
       assert.equal(
-        withoutInlineCredentialNotice(withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr))))),
+        withoutInlineCredentialNotice(withoutSingleFamilyNotice(withoutUnpinnedNotice(withoutArchiveAnnouncement(withoutSentinelAnnouncement(result.stderr))), served)),
         "WorkflowScriptError: workflow return value must be a JSON value: return value.settlementFailure is a BigInt\n"
       );
       const envelope = JSON.parse(result.stdout) as SalvageEnvelope;

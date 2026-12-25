@@ -1,5 +1,5 @@
 import { failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suiteEvidenceVariable } from "../dist/test/failure-evidence.js";
-import { declareUnreportedEvidence, reportFailureEvidence } from "../dist/test/suite-evidence.js";
+import { declareUnreportedEvidence, onlyWholeFilesSettled, reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
 
@@ -203,7 +203,9 @@ childExited.then(async ([code, signal]) => {
     child.unref();
   }
   const tapOutput = childOutput.replace(ansiSgrSequence, "");
-  if (code === 0 && /(?:^|\n)# tests 0(?:\n|$)/.test(tapOutput)) {
+  // Node passes a file as one test of its own where nothing in it ran, as when
+  // a --test-name-pattern in NODE_OPTIONS matches no test there.
+  if (code === 0 && (/(?:^|\n)# tests 0(?:\n|$)/.test(tapOutput) || await onlyWholeFilesSettled(evidenceDirectory))) {
     process.stderr.write("Test suite matched no tests\n");
     return finish(1, signal);
   }

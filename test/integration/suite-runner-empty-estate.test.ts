@@ -64,6 +64,37 @@ test("suite runner runs every pattern it is given, and refuses the whole run whe
   }
 });
 
+test("suite runner fails a run in which no test ran, and passes one in which a name filter matched a test in any file", async () => {
+  assertNotInsideSuiteSpawningTest();
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-filtered-suite-estate-"));
+  try {
+    const [named, other] = [path.join(directory, "named.test.js"), path.join(directory, "other.test.js")];
+    await writeFile(named, 'import test, { describe } from "node:test";\ntest("alpha", () => {});\ndescribe("group", () => { test("beta", () => {}); });\n');
+    await writeFile(other, 'import test from "node:test";\ntest("gamma", () => {});\n');
+    const run = (files: string[], filter?: string) => runNode([runnerPath, ...files], {
+      NODE_TEST_CONTEXT: undefined,
+      NODE_OPTIONS: filter === undefined ? undefined : `--test-name-pattern=${filter}`,
+      [SUITE_SPAWNING_TEST_MARKER]: "suite-runner-empty-estate.test"
+    });
+
+    const unmatched = await run([named, other], "delta");
+    assert.match(unmatched.stdout, /^# pass 2$/m, "Node passes each file whose tests were all filtered out");
+    assert.equal(unmatched.code, 1, unmatched.stdout);
+    assert.match(unmatched.stderr, /Test suite matched no tests/);
+
+    for (const filter of ["alpha", "beta"]) {
+      const matched = await run([named, other], filter);
+      assert.equal(matched.code, 0, `${matched.stdout}\n${matched.stderr}`);
+      assert.match(matched.stdout, new RegExp(`^ *ok \\d+ - ${filter} `, "m"));
+    }
+
+    await writeFile(other, "// This file declares no test.\n");
+    assert.equal((await run([other])).code, 1, "a file with no test in it");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("suite runner withholds the invoking shell's run settings and git variables from the tests it runs", async () => {
   assertNotInsideSuiteSpawningTest();
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-suite-run-settings-estate-"));

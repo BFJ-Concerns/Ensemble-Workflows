@@ -77,6 +77,7 @@
 //   { stop: "refusal" }         end the turn with this stop reason
 //   { error: { code, message } } end the turn with a JSON-RPC error
 //   { result: {...} }           send a custom prompt result
+//   { reply: true }             answer the prompt `end_turn` now and go on, as agy does while a command runs
 //   { exit: code }              exit at once, the turn unanswered
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -266,9 +267,10 @@ const sendUpdates = (sessionId, steps) => steps.forEach((step) => process.stdout
 async function playTurn(id, sessionId, prompt, steps) {
   const session = sessions.get(sessionId);
   let stopReason = "end_turn";
+  let replied = false;
   const leave = (left, usage) => {
     session.left = left;
-    send({ id, result: { stopReason: session.cancelRequested ? "cancelled" : "end_turn", ...usage } });
+    if (!replied) send({ id, result: { stopReason: session.cancelRequested ? "cancelled" : "end_turn", ...usage } });
   };
   let gathered = await startTurn(sessionId);
   if (gathered === null) return leave(steps);
@@ -302,6 +304,10 @@ async function playTurn(id, sessionId, prompt, steps) {
     if (step.raw !== undefined) process.stdout.write(`${step.raw}\n`);
     if (step.stderr !== undefined) process.stderr.write(`${step.stderr}\n`);
     if (step.exit !== undefined) process.exit(step.exit);
+    if (step.reply === true) {
+      replied = true;
+      send({ id, result: { stopReason, usage: USAGE } });
+    }
     if (step.stop !== undefined) stopReason = step.stop;
     if (step.error !== undefined) return send({ id, error: step.error });
     if (step.result !== undefined) {
@@ -335,7 +341,7 @@ async function playTurn(id, sessionId, prompt, steps) {
       stopReason = "cancelled";
     }
   }
-  send({ id, result: { stopReason, usage: USAGE } });
+  if (!replied) send({ id, result: { stopReason, usage: USAGE } });
 }
 
 createInterface({ input: process.stdin }).on("line", (line) => {

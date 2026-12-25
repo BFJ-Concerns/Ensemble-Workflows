@@ -924,6 +924,17 @@ test("a stopped follow-up is taken up while a command agy already replied for st
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"], timeoutMs: 20_000 }), NOTHING_LISTED);
 });
 
+test("a follow-up the guard stops once agy has already replied is taken up by a blank message", async (t) => {
+  const skillsFrom = await skillsDirectory(t);
+  const { runtime } = await launchedRuntime(t, { skillsFrom, turns: [[
+    { update: command("long") }, { reply: true }, { add: path.join(skillsFrom, "new") }, { update: ended("long") }, { turn: true }, LIST
+  ]] });
+  // The deadline is far below the silence bound, which would end the wait if nothing took the turn up.
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills", "agents"], timeoutMs: 30_000, maxAttempts: 1 }), NOTHING_LISTED);
+  const { attempts } = runtime.lastAgentRecord()!;
+  assert.equal(attempts.length, 1);
+});
+
 /** A guard whose checks the test plays, and the prepared strip that carries it. */
 function scriptedGuard(): { guard: { checking: boolean; leftStopped: boolean; showedMessage: boolean }; preparedStrip: PreparedStrip; watcher: () => AgyStripWatcher } {
   let watching: AgyStripWatcher | null = null;
@@ -1521,13 +1532,28 @@ test("agy starts no worker for a strip it does not deliver", async (t) => {
   const cases: [AgentScript, "skills" | "agents", RegExp][] = [
     [{ unhideable: ["/home/.gemini/antigravity-cli/skills/pinned"] }, "skills", /still lists \/home\/\.gemini\/antigravity-cli\/skills\/pinned/],
     [{ agentsFail: true }, "agents", /did not show the strip loaded/],
-    [{ stillOffers: ["invoke_subagent"] }, "agents", /still offers invoke_subagent/]
+    [{ stillOffers: ["invoke_subagent"] }, "agents", /still offers invoke_subagent/],
+    [{ stillOffers: ["browser_subagent"] }, "agents", /still offers browser_subagent/]
   ];
   await Promise.all(cases.map(async ([script, capability, reason]) => {
     const { runtime, launches } = await launchedRuntime(t, script);
     await assert.rejects(runtime.agent("go", { engine: "agy", strip: [capability] }), reason);
     assert.ok((await launches()).every(({ gateway }) => gateway), "only the preparation's sessions started");
   }));
+});
+
+test("a later worker in a directory where agy has gained a skill it cannot hide is refused before it starts", async (t) => {
+  const unhideableFrom = await skillsDirectory(t);
+  const { runtime, launches } = await launchedRuntime(t, { unhideableFrom, turns: [[say("one")], [say("unstripped")]] });
+  const workers = async (): Promise<number> => (await launches()).filter(({ gateway }) => !gateway).length;
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), "one");
+  await mkdir(path.join(unhideableFrom, "pinned"));
+  const refused = (error: unknown): boolean => error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message);
+  await assert.rejects(runtime.agent("again", { engine: "agy", strip: ["skills"] }), refused);
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
+  t.after(() => session.close());
+  await assert.rejects(session.send("held"), refused);
+  assert.equal(await workers(), 1, "only the first worker started");
 });
 
 test("an agy worker that does not load its prepared strip is stopped before its prompt", async (t) => {

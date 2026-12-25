@@ -3268,11 +3268,18 @@ for (const [cause, agentSettings, message] of [
     "agents.enabled is set by a layer Codex does not name",
     { multiAgentV2: false, agentsEnabled: { value: true, layer: null } },
     /outranks the thread's own settings \(one Codex does not name\)/
-  ]
+  ],
+  [
+    "agents.enabled is set by a layer Ensemble does not know",
+    { multiAgentV2: false, agentsEnabled: { value: true, layer: "layerOfALaterCodex" } },
+    /outranks the thread's own settings \(layerOfALaterCodex\)/
+  ],
+  ["the started thread's settings cannot be read back at all", null, /cannot read back a started thread's agent settings/]
 ] as const) {
   test(`a Codex worker stripped of agents is refused before its task where ${cause}`, async () => {
     const transport = new FakeTransport([]);
-    transport.agentSettings = agentSettings;
+    if (agentSettings === null) Object.defineProperty(transport, "readThreadAgentSettings", { value: undefined });
+    else transport.agentSettings = agentSettings;
     const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 3 });
     const records = collectAgentRecords(runtime);
     try {

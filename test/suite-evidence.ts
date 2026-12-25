@@ -13,7 +13,7 @@ export interface TestOutcome {
   test: string;
   /** The test's own evidence directory. Null for one that never started, and for a whole file. */
   directory: string | null;
-  /** The file failed as a whole, as one that exits before reporting its tests does. */
+  /** The file settled as a whole: it exited before reporting its tests, or none of its tests ran. */
   wholeFile: boolean;
   result: "passed" | "failed" | "subtests-failed";
   /** The failure's whole error, causes and their fields included. */
@@ -35,6 +35,12 @@ interface TestDirectory {
 /** The file under `kind` in the evidence directory that belongs to one test file. */
 export function perFilePath(root: string, kind: string, file: string): string {
   return path.join(root, kind, file.replaceAll(/[^\w.-]+/g, "_").slice(-200));
+}
+
+/** Whether files settled and no test in any of them did, so that the run tested nothing. */
+export async function onlyWholeFilesSettled(evidenceRoot: string): Promise<boolean> {
+  const outcomes = (await readLines(path.join(evidenceRoot, suiteEvidenceLayout.outcomes))) as TestOutcome[];
+  return outcomes.length > 0 && outcomes.every((outcome) => outcome.wholeFile);
 }
 
 /**

@@ -4239,6 +4239,28 @@ test("a declared chain left unconsulted by an unrecognised failure says so once,
   );
 });
 
+test("a schema call's failed attempts are announced as they are tried again, an invalid answer and a thrown failure alike", async () => {
+  const result = await runChainScript(
+    `
+      export const meta = { name: "schema-retry-notice" };
+      const schema = { type: "object", required: ["ok"], additionalProperties: false, properties: { ok: { type: "boolean" } } };
+      return await agent("work", { engine: "codex", model: "gpt-6-sol", label: "scout", schema });
+    `,
+    [new ChainEngine("codex", [
+      async () => turn("not json"),
+      async () => { throw new AppServerSystemError("turn notification", { code: "threadFailed", message: "the thread failed" }); },
+      async () => turn('{"ok":true}')
+    ], 1)],
+    3
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout, '{"ok":true}\n');
+  const retried = result.stderr.split("\n").filter((line) => line.includes("is being tried again"));
+  assert.equal(retried.length, 2, result.stderr);
+  assert.match(retried[0]!, /^\[codex\] agent 1 \(scout\) attempt 1 failed and is being tried again — invalid-json: /);
+  assert.equal(retried[1], "[codex] agent 1 (scout) attempt 2 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed");
+});
+
 test("a Claude unknown-model refusal names the unused chain, matched rule and model recovery", async () => {
   const codex = new ChainEngine("codex", []);
   const result = await runChainScript(`

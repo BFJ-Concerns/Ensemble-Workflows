@@ -13,10 +13,10 @@ try {
   if (extra.length > 0) throw new Error("too many arguments");
   if (command === "digest" && argument === undefined) {
     process.stdout.write(`${digest(readFileSync(path.join(root, "plugin/skills/ensemble-workflow/scripts/ensemble.mjs")))}\n`);
-  } else if (command === "read") {
+  } else if (command === "read" || command === "make-latest") {
     const tag = argument ?? process.env.RELEASE_TAG;
     if (typeof tag !== "string" || tag !== tag.trim() || !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag)) {
-      throw new Error("read needs a v<x.y.z> tag (argument or RELEASE_TAG)");
+      throw new Error(`${command} needs a v<x.y.z> tag (argument or RELEASE_TAG)`);
     }
     const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
     const repo = /^git\+https:\/\/github\.com\/(.+?)\.git$/.exec(pkg.repository?.url ?? "")?.[1];
@@ -29,9 +29,14 @@ try {
     if (download("SHA256SUMS").toString("utf8") !== `${hash}  ensemble.mjs\n`) {
       throw new Error(`${tag} SHA256SUMS does not match its launcher`);
     }
-    process.stdout.write(`${hash}\n`);
+    if (command === "make-latest") {
+      gh("release", "edit", tag, "--prerelease=false", "--latest");
+      process.stdout.write(`${tag} is now the latest release\n`);
+    } else {
+      process.stdout.write(`${hash}\n`);
+    }
   } else {
-    throw new Error("usage: node scripts/release-artifact.mjs digest | read [v<x.y.z>]");
+    throw new Error("usage: node scripts/release-artifact.mjs digest | read [v<x.y.z>] | make-latest [v<x.y.z>]");
   }
 } catch (error) {
   process.stderr.write(`${error.message}\n`);

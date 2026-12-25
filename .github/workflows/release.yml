@@ -1,3 +1,13 @@
+# Publishes a version from its tag.
+#
+# Pushing v<x.y.z> runs the gate on the tagged commit, then publishes the
+# launcher and its checksum as a GitHub pre-release, which GitHub never offers
+# as the latest release. The page opens with the notes in the tag's message,
+# so the tag must be annotated, and GitHub's list of merged pull requests
+# follows them.
+#
+# Nothing here makes a version the latest. Once the published files have been
+# tried, `just release-latest v<x.y.z>` does that on the same release.
 name: Release
 
 on:
@@ -39,8 +49,11 @@ jobs:
       - name: Check version and tag
         run: |
           node scripts/release-version.mjs check "$RELEASE_TAG"
-          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          git fetch --no-tags origin "+refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+
+      - name: Take the release notes from the tag
+        run: node scripts/release-notes.mjs "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
 
       - name: Prepare release assets
         run: |
@@ -49,12 +62,13 @@ jobs:
           cd "$RUNNER_TEMP/ensemble-release"
           sha256sum ensemble.mjs > SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub pre-release
         run: |
           gh release create "$RELEASE_TAG" \
             "$RUNNER_TEMP/ensemble-release/ensemble.mjs" \
             "$RUNNER_TEMP/ensemble-release/SHA256SUMS" \
-            --verify-tag --title "$RELEASE_TAG" --generate-notes
+            --verify-tag --prerelease --title "$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes
 
       - name: Read back published assets
         run: |

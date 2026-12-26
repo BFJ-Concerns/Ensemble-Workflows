@@ -1581,7 +1581,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       // A rejected opening can already have native output. The control plane
       // snapshots it before teardown, even though dispatch returned no handle.
       const retained = failedTurnResultOf(error)?.transcripts?.find(item => item.source === CLAUDE_TRANSCRIPT.source);
-      if (retained?.sessionId === undefined) return null;
+      if (retained?.sessionId === undefined || typeof retained.content !== "string") return null;
       handle = { sessionId: retained.sessionId };
       transcript = { text: retained.content, entries: parseTranscriptText(retained.content) };
     } else {

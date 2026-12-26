@@ -70,6 +70,7 @@ import {
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
 import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
+import { withoutTranscriptContent } from "./run-record.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
 import type { HoldDecision } from "./holds.js";
@@ -2305,9 +2306,16 @@ export class EnsembleRuntime {
         record.terminationCause ?? attemptedFailureAccount(record));
     }
     this.#writtenAgentRecords.delete(record.id);
+    const attempts = [...record.attempts];
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
       this.#writtenAgentRecords.add(record.id);
+      // Every record stays in memory until the run ends, for the judgements
+      // made then and for a later write of it. A transcript is as long as its
+      // session, so it is let go here: the archive holds it now, and a run
+      // that keeps no archive has no use for it. One that could not be
+      // archived is kept for the record's next write.
+      for (const attempt of attempts) attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
     });
   }
 

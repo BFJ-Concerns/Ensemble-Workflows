@@ -24,6 +24,7 @@ import { parallel, pipeline } from "../../src/hooks.js";
 import { usageSince } from "../../src/claude-transcript.js";
 
 import { RunRecordWriter } from "../../src/run-record.js";
+import { transcriptText } from "../transcript-text.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
 import type { EngineWorkerEnvironment } from "../../src/types.js";
 import type { TranscriptEntry } from "../../src/claude-transcript.js";
@@ -2506,7 +2507,7 @@ test("a failed Claude turn publishes the spend its transcript already proved", a
         // entries prove, not zero and not an inference.
         const archived = attempt?.transcripts[0];
         assert.ok(archived !== undefined, "the failed attempt kept its transcript");
-        const proved = usageSince(parseTranscript(archived.content));
+        const proved = usageSince(parseTranscript(transcriptText(archived)));
         assert.equal(proved.totalTokens, 159);
         assert.deepEqual(attempt?.tokenUsageEvents.at(-1)?.total, proved);
       } finally {
@@ -2542,7 +2543,7 @@ test("a client diagnostic in place of a model reply still keeps the transcript a
         // The turn really happened and left a transcript; dropping it would
         // make the archive report that the engine produced none.
         assert.equal(attempt?.transcripts.length, 1);
-        assert.match(attempt?.transcripts[0]?.content ?? "", /unknown provider/);
+        assert.match(transcriptText(attempt?.transcripts[0]), /unknown provider/);
         assert.equal(attempt?.transcripts[0]?.partial, true, "no model ended the turn");
         // The diagnostic stays a failure and the placeholder stays no model:
         // retaining the evidence reclassifies nothing.
@@ -3333,7 +3334,7 @@ test("Claude reports a readable transcript after an initially absent path", asyn
     assert.equal(result.text, "ok");
     assert.ok(reads >= 2);
     assert.ok(paths.length > 0, "transcript discovery must notify the observer after an initially absent path");
-    assert.equal(await readFile(paths[0]!, "utf8"), result.transcripts![0]!.content);
+    assert.equal(await readFile(paths[0]!, "utf8"), transcriptText(result.transcripts![0]));
     await invocation.close?.();
   });
 });

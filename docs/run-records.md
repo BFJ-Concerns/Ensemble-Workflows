@@ -1297,7 +1297,8 @@ The fields present throughout a record's lifetime are:
   `"worker-interrupted"`, `"worker-timed-out"`, `"substrate-never-started"`
   (every recorded attempt was refused before its worker existed),
   `"session-client-capture-gap"` (only when `transcript_capture` is
-  `"lost"`), or `"engine-produced-no-transcript"`.
+  `"lost"`), `"archive-write-failed"` (a transcript was captured, but could
+  not be written to the archive), or `"engine-produced-no-transcript"`.
 
 Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server

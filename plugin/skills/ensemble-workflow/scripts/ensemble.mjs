@@ -16714,10 +16714,12 @@ function sha256(text) {
 }
 
 // src/run-record.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { appendFile, mkdir as mkdir3, mkdtemp, readdir as readdir3, readFile as readFile4, realpath, rename as rename3, rm as rm2, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import os from "node:os";
 import path8 from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/node-version.ts
@@ -17458,6 +17460,8 @@ var RunRecordWriter = class _RunRecordWriter {
   #currentAttempts = /* @__PURE__ */ new Map();
   /** The archive-held live transcript each attempt wrote, by `<agent>:<attempt>`, kept for the attempt's settlement. */
   #liveTranscripts = /* @__PURE__ */ new Map();
+  /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
+  #transcriptRefs = /* @__PURE__ */ new Map();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = /* @__PURE__ */ new Map();
   constructor(archiveDir, cwd, manifest) {
@@ -17899,8 +17903,18 @@ var RunRecordWriter = class _RunRecordWriter {
       return { id: record.id, engine: record.engine, resolvedModel: record.resolvedModel, attempts, mayHaveUnlistedAttempt: false };
     });
   }
+  /**
+   * Write an agent's record as it now stands, with a copy of each attempt's
+   * transcript. A record can be written any number of times. One whose
+   * transcript content an earlier write archived may come back without it
+   * (`content: null`): the archived copy stays, and stays linked.
+   *
+   * Rejects where a transcript could not be archived, once the record itself
+   * is written without it. The caller then still holds the content, and the
+   * next write tries again.
+   */
   async recordAgent(record) {
-    const entry = { record: structuredClone(record) };
+    const entry = { record: snapshotOf(record) };
     let batch = this.#agentBatch;
     if (batch === null) {
       const entries = [];
@@ -17925,49 +17939,16 @@ var RunRecordWriter = class _RunRecordWriter {
     if (entry.failure !== void 0) throw entry.failure.error;
   }
   async #recordAgent(record) {
-    this.#agents.set(record.id, record);
+    this.#agents.set(record.id, { ...record, attempts: record.attempts.map(withoutTranscriptContent) });
     if (record.status !== "in-progress") this.#currentAttempts.delete(record.id);
     const agentDir = `agents/${padId(record.id)}`;
     const transcriptRefs = [];
+    const lost = [];
     for (const attempt of record.attempts) {
-      let index = 0;
-      const live = this.#liveTranscripts.get(`${record.id}:${attempt.attempt}`);
-      let liveSettled = false;
-      for (const transcript of attempt.transcripts) {
-        if (transcript.content.length === 0) {
-          continue;
-        }
-        index += 1;
-        const relativePath = attemptTranscriptPath(record.id, attempt.attempt, index, transcript.filename, transcript.format);
-        const liveFile = this.#files.get(relativePath);
-        if (live?.path === relativePath) liveSettled = true;
-        const liveMatches = live?.path === relativePath && liveFile?.sha256 === sha256(transcript.content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === liveFile.size;
-        if (liveMatches) {
-          await this.#trackFile(relativePath);
-        } else {
-          await this.#writeText(relativePath, transcript.content);
-        }
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: relativePath,
-          format: transcript.format,
-          source: transcript.source,
-          partial: transcript.partial === true,
-          thread_id: transcript.threadId ?? null,
-          session_id: transcript.sessionId ?? null
-        });
-      }
-      if (live !== void 0 && !liveSettled && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
-        await this.#trackFile(live.path);
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: live.path,
-          format: "jsonl",
-          source: live.source,
-          partial: true,
-          thread_id: null,
-          session_id: null
-        });
+      try {
+        transcriptRefs.push(...await this.#archiveTranscripts(record.id, attempt));
+      } catch (error) {
+        lost.push(error);
       }
     }
     const agentJsonPath = `${agentDir}/agent.json`;
@@ -18077,8 +18058,67 @@ var RunRecordWriter = class _RunRecordWriter {
       // preserves why it is empty, so a consumer can distinguish an absent
       // transcript from one lost by the archive.
       transcripts: transcriptRefs,
-      transcripts_unavailable: transcriptRefs.length > 0 ? null : transcriptAbsenceReason(record)
+      transcripts_unavailable: transcriptRefs.length > 0 ? null : lost.length > 0 ? "archive-write-failed" : transcriptAbsenceReason(record)
     });
+    if (lost.length > 0) throw lost[0];
+  }
+  /** Put an attempt's transcripts in the archive, where an earlier write has not, and return what links them. */
+  async #archiveTranscripts(id, attempt) {
+    const key = `${id}:${attempt.attempt}`;
+    const archived = this.#transcriptRefs.get(key) ?? [];
+    const live = this.#liveTranscripts.get(key);
+    const refs = [];
+    let index = 0;
+    for (const { content, filename, format, source, partial, threadId, sessionId } of attempt.transcripts) {
+      if (content === "") continue;
+      index += 1;
+      const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
+      if (content === null) {
+        const earlier = archived.find((ref2) => ref2.path === relativePath);
+        if (earlier !== void 0) refs.push(earlier);
+        continue;
+      }
+      if (typeof content !== "string") {
+        await this.#copyIn(relativePath, content);
+      } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
+        await this.#trackFile(relativePath);
+      } else {
+        await this.#writeText(relativePath, content);
+      }
+      refs.push({
+        attempt: attempt.attempt,
+        path: relativePath,
+        format,
+        source,
+        partial: partial === true,
+        thread_id: threadId ?? null,
+        session_id: sessionId ?? null
+      });
+    }
+    if (live !== void 0 && !refs.some((ref2) => ref2.path === live.path) && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
+      await this.#trackFile(live.path);
+      refs.push({
+        attempt: attempt.attempt,
+        path: live.path,
+        format: "jsonl",
+        source: live.source,
+        partial: true,
+        thread_id: null,
+        session_id: null
+      });
+    }
+    this.#transcriptRefs.set(key, refs);
+    return refs;
+  }
+  /** Whether the file a live transcript grew in already holds exactly this text. */
+  async #holds(relativePath, content) {
+    const file = this.#files.get(relativePath);
+    return file?.sha256 === sha256(content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
+  }
+  /** Copy a stretch of a file from outside the archive into it. */
+  async #copyIn(relativePath, { path: source, bytes }) {
+    const copy = await copyFileStart(source, path8.join(this.archiveDir, relativePath), bytes);
+    this.#files.set(relativePath, { path: relativePath, ...copy });
   }
   async finish(options) {
     await this.#serialise(async () => {
@@ -18362,11 +18402,10 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
     if (live.transcript !== null && transcript !== void 0) {
       const engineHeld = transcript.held === "engine";
       const source = engineHeld ? live.transcript : path8.join(runDir, live.transcript);
-      const content = await readFile4(source).catch(() => null);
-      if (content !== null) {
-        const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
-        if (engineHeld) await writeStandaloneText(path8.join(runDir, relativePath), content);
-        files.push({ path: relativePath, size: content.length, sha256: createHash2("sha256").update(content).digest("hex") });
+      const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
+      const measured = await stat2(source).then(async ({ size }) => engineHeld ? await copyFileStart(source, path8.join(runDir, relativePath), size) : { size, sha256: await hashFile(source) }).catch(() => null);
+      if (measured !== null) {
+        files.push({ path: relativePath, ...measured });
         const transcripts = reconciled.transcripts;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
@@ -18578,8 +18617,47 @@ function extractTask(meta) {
   return meta.task ?? null;
 }
 async function hashFile(filePath) {
-  const text = await readFile4(filePath);
-  return createHash2("sha256").update(text).digest("hex");
+  const hash = createHash2("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}
+var COPY_PIECE_BYTES = 1024 * 1024;
+async function copyFileStart(source, destination, bytes) {
+  await mkdir3(path8.dirname(destination), { recursive: true });
+  const temporary = path8.join(path8.dirname(destination), `.${path8.basename(destination)}.${process.pid}.${randomUUID2()}.tmp`);
+  const hash = createHash2("sha256");
+  let size = 0;
+  try {
+    await pipeline(
+      async function* () {
+        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+          hash.update(piece);
+          size += piece.length;
+          yield piece;
+        }
+        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+      },
+      createWriteStream(temporary)
+    );
+    await rename3(temporary, destination);
+  } catch (error) {
+    await rm2(temporary, { force: true });
+    throw error;
+  }
+  return { size, sha256: hash.digest("hex") };
+}
+function snapshotOf(record) {
+  const snapshot = structuredClone({ ...record, attempts: record.attempts.map((attempt) => ({ ...attempt, transcripts: [] })) });
+  for (const [index, attempt] of snapshot.attempts.entries()) {
+    attempt.transcripts = record.attempts[index].transcripts.map((transcript) => ({ ...transcript }));
+  }
+  return snapshot;
+}
+function withoutTranscriptContent(attempt) {
+  return {
+    ...attempt,
+    transcripts: attempt.transcripts.map((transcript) => ({ ...transcript, content: transcript.content === "" ? "" : null }))
+  };
 }
 async function writeStandaloneText(destination, content) {
   await mkdir3(path8.dirname(destination), { recursive: true });
@@ -19008,7 +19086,7 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID12 } from "node:crypto";
+import { randomUUID as randomUUID13 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
@@ -19016,7 +19094,7 @@ import { stat as stat5 } from "node:fs/promises";
 import path16 from "node:path";
 
 // src/worktree-isolation.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { lstat, mkdir as mkdir6, realpath as realpath2, rm as rm4, rmdir as rmdir2, stat as stat4 } from "node:fs/promises";
 import path15 from "node:path";
 
@@ -19026,7 +19104,7 @@ import path14 from "node:path";
 
 // src/contained-command.ts
 import { spawn as spawn3 } from "node:child_process";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { access, readFile as readFile7, readdir as readdir6, stat as stat3 } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
@@ -19611,7 +19689,7 @@ var CommandContainment = class {
   #stopBounds;
   #grouping;
   /** Distinguishes this run's command groups on a manager another run may share. */
-  #label = randomUUID2().slice(0, 8);
+  #label = randomUUID3().slice(0, 8);
   #count = 0;
   /** Commands the run's close still answers for: not yet stopped, or stopped with their end unestablished on the run's account. */
   #owned = /* @__PURE__ */ new Set();
@@ -20263,7 +20341,7 @@ var GitWorktreeIsolationManager = class {
   }
   #uniqueName() {
     this.#counter += 1;
-    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID3().slice(0, 8)}`;
+    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID4().slice(0, 8)}`;
   }
 };
 async function removeEmptyContainer(container) {
@@ -22067,7 +22145,7 @@ var EngineResourceGate = class {
 };
 
 // src/claude-engine.ts
-import { createHash as createHash4, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash4, randomUUID as randomUUID6 } from "node:crypto";
 
 // src/claude-transcript.ts
 import { readFile as readFile9 } from "node:fs/promises";
@@ -22942,7 +23020,7 @@ function laterTurnPrompt(parts) {
 
 // src/claude-control-plane.ts
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { access as access2, mkdtemp as mkdtemp3, readFile as readFile10, readdir as readdir8, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
@@ -23349,7 +23427,7 @@ var ClaudeCliControlPlane = class {
     const provider = await startCaptureProvider().catch((error) => {
       throw new SubstrateRefusedError("Claude tool-surface capture provider could not start", { cause: error });
     });
-    const nonce = randomUUID4();
+    const nonce = randomUUID5();
     let handle;
     let established = false;
     const readSurface = () => {
@@ -25684,7 +25762,7 @@ var ClaudeEngineInvocation = class {
     let transcript;
     if (this.#handle === null) {
       const retained = failedTurnResultOf(error)?.transcripts?.find((item) => item.source === CLAUDE_TRANSCRIPT.source);
-      if (retained?.sessionId === void 0) return null;
+      if (retained?.sessionId === void 0 || typeof retained.content !== "string") return null;
       handle = { sessionId: retained.sessionId };
       transcript = { text: retained.content, entries: parseTranscriptText(retained.content) };
     } else {
@@ -25856,7 +25934,7 @@ var ClaudeEngineInvocation = class {
   }
   #nextName() {
     dispatchCounter += 1;
-    return `${this.#namePrefix}-${dispatchCounter}-${randomUUID5().slice(0, 8)}`;
+    return `${this.#namePrefix}-${dispatchCounter}-${randomUUID6().slice(0, 8)}`;
   }
 };
 function turnMessageAfter(turnMessage, failure) {
@@ -26006,10 +26084,10 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/app-server.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -26622,7 +26700,7 @@ ${standing}`;
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
     state.onPromptRecorded = options.onPromptRecorded;
-    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID6();
+    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID7();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -28244,7 +28322,7 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir9, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28357,7 +28435,7 @@ async function readAgyModelCalls(record) {
 }
 
 // src/agy-turn-gate.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import net from "node:net";
 var PASS_VARIABLE = "AGY_TURN_GATE";
 var ANSWER_MS = 9e4;
@@ -28397,7 +28475,7 @@ var AgyTurnGate = class {
   #listening = null;
   async admit(judge) {
     const { port } = (await (this.#listening ??= this.#listen())).address();
-    const pass = randomUUID7();
+    const pass = randomUUID8();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
       this.#judges.delete(pass);
@@ -28810,7 +28888,7 @@ var AgyStripPreparer = class {
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path23.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID8().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID9().slice(0, 8)}`;
     const marker = `${name}-loaded`;
     const root = path23.join(directory, ".agents");
     const markerDirectory = withoutAgents ? path23.join(directory, marker) : path23.join(root, "skills", marker);
@@ -30471,7 +30549,7 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
+import { randomBytes as randomBytes2, randomUUID as randomUUID10 } from "node:crypto";
 import { constants as constants4 } from "node:os";
 
 // src/opencode-command-failure.ts
@@ -31985,7 +32063,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID9()}`;
+    return `opencode-no-session-${randomUUID10()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -32642,7 +32720,7 @@ ${later}`;
 };
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -33202,7 +33280,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID10()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID11()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -34434,7 +34512,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID11()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID12()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -34853,7 +34931,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID12(),
+      runId: options.runId ?? randomUUID13(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}
@@ -36048,9 +36126,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
       );
     }
     this.#writtenAgentRecords.delete(record.id);
+    const attempts = [...record.attempts];
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
       this.#writtenAgentRecords.add(record.id);
+      for (const attempt of attempts) attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
     });
   }
   /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
@@ -37450,7 +37530,7 @@ function createWorkflowHooks(options) {
     },
     workflow: options.workflow,
     parallel: (thunks) => track(parallel(thunks, writeLog, options.presentError)),
-    pipeline: (items, ...stages) => track(pipeline(items, stages, writeLog, options.presentError)),
+    pipeline: (items, ...stages) => track(pipeline2(items, stages, writeLog, options.presentError)),
     phase: (title) => {
       options.runtime.notePhase(title);
       writeLog(`[phase] ${title}`);
@@ -37498,7 +37578,7 @@ async function parallel(thunks, log, presentError) {
     })
   );
 }
-async function pipeline(items, stages, log, presentError) {
+async function pipeline2(items, stages, log, presentError) {
   return Promise.all(
     items.map(async (item, index) => {
       let previous = item;

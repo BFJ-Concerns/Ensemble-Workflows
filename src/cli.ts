@@ -11,6 +11,7 @@ import type { SentinelManifestAttestation, SentinelWorkerOutcomes } from "./comp
 import { assertValidFallbackOption, MAX_TIMER_DELAY_MS } from "./engine-option-validation.js";
 import { describeError, HoldTimeoutError, InvalidAgentSchemaError, PreSpawnAuthorError } from "./errors.js";
 import { answerHold, defaultHoldsDirectory, enumerateHolds, holdListingState, resolveHoldScope } from "./holds.js";
+import { callerIgnoresHangups } from "./ignored-hangup.js";
 import { boundedEvidence, boundedFailure, presentOperationalError, presentTerminalError } from "./operator-diagnosis.js";
 import { createRuntime } from "./index.js";
 import { checkWorkflowScriptPath, readWorkflowMeta, runWorkflowScript, WorkflowTimeoutError } from "./script-runner.js";
@@ -38,7 +39,7 @@ import type { StrippableCapability } from "./capability-stripping.js";
 import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
 import type { Readable, Writable } from "node:stream";
 
-type InterruptSignal = "SIGINT" | "SIGTERM";
+type InterruptSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
 
 const MAX_JSON_ARGS_DEPTH = 256;
 
@@ -1355,7 +1356,7 @@ class WorkflowUncaughtExceptionError extends Error {
   }
 }
 
-const INTERRUPT_SIGNAL_NUMBERS: Record<InterruptSignal, number> = { SIGINT: 2, SIGTERM: 15 };
+const INTERRUPT_SIGNAL_NUMBERS: Record<InterruptSignal, number> = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
 
 interface RunEndingWatch {
   /** Rejects with the ending on the first one observed while the body runs or is still to start — the run's ending. */
@@ -1454,7 +1455,8 @@ function reportSingleFamily(runtime: EnsembleRuntime | null, stderr: Writable): 
 }
 
 /**
- * Arms the run's endings for the life of the run: SIGINT and SIGTERM, a
+ * Arms the run's endings for the life of the run: SIGINT, SIGTERM and,
+ * unless the caller asked for hangups to be ignored, SIGHUP, a
  * `process.exit` call from the body, and an exception nothing in the body
  * caught. The first observed declares the run ended; every later one is
  * absorbed — the handlers stay installed through the handled shutdown, so an
@@ -1484,7 +1486,8 @@ function lateEndingRank(error: Error): number {
 function watchRunEndings(): RunEndingWatch {
   // The exit-code table is the one enumeration of handled signals: a
   // signal that joins it is armed here with no further change.
-  const signals = Object.keys(INTERRUPT_SIGNAL_NUMBERS) as InterruptSignal[];
+  const signals = (Object.keys(INTERRUPT_SIGNAL_NUMBERS) as InterruptSignal[])
+    .filter((signal) => signal !== "SIGHUP" || !callerIgnoresHangups());
   const handlers = new Map<InterruptSignal, () => void>();
   const originalExit = process.exit;
   let observed: Error | null = null;

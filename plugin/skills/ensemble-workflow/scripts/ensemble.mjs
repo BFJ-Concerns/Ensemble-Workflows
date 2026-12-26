@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path31) {
-      let input = path31;
+    function removeDotSegments(path32) {
+      let input = path32;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path31) {
-      if (path31 === "" || path31[0] === "/") {
-        return removeDotSegments(path31);
+    function removeDotSegmentsRelative(path32) {
+      if (path32 === "" || path32[0] === "/") {
+        return removeDotSegments(path32);
       }
-      const segments = path31.split("/");
+      const segments = path32.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path31 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path31 && path31 !== "/" ? path31 : void 0;
+        const path32 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path32 && path32 !== "/" ? path32 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path30 from "node:path";
+import path31 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path29 from "node:path";
+import path30 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -18814,6 +18814,35 @@ function remapFallbackFor(options, engine) {
   return fallbackDefaults.get(options)?.(engine);
 }
 
+// src/ignored-hangup.ts
+import { readFileSync as readFileSync4, readlinkSync } from "node:fs";
+import path10 from "node:path";
+var ignored;
+function callerIgnoresHangups() {
+  return ignored ??= path10.basename(process.env._ ?? "") === "nohup" || parentIgnoresHangups() || stdinWasClosedByNohup();
+}
+function parentIgnoresHangups() {
+  const status = readProcFile(`/proc/${process.ppid}/status`);
+  const mask = /^SigIgn:\s*([0-9a-f]+)$/m.exec(status)?.[1];
+  return mask !== void 0 && (Number.parseInt(mask.slice(-1), 16) & 1) === 1;
+}
+function stdinWasClosedByNohup() {
+  const flags = /^flags:\s*([0-7]+)$/m.exec(readProcFile("/proc/self/fdinfo/0"))?.[1];
+  if (flags === void 0 || (Number.parseInt(flags.slice(-1), 8) & 3) !== 1) return false;
+  try {
+    return readlinkSync("/proc/self/fd/0") === "/dev/null";
+  } catch {
+    return false;
+  }
+}
+function readProcFile(file) {
+  try {
+    return readFileSync4(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 // src/operator-diagnosis.ts
 function presentTerminalError(error, context) {
   const lines = diagnose(error, context);
@@ -18984,16 +19013,16 @@ import { randomUUID as randomUUID12 } from "node:crypto";
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
 import { stat as stat5 } from "node:fs/promises";
-import path15 from "node:path";
+import path16 from "node:path";
 
 // src/worktree-isolation.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { lstat, mkdir as mkdir6, realpath as realpath2, rm as rm4, rmdir as rmdir2, stat as stat4 } from "node:fs/promises";
-import path14 from "node:path";
+import path15 from "node:path";
 
 // src/checkout-processes.ts
 import { readdir as readdir7, readFile as readFile8, readlink } from "node:fs/promises";
-import path13 from "node:path";
+import path14 from "node:path";
 
 // src/contained-command.ts
 import { spawn as spawn3 } from "node:child_process";
@@ -19001,16 +19030,16 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { access, readFile as readFile7, readdir as readdir6, stat as stat3 } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import path12 from "node:path";
+import path13 from "node:path";
 
 // src/scope-subgroup.ts
 import { mkdir as mkdir5, readFile as readFile6, readdir as readdir5, rmdir, writeFile as writeFile5 } from "node:fs/promises";
-import path11 from "node:path";
+import path12 from "node:path";
 
 // src/worker-scopes.ts
 import { spawn as spawn2 } from "node:child_process";
 import { readFile as readFile5, readdir as readdir4 } from "node:fs/promises";
-import path10 from "node:path";
+import path11 from "node:path";
 var PLACEMENT_ATTEMPTS = 3;
 var RUN_SCOPE_GROUP = "run";
 var DEFAULT_STOP_BOUNDS = { stopGraceMs: 2e3, confirmMs: 3e3 };
@@ -19177,7 +19206,7 @@ var SystemdWorkerScopes = class {
     const deadline = Date.now() + this.#moveTimeoutMs;
     for (; ; ) {
       const lines = await Promise.all(
-        pids.map((pid) => readFile5(path10.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
+        pids.map((pid) => readFile5(path11.join(this.#procDir, String(pid), "cgroup"), "utf8").catch(() => null))
       );
       if (lines.every((line) => line === null || line.trimEnd().endsWith(`/${unit}`))) {
         return true;
@@ -19274,7 +19303,7 @@ var SystemdWorkerScopes = class {
     if (cgroup.kind === "unloaded") {
       return { kind: "stopped" };
     }
-    const directory = path10.join(this.#cgroupRoot, cgroup.path);
+    const directory = path11.join(this.#cgroupRoot, cgroup.path);
     if (await cgroupEmpty(directory)) {
       return { kind: "stopped" };
     }
@@ -19286,7 +19315,7 @@ var SystemdWorkerScopes = class {
     if (await waitUntil(() => cgroupEmpty(directory), bounds.confirmMs)) {
       return { kind: "stopped" };
     }
-    const procs = await readFile5(path10.join(directory, "cgroup.procs"), "utf8").catch(() => "");
+    const procs = await readFile5(path11.join(directory, "cgroup.procs"), "utf8").catch(() => "");
     const left = procs.split(/\s+/).filter((entry) => entry.length > 0);
     return {
       kind: "unconfirmed",
@@ -19379,7 +19408,7 @@ async function createWorkerScopes(options = {}) {
   if (!await userManagerAnswers(systemd.busctlBin ?? "busctl", env)) {
     return new NoWorkerScopes();
   }
-  const cgroup = await readFile5(path10.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
+  const cgroup = await readFile5(path11.join(procDir, "self", "cgroup"), "utf8").catch(() => "");
   return new SystemdWorkerScopes({ ...systemd, slice: containingSlice(cgroup) });
 }
 function containingSlice(cgroupFile) {
@@ -19411,10 +19440,10 @@ async function processTree(pid, procDir = "/proc") {
   const queue = [pid];
   while (queue.length > 0) {
     const parent = queue.shift();
-    const taskDir = path10.join(procDir, String(parent), "task");
+    const taskDir = path11.join(procDir, String(parent), "task");
     const tasks = await readdir4(taskDir).catch(() => []);
     for (const task of tasks) {
-      const children = await readFile5(path10.join(taskDir, task, "children"), "utf8").catch(() => "");
+      const children = await readFile5(path11.join(taskDir, task, "children"), "utf8").catch(() => "");
       for (const child of children.split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number)) {
         if (!seen.has(child)) {
           seen.add(child);
@@ -19438,7 +19467,7 @@ function commandRefusal(error) {
 }
 async function cgroupEmpty(directory) {
   try {
-    return /^populated 0$/m.test(await readFile5(path10.join(directory, "cgroup.events"), "utf8"));
+    return /^populated 0$/m.test(await readFile5(path11.join(directory, "cgroup.events"), "utf8"));
   } catch (error) {
     const { code } = error;
     return code === "ENOENT" || code === "ENODEV";
@@ -19479,14 +19508,14 @@ async function enterScopeSubgroup(unit, name, pid, options = {}) {
   if (scope === null || !scope.endsWith(`/${unit}`)) {
     return { kind: "refused", reason: `process ${pid} is not in ${unit}${scope === null ? "" : `: it is in ${scope}`}` };
   }
-  const directory = path11.join(cgroupRoot, scope, name);
+  const directory = path12.join(cgroupRoot, scope, name);
   try {
     await mkdir5(directory);
   } catch (error) {
     return { kind: "refused", reason: `${unit} could not be divided: ${messageOf(error)}` };
   }
   try {
-    await writeFile5(path11.join(directory, "cgroup.procs"), String(pid));
+    await writeFile5(path12.join(directory, "cgroup.procs"), String(pid));
   } catch (error) {
     await rmdir(directory).catch(() => void 0);
     return { kind: "refused", reason: `process ${pid} could not be moved into ${name} of ${unit}: ${messageOf(error)}` };
@@ -19528,7 +19557,7 @@ var CgroupSubgroup = class {
   }
 };
 async function cgroupOf(pid, procDir) {
-  const file = await readFile6(path11.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
+  const file = await readFile6(path12.join(procDir, String(pid), "cgroup"), "utf8").catch(() => "");
   const line = file.split("\n").find((entry) => entry.startsWith("0::"));
   return line === void 0 ? null : line.slice("0::".length);
 }
@@ -19538,8 +19567,8 @@ async function members(directory) {
     throw error;
   });
   if (entries === null) return [];
-  const own = (await readFile6(path11.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
-  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path11.join(directory, entry.name))));
+  const own = (await readFile6(path12.join(directory, "cgroup.procs"), "utf8").catch(() => "")).split(/\s+/).filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const below = await Promise.all(entries.filter((entry) => entry.isDirectory()).map((entry) => members(path12.join(directory, entry.name))));
   return [...own, ...below.flat()];
 }
 async function signalMembers(directory, signal) {
@@ -19552,7 +19581,7 @@ async function signalMembers(directory, signal) {
 }
 async function killMembers(directory) {
   try {
-    await writeFile5(path11.join(directory, "cgroup.kill"), "1");
+    await writeFile5(path12.join(directory, "cgroup.kill"), "1");
   } catch {
     await signalMembers(directory, "SIGKILL");
   }
@@ -19861,7 +19890,7 @@ async function spawnGated(file, args, options) {
 async function resolveExecutable(file, args, options) {
   const cwd = options.cwd ?? process.cwd();
   const searchPath = (options.env ?? process.env).PATH ?? "";
-  const candidates = file.includes("/") ? [path12.resolve(cwd, file)] : searchPath.split(":").map((directory) => path12.resolve(cwd, directory.length > 0 ? directory : ".", file));
+  const candidates = file.includes("/") ? [path13.resolve(cwd, file)] : searchPath.split(":").map((directory) => path13.resolve(cwd, directory.length > 0 ? directory : ".", file));
   let code = "ENOENT";
   for (const candidate of candidates) {
     const isFile = await stat3(candidate).then(
@@ -20061,7 +20090,7 @@ var CheckoutProcesses = class {
       pid,
       parent: Number(fields[1]),
       identity: `${name} ${fields[19]}`,
-      belongs: holdsSocket || environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path13.sep}`)
+      belongs: holdsSocket || environment.split("\0").includes(this.#marker) || cwd === this.#directory || cwd.startsWith(`${this.#directory}${path14.sep}`)
     };
   }
   async #holdsSocket(name) {
@@ -20096,18 +20125,18 @@ var GitWorktreeIsolationManager = class {
     const repoRoots = await this.#gitRepoRoots(baseCwd);
     const name = this.#uniqueName();
     const branch = `ensemble-workflows/${name}`;
-    const worktreePath = path14.join(repoRoots.container, name);
+    const worktreePath = path15.join(repoRoots.container, name);
     const startCommit = (await this.#git(repoRoots.checkout, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
     const scopes = await (this.#scopes ??= createCheckoutScopes());
     if (signal?.aborted) {
       throw new WorktreeCreationError(`the worktree for ${baseCwd} was not made: the run ended first`, null);
     }
     await mkdir6(repoRoots.container, { recursive: true });
-    const processes = new CheckoutProcesses(name, path14.join(await realpath2(repoRoots.container), name), scopes);
+    const processes = new CheckoutProcesses(name, path15.join(await realpath2(repoRoots.container), name), scopes);
     try {
       await git2(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
         timeoutMs: this.#limits.checkoutMs,
-        endsWithTerminalInterrupt: true,
+        endsWithTerminalInterrupt: !callerIgnoresHangups(),
         env: CheckoutProcesses.environment(name),
         ...signal === void 0 ? {} : { signal },
         beforeStart: (pid) => processes.own(pid)
@@ -20150,7 +20179,7 @@ var GitWorktreeIsolationManager = class {
     await attempt(this.#git(checkout, ["worktree", "remove", "--force", "--force", directory]));
     await attempt(this.#git(checkout, ["update-ref", "--no-deref", "-d", ref2, baseCommit]));
     const directoryThere = await lstat(directory).then(() => true, (error) => error.code !== "ENOENT");
-    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path14.basename(line) === path14.basename(directory)), () => true);
+    const registered = await this.#git(checkout, ["worktree", "list", "--porcelain"]).then((list3) => list3.split("\n").some((line) => line.startsWith("worktree ") && path15.basename(line) === path15.basename(directory)), () => true);
     const branchThere = await this.#git(checkout, ["for-each-ref", "--format=%(refname)", ref2]).then((refs) => refs.trim().length > 0, () => true);
     await removeEmptyContainer(container);
     const remains = [
@@ -20195,7 +20224,7 @@ var GitWorktreeIsolationManager = class {
     await this.#git(repoRoot, ["worktree", "remove", worktree.path]);
     await this.#git(repoRoot, ["update-ref", "--no-deref", "-d", createdRef, createdTip]);
     this.#worktreeRoots.delete(worktree.path);
-    await removeEmptyContainer(path14.dirname(worktree.path));
+    await removeEmptyContainer(path15.dirname(worktree.path));
     return {
       ...worktree,
       state,
@@ -20205,7 +20234,7 @@ var GitWorktreeIsolationManager = class {
     };
   }
   async #gitRepoRoots(baseCwd) {
-    const resolvedCwd = path14.resolve(baseCwd);
+    const resolvedCwd = path15.resolve(baseCwd);
     let repoRoots = this.#repoRoots.get(resolvedCwd);
     if (repoRoots === void 0) {
       repoRoots = this.#resolveRepoRoots(resolvedCwd).catch((error) => {
@@ -20228,8 +20257,8 @@ var GitWorktreeIsolationManager = class {
     const checkout = (await this.#git(cwd, ["rev-parse", "--show-toplevel"])).trim();
     const common = (await this.#git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
     const worktree = (await this.#git(cwd, ["--git-dir", common, "config", "--get", "--default", "", "core.worktree"])).trim();
-    const root = worktree.length > 0 ? path14.resolve(common, worktree) : path14.basename(common) === ".git" ? path14.dirname(common) : common;
-    const container = path14.join(path14.dirname(root), `${path14.basename(root)}.ensemble-workflows-worktrees`);
+    const root = worktree.length > 0 ? path15.resolve(common, worktree) : path15.basename(common) === ".git" ? path15.dirname(common) : common;
+    const container = path15.join(path15.dirname(root), `${path15.basename(root)}.ensemble-workflows-worktrees`);
     return { checkout, container };
   }
   #uniqueName() {
@@ -20272,7 +20301,7 @@ var AgentPlacementManager = class {
   baseCwd;
   #worktreeManager;
   constructor(options) {
-    this.baseCwd = path15.resolve(options.baseCwd);
+    this.baseCwd = path16.resolve(options.baseCwd);
     this.#worktreeManager = options.worktreeManager ?? new GitWorktreeIsolationManager();
   }
   async assertUsableCwd(options) {
@@ -20311,7 +20340,7 @@ var AgentPlacementManager = class {
   }
 };
 function resolveAgentCwd(baseCwd, requestedCwd) {
-  return path15.resolve(baseCwd, requestedCwd ?? ".");
+  return path16.resolve(baseCwd, requestedCwd ?? ".");
 }
 function assertDirectory(requestedCwd, read) {
   const reject = (cause) => {
@@ -21521,8 +21550,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path31) {
-    this.#archiveDir = path31;
+  setArchiveDir(path32) {
+    this.#archiveDir = path32;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -21532,16 +21561,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path31) {
+  noteAgentTranscript(id, path32) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path31;
+    record.transcript = path32;
     this.#touch();
   }
-  noteAgentWorktree(id, path31) {
+  noteAgentWorktree(id, path32) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path31;
+    record.worktree = path32;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -21832,21 +21861,21 @@ function rank(state) {
 import { randomBytes } from "node:crypto";
 import { mkdtemp as mkdtemp2, rm as rm5, stat as stat6 } from "node:fs/promises";
 import { createServer } from "node:net";
-import path17 from "node:path";
+import path18 from "node:path";
 
 // src/resource-location.ts
-import path16 from "node:path";
+import path17 from "node:path";
 function readSetting(setting, value, base) {
-  return { setting, value, resolvedAgainst: path16.isAbsolute(value) ? null : base };
+  return { setting, value, resolvedAgainst: path17.isAbsolute(value) ? null : base };
 }
 function declaredDirectory(reading, ...below) {
   return { path: directoryOf(reading, below), location: { kind: "declared", reading } };
 }
 function defaultDirectory(chosen, root, ...below) {
-  return typeof root === "string" ? { path: path16.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
+  return typeof root === "string" ? { path: path17.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
 }
 function fixedDirectory(rule, directory) {
-  return { path: path16.resolve(directory), location: { kind: "fixed", rule } };
+  return { path: path17.resolve(directory), location: { kind: "fixed", rule } };
 }
 function settingToChange(location) {
   switch (location.kind) {
@@ -21860,7 +21889,7 @@ function settingToChange(location) {
 }
 function directoryOf(reading, below) {
   const base = reading.resolvedAgainst === null ? [] : [reading.resolvedAgainst];
-  return path16.resolve(...base, reading.value, ...below);
+  return path17.resolve(...base, reading.value, ...below);
 }
 
 // src/resource-preflight.ts
@@ -21942,7 +21971,7 @@ async function probeResource(requirement) {
 async function probeEntryCreation(requirement, dir) {
   let scratch;
   try {
-    scratch = await mkdtemp2(path17.join(dir, ".ensemble-probe-"));
+    scratch = await mkdtemp2(path18.join(dir, ".ensemble-probe-"));
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
@@ -21950,7 +21979,7 @@ async function probeEntryCreation(requirement, dir) {
   return null;
 }
 async function probeSocketBinding(requirement, dir) {
-  const socketPath = path17.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
+  const socketPath = path18.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
     return {
       requirement,
@@ -21969,7 +21998,7 @@ async function probeSocketBinding(requirement, dir) {
 }
 var MAX_SOCKET_PATH_BYTES = 107;
 async function nearestExistingDirectory(target) {
-  let current2 = path17.resolve(target);
+  let current2 = path18.resolve(target);
   for (; ; ) {
     try {
       const entry = await stat6(current2);
@@ -21979,7 +22008,7 @@ async function nearestExistingDirectory(target) {
       return { path: current2, code: "ENOTDIR", message: `${current2} exists and is not a directory` };
     } catch (error) {
       const code = errnoOf(error);
-      const parent = path17.dirname(current2);
+      const parent = path18.dirname(current2);
       if (code !== "ENOENT" || parent === current2) {
         return { path: current2, code, message: messageOf2(error) };
       }
@@ -22223,14 +22252,14 @@ function enteredWorktrees(entries) {
   }
   return worktrees;
 }
-async function readTranscriptFile(path31) {
+async function readTranscriptFile(path32) {
   let text;
   try {
-    text = await readFile9(path31, "utf8");
+    text = await readFile9(path32, "utf8");
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path31}`, { cause: error });
+    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path32}`, { cause: error });
   }
-  return { path: path31, text, entries: parseTranscriptText(text) };
+  return { path: path32, text, entries: parseTranscriptText(text) };
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22917,23 +22946,23 @@ import { randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { access as access2, mkdtemp as mkdtemp3, readFile as readFile10, readdir as readdir8, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
-import path19 from "node:path";
+import path20 from "node:path";
 
 // src/engine-environment.ts
-import path18 from "node:path";
+import path19 from "node:path";
 var SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
 function launchEnvironment(engine, declared, inherited = process.env) {
   const env = writtenEnvironment(engine, declared, inherited);
   if (engine === "claude") {
     env[SANDBOXED_WORKSPACE_VARIABLE] = "1";
     if (env.CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = path18.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
+      env.CLAUDE_CONFIG_DIR = path19.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
     }
   }
   return env;
@@ -22955,8 +22984,8 @@ function codexResources(env) {
 function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
-  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path19.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path19.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path20.join(env.worker.PREFIX, "tmp") : "/tmp";
+  const daemon = path20.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -23010,10 +23039,10 @@ function zcodeResources(env) {
   ];
 }
 function claudeConfigDirectory(env, cwd) {
-  return path19.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path19.join(homeOf(env), ".claude")).normalize("NFC"));
+  return path20.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path20.join(homeOf(env), ".claude")).normalize("NFC"));
 }
 function claudeValveDirectory(env) {
-  return path19.resolve(env.TMUX_TMPDIR || "/tmp");
+  return path20.resolve(env.TMUX_TMPDIR || "/tmp");
 }
 function temporaryDirectory(env, cwd) {
   return temporaryLocation(env, cwd);
@@ -23292,7 +23321,7 @@ var ClaudeCliControlPlane = class {
     return (this.#launchValues ?? this.#readEnvironment()).env;
   }
   get #projectsDir() {
-    return this.#declaredProjectsDir ?? path20.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
+    return this.#declaredProjectsDir ?? path21.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
   placementOf(handle) {
@@ -23418,7 +23447,7 @@ var ClaudeCliControlPlane = class {
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
     const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
-    args.push("--settings", path20.join(settingsDir, "settings.json"));
+    args.push("--settings", path21.join(settingsDir, "settings.json"));
     let registered = null;
     let candidate = null;
     const dispatch = { result: null };
@@ -23619,10 +23648,10 @@ var ClaudeCliControlPlane = class {
     };
     const owner = `${JSON.stringify(await captureProcessOwner(this.#procDir, hostname3()))}
 `;
-    const dir = await mkdtemp3(path20.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
+    const dir = await mkdtemp3(path21.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
     try {
-      await writeFile6(path20.join(dir, OWNER_FILENAME), owner, { mode: 384 });
-      await writeFile6(path20.join(dir, "settings.json"), `${JSON.stringify(settings)}
+      await writeFile6(path21.join(dir, OWNER_FILENAME), owner, { mode: 384 });
+      await writeFile6(path21.join(dir, "settings.json"), `${JSON.stringify(settings)}
 `, {
         mode: 384
       });
@@ -23661,9 +23690,9 @@ var ClaudeCliControlPlane = class {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
         continue;
       }
-      const dir = path20.join(root, entry.name);
+      const dir = path21.join(root, entry.name);
       try {
-        const owner = JSON.parse(await readFile10(path20.join(dir, OWNER_FILENAME), "utf8"));
+        const owner = JSON.parse(await readFile10(path21.join(dir, OWNER_FILENAME), "utf8"));
         if (owner !== null && typeof owner === "object" && await judgeOwnerGone(owner, this.#procDir, host) !== null) {
           await this.#removeSettingsDir(dir);
         }
@@ -23708,7 +23737,7 @@ var ClaudeCliControlPlane = class {
       return null;
     }
     for (const dir of projectDirs) {
-      const candidate = path20.join(this.#projectsDir, dir, filename);
+      const candidate = path21.join(this.#projectsDir, dir, filename);
       try {
         await access2(candidate);
         return candidate;
@@ -23733,20 +23762,20 @@ var ClaudeCliControlPlane = class {
     const valve = `ensemble-valve-${handle.id}-${this.#valveCounter}`;
     let socketDir;
     try {
-      socketDir = await mkdtemp3(path20.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+      socketDir = await mkdtemp3(path21.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error);
       return { submitted: false, reason: `valve socket directory failed: ${boundedEvidence(said)}` };
     }
-    const server = ["-S", path20.join(socketDir, "tmux.sock")];
+    const server = ["-S", path21.join(socketDir, "tmux.sock")];
     let submitAttempted = false;
     try {
-      const payload = path20.join(socketDir, "prompt.txt");
-      const editor = path20.join(socketDir, "editor.cjs");
-      const copied = path20.join(socketDir, "copied");
+      const payload = path21.join(socketDir, "prompt.txt");
+      const editor = path21.join(socketDir, "editor.cjs");
+      const copied = path21.join(socketDir, "copied");
       let sent = message;
       let drafts = /* @__PURE__ */ new Set();
-      const screen = path20.join(socketDir, "screen");
+      const screen = path21.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
         "pipe-pane",
@@ -23862,8 +23891,8 @@ var ClaudeCliControlPlane = class {
       await delay(100, signal);
     }
     const deadline = Date.now() + Math.min(PROMPT_REVIEW_TIMEOUT_MS, this.#valveDeliveryTimeoutMs);
-    const review = path20.join(socketDir, "review");
-    const reviewed = path20.join(socketDir, "reviewed");
+    const review = path21.join(socketDir, "review");
+    const reviewed = path21.join(socketDir, "reviewed");
     const openPrompt = async (script) => {
       await rm6(reviewed, { force: true });
       await writeFile6(editor, `#!${process.execPath}
@@ -23933,7 +23962,7 @@ var ClaudeCliControlPlane = class {
   async #otherPromptEditors(handle, helper) {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === void 0 ? null : await this.#terminalOf(session);
-    const commandOf = async (pid) => (await readFile10(path20.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const commandOf = async (pid) => (await readFile10(path21.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
     const own = session === void 0 ? "" : await commandOf(session);
     const onTerminal = /* @__PURE__ */ new Set();
     if (session !== void 0 && terminal !== null) {
@@ -23976,7 +24005,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink2(path20.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink2(path21.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -24122,7 +24151,7 @@ var ClaudeCliControlPlane = class {
       if (directory === void 0) return;
       await this.#run(this.#tmuxBin, [
         "-S",
-        path20.join(directory, "tmux.sock"),
+        path21.join(directory, "tmux.sock"),
         "send-keys",
         "-t",
         `ensemble-held-${handle.id}`,
@@ -24146,14 +24175,14 @@ var ClaudeCliControlPlane = class {
     let directory = this.#heldAttachments.get(handle.sessionId);
     const name = `ensemble-held-${handle.id}`;
     if (directory !== void 0) {
-      const alive = await this.#run(this.#tmuxBin, ["-S", path20.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
+      const alive = await this.#run(this.#tmuxBin, ["-S", path21.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
       signal?.throwIfAborted();
       if (alive.ok) return;
       await this.#releaseHeldAttachment(handle);
     }
-    directory = await mkdtemp3(path20.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+    directory = await mkdtemp3(path21.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     this.#heldAttachments.set(handle.sessionId, directory);
-    const server = ["-S", path20.join(directory, "tmux.sock")];
+    const server = ["-S", path21.join(directory, "tmux.sock")];
     try {
       const created = await this.#launch(this.#tmuxBin, [
         ...server,
@@ -24178,7 +24207,7 @@ var ClaudeCliControlPlane = class {
     const directory = this.#heldAttachments.get(handle.sessionId);
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
-    await this.#run(this.#tmuxBin, ["-S", path20.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    await this.#run(this.#tmuxBin, ["-S", path21.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
     await rm6(directory, { recursive: true, force: true });
   }
   #operationSignal() {
@@ -24338,7 +24367,7 @@ var ClaudeCliControlPlane = class {
       }
       let environ;
       try {
-        environ = await readFile10(path20.join(this.#procDir, entry, "environ"), "utf8");
+        environ = await readFile10(path21.join(this.#procDir, entry, "environ"), "utf8");
       } catch {
         continue;
       }
@@ -24379,9 +24408,9 @@ var ClaudeCliControlPlane = class {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
   }
   async #dispatchExecutable(cwd) {
-    if (this.#claudeBin.includes(path20.sep)) return path20.resolve(cwd, this.#claudeBin);
-    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path20.delimiter)) {
-      const candidate = path20.resolve(cwd, directory, this.#claudeBin);
+    if (this.#claudeBin.includes(path21.sep)) return path21.resolve(cwd, this.#claudeBin);
+    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path21.delimiter)) {
+      const candidate = path21.resolve(cwd, directory, this.#claudeBin);
       try {
         await access2(candidate);
         return candidate;
@@ -25621,13 +25650,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path31 = await this.#controlPlane.transcriptPath(handle);
-    if (path31 === null) {
+    const path32 = await this.#controlPlane.transcriptPath(handle);
+    if (path32 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path31);
+    const transcript = await readTranscriptFile(path32);
     try {
-      observers?.onTranscriptPath?.(path31);
+      observers?.onTranscriptPath?.(path32);
     } catch {
     }
     return transcript;
@@ -26257,7 +26286,11 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
     this.#process = spawn4(options.codexBin, ["app-server"], {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: launchEnvironment("codex", options.workerEnv)
+      env: launchEnvironment("codex", options.workerEnv),
+      // Out of the terminal's reach, as every other engine's workers are: a
+      // hangup the run is to ignore would otherwise end the server, and a
+      // Ctrl-C would end it before the launcher had stopped its turns.
+      detached: true
     });
     this.#wireReader();
     this.#wireStderr();
@@ -28215,20 +28248,20 @@ import { randomUUID as randomUUID8 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir9, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path22 from "node:path";
+import path23 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
 import { readFile as readFile11 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path21 from "node:path";
+import path22 from "node:path";
 var AGY_USER_REQUEST_BYTES = 192e3;
 function agyHome(env, cwd) {
-  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path21.resolve(cwd, env.HOME) : homedir5();
-  return path21.join(home, ".gemini", "antigravity-cli");
+  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path22.resolve(cwd, env.HOME) : homedir5();
+  return path22.join(home, ".gemini", "antigravity-cli");
 }
 function agyConversationRecordPath(env, cwd, sessionId) {
-  return path21.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path22.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
@@ -28762,34 +28795,34 @@ var AgyStripPreparer = class {
    * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
-    const bundled = path22.join(agyHome(this.#options.env, cwd), "builtin", "skills");
+    const bundled = path23.join(agyHome(this.#options.env, cwd), "builtin", "skills");
     const shipped = await readdir9(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const found = [...surface.skillDirectories.map((directory) => path22.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    const found = [...surface.skillDirectories.map((directory) => path23.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
     if (found.length === 0) return;
-    const manifest = path22.join(customisation.directory, ".agents", "skills.json");
+    const manifest = path23.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
-    const directory = await mkdtemp4(path22.join(tmpdir(), "ensemble-agy-strip-"));
+    const directory = await mkdtemp4(path23.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID8().slice(0, 8)}`;
     const marker = `${name}-loaded`;
-    const root = path22.join(directory, ".agents");
-    const markerDirectory = withoutAgents ? path22.join(directory, marker) : path22.join(root, "skills", marker);
-    await mkdir7(path22.join(root, "agents"), { recursive: true });
+    const root = path23.join(directory, ".agents");
+    const markerDirectory = withoutAgents ? path23.join(directory, marker) : path23.join(root, "skills", marker);
+    await mkdir7(path23.join(root, "agents"), { recursive: true });
     await mkdir7(markerDirectory, { recursive: true });
-    await writeFile7(path22.join(markerDirectory, "SKILL.md"), frontmatter({
+    await writeFile7(path23.join(markerDirectory, "SKILL.md"), frontmatter({
       name: marker,
       description: "Shows that this directory was loaded.",
       "disable-model-invocation": true
     }));
     if (withoutAgents) {
-      await writeFile7(path22.join(root, "agents", `${name}.md`), frontmatter({
+      await writeFile7(path23.join(root, "agents", `${name}.md`), frontmatter({
         name,
         description: "A worker without subagents.",
         tools: KEPT_TOOLS,
@@ -28798,10 +28831,10 @@ var AgyStripPreparer = class {
       }));
     }
     if (withoutSkills) {
-      const scriptPath = path22.join(directory, "turn-gate.mjs");
+      const scriptPath = path23.join(directory, "turn-gate.mjs");
       const { script, hooks } = gateHook(scriptPath);
       await writeFile7(scriptPath, script);
-      await writeFile7(path22.join(root, "hooks.json"), hooks);
+      await writeFile7(path23.join(root, "hooks.json"), hooks);
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
@@ -28868,8 +28901,8 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 }
 async function seal(directory) {
   for (const entry of await readdir9(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await seal(path22.join(directory, entry.name));
-    else await chmod(path22.join(directory, entry.name), 256);
+    if (entry.isDirectory()) await seal(path23.join(directory, entry.name));
+    else await chmod(path23.join(directory, entry.name), 256);
   }
   await chmod(directory, 320);
 }
@@ -28877,7 +28910,7 @@ async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
     for (const entry of await readdir9(at2, { withFileTypes: true })) {
-      if (entry.isDirectory()) await unseal(path22.join(at2, entry.name));
+      if (entry.isDirectory()) await unseal(path23.join(at2, entry.name));
     }
   };
   await unseal(directory);
@@ -28886,7 +28919,7 @@ async function removeSealed(directory) {
 
 // src/agy-server-log.ts
 import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
-import path23 from "node:path";
+import path24 from "node:path";
 var REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 var LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
@@ -28909,7 +28942,7 @@ var AgyServerLog = class {
   #turnStart = 0;
   /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
   constructor(home, pid) {
-    this.#directory = path23.join(home, "log");
+    this.#directory = path24.join(home, "log");
     this.#pid = pid;
   }
   /** Leaves what the log holds so far to the turns before this one. */
@@ -28954,7 +28987,7 @@ var AgyServerLog = class {
   async #file() {
     if (this.#pid === null) return null;
     const name = (await readdir10(this.#directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
-    return name === void 0 ? null : path23.join(this.#directory, name);
+    return name === void 0 ? null : path24.join(this.#directory, name);
   }
 };
 
@@ -29021,7 +29054,7 @@ var Scheduler = class {
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
 import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
-import path24 from "node:path";
+import path25 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
 var NAME_DIGEST_CHARACTERS = 16;
@@ -29032,7 +29065,7 @@ function taskFileName(digest) {
   return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
 }
 function taskFilePathOfLength(root = defaultTaskFileRoot()) {
-  return path24.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+  return path25.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
 }
 var TaskFiles = class {
   #root;
@@ -29056,7 +29089,7 @@ var TaskFiles = class {
   }
   async #writeFile(digest, task) {
     const directory = await this.#ensureDirectory();
-    const file = path24.join(directory, taskFileName(digest));
+    const file = path25.join(directory, taskFileName(digest));
     try {
       await writeFile8(file, task, { encoding: "utf8", mode: 384 });
     } catch (error) {
@@ -29068,7 +29101,7 @@ var TaskFiles = class {
     this.#directory ??= (async () => {
       const root = this.#root();
       try {
-        return await mkdtemp5(path24.join(root, DIRECTORY_PREFIX));
+        return await mkdtemp5(path25.join(root, DIRECTORY_PREFIX));
       } catch (error) {
         throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
@@ -30476,7 +30509,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 import { constants as constants3 } from "node:fs";
 import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path25 from "node:path";
+import path26 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -30489,11 +30522,11 @@ async function sweepAbandonedOpenCodeProfiles() {
   const entries = await readdir11(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path25.join(root, entry.name);
+    const directory = path26.join(root, entry.name);
     try {
       const profile = await lstat2(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path25.join(directory, OWNER_FILENAME2);
+      const recordPath = path26.join(directory, OWNER_FILENAME2);
       if (!(await lstat2(recordPath)).isFile()) continue;
       const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
@@ -30512,8 +30545,8 @@ async function sweepAbandonedOpenCodeProfiles() {
 }
 async function createOpenCodeLeanProfile(procRoot = "/proc") {
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path25.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path25.join(directory, "opencode.json");
+  const directory = await mkdtemp6(path26.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const configFile = path26.join(directory, "opencode.json");
   let unnamed;
   const close = async () => {
     await unnamed?.close();
@@ -30521,7 +30554,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     await rm9(directory, { recursive: true, force: true });
   };
   try {
-    await writeFile9(path25.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    await writeFile9(path26.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
     await close();
     throw error;
@@ -30532,7 +30565,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
     write: async (settings, credentials) => {
       await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
       if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path25.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+      unnamed = await writeUnnamed(path26.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -30599,7 +30632,7 @@ function passedOverAccount(reading) {
 
 // src/opencode-launch-config.ts
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
-import path26 from "node:path";
+import path27 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
@@ -30703,14 +30736,14 @@ async function prepareOpenCode1Launch(options) {
   }
 }
 async function restoreCommandConfigHome(directory, configHome) {
-  const tools = path26.join(directory, "tools");
+  const tools = path27.join(directory, "tools");
   await mkdir8(tools, { mode: 448 });
-  await writeFile10(path26.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+  await writeFile10(path27.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
 `, { mode: 384 });
-  for (const configured of [directory, path26.join(directory, "opencode")]) {
-    await mkdir8(path26.join(configured, "node_modules"), { recursive: true, mode: 448 });
+  for (const configured of [directory, path27.join(directory, "opencode")]) {
+    await mkdir8(path27.join(configured, "node_modules"), { recursive: true, mode: 448 });
     await writeFile10(
-      path26.join(configured, "package-lock.json"),
+      path27.join(configured, "package-lock.json"),
       JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
       { mode: 384 }
     );
@@ -33388,14 +33421,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path31) => {
+  const visit = (value, path32) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path31]);
+      const seenRefs = /* @__PURE__ */ new Set([path32]);
       let current2 = object2;
-      let currentPath = path31;
+      let currentPath = path32;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -33407,7 +33440,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path31}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path32}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -33432,14 +33465,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path31) => {
+  const walk = (value, path32) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path31, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path32, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path31);
+    active.set(value, path32);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path31}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path32}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -35899,21 +35932,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path31 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path31 != null) this.progress.noteAgentTranscript(agentId, path31);
+            const path32 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path32 != null) this.progress.noteAgentTranscript(agentId, path32);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path31) => {
-            if (path31 === transcriptPath || !active) return;
-            transcriptPath = path31;
+          onTranscriptPath: (path32) => {
+            if (path32 === transcriptPath || !active) return;
+            transcriptPath = path32;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path31);
+              this.progress.noteAgentTranscript(agentId, path32);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path31);
-                this.progress.noteAgentTranscript(agentId, path31);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path32);
+                this.progress.noteAgentTranscript(agentId, path32);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -36305,14 +36338,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const { path: path31, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+        const { path: path32, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
           ...unknownWorktreeRecord(error.left),
           madeBy: worktreeMaker(openedFor),
           answeredBy: null
         });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId: agentRecord.id, path: path31, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
+          params: { agentId: agentRecord.id, path: path32, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
@@ -37359,7 +37392,7 @@ import { createHash as createHash6 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
 import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path28 from "node:path";
+import path29 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -43059,7 +43092,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 import { constants as constants5 } from "node:fs";
 import { access as access3, readdir as readdir12, readFile as readFile14 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path27 from "node:path";
+import path28 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -43068,10 +43101,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path27.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path28.join(homedir6(), ".local", "share");
   return {
-    project: path27.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path27.join(dataHome2, "ensemble", "workflows")
+    project: path28.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path28.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -43081,7 +43114,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path27.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path28.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants5.R_OK);
   } catch (error) {
@@ -43154,7 +43187,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path27.join(dir, entry.name);
+    const scriptPath = path28.join(dir, entry.name);
     try {
       const source = await readFile14(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -43219,14 +43252,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path31, ancestors, honourToJson) {
+function findUnserialisable(value, path32, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path31} is a function`;
+      return `${path32} is a function`;
     case "symbol":
-      return `${path31} is a symbol`;
+      return `${path32} is a symbol`;
     case "bigint":
-      return `${path31} is a BigInt`;
+      return `${path32} is a BigInt`;
     case "object":
       break;
     default:
@@ -43237,16 +43270,16 @@ function findUnserialisable(value, path31, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path31, ancestors, false);
+    return findUnserialisable(toJson.call(value), path32, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path31} closes a cycle`;
+    return `${path32} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path31}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path32}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -43254,7 +43287,7 @@ function findUnserialisable(value, path31, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path31}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path32}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -43309,8 +43342,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path28.resolve(options.filename);
-  const cwd = options.cwd ?? path28.dirname(resolvedFilename);
+  const resolvedFilename = path29.resolve(options.filename);
+  const cwd = options.cwd ?? path29.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -44265,7 +44298,10 @@ async function readWorkflowSource(scriptPath, signal) {
   return new Promise((resolve, reject) => {
     const child = spawn5(process.execPath, ["--input-type=commonjs", "-e", readerSource, scriptPath, String(process.pid)], {
       // Paths such as /dev/stdin must refer to the launcher's input.
-      stdio: ["inherit", "pipe", "pipe"]
+      stdio: ["inherit", "pipe", "pipe"],
+      // Out of the terminal's reach: what a hangup or a Ctrl-C there does to
+      // the run is the launcher's to say, and it stops this reader if so.
+      detached: true
     });
     let source = "";
     let diagnostic = "";
@@ -44522,9 +44558,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path29.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path30.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path29.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path30.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -44532,9 +44568,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path29.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path30.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path29.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path30.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -44621,7 +44657,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path29.resolve(cwd, statusDir),
+        dir: path30.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -45094,7 +45130,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path29.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path30.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat10(requestedCwd)).isDirectory();
@@ -45106,7 +45142,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path29.join(cwd, "<ensemble-agent>"),
+      workflowPath: path30.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -45118,7 +45154,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path29.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path30.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -45134,7 +45170,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path29.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path30.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -45239,7 +45275,7 @@ var WorkflowUncaughtExceptionError = class extends Error {
     this.name = new.target.name;
   }
 };
-var INTERRUPT_SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15 };
+var INTERRUPT_SIGNAL_NUMBERS = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
 function lateEndingJudge(ending, stderr) {
   let reported = null;
   return () => {
@@ -45286,7 +45322,7 @@ function lateEndingRank(error) {
   return error instanceof WorkflowUncaughtExceptionError ? 2 : error instanceof WorkflowProcessExitError ? 1 : 0;
 }
 function watchRunEndings() {
-  const signals = Object.keys(INTERRUPT_SIGNAL_NUMBERS);
+  const signals = Object.keys(INTERRUPT_SIGNAL_NUMBERS).filter((signal) => signal !== "SIGHUP" || !callerIgnoresHangups());
   const handlers = /* @__PURE__ */ new Map();
   const originalExit = process.exit;
   let observed2 = null;
@@ -45408,7 +45444,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat10(path29.resolve(cwd, "run"));
+      await stat10(path30.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -45503,7 +45539,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path29.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path30.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -45792,7 +45828,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path29.resolve(cwd, filename);
+    const filePath = path30.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile16(filePath, "utf8");
@@ -46054,7 +46090,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path29.resolve(scriptPath);
+  const absolutePath = path30.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -46210,7 +46246,7 @@ function readerIsGone(stream, error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path30.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path31.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());
@@ -46219,6 +46255,7 @@ function flushed(stream) {
 if (isMain) {
   outliveLostReader(process.stdout);
   outliveLostReader(process.stderr);
+  if (callerIgnoresHangups()) process.on("SIGHUP", () => void 0);
   const versionError = nodeVersionError();
   if (versionError !== null) {
     process.stderr.write(`${versionError}

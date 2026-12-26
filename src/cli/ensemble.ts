@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { programNameFor, runEnsembleCli } from "../cli.js";
+import { callerIgnoresHangups } from "../ignored-hangup.js";
 import { outliveLostReader } from "../lost-reader.js";
 import { nodeVersionError } from "../node-version.js";
 
@@ -30,6 +31,9 @@ if (isMain) {
   // run ends. Keep going and settle the records: its outcome is its own.
   outliveLostReader(process.stdout);
   outliveLostReader(process.stderr);
+  // Node undid what the caller asked for, and ends the process on a hangup
+  // until something listens for one.
+  if (callerIgnoresHangups()) process.on("SIGHUP", () => undefined);
 
   const versionError = nodeVersionError();
   if (versionError !== null) {

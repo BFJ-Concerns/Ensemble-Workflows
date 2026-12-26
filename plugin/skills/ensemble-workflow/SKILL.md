@@ -59,7 +59,7 @@ recovers the text. A script with no `return` prints `null`.
 | 0 | The script returned, or the single worker answered; the result is on stdout |
 | 1 | The run failed or timed out. stdout carries a partial-result envelope holding every finished worker's output, or the result already printed when the failure came after the script returned |
 | 2 | The invocation was rejected before any run began, for a usage error or an unreadable script path, say. Nothing was recorded |
-| 130, 143 | SIGINT or SIGTERM stopped the run; the partial-result envelope is on stdout |
+| 129, 130, 143 | SIGHUP, SIGINT or SIGTERM stopped the run; the partial-result envelope is on stdout |
 
 Exit 0 says the script returned, not that its workers succeeded: a script
 that receives a failed worker's `null` and carries on still exits 0. Count

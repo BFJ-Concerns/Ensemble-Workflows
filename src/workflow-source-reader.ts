@@ -55,7 +55,10 @@ export async function readWorkflowSource(scriptPath: string, signal: AbortSignal
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=commonjs", "-e", readerSource, scriptPath, String(process.pid)], {
       // Paths such as /dev/stdin must refer to the launcher's input.
-      stdio: ["inherit", "pipe", "pipe"]
+      stdio: ["inherit", "pipe", "pipe"],
+      // Out of the terminal's reach: what a hangup or a Ctrl-C there does to
+      // the run is the launcher's to say, and it stops this reader if so.
+      detached: true
     });
     let source = "";
     let diagnostic = "";

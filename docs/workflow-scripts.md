@@ -2085,8 +2085,8 @@ running up to its retry bound.
 
 ### Whole-run timeout and interrupts
 
-When `--timeout` expires or SIGINT or SIGTERM arrives, the run exits non-zero
-(1, 130, or 143) and prints the partial-result envelope with every completed
+When `--timeout` expires or SIGINT, SIGTERM or SIGHUP arrives, the run exits
+non-zero (1, 130, 143, or 129) and prints the partial-result envelope with every completed
 worker's output. See [How a run ends](cli.md#how-a-run-ends).
 
 ## Multi-turn sessions

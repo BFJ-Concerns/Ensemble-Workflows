@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { CheckoutProcesses, createCheckoutScopes } from "./checkout-processes.js";
 import { WorktreeCreationError, WorktreeGitUnavailableError, WorktreePlacementRejectedError } from "./errors.js";
+import { callerIgnoresHangups } from "./ignored-hangup.js";
 import { LauncherCommandError, runLauncherCommand, type LauncherCommandOptions } from "./launcher-command.js";
 import type { EngineName } from "./types.js";
 import type { WorkerScopes } from "./worker-scopes.js";
@@ -151,10 +152,12 @@ export class GitWorktreeIsolationManager implements WorktreeIsolationManager {
     const processes = new CheckoutProcesses(name, path.join(await realpath(repoRoots.container), name), scopes);
     try {
       // A checkout can be long, and can prompt through a filter or hook of
-      // the user's, so it stays within a terminal Ctrl-C's reach.
+      // the user's, so it stays within a terminal Ctrl-C's reach. A hangup
+      // reaches it there too, and git's hooks do not inherit being told to
+      // ignore one, so a run that is to outlive its terminal gives that up.
       await git(repoRoots.checkout, ["worktree", "add", "-b", branch, worktreePath, startCommit], {
         timeoutMs: this.#limits.checkoutMs,
-        endsWithTerminalInterrupt: true,
+        endsWithTerminalInterrupt: !callerIgnoresHangups(),
         env: CheckoutProcesses.environment(name),
         ...(signal === undefined ? {} : { signal }),
         beforeStart: (pid) => processes.own(pid)

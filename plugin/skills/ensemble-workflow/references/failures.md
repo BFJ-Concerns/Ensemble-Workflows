@@ -187,7 +187,7 @@ loop never ends. Bound such a loop by rounds as well.
 | The script returned | 0 | The return value |
 | The script threw, or a rejection went uncaught | 1 | Partial-result envelope, `reason: "failed"` |
 | `--timeout` expired | 1 | Partial-result envelope, `reason: "timed-out"` |
-| SIGINT or SIGTERM | 130 or 143 | Partial-result envelope, `reason: "interrupted"` |
+| SIGINT, SIGTERM or SIGHUP | 130, 143 or 129 | Partial-result envelope, `reason: "interrupted"` |
 | The invocation was rejected before a run began | 2 | Nothing; one diagnostic line on stderr, no sentinel, no archive |
 
 The partial-result envelope is

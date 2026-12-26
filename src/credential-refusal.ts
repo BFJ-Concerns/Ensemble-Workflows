@@ -58,7 +58,7 @@ function isCode(value: unknown): value is string {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 
-const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
+const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated)$/i;
 
 const REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
@@ -75,6 +75,8 @@ const REFUSAL = (() => {
     // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
     `${determiner}invalid token(?: provided| supplied)?\\.?$`,
     `authentication (?:error|failed|required)${end}`,
+    `missing (?:bearer|basic)(?: or (?:bearer|basic))? authentication${sent}${end}`,
+    `(?:(?:unexpected |upstream (?:returned |answered )?)?(?:HTTP(?: status)?|status(?: code)?)[: ]+401(?: Unauthorized)?|401 Unauthorized)(?=$|[.:!(])`,
     `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
   ].join("|")})`, "i");
 })();

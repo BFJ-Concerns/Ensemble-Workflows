@@ -415,6 +415,7 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     "Invalid token count", "Invalid token count: 9000", "Invalid token in JSON", "Invalid token in JSON at position 4", "Invalid token: unexpected end of input",
     "missing required parameter: api_key", "Invalid parameter api_key", "blocked", "maximum context length is 8192 tokens",
     'The prompt holds "invalid_api_key"', "The prompt holds `Invalid API key`", "Your prompt mentions invalid_api_key, which is not allowed",
+    'Prompt refused: "Missing bearer or basic authentication"', 'Prompt refused: "HTTP 401"', 'Prompt refused: "401 Unauthorized"',
     'Content refused: "x. Invalid API key. y"', 'Prompt refused: "x. Invalid API key. y', 'Prompt refused: "a \\"b\\" c. Invalid API key. d"', "Prompt rejected: invalid_api_key",
     'Prompt refused: `{"error":{"code":"invalid_api_key"}}`', 'Prompt refused: {"error":{"code":"invalid_api_key"}}', 'Prompt refused.\n{"error":{"message":"Invalid API key"}}',
     "Prompt refused: '[{\"error\":{\"type\":\"authentication_error\"}}]'", 'Prompt rejected: ```\n{"code":"invalid_token"}\n```',
@@ -427,6 +428,15 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
         const input = refusalOf(engine, status, said);
         assert.deepEqual(diagnoseAttemptFailure(input), input.failure, `${engine} ${status} ${said}`);
       }
+      // Without a logged or structured HTTP status, the same non-refusal and quoted wordings still keep their kind.
+      const noStatus = evidence({
+        engine,
+        failure: {
+          kind: engine === "agy" ? "agy-turn-error" : engine === "claude" ? "claude-worker-diagnostic" : engine === "opencode" ? "opencode-run-error" : "AppServerRequestError",
+          message: engine === "agy" ? `agy reported a failure in place of an answer: ⚠ ${said}` : said
+        }
+      });
+      assert.deepEqual(diagnoseAttemptFailure(noStatus), noStatus.failure, `${engine} no-status ${said}`);
     }
   }
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
@@ -434,6 +444,17 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
   for (const [status, kind] of [[500, "authentication-failure"], [404, "agy-turn-error"]] as const) {
     assert.equal(diagnoseAttemptFailure(refusalOf("agy", status, "upstream answered HTTP 401")).kind, kind);
   }
+  // Notice-only agy 503 refusing a credential is diagnosed from the parsed notice error even when nothing was logged.
+  const noticeOnly503 = evidence({
+    engine: "agy",
+    failure: { kind: "agy-overloaded", message: "agy reported a failure in place of an answer: ⚠ UNAVAILABLE (code 503): API key not valid. Please pass a valid API key." }
+  });
+  assert.equal(diagnoseAttemptFailure(noticeOnly503).kind, "authentication-failure");
+  // Unquoted "Missing bearer or basic authentication" without a structured status still diagnoses as authentication-failure.
+  assert.equal(
+    diagnoseAttemptFailure(evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Missing bearer or basic authentication" } })).kind,
+    "authentication-failure"
+  );
 });
 
 test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {

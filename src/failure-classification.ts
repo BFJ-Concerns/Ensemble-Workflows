@@ -1,3 +1,4 @@
+import { agyNoticeFailureWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
 import { refusesCredential } from "./credential-refusal.js";
@@ -139,8 +140,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
+  const agyError = agyProviderError(evidence);
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ??
-    agyLoggedError(evidence)?.status ?? codexBadRequestStatus(evidence);
+    agyError?.status;
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
       saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
@@ -150,7 +152,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // identifies authentication even when retry-promise bounds wrap the error.
   // agy's notice can refuse a credential in words alone, under a server
   // error's status, an overload's included, or none, so those words are read below.
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
@@ -168,12 +170,11 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   }
   // An explicit status outranks incidental error words in a gateway message.
   // agy's notice can refuse a credential under a server error's status, so
-  // there its words count where they name a 401 or refuse the credential.
-  const names401 = /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication/i.test(failure.message);
+  // there its words count where the shared reader finds a refusal.
   const authentication = status === 401 || (status != null
-    ? engine === "agy" && isServerErrorStatus(status) && (names401 || saysCredentialRefused(evidence))
-    : names401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-      /\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message));
+    ? engine === "agy" && isServerErrorStatus(status) && saysCredentialRefused(evidence)
+    : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
+      saysCredentialRefused(evidence));
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -203,31 +204,33 @@ const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 
  */
 const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 
-/**
- * Codex hands on the body of a provider's 400, JSON or plain text, as the
- * turn's error, with neither its status nor a word of its own to say so. An
- * error it names no condition for is therefore read as a 400, unless it opens
- * with a 401.
- */
-function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefined {
-  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return undefined;
-  const said = codexTurnErrorOf(evidence);
-  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : undefined;
-}
-
 /** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
 function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
   const { engine, failure, diagnostics } = evidence;
-  const logged = agyLoggedError(evidence);
-  if (logged !== null) return refusesCredential([logged.message], [logged.name]);
+  const agyError = agyProviderError(evidence);
+  if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
+  const messages = engine === "codex"
+    ? (evidence.appServerDiagnostic?.payload != null ? codexTurnErrorOf(evidence) : [failure.message])
+    : engine === "agy"
+      ? [agyNoticeFailureWords(failure.message) ?? failure.message]
+      : [failure.message];
   return refusesCredential(
-    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    messages,
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
 }
 
+/** The provider's error behind an agy notice: from agy's log first (`diagnostics.agy.logged_error`), else parsed from the notice itself. */
+function agyProviderError(evidence: AttemptFailureEvidence): AgyReportedError | null {
+  const logged = agyLoggedError(evidence);
+  if (logged !== null) return logged;
+  if (evidence.engine !== "agy") return null;
+  const words = agyNoticeFailureWords(evidence.failure.message);
+  return words === null ? null : agyReportedError(words);
+}
+
 /** The provider's error agy's server logged behind the notice that ended the turn (`diagnostics.agy.logged_error`), or null. */
-function agyLoggedError({ engine, diagnostics }: AttemptFailureEvidence): { status: number; name: string; message: string } | null {
+function agyLoggedError({ engine, diagnostics }: AttemptFailureEvidence): AgyReportedError | null {
   const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : undefined;
   const [status, name, message] = ["status", "name", "message"].map((key) => objectField(logged, key));
   return typeof status === "number" && typeof name === "string" && typeof message === "string" ? { status, name, message } : null;

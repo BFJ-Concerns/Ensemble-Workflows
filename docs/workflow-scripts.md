@@ -2011,26 +2011,26 @@ either. `SSH_AUTH_SOCK` is always passed on.
     chain entry. With none left it retries within the attempt bound and
     resolves its failure value.
   - A rate limit that outlasted agy's own retries (`agy-rate-limited`,
-    `agy.rate-limit`) is availability too, where agy's log gives the
+    `agy.rate-limit`) is availability too, where agy's log or notice gives the
     provider's 429. agy 1.6.3 retried one for over two minutes, inside the
     turn.
   - An overloaded provider (`agy-overloaded`, `agy.overloaded`), one that
     answers with any other server error (`agy-provider-error`,
     `agy.provider-internal-error`) and one agy cannot reach
     (`agy-provider-unreachable`, `agy.provider-unreachable`) are
-    availability too. An overload is agy's own words for high traffic, or
-    a 503 under the name `UNAVAILABLE`, whether agy gives the two in its
-    notice or only in its log.
+    availability too. An overload is a 503 under the exact name
+    `UNAVAILABLE`, whether agy gives the two in its log or in its notice, or
+    agy's own words for high traffic where no provider error was parsed.
   - A credential the provider refuses (`authentication-failure`,
     `agy.authentication-failure`) is availability, and the message gives the
-    step that mends it. A 401 in agy's log shows one, as do a 400, 403, 407
-    or 422 whose words or name refuse the credential itself.
+    step that mends it. A 401 in agy's log or notice shows one, as do a 400,
+    403, 407, 422 or 5xx whose words or name refuse the credential itself.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
-    the runtime knows on every engine, such as a refused sign-in. Where
-    the log gives a status, words that only speak of a credential, such as
-    `Your API key is missing the required permissions for this model`, are
-    not one.
+    the runtime knows on every engine, such as a refused sign-in. Words that
+    only speak of a credential, such as
+    `Your API key is missing the required permissions for this model`, or
+    quote a refusal, are not one.
 
   A notice can leave out the provider's status and the name of its error, as
   it does for a model gateway's JSON error. Ensemble reads both from the log

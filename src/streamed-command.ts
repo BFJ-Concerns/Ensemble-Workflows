@@ -16,6 +16,12 @@ export interface StreamedCommandOptions {
   args: string[];
   /** Written to the command's stdin, which is then closed; omitted, stdin is empty. */
   stdin?: string | undefined;
+  /**
+   * An open file the command writes its stdout to. The caller reads it once
+   * the command has settled: the result's `stdout` is empty, and nothing that
+   * watches the output sees any. Omitted, stdout is a pipe collected here.
+   */
+  stdoutFile?: number | undefined;
   cwd: string;
   env: NodeJS.ProcessEnv;
   /** The run's containment; omitted, the command gets machinery of its own, closed before returning. */
@@ -116,7 +122,7 @@ export async function runStreamedCommand(options: StreamedCommandOptions): Promi
     let command: ContainedCommand;
     try {
       command = await containment.contain(options.label, options.file, options.args, {
-        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", options.stdoutFile ?? "pipe", "pipe"],
         ...(options.windUpMs === undefined ? {} : { windUpMs: options.windUpMs })
       });
     } catch (error) {

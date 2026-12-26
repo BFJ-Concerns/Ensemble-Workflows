@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -79,6 +79,37 @@ test("a runner asks opencode's version once, and again after a run fails", async
     assert.deepEqual(await commands(), [
       "--version ", "run --auto", "export ses_a", "run --auto", "--version ", "--standalone session", "run --standalone", "--standalone session"
     ]);
+  });
+});
+
+test("a session longer than a pipe carries is exported whole on both releases, and no file is left behind", async (t) => {
+  const launcherTmp = process.env.TMPDIR;
+  t.after(() => { if (launcherTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = launcherTmp; });
+  await withOpenCode(async ({ directory, bin, setVersion }) => {
+    const session = JSON.stringify({ info: { id: "ses_a" }, messages: ["é".repeat(400_000)] });
+    await writeFile(path.join(directory, "session.json"), session);
+    // As opencode 1.19.6 does, it ends well having written no more than the pipe held.
+    await writeFile(bin, `#!/bin/sh
+[ "$1" = --version ] && exec cat '${directory}/version'
+case "$*" in *export*) ;; *) exit 0;; esac
+echo 'Exporting session' >&2
+if [ -p /dev/stdout ]; then head -c 131072 '${directory}/session.json'; else cat '${directory}/session.json'; fi
+`);
+    const scratch = path.join(directory, "tmp");
+    await mkdir(scratch);
+    for (const version of ["1.19.6", "opencode v2.6.7"]) {
+      await setVersion(version);
+      process.env.TMPDIR = scratch;
+      const read = await new OpenCodeCliRunner(bin).exportSession("ses_a", directory);
+      assert.ok(read.status === "ok" && read.stdout === session, version);
+      assert.deepEqual(await readdir(scratch), []);
+
+      process.env.TMPDIR = path.join(directory, "absent");
+      const unread = await new OpenCodeCliRunner(bin).exportSession("ses_a", directory);
+      assert.ok(unread.status === "command-failed" && unread.refusal === undefined, "opencode itself refused nothing");
+      assert.deepEqual([unread.exitCode, unread.signal], [null, null]);
+      assert.match(unread.stderr, /^`opencode export` was not run, because no temporary file could be opened for its output: ENOENT/);
+    }
   });
 });
 

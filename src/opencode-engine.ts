@@ -1,5 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { constants } from "node:os";
+import { open, rm, type FileHandle } from "node:fs/promises";
+import { constants, tmpdir } from "node:os";
+import path from "node:path";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { providerErrorCodes } from "./credential-refusal.js";
@@ -322,13 +324,14 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
 
   async exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult> {
     const supervision = { ...(signal === undefined ? {} : { signal }), ...(onCommandStop === undefined ? {} : { onCommandStop }) };
-    let result: OpenCodeRunResult;
+    let result: StreamedCommandResult;
     try {
       const release = await this.#installedRelease(cwd, supervision);
-      result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+      result = await this.#commandThroughFile(release.exportArguments(sessionId), cwd, supervision, "opencode export");
     } catch (error) {
-      // The worker has already run, so an opencode that no longer starts
-      // costs its export and never reads as a refusal of the worker.
+      // The worker may already have run, so an opencode that no longer starts
+      // costs its export, and whether it refuses a turn is for the caller.
+      if (error instanceof OutputFileError) return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
       if (!(error instanceof SubstrateRefusedError)) throw error;
       const ending = workerExitStatusOf(error.cause);
       return {
@@ -421,13 +424,34 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     return this.#release = release;
   }
 
+  /**
+   * One short opencode command that can print more than a pipe carries whole:
+   * opencode 1 exits with success before a reader has taken all it wrote,
+   * and what was left is lost (1.19.6, from 128 KiB). A file takes every
+   * write as it is made.
+   */
+  async #commandThroughFile(args: string[], cwd: string, supervision: CommandSupervision, label: string): Promise<StreamedCommandResult> {
+    const file = await openUnnamedFile().catch((error: unknown) => {
+      throw new OutputFileError(`\`${label}\` was not run, because no temporary file could be opened for its output: ${messageOf(error)}`);
+    });
+    try {
+      const result = await this.#command(args, cwd, supervision, this.#env, label, OPENCODE_COMMAND_TIMEOUT_MS, file.fd);
+      const stdout = await readFromStart(file).catch((error: unknown) => {
+        throw new OutputFileError(`the output of \`${label}\` could not be read back from its temporary file: ${messageOf(error)}`);
+      });
+      return { ...result, stdout };
+    } finally {
+      await file.close();
+    }
+  }
+
   /** One short opencode command, whose output is read whole. */
   #command(
     args: string[], cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
-    label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS
+    label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS, stdoutFile?: number
   ): Promise<StreamedCommandResult> {
     return runStreamedCommand({
-      label, file: this.#bin, args, cwd, env,
+      label, file: this.#bin, args, cwd, env, stdoutFile,
       commands: this.#commands, timeoutMs, killGraceMs: this.#killGraceMs,
       signal: supervision.signal, onCommandStop: supervision.onCommandStop
     });
@@ -487,6 +511,29 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     }
     return learnt;
   }
+}
+
+/** The file a command's output goes through could not be opened or read, which is no fault of the command's. */
+class OutputFileError extends Error {}
+
+/** A file in no directory, so that a session's text never outlives this process, however that ends. */
+async function openUnnamedFile(): Promise<FileHandle> {
+  const name = path.join(tmpdir(), `ensemble-opencode-output-${randomUUID()}`);
+  const file = await open(name, "wx+", 0o600);
+  try {
+    await rm(name);
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+/** The file's whole text. The command that wrote it shares the file's position and left it at the end. */
+async function readFromStart(file: FileHandle): Promise<string> {
+  let text = "";
+  for await (const chunk of file.createReadStream({ start: 0, encoding: "utf8", autoClose: false })) text += chunk as string;
+  return text;
 }
 
 export class OpenCodeEngineInvocation implements EngineInvocation {

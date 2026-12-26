@@ -1131,7 +1131,8 @@ The fields present throughout a record's lifetime are:
     `stderr` of the command that failed, which can be the version check
     before the export; where that check failed or opencode could not be
     started, `stderr` is Ensemble's own sentence about the command, and the
-    first two are `null` where opencode could not be started),
+    first two are `null` where opencode could not be started, or where
+    Ensemble could not open or read the temporary file the export goes through),
     `parse-failed` or `unusable` (each with an `error`; a held worker's is
     `unusable` where the session could not be read before the turn, so that
     the turn's part of it is unknown), and on a failure

@@ -2218,9 +2218,11 @@ await builder.close();
   less on opencode 2. If opencode cannot export the session beforehand, for a
   reason other than its being gone, the turn is not sent and the attempt fails
   as an opencode run error, or, where opencode could not be started, as the
-  engine being unavailable. opencode 1 can cut a long session's export short,
-  from a few hundred kilobytes; the turn then runs, and its answer and usage
-  come from the run's own output stream.
+  engine being unavailable. The export passes through a file in the launcher's
+  temporary directory (`TMPDIR`) whose name is removed before anything is
+  written to it. If what opencode printed of the session cannot be read as
+  JSON, the turn still runs, and its answer and usage come from the run's own
+  output stream.
 - **Lifetime:** `await handle.close()` ends a session early, once any turn in
   flight has settled, and every session is closed when the run ends. A session cannot outlive its run or be reattached
   by a later run.

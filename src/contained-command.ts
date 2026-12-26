@@ -156,8 +156,8 @@ export function unestablishedStopsOf(diagnostics: JsonObject | undefined): Unest
  */
 export type ContainmentReach = { kind: "scope"; unit: string; subgroup?: string } | { kind: "process-group"; reason: string };
 
-/** Where one standard stream of a contained command goes. */
-export type ContainedStream = "ignore" | "pipe" | "inherit";
+/** Where one standard stream of a contained command goes. A number is a file the caller has open. */
+export type ContainedStream = "ignore" | "pipe" | "inherit" | number;
 
 /** What a contained command carries through: its environment, working directory and three standard streams. */
 export interface ContainOptions {

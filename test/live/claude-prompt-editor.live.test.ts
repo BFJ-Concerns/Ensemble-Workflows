@@ -9,11 +9,13 @@ import { waitForCondition } from "../wait-for-condition.js";
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { parseTranscriptText } from "../../src/claude-transcript.js";
 import { ClaudePromptEditorError } from "../../src/errors.js";
+import { boundedEvidence } from "../../src/operator-diagnosis.js";
 
 // No model answers here: the private home's provider address refuses every
 // connection, and what is observed is the user row Claude Code writes when
 // it accepts the prompt.
-const LASTING = "#!/bin/sh\nwhile :; do sleep 0.1; done\n";
+// This one first writes down its own command line, prompt file and all.
+const LASTING = "#!/bin/sh\ntr '\\0' ' ' < /proc/$$/cmdline >> \"$0.commands\"\necho >> \"$0.commands\"\nwhile :; do sleep 0.1; done\n";
 const BRIEF = "#!/bin/sh\nexit 0\n";
 const WRAPPER = "#!/bin/sh\nexec sleep 90\n";
 // Without colour Claude Code draws a cleared screen by other means, and the
@@ -24,7 +26,7 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
   { every: false, rival: LASTING, name: "a client that attaches once between the valve and its Ctrl+G does not cost a Claude opening" },
   { every: false, rival: BRIEF, name: "a client whose editor exits at once does not cost a Claude opening" },
   { every: false, rival: BRIEF, colourless: true, name: "a client whose editor exits at once does not cost a Claude opening without colour" },
-  { every: true, rival: LASTING, refusal: /\(.*rival-editor .*claude-prompt-.*restarting Claude Code's daemon/, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" },
+  { every: true, rival: LASTING, refusal: /restarting Claude Code's daemon/, name: "a client that attaches before every Ctrl+G fails a Claude opening as the prompt editor" },
   { every: true, rival: WRAPPER, refusal: /\(sleep 90\).*restarting Claude Code's daemon/, name: "an editor that hides the prompt file fails a Claude opening as the prompt editor" },
   { every: true, rival: BRIEF, refusal: /came back from its prompt editor .*\(it gave no reason\).*restarting Claude Code's daemon/, name: "an editor that exits at once every time fails a Claude opening as the prompt editor" },
   { every: true, rival: null, refusal: /came back from its prompt editor .*\(it said: Couldn't open .*ENOENT.*restarting Claude Code's daemon/, name: "an editor that cannot be started fails a Claude opening with Claude Code's own account of it" },
@@ -37,7 +39,7 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
   }, async () => {
     // Where tmux keeps its own sockets, not under the suite's temporary root:
     // that root is deep enough to take the rival's socket path past the length
-    // the system allows, and the editor's path past what a refusal quotes.
+    // the system allows.
     const dir = await mkdtemp(path.join(process.env.TMUX_TMPDIR || "/tmp", "ensemble-prompt-editor-live-"));
     const configDir = path.join(dir, "config");
     const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
@@ -88,9 +90,19 @@ for (const { every, rival, refusal, colourless, windowed, name } of [
       await opening.catch(() => undefined);
       assert.equal(await readFile(rivalFailure, "utf8").catch(() => null), null, "the second terminal never started, so nothing contended for the prompt");
       if (refusal !== undefined) {
+        // A refusal quotes the editor's command up to a length, which the
+        // directories in it can use up before the prompt file is named. What
+        // it has to quote is therefore read from the editor itself.
+        const rivalCommands = rival !== LASTING ? []
+          : (await readFile(`${rivalEditor}.commands`, "utf8")).trim().split("\n");
+        assert.ok(rivalCommands.every((command) => /rival-editor .*\/claude-prompt-[\w-]+\.md/.test(command)), rivalCommands.join("\n"));
         await assert.rejects(opening, (error: unknown) => {
           assert.ok(error instanceof ClaudePromptEditorError, String(error));
           assert.match(error.message, refusal);
+          if (rival === LASTING) {
+            assert.ok(rivalCommands.some((command) => error.message.includes(`(${boundedEvidence(command, 200)})`)),
+              `${error.message}\nnames none of the editors Claude Code opened:\n${rivalCommands.join("\n")}`);
+          }
           return true;
         });
         assert.deepEqual(JSON.parse(execFileSync("claude", ["agents", "--json"], { env, encoding: "utf8" })), [], "the refused session was left behind");

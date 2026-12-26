@@ -597,6 +597,118 @@ test("zcode's diagnostic listing stays within the attempt's remaining timeoutMs"
   }
 });
 
+test("zcode keeps the run's recorded listing outage when the diagnostic re-listing hits the attempt deadline", { timeout: 5_000 }, async (t) => {
+  const cases: Array<[string, string, string, string]> = [
+    ['Unknown provider "gateway". Run zcode models to list usable models.', "HTTP 500", "zcode-run-error", "zcode.provider-internal-error"],
+    ['Unknown provider "gateway". Run zcode models to list usable models.', "HTTP 401", "authentication-failure", "zcode.authentication-failure"],
+    ['Unknown provider "gateway". Run zcode models to list usable models.', "HTTP 429", "zcode-run-error", "zcode.rate-limit"],
+    ['Unknown provider "gateway". Run zcode models to list usable models.', "Model listing timed out", "zcode-run-error", "zcode.provider-unreachable"],
+    ['Unknown model "gpt-6.2-sol" for provider "gateway". Run zcode models to list usable models.', "Model listing timed out", "zcode-run-error", "zcode.provider-unreachable"],
+    ['Unknown provider "gateway". Run zcode models to list usable models.', "Model listing request failed", "zcode-run-error", "zcode.provider-unreachable"]
+  ];
+  for (const [refusal, reason, kind, rule] of cases) {
+    const failedListing = JSON.stringify({ models: LISTING.models.slice(3), listings: [{ provider: "gateway", status: "failed", reason }] });
+    // Fresh diagnostic listing stalls past remaining timeoutMs.
+    const runner = new FakeZCodeRunner(
+      [failedRun(null, refusal), finishedRun("sess_b", "from the fallback", "z-ai/glm-5.3-flash")],
+      { models: failedListing, modelsExit: 1 }
+    );
+    const inspectOriginal = runner.inspect.bind(runner);
+    t.mock.method(runner, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+      if (args[0] === "models" && runner.runs.length > 0) {
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+      }
+      return inspectOriginal(args, signal, timeoutMs);
+    });
+    const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+    try {
+      assert.equal(await runtime.agent("work", {
+        engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 80,
+        fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+      }), "from the fallback", `${refusal} / ${reason}`);
+      const first = records.at(-1)!.attempts[0]!;
+      assert.equal(first.failure?.kind, kind, reason);
+      assert.deepEqual(first.classification, { class: "availability", rule }, reason);
+      assert.deepEqual((first.diagnostics?.zcode as JsonObject).listing_failure, { provider: "gateway", reason }, reason);
+    } finally {
+      await runtime.close();
+    }
+  }
+
+  // When remainingMs <= 0 (run consumed the deadline), the initial listing outage still advances fallback without running a second inspect.
+  const failedListing = JSON.stringify({ models: LISTING.models.slice(3), listings: [{ provider: "gateway", status: "failed", reason: "HTTP 500" }] });
+  const spent = new FakeZCodeRunner([
+    { ...failedRun(null, 'Unknown provider "gateway". Run zcode models to list usable models.'), during: () => new Promise((resolve) => setTimeout(resolve, 60)) },
+    finishedRun("sess_b", "from the fallback", "z-ai/glm-5.3-flash")
+  ], { models: failedListing, modelsExit: 1 });
+  const spentRuntime = runtimeWith(spent, { maxAttempts: 1 });
+  try {
+    assert.equal(await spentRuntime.runtime.agent("work", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 30,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    }), "from the fallback");
+    assert.deepEqual(spent.inspections, [["--help"], ["models"]], "diagnostic listing skipped when remainingMs <= 0");
+    assert.deepEqual(spentRuntime.records.at(-1)!.attempts[0]?.classification, { class: "availability", rule: "zcode.provider-internal-error" });
+  } finally {
+    await spentRuntime.runtime.close();
+  }
+
+  // A fresh listing that succeeds cleanly clears an earlier startup outage so a genuinely unknown model stays model-not-found.
+  const recovered = new FakeZCodeRunner(
+    [failedRun(null, 'Unknown model "nope" for provider "gateway". Run zcode models to list usable models.')],
+    { models: failedListing, modelsExit: 1 }
+  );
+  recovered.modelsAfterRun = JSON.stringify(LISTING);
+  const recoveredRuntime = runtimeWith(recovered, { maxAttempts: 1 });
+  try {
+    assert.equal(await recoveredRuntime.runtime.agent("work", { engine: "zcode", model: "gateway/nope", timeoutMs: 500 }), null);
+    assert.equal(recoveredRuntime.records.at(-1)!.attempts[0]?.failure?.kind, "model-not-found");
+    assert.deepEqual(recoveredRuntime.records.at(-1)!.attempts[0]?.classification, { class: "unclassified", rule: "zcode.model-not-found" });
+  } finally {
+    await recoveredRuntime.runtime.close();
+  }
+
+  // A mid-run outage learned by a completed diagnostic listing stands for a later short-deadline call whose diagnostic listing times out.
+  const midRun = new FakeZCodeRunner([
+    failedRun(null, 'Unknown provider "gateway". Run zcode models to list usable models.'),
+    finishedRun("sess_1", "first fallback", "z-ai/glm-5.3-flash"),
+    failedRun(null, 'Unknown provider "gateway". Run zcode models to list usable models.'),
+    finishedRun("sess_2", "second fallback", "z-ai/glm-5.3-flash")
+  ]);
+  midRun.modelsAfterRun = JSON.stringify({ models: LISTING.models.slice(3), listings: [{ provider: "gateway", status: "failed", reason: "HTTP 503" }] });
+  let stallNextDiagnostic = false;
+  const midRunInspect = midRun.inspect.bind(midRun);
+  t.mock.method(midRun, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+    if (args[0] === "models" && stallNextDiagnostic) {
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) { resolve(); return; }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+    }
+    return midRunInspect(args, signal, timeoutMs);
+  });
+  const midRunRuntime = runtimeWith(midRun, { maxAttempts: 1 });
+  try {
+    assert.equal(await midRunRuntime.runtime.agent("one", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol",
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    }), "first fallback");
+    stallNextDiagnostic = true;
+    assert.equal(await midRunRuntime.runtime.agent("two", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 80,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    }), "second fallback");
+    assert.deepEqual(midRunRuntime.records.at(-1)!.attempts[0]?.classification, { class: "availability", rule: "zcode.provider-internal-error" });
+  } finally {
+    await midRunRuntime.runtime.close();
+  }
+});
+
 for (const inspecting of ["--help", "models"]) {
   test(`zcode ${inspecting} distinguishes a spawn refusal from another inspection error`, async (t) => {
     for (const fault of [

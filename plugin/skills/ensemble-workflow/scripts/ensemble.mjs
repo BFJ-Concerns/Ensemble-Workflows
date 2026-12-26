@@ -32753,11 +32753,16 @@ var ZCodeListing = class {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.#failures = failures;
+    this.#failures = new Map(failures);
   }
   /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
   failure(provider) {
     return this.#failures.get(provider);
+  }
+  /** Records the latest completed listing's failure for a provider, or clears it when the provider listed cleanly. */
+  noteFailure(provider, reason) {
+    if (reason === void 0) this.#failures.delete(provider);
+    else this.#failures.set(provider, reason);
   }
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
@@ -33140,18 +33145,21 @@ function supportedLevelsOfRefusal(message) {
   const levels2 = match[1].split(",").map((level) => level.trim()).filter((level) => level.length > 0);
   return levels2.length === 0 ? null : levels2;
 }
-async function listingFailureBehind(refusal2, settings, signal, remainingMs) {
+async function listingFailureBehind(refusal2, settings, listing, signal, remainingMs) {
   if (refusal2 === null || !isZCodeUnlistedRefusal(refusal2.message) || signal.aborted) return null;
-  if (remainingMs !== void 0 && remainingMs <= 0) return null;
+  const cached = listing.failure(settings.selection.provider) ?? null;
+  if (remainingMs !== void 0 && remainingMs <= 0) return cached;
   const timeoutMs = remainingMs === void 0 ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
   const bound = new AbortController();
   const onAbort = () => bound.abort(signal.reason);
   signal.addEventListener("abort", onAbort, { once: true });
   const timer = remainingMs === void 0 ? void 0 : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider) ?? null;
+    const fresh = (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider);
+    listing.noteFailure(settings.selection.provider, fresh);
+    return fresh ?? null;
   } catch {
-    return null;
+    return signal.aborted ? null : cached;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
@@ -33221,7 +33229,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
   const failure = evidence.failure(run);
   const remainingMs = options.timeoutMs === void 0 ? void 0 : options.timeoutMs - (Date.now() - stream.startedAt);
-  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true ? null : await listingFailureBehind(failure, settings, request.signal, remainingMs);
+  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true ? null : await listingFailureBehind(failure, settings, listing, request.signal, remainingMs);
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,

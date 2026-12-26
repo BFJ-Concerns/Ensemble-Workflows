@@ -180,7 +180,7 @@ export function zcodeRunArguments(options: ZCodeRunOptions): string[] {
 /** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them. */
 export class ZCodeListing {
   #levels = new Map<string, readonly string[]>();
-  #failures: ReadonlyMap<string, string>;
+  #failures: Map<string, string>;
 
   /**
    * `failures` gives, by provider, zcode's reason for each listing it could
@@ -194,12 +194,18 @@ export class ZCodeListing {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.#failures = failures;
+    this.#failures = new Map(failures);
   }
 
   /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
   failure(provider: string): string | undefined {
     return this.#failures.get(provider);
+  }
+
+  /** Records the latest completed listing's failure for a provider, or clears it when the provider listed cleanly. */
+  noteFailure(provider: string, reason: string | undefined): void {
+    if (reason === undefined) this.#failures.delete(provider);
+    else this.#failures.set(provider, reason);
   }
 
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
@@ -740,29 +746,35 @@ export function supportedLevelsOfRefusal(message: string): string[] | null {
 
 /**
  * Why the provider of a run zcode refused as unlisted has no listing, or
- * null where zcode gives no reason. Read again and not from the run's kept
- * listing, since a key can go bad, or be put right, while the run goes on.
- * Bounded by the attempt's remaining deadline when `remainingMs` is set, so
- * a stalling provider cannot hold the slot past `timeoutMs`.
+ * null where zcode gives no reason. Read again rather than relying only on
+ * the run's kept listing, since a key or provider can go bad or be put right
+ * while the run goes on. Bounded by the attempt's remaining deadline when
+ * `remainingMs` is set, so a stalling provider cannot hold the slot past
+ * `timeoutMs`; if the fresh listing cannot finish in time or fails to run,
+ * any failure already recorded on the run's kept listing stands.
  * The refusal stands whether or not this can be read.
  */
 async function listingFailureBehind(
   refusal: { message: string } | null,
   settings: ZCodeTurnSettings,
+  listing: ZCodeListing,
   signal: AbortSignal,
   remainingMs: number | undefined
 ): Promise<string | null> {
   if (refusal === null || !isZCodeUnlistedRefusal(refusal.message) || signal.aborted) return null;
-  if (remainingMs !== undefined && remainingMs <= 0) return null;
+  const cached = listing.failure(settings.selection.provider) ?? null;
+  if (remainingMs !== undefined && remainingMs <= 0) return cached;
   const timeoutMs = remainingMs === undefined ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
   const bound = new AbortController();
   const onAbort = (): void => bound.abort(signal.reason);
   signal.addEventListener("abort", onAbort, { once: true });
   const timer = remainingMs === undefined ? undefined : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider) ?? null;
+    const fresh = (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider);
+    listing.noteFailure(settings.selection.provider, fresh);
+    return fresh ?? null;
   } catch {
-    return null;
+    return signal.aborted ? null : cached;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
@@ -840,7 +852,7 @@ async function runZCodeTurn(
   const remainingMs = options.timeoutMs === undefined ? undefined : options.timeoutMs - (Date.now() - stream.startedAt);
   const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true
     ? null
-    : await listingFailureBehind(failure, settings, request.signal, remainingMs);
+    : await listingFailureBehind(failure, settings, listing, request.signal, remainingMs);
   // An attempt that gives no answer keeps all the worker wrote.
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {

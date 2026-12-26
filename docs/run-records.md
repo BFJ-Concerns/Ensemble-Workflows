@@ -764,7 +764,7 @@ handle. A run killed before it seals can have no result file. Its fields are:
 | `schema_version` | Durable run record version ([table](#schema-versions)) |
 | `kind` | `"run_result"` |
 | `status` | `"complete"`, `"failed"`, `"timed-out"`, or `"interrupted"`: the run's outcome, independent of the archive's integrity |
-| `exit_code` | Numeric process exit code: normally `0` on success, `1` on failure or timeout, `130` on SIGINT, or `143` on SIGTERM |
+| `exit_code` | Numeric process exit code: normally `0` on success, `1` on failure or timeout, `130` on SIGINT, `143` on SIGTERM, or `129` on SIGHUP |
 | `error` | `{ kind, message }` naming the terminal error, or `null` when the run ended cleanly |
 | `value` | The serialised workflow return value (or direct agent result) on success; a partial-result envelope when the body fails, times out or is interrupted |
 
@@ -1555,7 +1555,7 @@ Each leaf has four fields, and a fifth where it applies:
   | `reason` | The attempt |
   |---|---|
   | `record-unsettled` | had no observed outcome: still running in a live manifest, or running when its writer died (SIGKILL), so the sweep listed it as `abandoned`; or it is an attempt nothing numbered |
-  | `worker-interrupted` | was cut short by the run ending with it in flight: the run's interrupt (SIGINT or SIGTERM), or a script body that returned or failed |
+  | `worker-interrupted` | was cut short by the run ending with it in flight: the run's interrupt (SIGINT, SIGTERM or SIGHUP), or a script body that returned or failed |
   | `worker-timed-out` | was cut short by a run or turn deadline the runtime enforced, including a timed-out attempt the runtime then retried, so an agent whose record reads `complete` can still name one here |
   | `worker-lost` | lost its worker before final usage, or addressed a session whose worker was already gone |
   | `whitespace-stream-stopped` | was stopped by the whitespace bound before final usage |

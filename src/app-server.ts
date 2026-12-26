@@ -367,7 +367,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#process = spawn(options.codexBin, ["app-server"], {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: launchEnvironment("codex", options.workerEnv)
+      env: launchEnvironment("codex", options.workerEnv),
+      // Out of the terminal's reach, as every other engine's workers are: a
+      // hangup the run is to ignore would otherwise end the server, and a
+      // Ctrl-C would end it before the launcher had stopped its turns.
+      detached: true
     });
 
     this.#wireReader();

@@ -347,7 +347,7 @@ Logs and diagnostics go to stderr. These lines are written there:
 ### Partial results
 
 A run that ends without its script returning — the script threw, the
-`--timeout` expired, or SIGINT or SIGTERM stopped it — prints a partial-result
+`--timeout` expired, or SIGINT, SIGTERM or a hangup (SIGHUP) stopped it — prints a partial-result
 envelope instead:
 
 ```json
@@ -377,6 +377,7 @@ does not count as a successful worker.
 | 0 | Success: the script returned or the single agent answered (the result is on stdout), or a listing, `--help`, or `--version` completed |
 | 1 | The run failed or timed out, or Node is too old. stdout carries the partial-result envelope — or the already printed result, when the failure came after the script returned |
 | 2 | Rejected invocation: a usage error, an unreadable script path, an `agent --cwd` that is not an existing directory, or, with recording on, a run record store the launching process cannot create entries in |
+| 129 | Interrupted by a hangup, SIGHUP (partial-result envelope on stdout) |
 | 130 | Interrupted by SIGINT (partial-result envelope on stdout) |
 | 143 | Interrupted by SIGTERM (partial-result envelope on stdout) |
 
@@ -388,7 +389,7 @@ through stdout, the sentinel, and the archive when recording is on and the
 archive has started. Script paths are checked before acceptance without
 reading their source. A source read that fails after acceptance is a run
 failure (exit 1); with recording enabled, the sentinel reports the
-unavailable archive. SIGINT and SIGTERM during source loading stop the
+unavailable archive. SIGINT, SIGTERM and SIGHUP during source loading stop the
 source reader and settle the run with an interrupted envelope and sentinel,
 even if the source has not arrived and the archive has not started. The exit
 code is recorded in the manifest, `result.json`, and the sentinel; an uncaught
@@ -411,12 +412,15 @@ attempt of a call that has had one, with the denied path and its setting named i
 The launcher exits once its own work is done — the result or envelope printed,
 the record sealed, the sentinel written, the workers stopped — even if the
 script left timers or handles pending. A forgotten `setTimeout` does not hold
-your shell open. If a downstream reader closes stdout early (for example,
-`ensemble --help | head -3`), the launcher suppresses the broken-pipe error.
-A workflow still finishes its teardown and records, and retains its normal exit
-code. Other stdout errors remain failures.
+your shell open.
 
-- **Signals.** The first SIGINT or SIGTERM while the script is running (or
+A run does not need anybody to read its output. If whatever reads stdout,
+stderr or both goes away (`ensemble --help | head -3`, or an SSH connection
+that drops), what is written there from then on is lost and the run carries on
+to its own end, with the result, records, sentinel and exit code it would have
+had. Any other error writing to either stream remains a failure.
+
+- **Signals.** The first SIGINT, SIGTERM or SIGHUP while the script is running (or
   about to start) marks the run interrupted, and the launcher then ends it
   once, fully recorded. Worker teardown includes Claude launches still
   waiting for their session handles: their workers are stopped before shared
@@ -425,7 +429,7 @@ code. Other stdout errors remain failures.
   is pressed: the commands the launcher runs to stop its workers, confirm the
   stop and record the run are out of a terminal Ctrl-C's reach, so the run
   still ends `interrupted` with exit code 130 (143 when the first signal was
-  SIGTERM). Each of those commands has a time limit, and one that passes it is
+  SIGTERM, 129 when it was SIGHUP). Each of those commands has a time limit, and one that passes it is
   stopped and counts as failed. One that outlives even SIGKILL is left behind,
   so a stalled one cannot hold the run open.
   SIGKILL remains the way to end the process sooner, at the cost of the
@@ -437,6 +441,16 @@ code. Other stdout errors remain failures.
   worker counts as cut short.
   A signal that arrives after the script has returned changes
   nothing: the printed result stands and the run ends `complete`.
+- **Hangups.** Closing the terminal a run was started from sends it SIGHUP,
+  so the run ends as an interruption. Its envelope has nowhere to be printed
+  then, and is in the archive's `result.json`. A run whose caller asked for
+  hangups to be ignored goes on, workers and all: start it with
+  `nohup node <launcher> …`, or from a script that has run `trap '' HUP`. Node
+  does not keep that request, so the launcher works it out at startup from
+  what `nohup` and the shell leave to see. Where stdin is not a terminal it can
+  tell only a `nohup` that bash or zsh ran directly before `node`, so
+  `nohup bash -c 'node <launcher> …'` is missed there. `setsid` keeps a run
+  out of its terminal's reach however it is started.
 - **`process.exit` in a script.** The script runs in the launcher's own
   process, so a `process.exit` call — direct, or from a timer or callback — is
   intercepted: the run ends `failed` with `WorkflowProcessExitError` naming the

@@ -89,7 +89,7 @@ export interface UnobservedSpend {
  *   next run's sweep found it, or found a record that may have had an
  *   attempt running without listing it.
  * - `worker-interrupted`: the run's ending cut the attempt short — its
- *   interrupt (SIGINT, SIGTERM), a body that returned with the leg in
+ *   interrupt (SIGINT, SIGTERM, SIGHUP), a body that returned with the leg in
  *   flight, or a body that failed with it in flight.
  * - `worker-timed-out`: a run or turn deadline the runtime enforced cut it
  *   short.

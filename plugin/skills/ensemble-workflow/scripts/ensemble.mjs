@@ -33205,12 +33205,13 @@ var ZCodeListing = class {
   failure(provider) {
     return this.#failures.get(provider);
   }
-  /** Updates the run's kept listing from a newer completed `zcode models` read across all providers. */
-  updateFrom(fresh) {
+  /**
+   * Takes what a newer `zcode models` says of every provider's failures. The
+   * reasoning levels stay as the run first read them, so calls that name no
+   * effort are not sent different ones as the run goes on.
+   */
+  correctFailures(fresh) {
     this.#failures = new Map(fresh.#failures);
-    for (const [key, levels2] of fresh.#levels) {
-      this.#levels.set(key, levels2);
-    }
   }
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
@@ -33463,6 +33464,8 @@ var ZCodeWorkerSession = class {
   #observer;
   #onClose;
   #sessionId = null;
+  /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
+  #level;
   #opened = false;
   #lost = null;
   #abort = new AbortController();
@@ -33481,7 +33484,8 @@ var ZCodeWorkerSession = class {
           this.#opened = false;
           turnDelivered = false;
         }
-        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, () => {
+        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, (level) => {
+          this.#level ??= level;
           turnDelivered = true;
           this.#opened = true;
         });
@@ -33507,6 +33511,7 @@ ${later}`;
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume,
+        level: this.#level,
         signal: this.#abort.signal,
         context,
         dispatched,
@@ -33603,7 +33608,7 @@ async function listingFailureBehind(refusal2, settings, listing, signal, remaini
   const timer = remainingMs === void 0 ? void 0 : setTimeout(() => bound.abort(), timeoutMs);
   try {
     const fresh = await readZCodeListing(settings.runner, bound.signal, timeoutMs);
-    listing.updateFrom(fresh);
+    listing.correctFailures(fresh);
     return fresh.failure(settings.selection.provider) ?? null;
   } catch {
     return signal.aborted ? null : listing.failure(settings.selection.provider) ?? null;
@@ -33641,9 +33646,9 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   const { context } = request;
   const listing = await settings.listing();
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
-  const requested = requestedReasoningLevel(options);
+  const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel, earlier) => {
-    const stream2 = new ZCodeStream(settings, context, request.onPromptDelivered, earlier?.stream);
+    const stream2 = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run2 = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,

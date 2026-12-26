@@ -1073,6 +1073,44 @@ test("a call naming no effort for a model the listing lacks runs at the level zc
   assert.equal(supportedLevelsOfRefusal('zcode run failed: Unknown model "x" for provider "nanogpt".'), null);
 });
 
+test("a held zcode session that named no effort keeps its first level, whatever a later listing or refusal says of its model", async () => {
+  const sol = "gateway/gpt-6.2-sol";
+  const glm = "nanogpt/z-ai/glm-5.3-flash";
+  const runner = new FakeZCodeRunner([
+    finishedRun("sess_sol", "one"),
+    finishedRun("sess_glm", "one", "z-ai/glm-5.3-flash"),
+    failedRun(null, 'Unknown model "nope" for provider "gateway". Run zcode models to list usable models.'),
+    failedRun(null, 'Unsupported reasoning level "medium" for model "z-ai/glm-5.3-flash" from provider "nanogpt". Supported levels: disabled, enabled.'),
+    finishedRun("sess_new", "new", "z-ai/glm-5.3-flash"),
+    finishedRun("sess_sol", "two"),
+    finishedRun("sess_glm", "two", "z-ai/glm-5.3-flash"),
+    finishedRun("sess_fresh", "fresh")
+  ], { models: PARTIAL_LISTING, modelsExit: 1 });
+  // The listing read to learn why "nope" is unknown gives both models other levels.
+  runner.modelsAfterRun = JSON.stringify({ models: [
+    { provider: "gateway", model: "gpt-6.2-sol", reasoningLevels: ["low", "medium"] },
+    { provider: "nanogpt", model: "z-ai/glm-5.3-flash", reasoningLevels: ["low", "high"] }
+  ] });
+  const { runtime } = runtimeWith(runner, { maxAttempts: 1 });
+  try {
+    const [first, second] = [sol, glm].map((model) => runtime.createWorkerSession({ engine: "zcode", model }));
+    assert.equal(await first!.send("go"), "one");
+    assert.equal(await second!.send("go"), "one");
+    assert.equal(await runtime.agent("go", { engine: "zcode", model: "gateway/nope" }), null);
+    assert.equal(await runtime.agent("go", { engine: "zcode", model: glm }), "new");
+    assert.equal(await first!.send("again"), "two");
+    assert.equal(await second!.send("again"), "two");
+    assert.equal(await runtime.agent("go", { engine: "zcode", model: sol }), "fresh");
+  } finally {
+    await runtime.close();
+  }
+  assert.equal(runner.inspections.filter(([command]) => command === "models").length, 2);
+  assert.deepEqual(runner.runs.filter((run) => run.model !== "nope").map((run) => [run.resume, run.reasoningLevel]), [
+    [undefined, "max"], [undefined, "medium"], [undefined, "medium"], [undefined, "enabled"],
+    ["sess_sol", "max"], ["sess_glm", "medium"], [undefined, "max"]
+  ]);
+});
+
 test("a requested effort zcode refuses for a model the listing lacks still settles as effort-rejected", async () => {
   const runner = new FakeZCodeRunner([
     failedRun(null, 'Unsupported reasoning level "max" for model "z-ai/glm-5.3-flash" from provider "nanogpt". Supported levels: disabled, enabled.')

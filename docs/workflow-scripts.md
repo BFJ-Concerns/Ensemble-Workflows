@@ -699,7 +699,8 @@ is an availability failure, so a remaining fallback entry runs instead.
   because its provider did not answer, the call is sent at `medium`; if the
   model does not serve that level, zcode refuses before any request, naming
   the levels it does, and the call runs at zcode's own choice among those
-  without spending an attempt.
+  without spending an attempt. A held worker given no `effort` keeps the level
+  its first model request ran at.
 - Each attempt is one headless run, `zcode --prompt=<text> --output-format
   stream-json`, in the worker's `cwd`. zcode takes a prompt only as that one
   command-line argument, which Linux bounds at 128 KiB. A message whose task
@@ -727,9 +728,11 @@ is an availability failure, so a remaining fallback entry runs instead.
   NanoGPT listing that timed out, say); that listing still serves, and serves
   the rest of the run: Ensemble reads the listing once per run, so a provider
   that did not answer costs that wait once. It is read again only to learn why
-  zcode called a run's provider or model unknown, bounded by the attempt's
-  remaining `timeoutMs` when set; when that fresh read cannot finish within
-  the deadline, any failure already recorded in the run's listing stands. A
+  zcode called a run's provider or model unknown, which corrects what the run
+  knows of every provider's failures and leaves the levels as first read. That
+  read is bounded by the attempt's remaining `timeoutMs` when set; when it
+  cannot finish within the deadline, any failure already recorded in the run's
+  listing stands. A
   provider listing failure from a server error (`HTTP 5xx` or `408`), rate
   limit (`HTTP 429`), timeout, failed request, or `HTTP 401` is classified as
   availability.

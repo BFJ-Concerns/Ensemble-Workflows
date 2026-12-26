@@ -202,12 +202,13 @@ export class ZCodeListing {
     return this.#failures.get(provider);
   }
 
-  /** Updates the run's kept listing from a newer completed `zcode models` read across all providers. */
-  updateFrom(fresh: ZCodeListing): void {
+  /**
+   * Takes what a newer `zcode models` says of every provider's failures. The
+   * reasoning levels stay as the run first read them, so calls that name no
+   * effort are not sent different ones as the run goes on.
+   */
+  correctFailures(fresh: ZCodeListing): void {
     this.#failures = new Map(fresh.#failures);
-    for (const [key, levels] of fresh.#levels) {
-      this.#levels.set(key, levels);
-    }
   }
 
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
@@ -551,6 +552,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
   #observer: EngineSessionObserver;
   #onClose: (session: ZCodeWorkerSession) => void;
   #sessionId: string | null = null;
+  /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
+  #level: string | undefined;
   #opened = false;
   #lost: EngineSessionLoss | null = null;
   #abort = new AbortController();
@@ -572,7 +575,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
           this.#opened = false;
           turnDelivered = false;
         }
-        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, () => {
+        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, (level) => {
+          this.#level ??= level;
           turnDelivered = true;
           this.#opened = true;
         });
@@ -582,7 +586,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
 
   async #runTurnAttempt(
     prompt: string, schema: JsonSchema | undefined, context: EngineAttemptContext,
-    turnDelivered: boolean, onPromptDelivered: () => void
+    turnDelivered: boolean, onPromptDelivered: (level: string) => void
   ): Promise<EngineAttemptResult> {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("zcode");
@@ -602,6 +606,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume,
+        level: this.#level,
         signal: this.#abort.signal,
         context,
         dispatched,
@@ -710,11 +715,14 @@ interface ZCodeAttemptRequest {
   /** The file the turn's task went to, where it was too long for the argument. */
   taskFile: TaskFile | null;
   resume: string | undefined;
+  /** The level a held session is already running at. */
+  level?: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
   /** Told as the attempt's first run starts. */
   dispatched: () => void;
-  onPromptDelivered?: () => void;
+  /** Told the run's reasoning level as a model first gets the prompt. */
+  onPromptDelivered?: (level: string) => void;
 }
 
 interface ZCodeAttemptOutcome {
@@ -772,7 +780,7 @@ async function listingFailureBehind(
   const timer = remainingMs === undefined ? undefined : setTimeout(() => bound.abort(), timeoutMs);
   try {
     const fresh = await readZCodeListing(settings.runner, bound.signal, timeoutMs);
-    listing.updateFrom(fresh);
+    listing.correctFailures(fresh);
     return fresh.failure(settings.selection.provider) ?? null;
   } catch {
     return signal.aborted ? null : (listing.failure(settings.selection.provider) ?? null);
@@ -812,9 +820,9 @@ async function runZCodeTurn(
   // Refused before any worker exists: a zcode that cannot be driven.
   const listing = await settings.listing();
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
-  const requested = requestedReasoningLevel(options);
+  const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel: string, earlier?: { stream: ZCodeStream; durationMs: number }) => {
-    const stream = new ZCodeStream(settings, context, request.onPromptDelivered, earlier?.stream);
+    const stream = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,

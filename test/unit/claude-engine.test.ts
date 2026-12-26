@@ -21,7 +21,7 @@ import {
 import { runEnsembleCli } from "../../src/cli.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { parallel, pipeline } from "../../src/hooks.js";
-import { usageSince } from "../../src/claude-transcript.js";
+import { TranscriptDigest } from "../../src/claude-transcript.js";
 
 import { RunRecordWriter } from "../../src/run-record.js";
 import { transcriptText } from "../transcript-text.js";
@@ -2507,7 +2507,7 @@ test("a failed Claude turn publishes the spend its transcript already proved", a
         // entries prove, not zero and not an inference.
         const archived = attempt?.transcripts[0];
         assert.ok(archived !== undefined, "the failed attempt kept its transcript");
-        const proved = usageSince(parseTranscript(transcriptText(archived)));
+        const proved = new TranscriptDigest(parseTranscript(transcriptText(archived))).usage;
         assert.equal(proved.totalTokens, 159);
         assert.deepEqual(attempt?.tokenUsageEvents.at(-1)?.total, proved);
       } finally {
@@ -3123,7 +3123,7 @@ test("a failed Claude turn's spend and transcript read back cold from the archiv
         // learns that.
         assert.ok(Array.isArray(agent.transcripts), "the failed agent lists its transcript");
         const archived = await readFile(path.join(writer.archiveDir, agent.transcripts[0]!.path), "utf8");
-        const proved = usageSince(parseTranscript(archived));
+        const proved = new TranscriptDigest(parseTranscript(archived)).usage;
         assert.equal(agent.usage.unavailable, undefined);
         assert.equal(agent.usage.summary?.totalTokens, proved.totalTokens);
         assert.equal(agent.usage.summary?.outputTokens, proved.outputTokens);

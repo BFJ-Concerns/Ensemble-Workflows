@@ -8,7 +8,6 @@ import {
   submittedUserText,
   effortSince,
   finalAssistantText,
-  outstandingBackgroundTasks,
   parseTranscriptText,
   readTranscript,
   resolvedModelSince,
@@ -16,10 +15,15 @@ import {
   submissionReceipt,
   unrunCommand,
   turnComplete,
-  usageSince
+  TranscriptDigest
 } from "../../src/claude-transcript.js";
 import { ClaudeTranscriptError } from "../../src/errors.js";
 import { subtractUsage } from "../../src/usage-summary.js";
+
+import type { TranscriptEntry } from "../../src/claude-transcript.js";
+
+const usageOf = (entries: TranscriptEntry[]) => new TranscriptDigest(entries).usage;
+const outstandingBackgroundTasks = (entries: TranscriptEntry[]) => new TranscriptDigest(entries).outstandingTasks;
 
 // A realistic assistant entry: standard Anthropic message shape, as Claude Code
 // persists it. `content` is an array of typed blocks; `usage` mirrors the API.
@@ -205,7 +209,7 @@ test("submissionReceipt verifies an expanded command whatever whitespace separat
   assert.equal(read(null, "/review v1.2"), "differing");
 });
 
-test("usageSince counts every figure once per API call and sums across the turn's calls", () => {
+test("a transcript's usage counts every figure once per API call and sums across the turn's calls", () => {
   const entries = parseTranscriptText(
     [
       assistant([textBlock("a")], {
@@ -219,7 +223,7 @@ test("usageSince counts every figure once per API call and sums across the turn'
     ].join("\n")
   );
 
-  const usage = usageSince(entries);
+  const usage = usageOf(entries);
 
   // Each call is billed its own context, so the input and cache sides sum
   // across calls exactly as output does: a two-call tool turn pays two
@@ -234,21 +238,21 @@ test("usageSince counts every figure once per API call and sums across the turn'
   assert.equal(usage.totalTokens, 320 + 15 + 40);
 });
 
-test("usageSince leaves out a count that is no count of tokens and marks the usage partial", () => {
+test("a transcript's usage leaves out a count that is no count of tokens and marks the usage partial", () => {
   const entries = parseTranscriptText([
     assistant([textBlock("a")], { id: "msg_a", usage: { input_tokens: 10, output_tokens: 4 } }),
     assistant([textBlock("b")], { id: "msg_b", usage: { input_tokens: -12, output_tokens: 2 } })
   ].join("\n"));
-  const usage = usageSince(entries);
+  const usage = usageOf(entries);
   assert.deepEqual([usage.inputTokens, usage.totalTokens, usage.unreadable], [10, 16, 1]);
 });
 
-test("usageSince counts a call whose usage is missing or malformed as unreadable, unless another of its rows tells it", () => {
+test("a transcript's usage counts a call whose usage is missing or malformed as unreadable, unless another of its rows tells it", () => {
   const good = { input_tokens: 10, output_tokens: 2 };
   const row = (id: string, usage?: unknown, model?: string) => assistant([textBlock("a")], {
     id, ...(usage === undefined ? {} : { usage: usage as Record<string, number> }), ...(model === undefined ? {} : { model })
   });
-  const read = (...rows: string[]) => usageSince(parseTranscriptText(rows.join("\n")));
+  const read = (...rows: string[]) => usageOf(parseTranscriptText(rows.join("\n")));
   for (const bad of [undefined, null, "12", {}, { output_tokens: 0 }, { ...good, input_tokens: "10", output_tokens: 0 }]) {
     const { totalTokens, unreadable } = read(row("a", good), row("b", bad));
     assert.deepEqual([totalTokens, unreadable], [12, 1], JSON.stringify(bad));
@@ -264,7 +268,7 @@ test("usageSince counts a call whose usage is missing or malformed as unreadable
   assert.equal(subtractUsage(read(row("a", { ...good, input_tokens: -1 }), row("b", good), row("c", {})), first).unreadable, 1);
 });
 
-test("usageSince counts one API call written across several transcript rows once", () => {
+test("a transcript's usage counts one API call written across several transcript rows once", () => {
   // Claude Code writes a call's thinking, text, and tool_use blocks as
   // separate rows, each repeating the call's whole usage: three rows, one
   // message id, one charge.
@@ -279,7 +283,7 @@ test("usageSince counts one API call written across several transcript rows once
     ].join("\n")
   );
 
-  const counted = usageSince(entries);
+  const counted = usageOf(entries);
 
   assert.equal(counted.outputTokens, 282);
   assert.equal(counted.inputTokens, 11);
@@ -288,7 +292,7 @@ test("usageSince counts one API call written across several transcript rows once
   assert.equal(counted.totalTokens, 11 + 25_629 + 18_359 + 282);
 });
 
-test("usageSince never re-counts a message id an earlier turn already counted", () => {
+test("a transcript's usage never re-counts a message id an earlier turn already counted", () => {
   // A held session's later turn reads from its high-water mark; a row past
   // the mark that repeats an earlier turn's message id is that earlier call
   // again, not new spend.
@@ -302,14 +306,14 @@ test("usageSince never re-counts a message id an earlier turn already counted", 
     ].join("\n")
   );
 
-  const later = usageSince(entries, 1);
+  const later = subtractUsage(usageOf(entries), usageOf(entries.slice(0, 1)));
 
   assert.equal(later.outputTokens, 9);
   assert.equal(later.inputTokens, 70);
   assert.equal(later.cachedInputTokens, 4);
   assert.equal(later.totalTokens, 83);
   // The whole session, read from the start, still counts each call once.
-  assert.equal(usageSince(entries).totalTokens, 55 + 83);
+  assert.equal(usageOf(entries).totalTokens, 55 + 83);
 });
 
 // A tool result row as Claude Code persists it: a user entry whose content
@@ -699,16 +703,16 @@ test("turnComplete honours fromIndex: an old end_turn before the mark does not c
   assert.equal(turnComplete(entries, 0), false);
 });
 
-test("usageSince counts no tokens where no usage is present, and says how many calls told none", () => {
+test("a transcript's usage counts no tokens where no usage is present, and says how many calls told none", () => {
   const entries = parseTranscriptText(assistant([textBlock("no usage field")]));
-  assert.deepEqual(usageSince(entries), {
+  assert.deepEqual(usageOf(entries), {
     cachedInputTokens: 0,
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
     unreadable: 1
   });
-  assert.deepEqual(usageSince([]), { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+  assert.deepEqual(usageOf([]), { cachedInputTokens: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 });
 
 test("readTranscript parses a real on-disk file and errors clearly when missing", async () => {

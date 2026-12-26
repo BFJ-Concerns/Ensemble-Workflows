@@ -28,23 +28,21 @@ import {
 import {
   apiErrorSince,
   effortSince,
-  enteredWorktrees,
   endsInSyntheticReply,
   finalAssistantText,
   finishedReply,
   interruptedSince,
-  outstandingBackgroundTasks,
-  repliesToTurn,
   parseTranscriptText,
-  readTranscriptFile,
+  readTranscript,
   resolvedModelSince,
   submissionReceipt,
   streamOutputSince,
   openingCommand,
   unrunCommand,
   turnComplete,
-  usageSince
+  TranscriptDigest
 } from "./claude-transcript.js";
+import { ClaudeTranscriptFollower } from "./claude-transcript-follower.js";
 import { cleanedPromptAccount } from "./claude-prompt-cleaning.js";
 import { isPreparedClaudeStrip } from "./claude-tool-surface.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
@@ -61,7 +59,8 @@ import {
 import { CLAUDE_ROSTER_ABSENCE_BOUND, CLAUDE_ROSTER_LOSS_REASON } from "./claude-control-plane.js";
 
 import type { ClaudeControlPlane, ClaudeDispatchOptions, ClaudeSessionHandle, ClaudeSessionStatus } from "./claude-control-plane.js";
-import type { SubmissionReceipt, TranscriptApiError, TranscriptEntry, TranscriptFile } from "./claude-transcript.js";
+import type { SubmissionReceipt, TranscriptApiError, TranscriptEntry } from "./claude-transcript.js";
+import type { FollowedTranscript } from "./claude-transcript-follower.js";
 import type {
   EngineAttemptContext,
   EngineAttemptFailure,
@@ -349,6 +348,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #namePrefix: string;
 
   #handle: ClaudeSessionHandle | null = null;
+  /** Follows the transcript of the session `#handle` names. */
+  #follower = new ClaudeTranscriptFollower();
   #resolvedModel: string | null = null;
   #resolvedEffort: string | null = null;
   #budgetEventCounter = 0;
@@ -464,14 +465,14 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         // A refusal can span native input cancellation. Judge the retry's
         // receipt after those rows while retaining the task's earlier work.
         const latest = await this.#readTranscript(handle, context);
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         const submission = this.#refused.turnMessage === undefined
           ? { ...this.#refused, mark }
           : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
         // A turn can settle while the valve is refusing its recovery nudge.
         // Collect that answer or diagnostic before attempting more input.
-        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
+        const settled = !submission.carriesTurn && this.#answered(latest.digest, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -511,7 +512,10 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           const before = this.#nativeLifeObserved
             ? await this.#readTranscript(held, context)
             : await this.#tryReadTranscript(held, context);
-          fromIndex = before?.entries.length ?? 0;
+          fromIndex = before?.digest.rows.length ?? 0;
+          // Nothing from before this turn is pending any more, and a retry
+          // reads on from where the turn's prompt first went in.
+          this.#follower.letGo(this.#turnFrom ?? fromIndex);
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
           return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
@@ -520,7 +524,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const correcting = previousFailure !== undefined && this.#handle !== null;
       if (correcting && (await this.#controlPlane.tmuxAvailable())) {
         const handle = this.#handle as ClaudeSessionHandle;
-        fromIndex = (await this.#readTranscript(handle, context)).entries.length;
+        fromIndex = (await this.#readTranscript(handle, context)).digest.rows.length;
         return await this.#correctInSession(handle, previousFailure, fromIndex, context);
       }
       if (correcting && this.#multiTurn) {
@@ -816,8 +820,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   }
 
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
-  #ownReplies(entries: TranscriptEntry[]): TranscriptEntry[] {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
+  #ownReplies(digest: TranscriptDigest): TranscriptEntry[] {
+    return digest.repliesTo(this.#turnFrom, this.#nudgeTexts);
   }
 
   /**
@@ -825,11 +829,11 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * waiting to be taken in, no background task of the session outstanding,
    * and nothing still being written about one that ended.
    */
-  #answered(entries: TranscriptEntry[], fromIndex: number): boolean {
+  #answered(digest: TranscriptDigest, fromIndex: number): boolean {
     const answerFrom = this.#answerFrom(fromIndex);
-    const replies = this.#ownReplies(entries);
+    const replies = this.#ownReplies(digest);
     return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) ||
-      (turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom)));
+      (turnComplete(replies, answerFrom) && sessionAtRest(digest, answerFrom)));
   }
 
   /**
@@ -994,8 +998,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     do {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) ||
-        this.#answered(transcript.entries, this.#collectionMark))) return true;
+      if (transcript !== null && (interruptedSince(transcript.digest.rows, submission.mark) ||
+        this.#answered(transcript.digest, this.#collectionMark))) return true;
       const status = await this.#controlPlane.poll(handle);
       idlePolls = status.present && status.status === "idle" && status.waitingFor === undefined ? idlePolls + 1 : 0;
       if (idlePolls >= INTERRUPTED_REST_POLLS) return true;
@@ -1022,7 +1026,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
       const receipt: SubmissionReceipt | CommandNotSkill =
-        transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
+        transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
       let status: ClaudeSessionStatus | null = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -1058,7 +1062,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const replacing = await this.#controlPlane.transcriptPath({ ...handle, sessionId: status.sessionId });
     if (replacing === null) return null;
     try {
-      return unrunCommand((await readTranscriptFile(replacing)).entries, 0, command);
+      return unrunCommand(await readTranscript(replacing), 0, command);
     } catch {
       // Unreadable now; a later poll reads it again.
       return null;
@@ -1115,7 +1119,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     observers: AttemptObservers
   ): Promise<TurnResult | null> {
     const seen = await this.#readTranscript(handle, observers);
-    const receipt = submissionReceipt(seen.entries, pending.mark, pending.message);
+    const receipt = submissionReceipt(seen.digest.rows, pending.mark, pending.message);
     if (receipt.state === "missing") {
       this.#pending = null;
       this.#neverReceived(pending);
@@ -1141,7 +1145,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         throw this.#deliveryFailure;
       }
     }
-    let transcript: TranscriptFile;
+    let transcript: FollowedTranscript;
     try {
       transcript = await this.#runToCompletion(handle, this.#collectionMark, observers);
     } catch (error) {
@@ -1182,7 +1186,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    *   retry re-asks.
    *
    * A turn that ends while a background task the session started is still
-   * outstanding (`outstandingBackgroundTasks`) is an interim message, not
+   * outstanding (`TranscriptDigest.outstandingTasks`) is an interim message, not
    * the answer: Claude Code backgrounds a long command or a Monitor, lets
    * the model end its turn, and re-invokes it when the task ends. The wait
    * continues for the reply that follows the wake, reported through
@@ -1197,7 +1201,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * by an attempt or a turn that ran out of time holds the ones after it.
    * Where an earlier turn started the task, the worker's reply to this
    * turn's message is still the answer, and what it writes on that task's
-   * wake is not (`repliesToTurn`).
+   * wake is not (`TranscriptDigest.repliesTo`).
    *
    * `state: blocked` still drives bounded valve recovery, and a transient
    * roster-query failure reports `present: false` only after
@@ -1210,7 +1214,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     observers: AttemptObservers,
     /** For a new session: the submission its launch made, whose receipt is required at the session's first life. */
     opening?: Submission
-  ): Promise<TranscriptFile> {
+  ): Promise<FollowedTranscript> {
     // No timeoutMs → no poll deadline; wait indefinitely for the worker to settle.
     const startedAt = Date.now();
     const deadline = startedAt + (this.#options.timeoutMs ?? Infinity);
@@ -1224,7 +1228,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     let absences = 0;
     let settledPolls = 0;
     let evidenceReported = false;
-    let assistantEvidence = "";
+    let outputSeen: { digest: TranscriptDigest | null; row: number } = { digest: null, row: -1 };
     let waitingOn: string | null = null;
     // Read from the transcript, and held across a poll whose read failed: a
     // transiently unreadable transcript must not turn a waiting session
@@ -1250,21 +1254,22 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        const version = transcript.entries.findLast((entry) => typeof entry.version === "string")?.version;
-        if (typeof version === "string" && version !== this.#reportedVersion) {
+        const { digest } = transcript;
+        const { version } = digest;
+        if (version !== null && version !== this.#reportedVersion) {
           this.#reportedVersion = version;
           this.#onVersion?.(version);
         }
-        this.#reportUsage(handle, transcript.entries, observers);
+        this.#reportUsage(handle, digest, observers);
+        const wrote = digest.lastAssistantRow >= fromIndex;
         try {
-          this.#resolvedModel = resolvedModelSince(transcript.entries, 0) ?? this.#resolvedModel;
-          this.#resolvedEffort = effortSince(transcript.entries, 0) ?? this.#resolvedEffort;
+          this.#resolvedModel = digest.model ?? this.#resolvedModel;
+          this.#resolvedEffort = digest.effort ?? this.#resolvedEffort;
           observers.onIdentity?.({ resolvedModel: this.#resolvedModel, resolvedEffort: this.#resolvedEffort });
           // Compare assistant rows only: polling an unchanged transcript or a
           // newly persisted user prompt is not continuing worker output.
-          const evidence = JSON.stringify(transcript.entries.slice(fromIndex).filter((entry) => entry.type === "assistant"));
-          if (evidence !== assistantEvidence && hasAssistantEntrySince(transcript.entries, fromIndex)) {
-            assistantEvidence = evidence;
+          if (wrote && (outputSeen.digest !== digest || outputSeen.row !== digest.lastAssistantRow)) {
+            outputSeen = { digest, row: digest.lastAssistantRow };
             observers.onOutput?.();
           }
         } catch { /* Observability cannot fail a turn. */ }
@@ -1274,7 +1279,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         // injects another), so counting any entry would certify output that
         // never happened. The callback is observability — a throw inside it
         // must never affect the turn.
-        if (!evidenceReported && hasAssistantEntrySince(transcript.entries, fromIndex)) {
+        if (!evidenceReported && wrote) {
           evidenceReported = true;
           try {
             observers.onLiveEvidence?.();
@@ -1282,9 +1287,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             // Liveness reporting must never take the turn down with it.
           }
         }
-        await this.#settleQueued(handle, transcript.entries, observers);
-        const answered = this.#answered(transcript.entries, fromIndex);
-        const outstanding = outstandingBackgroundTasks(transcript.entries);
+        await this.#settleQueued(handle, digest.rows, observers);
+        const answered = this.#answered(digest, fromIndex);
+        const outstanding = digest.outstandingTasks;
         // Only a client rejection settles a turn with background work still
         // listed, and it waits on none of it. #buildResult collects the
         // diagnostic.
@@ -1300,7 +1305,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           }
         }
         if (answered) return transcript;
-        for (const output of streamOutputSince(transcript.entries, observedEntries)) {
+        for (const output of streamOutputSince(digest.rows, observedEntries)) {
           if (output === null) {
             whitespace.observeActivity();
           } else {
@@ -1308,7 +1313,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             observedText.add(output.message, output.text);
           }
         }
-        observedEntries = transcript.entries.length;
+        observedEntries = digest.rows.length;
       }
       if (!sawLife && Date.now() >= firstLifeDeadline) {
         throw this.#firstLifeFailure(handle,
@@ -1374,12 +1379,12 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (this.#answered(latest.entries, fromIndex)) return latest;
+        if (this.#answered(latest.digest, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         // A message queued behind the blocked turn is still the one to
         // account for, whatever becomes of the nudge that unblocks it.
         const waiting = this.#queued.length > 0 ? this.#pending : null;
@@ -1408,7 +1413,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             // The session can take the message, and settle on its answer,
             // while the roster is being asked.
             const latest = await this.#tryReadTranscript(handle, observers);
-            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            if (latest !== null && this.#receiptOf(latest.digest.rows, queued).state !== "queued") continue;
             throw this.#untakenFailure(queued, "the session settled");
           }
           throw new ClaudeCollectionError(
@@ -1467,23 +1472,23 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   /** Collect only a proven answer to this turn from the pre-teardown read. */
   #collectAtShutdown(evidence: FailureEvidence, fromIndex: number): TurnResult | null {
     const handle = this.#handle;
-    const entries = evidence.transcript.entries;
+    const { digest } = evidence.transcript;
     if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
       // Dispatch or valve delivery can return after close started. Text is
       // this turn's only if the native receipt proves the submission arrived
       // as sent, including a recovery nudge still pending at cancellation.
-      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      const receipt = submissionReceipt(digest.rows, pending.mark, pending.message);
       if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
       this.#receivedAt(pending, receipt.at);
       this.#queued = [];
     }
     const answerFrom = this.#answerFrom(fromIndex);
-    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) ||
-        endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
-    this.#noteWaits(outstandingBackgroundTasks(entries));
+    if (this.#turn !== "verified" || !this.#answered(digest, fromIndex) ||
+        endsInSyntheticReply(this.#ownReplies(digest), answerFrom)) return null;
+    this.#noteWaits(digest.outstandingTasks);
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
   }
@@ -1494,10 +1499,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
 
-  #buildResult(handle: ClaudeSessionHandle, transcript: Pick<TranscriptFile, "entries" | "text">, collectionMark: number): TurnResult {
-    const entries = transcript.entries;
+  #buildResult(handle: ClaudeSessionHandle, { digest, content }: FollowedTranscript, collectionMark: number): TurnResult {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(entries);
+    const replies = this.#ownReplies(digest);
     const text = finalAssistantText(replies, fromIndex) ?? "";
     if (endsInSyntheticReply(replies, fromIndex)) {
       // Claude Code answered in place of a model (an unknown model id, a
@@ -1514,8 +1518,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     // served model — evidence, never the dispatched flag, so a clamped or
     // silently defaulted dispatch is visible in the record as what ran.
     const resolvedEffort = effortSince(replies, fromIndex);
-    const usage = this.#unaccountedUsage(handle, entries);
-    this.#reportUsage(handle, entries);
+    const usage = this.#unaccountedUsage(handle, digest);
+    this.#reportUsage(handle, digest);
     const usageEvent = this.#usageEvent(handle, usage, usage);
     return {
       text,
@@ -1527,26 +1531,26 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       firstDeltaMs: null,
       items: {},
       tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
-      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: enteredWorktrees(entries) },
+      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: digest.enteredWorktrees },
       transcripts: [
         {
           filename: CLAUDE_TRANSCRIPT.filename,
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text,
-          ...(transcriptPartial(entries, replies, fromIndex) ? { partial: true } : {})
+          content,
+          ...(transcriptPartial(digest, replies, fromIndex) ? { partial: true } : {})
         }
       ]
     };
   }
 
-  async #readTranscript(handle: ClaudeSessionHandle, observers?: AttemptObservers): Promise<TranscriptFile> {
+  async #readTranscript(handle: ClaudeSessionHandle, observers?: AttemptObservers): Promise<FollowedTranscript> {
     const path = await this.#controlPlane.transcriptPath(handle);
     if (path === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path);
+    const transcript = await this.#follower.look(path);
     try {
       observers?.onTranscriptPath?.(path);
     } catch {
@@ -1556,7 +1560,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   }
 
   /** Like #readTranscript, but a not-yet-present transcript is `null` (still working), not an error. */
-  async #tryReadTranscript(handle: ClaudeSessionHandle, observers?: AttemptObservers): Promise<TranscriptFile | null> {
+  async #tryReadTranscript(handle: ClaudeSessionHandle, observers?: AttemptObservers): Promise<FollowedTranscript | null> {
     try {
       return await this.#readTranscript(handle, observers);
     } catch (error) {
@@ -1576,26 +1580,26 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   async #tryFailureEvidence(collectionMark: number, error?: Error): Promise<FailureEvidence | null> {
     const fromIndex = this.#answerFrom(collectionMark);
     let handle: Pick<ClaudeSessionHandle, "sessionId"> | null = this.#handle;
-    let transcript: Pick<TranscriptFile, "text" | "entries"> | null;
+    let transcript: FollowedTranscript | null;
     if (this.#handle === null) {
       // A rejected opening can already have native output. The control plane
       // snapshots it before teardown, even though dispatch returned no handle.
       const retained = failedTurnResultOf(error)?.transcripts?.find(item => item.source === CLAUDE_TRANSCRIPT.source);
       if (retained?.sessionId === undefined || typeof retained.content !== "string") return null;
       handle = { sessionId: retained.sessionId };
-      transcript = { text: retained.content, entries: parseTranscriptText(retained.content) };
+      transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
-    const replies = this.#ownReplies(transcript.entries);
+    const replies = this.#ownReplies(transcript.digest);
     return {
       handle,
       transcript,
-      partial: transcriptPartial(transcript.entries, replies, fromIndex),
+      partial: transcriptPartial(transcript.digest, replies, fromIndex),
       resolvedModel: resolvedModelSince(replies, fromIndex),
       resolvedEffort: effortSince(replies, fromIndex),
-      usage: this.#unaccountedUsage(handle, transcript.entries),
+      usage: this.#unaccountedUsage(handle, transcript.digest),
       apiError: apiErrorSince(replies, fromIndex),
       backgroundWaits: this.#waits.map((wait) => ({ ...wait }))
     };
@@ -1611,7 +1615,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
   #attachWorkerText(error: Error, evidence: FailureEvidence, collectionMark: number): void {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(evidence.transcript.entries);
+    const replies = this.#ownReplies(evidence.transcript.digest);
     if (endsInSyntheticReply(replies, fromIndex)) {
       // Claude Code composed the last reply itself, so the text on the
       // transcript is its diagnostic and not the worker's. It reaches the
@@ -1630,8 +1634,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * failed attempt. Count only growth beyond the session total that earlier
    * attempts already covered, while retaining new API calls in the same work.
    */
-  #unaccountedUsage(handle: Pick<ClaudeSessionHandle, "sessionId">, entries: TranscriptEntry[]): TokenUsageBreakdown {
-    const total = usageSince(entries);
+  #unaccountedUsage(handle: Pick<ClaudeSessionHandle, "sessionId">, digest: TranscriptDigest): TokenUsageBreakdown {
+    const total = digest.usage;
     this.#usageAtSettlement = { sessionId: handle.sessionId, total };
     return subtractUsage(total, this.#settledUsage.get(handle.sessionId) ?? null);
   }
@@ -1641,14 +1645,14 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * The adapter registration labels it as Claude before the runtime records
    * it, so budget accounting never has to infer engine from the payload.
    *
-   * `usageSince` counts each API call once and sums every figure across the
+   * `TranscriptDigest.usage` counts each API call once and sums every figure across the
    * turn's calls, so the derived total only grows as the transcript grows;
    * the delta reported here is the plain difference from the last report,
    * and the archived event's `total` is the same figure the agent record's
    * usage summarises — budget and archive read one arithmetic.
    */
-  #reportUsage(handle: ClaudeSessionHandle, entries: TranscriptEntry[], observers?: AttemptObservers): void {
-    const total = this.#unaccountedUsage(handle, entries);
+  #reportUsage(handle: ClaudeSessionHandle, digest: TranscriptDigest, observers?: AttemptObservers): void {
+    const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === undefined) {
       return;
@@ -1692,6 +1696,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   async #teardown(): Promise<void> {
     const handle = this.#handle;
     this.#handle = null;
+    this.#follower = new ClaudeTranscriptFollower();
     this.#nativeLifeObserved = false;
     // A stopped session runs nothing, so nothing submitted to it is pending,
     // and the turn's prompt is in no session: the next launch submits it anew.
@@ -1864,7 +1869,7 @@ function failedTurnResult(
     ...(evidence !== null ? { diagnostics: {
       ...failedTurnResultOf(error)?.diagnostics,
       ...(evidence.apiError !== null ? { apiError: evidence.apiError } : {}),
-      worktrees: enteredWorktrees(evidence.transcript.entries)
+      worktrees: evidence.transcript.digest.enteredWorktrees
     } } : {}),
     ...(evidence === null
       ? {}
@@ -1875,7 +1880,7 @@ function failedTurnResult(
               format: "jsonl" as const,
               source: CLAUDE_TRANSCRIPT.source,
               sessionId: evidence.handle.sessionId,
-              content: evidence.transcript.text,
+              content: evidence.transcript.content,
               partial: evidence.partial
             }
           ]
@@ -1884,24 +1889,24 @@ function failedTurnResult(
 }
 
 /** Whether the session has nothing more to write: its last reply at or after `from` is over, and no background task is still to wake it. */
-function sessionAtRest(entries: TranscriptEntry[], from: number): boolean {
-  return (turnComplete(entries, from) || endsInSyntheticReply(entries, from)) && outstandingBackgroundTasks(entries).length === 0;
+function sessionAtRest(digest: TranscriptDigest, from: number): boolean {
+  return (turnComplete(digest.rows, from) || endsInSyntheticReply(digest.rows, from)) && digest.outstandingTasks.length === 0;
 }
 
 /**
  * Whether a turn's transcript stops short of the turn's end: nothing shows
  * the turn over, a background task was still to wake the session, Claude
  * Code wrote the turn's last reply in the model's place, or the model's own
- * was cut short. `replies` is the transcript as `repliesToTurn` gives it.
+ * was cut short. `replies` is the transcript as `TranscriptDigest.repliesTo` gives it.
  */
-function transcriptPartial(entries: TranscriptEntry[], replies: TranscriptEntry[], from: number): boolean {
-  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(entries, from);
+function transcriptPartial(digest: TranscriptDigest, replies: TranscriptEntry[], from: number): boolean {
+  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(digest, from);
 }
 
 /** What one best-effort pre-teardown transcript read yields a dying turn. */
 interface FailureEvidence {
   handle: Pick<ClaudeSessionHandle, "sessionId">;
-  transcript: Pick<TranscriptFile, "text" | "entries">;
+  transcript: FollowedTranscript;
   /** Whether the turn ended before the model finished it (`transcriptPartial`). */
   partial: boolean;
   resolvedModel: string | null;
@@ -2026,15 +2031,6 @@ function textIdentity(text: string): string {
 
 function differenceAccount(sent: string, received: string): string {
   return `sent ${textIdentity(sent)}; received ${textIdentity(received)}`;
-}
-
-function hasAssistantEntrySince(entries: TranscriptEntry[], fromIndex: number): boolean {
-  for (let index = Math.max(0, fromIndex); index < entries.length; index += 1) {
-    if (entries[index]?.type === "assistant") {
-      return true;
-    }
-  }
-  return false;
 }
 
 function delay(ms: number, signal: AbortSignal, abortError: () => Error): Promise<void> {

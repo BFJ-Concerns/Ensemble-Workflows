@@ -22272,10 +22272,10 @@ function submissionReceipt(entries, mark, message, ahead = []) {
   return { state: queued ? "queued" : "missing" };
 }
 function interruptedSince(entries, mark) {
-  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) && message.content.some((block) => {
-    const text = asRecord(block)?.text;
-    return typeof text === "string" && text.startsWith("[Request interrupted by user");
-  }));
+  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) && message.content.some((block) => isInterruption(asRecord(block)?.text)));
+}
+function isInterruption(text) {
+  return typeof text === "string" && text.startsWith("[Request interrupted by user");
 }
 function isQueued(entries, mark, message) {
   let queued = false;
@@ -22290,15 +22290,17 @@ function openingCommand(message) {
   const command = /^(\/[a-zA-Z0-9_][a-zA-Z0-9:_-]*)(?:\s|$)/.exec(message);
   return command === null ? null : command[1] ?? null;
 }
+var UNKNOWN_COMMAND_ROW = "Unknown command: ";
+var COMMAND_NAME_ROW = "<command-name>";
 function unrunCommand(entries, mark, command) {
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const content = entry?.content ?? entry?.message?.content;
     if (typeof content !== "string") continue;
-    if (entry?.type === "system" && (content === `Unknown command: ${command}` || content.startsWith(`Unknown command: ${command}. `))) {
+    if (entry?.type === "system" && (content === `${UNKNOWN_COMMAND_ROW}${command}` || content.startsWith(`${UNKNOWN_COMMAND_ROW}${command}. `))) {
       return "unknown";
     }
-    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`<command-name>${command}</command-name>`)) {
+    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`${COMMAND_NAME_ROW}${command}</command-name>`)) {
       return "built-in";
     }
   }
@@ -22307,37 +22309,20 @@ function unrunCommand(entries, mark, command) {
 function parseTranscriptText(text) {
   const entries = [];
   for (const line of text.split("\n")) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    const entry = parseLine(line);
-    if (entry !== null) {
-      entries.push(entry);
-    }
+    const entry = parseTranscriptLine(line);
+    if (entry !== null) entries.push(entry);
   }
   return entries;
 }
-function enteredWorktrees(entries) {
-  const worktrees = [];
-  for (const entry of entries) {
-    if (entry.type !== "worktree-state" || entry.worktreeSession === null || typeof entry.worktreeSession !== "object" || Array.isArray(entry.worktreeSession)) continue;
-    const state = entry.worktreeSession;
-    if (typeof state.worktreePath !== "string" || state.worktreePath.length === 0) continue;
-    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
-    if (!worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
-      worktrees.push({ path: state.worktreePath, branch });
-    }
-  }
-  return worktrees;
-}
-async function readTranscriptFile(path32) {
-  let text;
+async function readTranscript(path32) {
   try {
-    text = await readFile9(path32, "utf8");
+    return parseTranscriptText(await readFile9(path32, "utf8"));
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path32}`, { cause: error });
+    throw unreadableTranscript(path32, error);
   }
-  return { path: path32, text, entries: parseTranscriptText(text) };
+}
+function unreadableTranscript(path32, cause) {
+  return new ClaudeTranscriptError(`could not read Claude transcript at ${path32}`, { cause });
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22443,33 +22428,25 @@ function finishedReply(entries, fromIndex = 0) {
   const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
   return FINISHED_REPLY.has(last?.message?.stop_reason);
 }
-function usageSince(entries, fromIndex = 0) {
-  const start = Math.max(0, fromIndex);
-  const counted = /* @__PURE__ */ new Set();
-  for (let index = 0; index < Math.min(start, entries.length); index += 1) {
-    const id = entries[index]?.type === "assistant" ? entries[index]?.message?.id : void 0;
-    if (typeof id === "string") {
-      counted.add(id);
-    }
-  }
-  const calls = /* @__PURE__ */ new Map();
-  for (let index = start; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === void 0 || entry.type !== "assistant") {
-      continue;
-    }
-    const { id, usage: usage2, model } = entry.message ?? {};
-    if (typeof id === "string" && counted.has(id) || usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) {
-      continue;
-    }
-    const call = typeof id === "string" ? id : index;
+var CallUsage = class {
+  /** What each call has told, by its id: a row met again, however late, is not counted twice. */
+  #calls = /* @__PURE__ */ new Map();
+  #total = null;
+  add({ id, usage: usage2, model }) {
+    if (usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage2);
-    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
+    if (typeof id === "string") {
+      const earlier = this.#calls.get(id) ?? null;
+      if (!tellsMoreUsage(told, earlier)) return;
+      this.#calls.set(id, told);
+      if (earlier !== null && this.#total !== null) this.#total = subtractUsage(this.#total, earlier);
+    }
+    this.#total = addUsage(this.#total, told);
   }
-  let total = null;
-  for (const call of calls.values()) total = addUsage(total, call);
-  return total ?? zeroUsage();
-}
+  get total() {
+    return this.#total ?? zeroUsage();
+  }
+};
 function callUsage(reported) {
   const usage2 = asRecord(reported);
   const counts = new TokenCountReader();
@@ -22499,105 +22476,284 @@ var TASK_NOTIFICATION_STATUS = /<status>([^<]+)<\/status>/;
 var TASK_NOTIFICATION_EVENT = /<event>([\s\S]*?)<\/event>/;
 var TASK_ENDED_STATUSES = /* @__PURE__ */ new Set(["completed", "failed", "killed", "stopped"]);
 var MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/;
-function outstandingBackgroundTasks(entries) {
-  const toolCalls = /* @__PURE__ */ new Map();
-  const outstanding = /* @__PURE__ */ new Map();
-  const notified = /* @__PURE__ */ new Set();
-  for (const entry of entries) {
+var BackgroundTasks = class {
+  /** The calls whose result can tell of a task and has yet to land. */
+  #calls = /* @__PURE__ */ new Map();
+  #outstanding = /* @__PURE__ */ new Map();
+  /**
+   * Tasks whose ending has reached the model — delivered, or reported by its
+   * own TaskStop — but is not yet answered: they leave the outstanding set
+   * at the next assistant entry, the model's reply.
+   */
+  #notified = /* @__PURE__ */ new Set();
+  /** The row each task was first reported started in. */
+  #startedAt = /* @__PURE__ */ new Map();
+  /** Takes the entry at row `at`, and returns what it says of any task, or null where it says nothing. */
+  add(entry, at2) {
     if (entry.type === "assistant") {
-      for (const id of notified) {
-        outstanding.delete(id);
-      }
-      notified.clear();
-      for (const call of toolUseBlocks(entry.message?.content)) {
-        toolCalls.set(call.id, call);
-      }
-      continue;
+      for (const id of this.#notified) this.#outstanding.delete(id);
+      this.#notified.clear();
+      for (const call of taskCalls(entry.message?.content)) this.#calls.set(call.id, call);
+      return null;
     }
-    for (const task of startedTasks(entry, toolCalls)) {
-      outstanding.set(task.id, task);
+    const results = toolResults(entry, this.#calls);
+    const news = { started: startedTasks(results), stopped: stoppedTasks(results), notified: deliveredNotifications(entry) };
+    for (const { call } of results) this.#calls.delete(call.id);
+    for (const task of news.started) {
+      this.#outstanding.set(task.id, task);
+      if (!this.#startedAt.has(task.id)) this.#startedAt.set(task.id, at2);
     }
-    for (const id of stoppedTasks(entry, toolCalls)) {
-      if (outstanding.has(id)) notified.add(id);
+    for (const id of [...news.stopped, ...news.notified.filter(({ ended }) => ended).map(({ id: id2 }) => id2)]) {
+      if (this.#outstanding.has(id)) this.#notified.add(id);
     }
-    for (const notification of deliveredNotifications(entry)) {
-      if (notification.ended && outstanding.has(notification.id)) {
-        notified.add(notification.id);
-      }
-    }
+    return news.started.length + news.stopped.length + news.notified.length === 0 ? null : news;
   }
-  return [...outstanding.values()];
-}
-function startedTasks(entry, toolCalls) {
+  get outstanding() {
+    return [...this.#outstanding.values()];
+  }
+  startedBefore(id, row) {
+    return (this.#startedAt.get(id) ?? Infinity) < row;
+  }
+};
+function startedTasks(results) {
   const tasks = [];
-  for (const result of toolResults(entry)) {
-    const call = toolCalls.get(result.toolUseId);
-    if (call === void 0) continue;
+  for (const { call, text } of results) {
     for (const start of BACKGROUND_TASK_STARTS) {
-      const id = start.from(call) ? start.pattern.exec(result.text)?.[1] : void 0;
-      if (id !== void 0) tasks.push({ id, description: call.description });
+      const id = start.from(call) ? start.pattern.exec(text)?.[1] : void 0;
+      if (id !== void 0) tasks.push({ id: ownText(id), description: call.description });
     }
   }
   return tasks;
 }
-function stoppedTasks(entry, toolCalls) {
-  return toolResults(entry).flatMap(({ toolUseId, text }) => {
-    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
-    return stopped === void 0 ? [] : [stopped];
+function stoppedTasks(results) {
+  return results.flatMap(({ call, text }) => {
+    const stopped = call.stops ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
+    return stopped === void 0 ? [] : [ownText(stopped)];
   });
 }
-function repliesToTurn(entries, turnFrom, nudges) {
-  const toolCalls = /* @__PURE__ */ new Map();
-  const earlierTasks = /* @__PURE__ */ new Set();
-  const ownTasks = /* @__PURE__ */ new Set();
-  let replied = false;
-  let elsewhere = false;
-  return entries.map((entry, index) => {
+var TurnReplies = class {
+  rows;
+  #turnFrom;
+  #nudges;
+  #tasks;
+  /** The tasks that began in a native turn an earlier turn's task opened. */
+  #elsewhereTasks = /* @__PURE__ */ new Set();
+  #ownTasks = /* @__PURE__ */ new Set();
+  #replied = false;
+  #elsewhere = false;
+  /** `before` is the transcript's rows up to `turnFrom`, which are none of this turn's. */
+  constructor(turnFrom, nudges, tasks, before) {
+    this.rows = before;
+    this.#turnFrom = turnFrom;
+    this.#nudges = new Set(nudges);
+    this.#tasks = tasks;
+  }
+  /** Whether these are the replies to a turn that began at `turnFrom`, resumed by these nudges: a session's nudges only ever grow. */
+  answer(turnFrom, nudges) {
+    return this.#turnFrom === turnFrom && this.#nudges.size === nudges.size;
+  }
+  /** Takes the transcript's next row, with what it says of any background task. */
+  add(entry, news) {
+    if (this.rows.length < this.#turnFrom) {
+      this.rows.push(entry);
+      return;
+    }
     if (entry.type === "assistant") {
-      for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
-      if (elsewhere) return {};
-      if (index >= turnFrom) replied = turnComplete([entry]);
-      return entry;
+      if (!this.#elsewhere) this.#replied = turnComplete([entry]);
+      this.rows.push(this.#elsewhere ? BLANK : entry);
+      return;
     }
-    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
-    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
-    const notifications = deliveredNotifications(entry);
+    this.rows.push(entry);
+    for (const task of news?.started ?? []) (this.#elsewhere ? this.#elsewhereTasks : this.#ownTasks).add(task.id);
     const submitted = submittedUserText(entry);
-    if (submitted !== null && !nudges.has(submitted)) {
-      replied = false;
-      elsewhere = false;
-    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
-      elsewhere = false;
-    } else if (notifications.length > 0 && entry.type === "user" && replied) {
-      elsewhere = true;
+    if (submitted !== null && !this.#nudges.has(submitted)) {
+      this.#replied = false;
+      this.#elsewhere = false;
+    } else if (news === void 0) {
+      return;
+    } else if (news.notified.some(({ id }) => !this.#isEarlier(id)) || news.stopped.some((id) => this.#ownTasks.has(id))) {
+      this.#elsewhere = false;
+    } else if (news.notified.length > 0 && entry.type === "user" && this.#replied) {
+      this.#elsewhere = true;
     }
-    return entry;
-  });
+  }
+  #isEarlier(id) {
+    return this.#elsewhereTasks.has(id) || this.#tasks.startedBefore(id, this.#turnFrom);
+  }
+};
+var BLANK = Object.freeze({});
+var TranscriptDigest = class {
+  rows = [];
+  #letGoBefore;
+  #usage = new CallUsage();
+  #tasks = new BackgroundTasks();
+  /** What the rows still held say of background tasks, by row. */
+  #taskNews = /* @__PURE__ */ new Map();
+  #replies = null;
+  #worktrees = [];
+  #version = null;
+  #model = null;
+  #effort = null;
+  #lastAssistantRow = -1;
+  /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
+  constructor(entries = [], letGoBefore = 0) {
+    this.#letGoBefore = letGoBefore;
+    for (const entry of entries) this.add(entry);
+  }
+  add(entry) {
+    const at2 = this.rows.length;
+    const held = at2 >= this.#letGoBefore;
+    this.rows.push(held ? keptOf(entry) : BLANK);
+    const news = this.#tasks.add(entry, at2);
+    if (news !== null && held) this.#taskNews.set(at2, news);
+    if (typeof entry.version === "string") this.#version = entry.version;
+    this.#noteWorktree(entry);
+    if (entry.type !== "assistant") return;
+    this.#lastAssistantRow = at2;
+    this.#model = resolvedModelSince([entry]) ?? this.#model;
+    this.#effort = effortSince([entry]) ?? this.#effort;
+    this.#usage.add(entry.message ?? {});
+  }
+  /** Lets go of the rows before `row`, which no turn still to be judged reads. */
+  letGo(row) {
+    for (let at2 = this.#letGoBefore; at2 < Math.min(row, this.rows.length); at2 += 1) {
+      this.rows[at2] = BLANK;
+      this.#taskNews.delete(at2);
+    }
+    this.#letGoBefore = Math.max(this.#letGoBefore, row);
+    this.#replies = null;
+  }
+  /** The Claude Code version the latest entry to name one was written by. */
+  get version() {
+    return this.#version;
+  }
+  /** The model the session last reported serving (`resolvedModelSince`). */
+  get model() {
+    return this.#model;
+  }
+  /** The effort the session last reported serving (`effortSince`). */
+  get effort() {
+    return this.#effort;
+  }
+  /** The session's whole token usage (`CallUsage`). */
+  get usage() {
+    return this.#usage.total;
+  }
+  /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
+  get outstandingTasks() {
+    return this.#tasks.outstanding;
+  }
+  /**
+   * Worktrees the session entered, including ones it later left. The history
+   * spans turns so a held session keeps its placement evidence even when its
+   * current turn did not enter the tree.
+   */
+  get enteredWorktrees() {
+    return this.#worktrees.map((worktree) => ({ ...worktree }));
+  }
+  /** The row of the last assistant entry, or -1 where there is none. */
+  get lastAssistantRow() {
+    return this.#lastAssistantRow;
+  }
+  /**
+   * The rows without what the worker wrote about background tasks begun
+   * before the turn that `turnFrom` opens (`TurnReplies`). Null, for a turn
+   * whose prompt no session has taken, leaves every row as it is.
+   */
+  repliesTo(turnFrom, nudges) {
+    if (turnFrom === null) return this.rows;
+    let replies = this.#replies;
+    if (replies === null || !replies.answer(turnFrom, nudges)) {
+      replies = new TurnReplies(turnFrom, nudges, this.#tasks, this.rows.slice(0, turnFrom));
+      this.#replies = replies;
+    }
+    for (let at2 = replies.rows.length; at2 < this.rows.length; at2 += 1) {
+      replies.add(this.rows[at2] ?? BLANK, this.#taskNews.get(at2));
+    }
+    return replies.rows;
+  }
+  /**
+   * Read native state rows rather than tool requests or prose: a requested
+   * move may fail. Repeated state snapshots name one visit; hook-created trees
+   * may have no branch.
+   */
+  #noteWorktree(entry) {
+    const state = entry.type === "worktree-state" ? asRecord(entry.worktreeSession) : null;
+    if (typeof state?.worktreePath !== "string" || state.worktreePath.length === 0) return;
+    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
+    if (!this.#worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
+      this.#worktrees.push({ path: state.worktreePath, branch });
+    }
+  }
+};
+function keptOf(entry) {
+  switch (entry.type) {
+    case "assistant":
+      return {
+        type: entry.type,
+        ...entry.effort === void 0 ? {} : { effort: entry.effort },
+        ...entry.isApiErrorMessage === void 0 ? {} : {
+          isApiErrorMessage: entry.isApiErrorMessage,
+          apiErrorStatus: entry.apiErrorStatus,
+          apiErrorType: entry.apiErrorType,
+          error: entry.error
+        },
+        message: {
+          id: entry.message?.id,
+          model: entry.message?.model,
+          stop_reason: entry.message?.stop_reason,
+          content: keptBlocks(entry.message?.content, (block) => block.type === "text" ? { type: block.type, text: block.text } : { type: block.type })
+        }
+      };
+    case "user": {
+      const { content } = entry.message ?? {};
+      const message = { content: typeof content !== "string" ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type }) : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) ? content : "" };
+      return {
+        type: entry.type,
+        message,
+        ...entry.isMeta === void 0 ? {} : { isMeta: entry.isMeta },
+        ...entry.isCompactSummary === void 0 ? {} : { isCompactSummary: entry.isCompactSummary },
+        ...entry.origin === void 0 ? {} : { origin: entry.origin }
+      };
+    }
+    case "attachment":
+      return submittedUserText(entry) === null ? BLANK : { type: entry.type, attachment: entry.attachment };
+    case "queue-operation":
+      return { type: entry.type, operation: entry.operation, content: entry.content, reason: entry.reason };
+    case "system":
+      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW)) ? { type: entry.type, content: entry.content } : BLANK;
+    default:
+      return BLANK;
+  }
+}
+function keptBlocks(content, keep) {
+  return Array.isArray(content) ? content.map((block) => keep(asRecord(block) ?? {})) : content;
 }
 var BACKGROUNDING_TOOLS = {
   Bash: (input) => input?.run_in_background === true,
   Monitor: () => true
 };
 var STOPPING_TOOL = "TaskStop";
-function toolUseBlocks(content) {
+var TASK_TOOLS = /* @__PURE__ */ new Set([...Object.keys(BACKGROUNDING_TOOLS), "Workflow", STOPPING_TOOL]);
+function taskCalls(content) {
   if (!Array.isArray(content)) {
     return [];
   }
   const calls = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_use" || typeof record.id !== "string") {
+    if (record?.type !== "tool_use" || typeof record.id !== "string" || typeof record.name !== "string" || !TASK_TOOLS.has(record.name)) {
       continue;
     }
     const input = asRecord(record.input);
-    const backgrounds = typeof record.name === "string" && (BACKGROUNDING_TOOLS[record.name]?.(input) ?? false);
+    const backgrounds = BACKGROUNDING_TOOLS[record.name]?.(input) ?? false;
     const stops = record.name === STOPPING_TOOL;
-    const description = typeof input?.description === "string" && input.description.length > 0 ? input.description : typeof input?.command === "string" && input.command.length > 0 ? input.command.slice(0, 200) : typeof record.name === "string" ? record.name : "background task";
-    calls.push({ id: record.id, tool: typeof record.name === "string" ? record.name : null, description, backgrounds, stops });
+    const description = typeof input?.description === "string" && input.description.length > 0 ? input.description : typeof input?.command === "string" && input.command.length > 0 ? ownText(input.command.slice(0, 200)) : record.name;
+    calls.push({ id: record.id, tool: record.name, description, backgrounds, stops });
   }
   return calls;
 }
-function toolResults(entry) {
+function toolResults(entry, calls) {
   const content = entry.message?.content;
   if (entry.type !== "user" || !Array.isArray(content)) {
     return [];
@@ -22605,10 +22761,8 @@ function toolResults(entry) {
   const results = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_result" || typeof record.tool_use_id !== "string") {
-      continue;
-    }
-    results.push({ toolUseId: record.tool_use_id, text: blockText(record.content) });
+    const call = record?.type === "tool_result" && typeof record.tool_use_id === "string" ? calls.get(record.tool_use_id) : void 0;
+    if (call !== void 0) results.push({ call, text: blockText(record?.content) });
   }
   return results;
 }
@@ -22628,7 +22782,7 @@ function deliveredNotifications(entry) {
       const body = block[1] ?? "";
       const id = TASK_NOTIFICATION_ID.exec(body)?.[1];
       if (id !== void 0) {
-        notifications.push({ id, ended: notificationEnded(body) });
+        notifications.push({ id: ownText(id), ended: notificationEnded(body) });
       }
     }
   }
@@ -22640,6 +22794,9 @@ function notificationEnded(body) {
     return TASK_ENDED_STATUSES.has(status);
   }
   return MONITOR_OWN_NOTICE.test(TASK_NOTIFICATION_EVENT.exec(body)?.[1] ?? "");
+}
+function ownText(piece) {
+  return Buffer.from(piece, "utf16le").toString("utf16le");
 }
 function messageTexts(content) {
   if (typeof content === "string") {
@@ -22669,7 +22826,8 @@ function blockText(content) {
     return record?.type === "text" && typeof record.text === "string" ? record.text : "";
   }).join("\n");
 }
-function parseLine(line) {
+function parseTranscriptLine(line) {
+  if (line.trim().length === 0) return null;
   try {
     const parsed2 = JSON.parse(line);
     return asRecord(parsed2) === null ? null : parsed2;
@@ -22704,6 +22862,111 @@ function zeroUsage() {
     totalTokens: 0
   };
 }
+
+// src/claude-transcript-follower.ts
+import { open } from "node:fs/promises";
+var CHUNK_BYTES = 1024 * 1024;
+var TAIL_BYTES = 4096;
+var NEWLINE = 10;
+var ClaudeTranscriptFollower = class {
+  #transcript = { digest: new TranscriptDigest(), content: "" };
+  #letGoBefore = 0;
+  #path = null;
+  #file = null;
+  /** How many of the file's bytes have been read. */
+  #offset = 0;
+  #tail = Buffer.alloc(0);
+  /** What has been read of the last line, where the line is not yet an entry. */
+  #unfinished = [];
+  /** The last line was whole without its newline, and is an entry already. */
+  #takenUnended = false;
+  /** Read what the file has gained. A missing or unreadable file rejects with `ClaudeTranscriptError`. */
+  async look(path32) {
+    try {
+      const handle = await open(path32, "r");
+      try {
+        const file = await handle.stat({ bigint: true });
+        if (path32 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
+        this.#path = path32;
+        this.#file = file;
+        while (!await this.#readTo(handle, path32, Number(file.size))) this.#restart();
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      throw unreadableTranscript(path32, error);
+    }
+    return this.#transcript;
+  }
+  /** Let go of the entries before `row`, which no turn still to be judged reads (`TranscriptDigest.letGo`). */
+  letGo(row) {
+    this.#letGoBefore = Math.max(this.#letGoBefore, row);
+    this.#transcript.digest.letGo(row);
+  }
+  async #hasOnlyGrown(handle, file) {
+    const before = this.#file;
+    if (before === null || file.dev !== before.dev || file.ino !== before.ino || file.size < this.#offset) return false;
+    if (Number(file.size) === this.#offset) return file.mtimeNs === before.mtimeNs;
+    const tail = Buffer.alloc(this.#tail.length);
+    const { bytesRead } = await handle.read(tail, 0, tail.length, this.#offset - tail.length);
+    return bytesRead === tail.length && tail.equals(this.#tail);
+  }
+  #restart() {
+    this.#transcript = { digest: new TranscriptDigest([], this.#letGoBefore), content: "" };
+    this.#offset = 0;
+    this.#tail = Buffer.alloc(0);
+    this.#unfinished = [];
+    this.#takenUnended = false;
+  }
+  /** Read on to `size`. False where the file shows that a line taken as whole was not, so that it has to be read again. */
+  async #readTo(handle, path32, size) {
+    if (this.#offset >= size) return true;
+    const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, size - this.#offset));
+    while (this.#offset < size) {
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - this.#offset), this.#offset);
+      if (bytesRead === 0) break;
+      const read = chunk.subarray(0, bytesRead);
+      this.#offset += bytesRead;
+      this.#transcript.content = { path: path32, bytes: this.#offset };
+      this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
+      if (!this.#take(read)) return false;
+    }
+    this.#takeUnendedLine();
+    return true;
+  }
+  #take(read) {
+    let from = 0;
+    for (let end = read.indexOf(NEWLINE); end !== -1; end = read.indexOf(NEWLINE, from)) {
+      if (!this.#continueLine(read.subarray(from, end))) return false;
+      this.#addEntry(this.#unfinishedLine());
+      this.#unfinished = [];
+      this.#takenUnended = false;
+      from = end + 1;
+    }
+    return from === read.length || this.#continueLine(read.subarray(from));
+  }
+  /** Add to the last line. False where the line had already been taken as whole. */
+  #continueLine(piece) {
+    if (this.#takenUnended) return piece.toString("utf8").trim() === "";
+    this.#unfinished.push(Buffer.from(piece));
+    return true;
+  }
+  #takeUnendedLine() {
+    if (this.#unfinished.length === 0 || !this.#unfinishedLine().trimEnd().endsWith("}")) return;
+    if (this.#addEntry(this.#unfinishedLine())) {
+      this.#unfinished = [];
+      this.#takenUnended = true;
+    }
+  }
+  #unfinishedLine() {
+    return Buffer.concat(this.#unfinished).toString("utf8");
+  }
+  #addEntry(line) {
+    const entry = parseTranscriptLine(line);
+    if (entry !== null) this.#transcript.digest.add(entry);
+    return entry !== null;
+  }
+};
 
 // src/claude-tool-surface.ts
 function claudeToolSurfaceProbePrompt(nonce) {
@@ -24744,6 +25007,8 @@ var ClaudeEngineInvocation = class {
   #blockedRecoveryBound;
   #namePrefix;
   #handle = null;
+  /** Follows the transcript of the session `#handle` names. */
+  #follower = new ClaudeTranscriptFollower();
   #resolvedModel = null;
   #resolvedEffort = null;
   #budgetEventCounter = 0;
@@ -24845,10 +25110,10 @@ var ClaudeEngineInvocation = class {
         const handle = this.#handle;
         const pending = this.#pending;
         const latest = await this.#readTranscript(handle, context);
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
-        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
+        const settled = !submission.carriesTurn && this.#answered(latest.digest, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -24873,7 +25138,8 @@ var ClaudeEngineInvocation = class {
         }
         if (this.#turn !== "verified") {
           const before = this.#nativeLifeObserved ? await this.#readTranscript(held, context) : await this.#tryReadTranscript(held, context);
-          fromIndex = before?.entries.length ?? 0;
+          fromIndex = before?.digest.rows.length ?? 0;
+          this.#follower.letGo(this.#turnFrom ?? fromIndex);
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
           return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
@@ -24881,7 +25147,7 @@ var ClaudeEngineInvocation = class {
       const correcting = previousFailure !== void 0 && this.#handle !== null;
       if (correcting && await this.#controlPlane.tmuxAvailable()) {
         const handle = this.#handle;
-        fromIndex = (await this.#readTranscript(handle, context)).entries.length;
+        fromIndex = (await this.#readTranscript(handle, context)).digest.rows.length;
         return await this.#correctInSession(handle, previousFailure, fromIndex, context);
       }
       if (correcting && this.#multiTurn) {
@@ -25120,18 +25386,18 @@ var ClaudeEngineInvocation = class {
     return Math.max(fromIndex, this.#answerMark);
   }
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
-  #ownReplies(entries) {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
+  #ownReplies(digest) {
+    return digest.repliesTo(this.#turnFrom, this.#nudgeTexts);
   }
   /**
    * Whether the transcript holds a settled answer, with no message still
    * waiting to be taken in, no background task of the session outstanding,
    * and nothing still being written about one that ended.
    */
-  #answered(entries, fromIndex) {
+  #answered(digest, fromIndex) {
     const answerFrom = this.#answerFrom(fromIndex);
-    const replies = this.#ownReplies(entries);
-    return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom));
+    const replies = this.#ownReplies(digest);
+    return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(digest, answerFrom));
   }
   /**
    * Require an accepted submission's receipt, whichever of the launch and
@@ -25277,7 +25543,7 @@ var ClaudeEngineInvocation = class {
     do {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) || this.#answered(transcript.entries, this.#collectionMark))) return true;
+      if (transcript !== null && (interruptedSince(transcript.digest.rows, submission.mark) || this.#answered(transcript.digest, this.#collectionMark))) return true;
       const status = await this.#controlPlane.poll(handle);
       idlePolls = status.present && status.status === "idle" && status.waitingFor === void 0 ? idlePolls + 1 : 0;
       if (idlePolls >= INTERRUPTED_REST_POLLS) return true;
@@ -25298,7 +25564,7 @@ var ClaudeEngineInvocation = class {
     for (; ; ) {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
+      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
       let status = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -25327,7 +25593,7 @@ var ClaudeEngineInvocation = class {
     const replacing = await this.#controlPlane.transcriptPath({ ...handle, sessionId: status.sessionId });
     if (replacing === null) return null;
     try {
-      return unrunCommand((await readTranscriptFile(replacing)).entries, 0, command);
+      return unrunCommand(await readTranscript(replacing), 0, command);
     } catch {
       return null;
     }
@@ -25377,7 +25643,7 @@ var ClaudeEngineInvocation = class {
    */
   async #accountForPending(handle, pending, observers) {
     const seen = await this.#readTranscript(handle, observers);
-    const receipt = submissionReceipt(seen.entries, pending.mark, pending.message);
+    const receipt = submissionReceipt(seen.digest.rows, pending.mark, pending.message);
     if (receipt.state === "missing") {
       this.#pending = null;
       this.#neverReceived(pending);
@@ -25439,7 +25705,7 @@ var ClaudeEngineInvocation = class {
    *   retry re-asks.
    *
    * A turn that ends while a background task the session started is still
-   * outstanding (`outstandingBackgroundTasks`) is an interim message, not
+   * outstanding (`TranscriptDigest.outstandingTasks`) is an interim message, not
    * the answer: Claude Code backgrounds a long command or a Monitor, lets
    * the model end its turn, and re-invokes it when the task ends. The wait
    * continues for the reply that follows the wake, reported through
@@ -25454,7 +25720,7 @@ var ClaudeEngineInvocation = class {
    * by an attempt or a turn that ran out of time holds the ones after it.
    * Where an earlier turn started the task, the worker's reply to this
    * turn's message is still the answer, and what it writes on that task's
-   * wake is not (`repliesToTurn`).
+   * wake is not (`TranscriptDigest.repliesTo`).
    *
    * `state: blocked` still drives bounded valve recovery, and a transient
    * roster-query failure reports `present: false` only after
@@ -25472,7 +25738,7 @@ var ClaudeEngineInvocation = class {
     let absences = 0;
     let settledPolls = 0;
     let evidenceReported = false;
-    let assistantEvidence = "";
+    let outputSeen = { digest: null, row: -1 };
     let waitingOn = null;
     let awaitingTask = false;
     const openingCommandName = opening === void 0 ? null : openingCommand(opening.message);
@@ -25486,33 +25752,34 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        const version2 = transcript.entries.findLast((entry) => typeof entry.version === "string")?.version;
-        if (typeof version2 === "string" && version2 !== this.#reportedVersion) {
+        const { digest } = transcript;
+        const { version: version2 } = digest;
+        if (version2 !== null && version2 !== this.#reportedVersion) {
           this.#reportedVersion = version2;
           this.#onVersion?.(version2);
         }
-        this.#reportUsage(handle, transcript.entries, observers);
+        this.#reportUsage(handle, digest, observers);
+        const wrote = digest.lastAssistantRow >= fromIndex;
         try {
-          this.#resolvedModel = resolvedModelSince(transcript.entries, 0) ?? this.#resolvedModel;
-          this.#resolvedEffort = effortSince(transcript.entries, 0) ?? this.#resolvedEffort;
+          this.#resolvedModel = digest.model ?? this.#resolvedModel;
+          this.#resolvedEffort = digest.effort ?? this.#resolvedEffort;
           observers.onIdentity?.({ resolvedModel: this.#resolvedModel, resolvedEffort: this.#resolvedEffort });
-          const evidence = JSON.stringify(transcript.entries.slice(fromIndex).filter((entry) => entry.type === "assistant"));
-          if (evidence !== assistantEvidence && hasAssistantEntrySince(transcript.entries, fromIndex)) {
-            assistantEvidence = evidence;
+          if (wrote && (outputSeen.digest !== digest || outputSeen.row !== digest.lastAssistantRow)) {
+            outputSeen = { digest, row: digest.lastAssistantRow };
             observers.onOutput?.();
           }
         } catch {
         }
-        if (!evidenceReported && hasAssistantEntrySince(transcript.entries, fromIndex)) {
+        if (!evidenceReported && wrote) {
           evidenceReported = true;
           try {
             observers.onLiveEvidence?.();
           } catch {
           }
         }
-        await this.#settleQueued(handle, transcript.entries, observers);
-        const answered = this.#answered(transcript.entries, fromIndex);
-        const outstanding = outstandingBackgroundTasks(transcript.entries);
+        await this.#settleQueued(handle, digest.rows, observers);
+        const answered = this.#answered(digest, fromIndex);
+        const outstanding = digest.outstandingTasks;
         if (answered && outstanding.length > 0) return transcript;
         const current2 = this.#noteWaits(outstanding);
         awaitingTask = current2 !== null;
@@ -25524,7 +25791,7 @@ var ClaudeEngineInvocation = class {
           }
         }
         if (answered) return transcript;
-        for (const output of streamOutputSince(transcript.entries, observedEntries)) {
+        for (const output of streamOutputSince(digest.rows, observedEntries)) {
           if (output === null) {
             whitespace.observeActivity();
           } else {
@@ -25532,7 +25799,7 @@ var ClaudeEngineInvocation = class {
             observedText.add(output.message, output.text);
           }
         }
-        observedEntries = transcript.entries.length;
+        observedEntries = digest.rows.length;
       }
       if (!sawLife && Date.now() >= firstLifeDeadline) {
         throw this.#firstLifeFailure(
@@ -25589,12 +25856,12 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (this.#answered(latest.entries, fromIndex)) return latest;
+        if (this.#answered(latest.digest, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         const waiting = this.#queued.length > 0 ? this.#pending : null;
         try {
           await this.#deliver(handle, {
@@ -25616,7 +25883,7 @@ var ClaudeEngineInvocation = class {
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
           if (queued !== void 0) {
             const latest = await this.#tryReadTranscript(handle, observers);
-            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            if (latest !== null && this.#receiptOf(latest.digest.rows, queued).state !== "queued") continue;
             throw this.#untakenFailure(queued, "the session settled");
           }
           throw new ClaudeCollectionError(
@@ -25640,9 +25907,9 @@ var ClaudeEngineInvocation = class {
    */
   #noteWaits(outstanding) {
     const now = /* @__PURE__ */ new Date();
-    const open2 = new Set(outstanding.map((task) => task.id));
+    const open3 = new Set(outstanding.map((task) => task.id));
     for (const wait of this.#waits) {
-      if (wait.endedAt === null && !open2.has(wait.taskId)) {
+      if (wait.endedAt === null && !open3.has(wait.taskId)) {
         wait.endedAt = now.toISOString();
       }
     }
@@ -25670,29 +25937,28 @@ var ClaudeEngineInvocation = class {
   /** Collect only a proven answer to this turn from the pre-teardown read. */
   #collectAtShutdown(evidence, fromIndex) {
     const handle = this.#handle;
-    const entries = evidence.transcript.entries;
+    const { digest } = evidence.transcript;
     if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
-      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      const receipt = submissionReceipt(digest.rows, pending.mark, pending.message);
       if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
       this.#receivedAt(pending, receipt.at);
       this.#queued = [];
     }
     const answerFrom = this.#answerFrom(fromIndex);
-    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
-    this.#noteWaits(outstandingBackgroundTasks(entries));
+    if (this.#turn !== "verified" || !this.#answered(digest, fromIndex) || endsInSyntheticReply(this.#ownReplies(digest), answerFrom)) return null;
+    this.#noteWaits(digest.outstandingTasks);
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
   }
   #firstLifeFailure(handle, message) {
     return handle.launchFailure === void 0 ? new ClaudeFirstLifeTimeoutError(message) : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
-  #buildResult(handle, transcript, collectionMark) {
-    const entries = transcript.entries;
+  #buildResult(handle, { digest, content }, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(entries);
+    const replies = this.#ownReplies(digest);
     const text = finalAssistantText(replies, fromIndex) ?? "";
     if (endsInSyntheticReply(replies, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
@@ -25701,8 +25967,8 @@ var ClaudeEngineInvocation = class {
     }
     const resolvedModel = resolvedModelSince(replies, fromIndex);
     const resolvedEffort = effortSince(replies, fromIndex);
-    const usage2 = this.#unaccountedUsage(handle, entries);
-    this.#reportUsage(handle, entries);
+    const usage2 = this.#unaccountedUsage(handle, digest);
+    this.#reportUsage(handle, digest);
     const usageEvent = this.#usageEvent(handle, usage2, usage2);
     return {
       text,
@@ -25714,15 +25980,15 @@ var ClaudeEngineInvocation = class {
       firstDeltaMs: null,
       items: {},
       tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
-      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: enteredWorktrees(entries) },
+      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: digest.enteredWorktrees },
       transcripts: [
         {
           filename: CLAUDE_TRANSCRIPT.filename,
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text,
-          ...transcriptPartial(entries, replies, fromIndex) ? { partial: true } : {}
+          content,
+          ...transcriptPartial(digest, replies, fromIndex) ? { partial: true } : {}
         }
       ]
     };
@@ -25732,7 +25998,7 @@ var ClaudeEngineInvocation = class {
     if (path32 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path32);
+    const transcript = await this.#follower.look(path32);
     try {
       observers?.onTranscriptPath?.(path32);
     } catch {
@@ -25764,19 +26030,19 @@ var ClaudeEngineInvocation = class {
       const retained = failedTurnResultOf(error)?.transcripts?.find((item) => item.source === CLAUDE_TRANSCRIPT.source);
       if (retained?.sessionId === void 0 || typeof retained.content !== "string") return null;
       handle = { sessionId: retained.sessionId };
-      transcript = { text: retained.content, entries: parseTranscriptText(retained.content) };
+      transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
-    const replies = this.#ownReplies(transcript.entries);
+    const replies = this.#ownReplies(transcript.digest);
     return {
       handle,
       transcript,
-      partial: transcriptPartial(transcript.entries, replies, fromIndex),
+      partial: transcriptPartial(transcript.digest, replies, fromIndex),
       resolvedModel: resolvedModelSince(replies, fromIndex),
       resolvedEffort: effortSince(replies, fromIndex),
-      usage: this.#unaccountedUsage(handle, transcript.entries),
+      usage: this.#unaccountedUsage(handle, transcript.digest),
       apiError: apiErrorSince(replies, fromIndex),
       backgroundWaits: this.#waits.map((wait) => ({ ...wait }))
     };
@@ -25790,7 +26056,7 @@ var ClaudeEngineInvocation = class {
   }
   #attachWorkerText(error, evidence, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(evidence.transcript.entries);
+    const replies = this.#ownReplies(evidence.transcript.digest);
     if (endsInSyntheticReply(replies, fromIndex)) {
       return;
     }
@@ -25804,8 +26070,8 @@ var ClaudeEngineInvocation = class {
    * failed attempt. Count only growth beyond the session total that earlier
    * attempts already covered, while retaining new API calls in the same work.
    */
-  #unaccountedUsage(handle, entries) {
-    const total = usageSince(entries);
+  #unaccountedUsage(handle, digest) {
+    const total = digest.usage;
     this.#usageAtSettlement = { sessionId: handle.sessionId, total };
     return subtractUsage(total, this.#settledUsage.get(handle.sessionId) ?? null);
   }
@@ -25814,14 +26080,14 @@ var ClaudeEngineInvocation = class {
    * The adapter registration labels it as Claude before the runtime records
    * it, so budget accounting never has to infer engine from the payload.
    *
-   * `usageSince` counts each API call once and sums every figure across the
+   * `TranscriptDigest.usage` counts each API call once and sums every figure across the
    * turn's calls, so the derived total only grows as the transcript grows;
    * the delta reported here is the plain difference from the last report,
    * and the archived event's `total` is the same figure the agent record's
    * usage summarises — budget and archive read one arithmetic.
    */
-  #reportUsage(handle, entries, observers) {
-    const total = this.#unaccountedUsage(handle, entries);
+  #reportUsage(handle, digest, observers) {
+    const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === void 0) {
       return;
@@ -25862,6 +26128,7 @@ var ClaudeEngineInvocation = class {
   async #teardown() {
     const handle = this.#handle;
     this.#handle = null;
+    this.#follower = new ClaudeTranscriptFollower();
     this.#nativeLifeObserved = false;
     this.#pending = null;
     this.#refused = null;
@@ -25978,7 +26245,7 @@ function failedTurnResult(error, evidence, usageEvent) {
     ...evidence !== null ? { diagnostics: {
       ...failedTurnResultOf(error)?.diagnostics,
       ...evidence.apiError !== null ? { apiError: evidence.apiError } : {},
-      worktrees: enteredWorktrees(evidence.transcript.entries)
+      worktrees: evidence.transcript.digest.enteredWorktrees
     } } : {},
     ...evidence === null ? {} : {
       transcripts: [
@@ -25987,18 +26254,18 @@ function failedTurnResult(error, evidence, usageEvent) {
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: evidence.handle.sessionId,
-          content: evidence.transcript.text,
+          content: evidence.transcript.content,
           partial: evidence.partial
         }
       ]
     }
   };
 }
-function sessionAtRest(entries, from) {
-  return (turnComplete(entries, from) || endsInSyntheticReply(entries, from)) && outstandingBackgroundTasks(entries).length === 0;
+function sessionAtRest(digest, from) {
+  return (turnComplete(digest.rows, from) || endsInSyntheticReply(digest.rows, from)) && digest.outstandingTasks.length === 0;
 }
-function transcriptPartial(entries, replies, from) {
-  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(entries, from);
+function transcriptPartial(digest, replies, from) {
+  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(digest, from);
 }
 function claudeAttemptFailure(error) {
   if (error instanceof WhitespaceStreamError) {
@@ -26056,14 +26323,6 @@ function textIdentity(text) {
 }
 function differenceAccount(sent, received) {
   return `sent ${textIdentity(sent)}; received ${textIdentity(received)}`;
-}
-function hasAssistantEntrySince(entries, fromIndex) {
-  for (let index = Math.max(0, fromIndex); index < entries.length; index += 1) {
-    if (entries[index]?.type === "assistant") {
-      return true;
-    }
-  }
-  return false;
 }
 function delay2(ms, signal, abortError) {
   return new Promise((resolve, reject) => {
@@ -30788,7 +31047,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open as open2, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path26 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
@@ -30809,7 +31068,7 @@ async function sweepAbandonedOpenCodeProfiles() {
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
       const recordPath = path26.join(directory, OWNER_FILENAME2);
       if (!(await lstat2(recordPath)).isFile()) continue;
-      const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+      const record = await open2(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
       try {
         if (!(await record.stat()).isFile()) continue;
@@ -30852,7 +31111,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
   };
 }
 async function writeUnnamed(file, text, procRoot) {
-  const handle = await open(file, "wx+", 384);
+  const handle = await open2(file, "wx+", 384);
   try {
     await rm9(file);
     await handle.writeFile(text);
@@ -32253,7 +32512,7 @@ function streamedMessageText(events) {
 }
 function streamedMessages(events) {
   const messages = [];
-  let open2 = null;
+  let open3 = null;
   const begin = (id) => {
     const message = { id, text: "", finish: void 0 };
     messages.push(message);
@@ -32263,14 +32522,14 @@ function streamedMessages(events) {
     if (!isRecord2(event) || !isRecord2(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
-      open2 = begin(event.part.messageID);
+      open3 = begin(event.part.messageID);
     } else if (text !== null) {
-      if (open2 === null && answerText(messages).length > 0) continue;
-      open2 ??= begin(event.part.messageID);
-      open2.text += text;
+      if (open3 === null && answerText(messages).length > 0) continue;
+      open3 ??= begin(event.part.messageID);
+      open3.text += text;
     } else if (event.type === "step_finish" && event.part.type === "step-finish") {
-      if (open2 !== null) open2.finish = event.part.reason;
-      open2 = null;
+      if (open3 !== null) open3.finish = event.part.reason;
+      open3 = null;
     }
   }
   return messages;
@@ -32711,8 +32970,8 @@ ${later}`;
     this.#seenAtWork = true;
     this.#state.opened = true;
   }
-  leftOpen(open2) {
-    this.#state.leftOpen = open2;
+  leftOpen(open3) {
+    this.#state.leftOpen = open3;
   }
   lost(reason) {
     this.#onLost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
@@ -33296,7 +33555,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   };
 }
 function watchZCodeLine(line, whitespace) {
-  const event = parseLine2(line);
+  const event = parseLine(line);
   if (!isRecord3(event)) return;
   const payload = isRecord3(event.payload) ? event.payload : {};
   if (event.type === "model.streaming") {
@@ -33368,7 +33627,7 @@ var ZCodeStream = class {
     this.#buffer = "";
   }
   #line(line) {
-    const event = parseLine2(line);
+    const event = parseLine(line);
     if (event === void 0) return;
     this.#events.push(event);
     observe(() => this.#context.onTranscriptEvent?.(event));
@@ -33572,7 +33831,7 @@ function observe(callback) {
   } catch {
   }
 }
-function parseLine2(line) {
+function parseLine(line) {
   const trimmed = line.trim();
   if (trimmed.length === 0) return void 0;
   try {
@@ -33867,8 +34126,8 @@ function parseJsonCandidates(source) {
   const structures = [];
   const regions = indexBalancedJsonRegions(trimmed);
   for (let index = 0; index < trimmed.length; index += 1) {
-    const open2 = trimmed[index];
-    if (open2 !== "{" && open2 !== "[") {
+    const open3 = trimmed[index];
+    if (open3 !== "{" && open3 !== "[") {
       continue;
     }
     const region = regions.byStart.get(index);
@@ -33880,7 +34139,7 @@ function parseJsonCandidates(source) {
     if (parsed2.ok) {
       structures.push({
         value: parsed2.value,
-        source: open2 === "{" ? "object-fallback" : "array-fallback",
+        source: open3 === "{" ? "object-fallback" : "array-fallback",
         start: region.start,
         end: region.end
       });
@@ -33953,9 +34212,9 @@ function indexBalancedJsonRegions(source) {
       starts[char][quoteParity].push(index);
       continue;
     }
-    const open2 = char === "}" ? "{" : char === "]" ? "[" : null;
-    if (open2 !== null) {
-      const start = starts[open2][quoteParity].pop();
+    const open3 = char === "}" ? "{" : char === "]" ? "[" : null;
+    if (open3 !== null) {
+      const start = starts[open3][quoteParity].pop();
       if (start !== void 0) {
         regions.push({ start, end: index, quoteParity, children: [] });
       }
@@ -44174,10 +44433,10 @@ function wrappedFrameCitation(frameLine) {
   return null;
 }
 function citedLocationOf(frameLine) {
-  const open2 = frameLine.lastIndexOf("(");
-  if (open2 >= 0) {
-    const close = frameLine.indexOf(")", open2);
-    return close > open2 ? frameLine.slice(open2 + 1, close) : null;
+  const open3 = frameLine.lastIndexOf("(");
+  if (open3 >= 0) {
+    const close = frameLine.indexOf(")", open3);
+    return close > open3 ? frameLine.slice(open3 + 1, close) : null;
   }
   const bare = /^\s+at\s+(?:async\s+)?(\S+)/.exec(frameLine);
   return bare === null ? null : bare[1];

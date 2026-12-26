@@ -155,7 +155,7 @@ export function subtractUsage(total: TokenUsageBreakdown, previous: TokenUsageBr
  *   separately, but no reasoning split. The transcript adapter leaves the
  *   optional native field absent, so the summary publishes reasoning as
  *   `null` and keeps the whole generation in `outputTokens`
- *   (measured: `usageSince` in `src/claude-transcript.ts` builds exactly
+ *   (measured: `callUsage` in `src/claude-transcript.ts` builds exactly
  *   this shape).
  * - **opencode** reports input, output, reasoning, and cache all disjointly
  *   (measured harness-side: `aggregateOpenCodeUsage` in

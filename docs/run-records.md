@@ -1305,10 +1305,10 @@ archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
 notification still links its captured request with `partial: true`, as does
 one whose completion notice says it failed or was interrupted. Claude
-transcripts are copied from the background session's JSONL before the
-session is removed; one is marked `partial: true` unless its last reply is
-the model's own, stopped with `end_turn` or `stop_sequence`, and no
-background task was still to wake it. A reply Claude Code wrote itself, such
+transcripts are copied from the background session's own JSONL file, from its
+start to as far as the attempt read it; one is marked `partial: true` unless
+its last reply is the model's own, stopped with `end_turn` or `stop_sequence`,
+and no background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
 run --format json` event stream plus the session export when available, a
 held worker's cut down to what the turn added, and are marked

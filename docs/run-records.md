@@ -952,7 +952,9 @@ The fields present throughout a record's lifetime are:
   `unknown` and a diagnostic naming the retained branch and its commit.
 - `worktrees`: every isolated worktree the call kept, in the order they
   finished; empty where it kept none. A call that moved to a fallback can keep
-  one for each target it tried, and `worktree` is the last alone. Each entry has
+  one for each target it tried, and `worktree` is the last alone. One left by a
+  refused target is written here before the next target waits for a slot or
+  runs, so a run that dies there still names it. Each entry has
   `path`, and `branch`, `base_commit`, `state` and `tip_commit` as in `worktree`.
   Two more fields say whose work it holds, each as
   `{ agent_id, label, engine, model, attempt }`:
@@ -1298,17 +1300,18 @@ The fields present throughout a record's lifetime are:
   `"worker-interrupted"`, `"worker-timed-out"`, `"substrate-never-started"`
   (every recorded attempt was refused before its worker existed),
   `"session-client-capture-gap"` (only when `transcript_capture` is
-  `"lost"`), or `"engine-produced-no-transcript"`.
+  `"lost"`), `"archive-write-failed"` (a transcript was captured, but could
+  not be written to the archive), or `"engine-produced-no-transcript"`.
 
 Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
 notification still links its captured request with `partial: true`, as does
 one whose completion notice says it failed or was interrupted. Claude
-transcripts are copied from the background session's JSONL before the
-session is removed; one is marked `partial: true` unless its last reply is
-the model's own, stopped with `end_turn` or `stop_sequence`, and no
-background task was still to wake it. A reply Claude Code wrote itself, such
+transcripts are copied from the background session's own JSONL file, from its
+start to as far as the attempt read it; one is marked `partial: true` unless
+its last reply is the model's own, stopped with `end_turn` or `stop_sequence`,
+and no background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
 run --format json` event stream plus the session export when available, a
 held worker's cut down to what the turn added, and are marked

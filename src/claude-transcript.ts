@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 
 import { cleanedCharacters } from "./claude-prompt-cleaning.js";
 import { ClaudeTranscriptError } from "./errors.js";
-import { addUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
+import { addUsage, subtractUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
 
 import type { TokenUsageBreakdown } from "./types.js";
 
@@ -15,6 +15,11 @@ import type { TokenUsageBreakdown } from "./types.js";
  * It is deliberately pure (bar one thin `readFile` helper) and tolerant — the
  * transcript is a research-preview surface that may grow fields or interleave
  * entry types, so unknown shapes are skipped, never fatal.
+ *
+ * A worker is followed through a `TranscriptDigest`, which takes each entry
+ * once and keeps the little of it these readers use
+ * (`claude-transcript-follower.ts` feeds it from the growing file). A reader
+ * that comes to use another field of an entry has `keptOf` keep it.
  */
 
 /** One JSONL line. We model only the fields we read; everything else is ignored. */
@@ -39,7 +44,7 @@ export interface TranscriptEntry {
    * in flight (`attachment.type === "queued_command"`, the prompt in
    * `attachment.prompt`): a message or a task notification that lands
    * mid-turn reaches the model this way rather than as a `user` row. Read
-   * by `submittedUserText` and `outstandingBackgroundTasks`.
+   * by `submittedUserText` and `deliveredNotifications`.
    */
   attachment?: unknown;
   /**
@@ -70,19 +75,13 @@ export interface TranscriptApiError {
   type?: string;
 }
 
-export interface TranscriptFile {
-  path: string;
-  text: string;
-  entries: TranscriptEntry[];
-}
-
 interface TranscriptMessage {
   role?: string;
   /**
    * The API message id (`msg_…`). Claude Code writes one API call's reply
    * as several transcript rows — a `thinking` row, a `text` row, a
    * `tool_use` row — each carrying the whole message's `usage`, so the id
-   * is what identifies one call across its rows. Read by `usageSince`.
+   * is what identifies one call across its rows. Read by `CallUsage`.
    */
   id?: unknown;
   model?: unknown;
@@ -201,10 +200,11 @@ export function submissionReceipt(
  */
 export function interruptedSince(entries: TranscriptEntry[], mark: number): boolean {
   return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) &&
-    message.content.some((block: unknown) => {
-      const text = asRecord(block)?.text;
-      return typeof text === "string" && text.startsWith("[Request interrupted by user");
-    }));
+    message.content.some((block: unknown) => isInterruption(asRecord(block)?.text)));
+}
+
+function isInterruption(text: unknown): boolean {
+  return typeof text === "string" && text.startsWith("[Request interrupted by user");
 }
 
 /**
@@ -238,6 +238,11 @@ export function openingCommand(message: string): string | null {
   return command === null ? null : command[1] ?? null;
 }
 
+/** How a row says Claude Code knows no command of that name. */
+const UNKNOWN_COMMAND_ROW = "Unknown command: ";
+/** How a row opens that records one of Claude Code's own commands. */
+const COMMAND_NAME_ROW = "<command-name>";
+
 /**
  * What Claude Code did with an opening command that ran no skill, read from
  * the rows written at or after `mark`, as measured on Claude Code 2.1.325:
@@ -258,10 +263,10 @@ export function unrunCommand(entries: TranscriptEntry[], mark: number, command: 
     const entry = entries[index];
     const content = entry?.content ?? entry?.message?.content;
     if (typeof content !== "string") continue;
-    if (entry?.type === "system" && (content === `Unknown command: ${command}` || content.startsWith(`Unknown command: ${command}. `))) {
+    if (entry?.type === "system" && (content === `${UNKNOWN_COMMAND_ROW}${command}` || content.startsWith(`${UNKNOWN_COMMAND_ROW}${command}. `))) {
       return "unknown";
     }
-    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`<command-name>${command}</command-name>`)) {
+    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`${COMMAND_NAME_ROW}${command}</command-name>`)) {
       return "built-in";
     }
   }
@@ -272,53 +277,23 @@ export function unrunCommand(entries: TranscriptEntry[], mark: number, command: 
 export function parseTranscriptText(text: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const line of text.split("\n")) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    const entry = parseLine(line);
-    if (entry !== null) {
-      entries.push(entry);
-    }
+    const entry = parseTranscriptLine(line);
+    if (entry !== null) entries.push(entry);
   }
   return entries;
 }
 
-/**
- * Worktrees the session entered, including ones it later left. Read native
- * state rows rather than tool requests or prose: a requested move may fail.
- * Repeated state snapshots name one visit; hook-created trees may have no
- * branch. The history spans turns so a held session keeps its placement
- * evidence even when its current turn did not enter the tree.
- */
-export function enteredWorktrees(entries: TranscriptEntry[]): Array<{ path: string; branch: string | null }> {
-  const worktrees: Array<{ path: string; branch: string | null }> = [];
-  for (const entry of entries) {
-    if (entry.type !== "worktree-state" || entry.worktreeSession === null ||
-      typeof entry.worktreeSession !== "object" || Array.isArray(entry.worktreeSession)) continue;
-    const state = entry.worktreeSession as Record<string, unknown>;
-    if (typeof state.worktreePath !== "string" || state.worktreePath.length === 0) continue;
-    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
-    if (!worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
-      worktrees.push({ path: state.worktreePath, branch });
-    }
-  }
-  return worktrees;
-}
-
-/** Read and parse a transcript file. Missing/unreadable file → a worker error. */
+/** Read and parse a whole transcript file. Missing/unreadable file → a worker error. */
 export async function readTranscript(path: string): Promise<TranscriptEntry[]> {
-  return (await readTranscriptFile(path)).entries;
+  try {
+    return parseTranscriptText(await readFile(path, "utf8"));
+  } catch (error) {
+    throw unreadableTranscript(path, error);
+  }
 }
 
-/** Read a transcript with its raw JSONL text, used by the durable archive. */
-export async function readTranscriptFile(path: string): Promise<TranscriptFile> {
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path}`, { cause: error });
-  }
-  return { path, text, entries: parseTranscriptText(text) };
+export function unreadableTranscript(path: string, cause: unknown): ClaudeTranscriptError {
+  return new ClaudeTranscriptError(`could not read Claude transcript at ${path}`, { cause });
 }
 
 /**
@@ -504,56 +479,46 @@ export function finishedReply(entries: TranscriptEntry[], fromIndex = 0): boolea
 }
 
 /**
- * The turn's token usage, counted once per API call over the assistant
- * entries at or after `fromIndex`.
+ * The session's token usage, counted once per API call over every assistant
+ * entry it is given.
  *
  * Claude Code persists one API call's reply as several rows — a `thinking`
  * row, a `text` row, a `tool_use` row — and every row repeats the call's
  * full `usage` (measured 2026-09-28 on Claude Code 2.1.283: three rows,
  * one `message.id`, identical usage on each). A row is therefore not a
  * call: the rows sharing a `message.id` are one call, counted once. Every
- * figure is then summed across the turn's distinct calls — output, and the
+ * figure is then summed across the distinct calls — output, and the
  * input and cache sides alike — because each call is billed its own input
  * (a two-call tool turn pays two contexts, not the last one). Rows with no
  * id (an older build) count as one call each.
  *
- * A `message.id` already seen before `fromIndex` belongs to an earlier turn
- * of the same session and is never counted again, so a held session's later
- * turn attributes only the calls it made. Claude does not report a separate
- * reasoning measurement, so the optional field stays absent and thinking
- * rides `outputTokens`. A call whose usage is missing or unreadable is counted
- * as `unreadable`. Returns all-zero when there is no call.
+ * Claude does not report a separate reasoning measurement, so the optional
+ * field stays absent and thinking rides `outputTokens`. A call whose usage is
+ * missing or unreadable is counted as `unreadable`. The total is all-zero
+ * when there is no call.
  */
-export function usageSince(entries: TranscriptEntry[], fromIndex = 0): TokenUsageBreakdown {
-  const start = Math.max(0, fromIndex);
-  const counted = new Set<string>();
-  for (let index = 0; index < Math.min(start, entries.length); index += 1) {
-    const id = entries[index]?.type === "assistant" ? entries[index]?.message?.id : undefined;
-    if (typeof id === "string") {
-      counted.add(id);
-    }
-  }
+class CallUsage {
+  /** What each call has told, by its id: a row met again, however late, is not counted twice. */
+  #calls = new Map<string, TokenUsageBreakdown>();
+  #total: TokenUsageBreakdown | null = null;
 
-  const calls = new Map<string | number, TokenUsageBreakdown>();
-  for (let index = start; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === undefined || entry.type !== "assistant") {
-      continue;
-    }
-    const { id, usage, model } = entry.message ?? {};
+  add({ id, usage, model }: TranscriptMessage): void {
     // A reply Claude Code composed itself was no call, so it has no spend to tell.
-    if ((typeof id === "string" && counted.has(id)) || (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER)) {
-      continue;
-    }
-    const call = typeof id === "string" ? id : index;
+    if (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage);
-    // Another row of the call can tell what the first did not.
-    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
+    if (typeof id === "string") {
+      const earlier = this.#calls.get(id) ?? null;
+      // Another row of the call can tell what the first did not.
+      if (!tellsMoreUsage(told, earlier)) return;
+      this.#calls.set(id, told);
+      if (earlier !== null && this.#total !== null) this.#total = subtractUsage(this.#total, earlier);
+    }
+    this.#total = addUsage(this.#total, told);
   }
 
-  let total: TokenUsageBreakdown | null = null;
-  for (const call of calls.values()) total = addUsage(total, call);
-  return total ?? zeroUsage();
+  get total(): TokenUsageBreakdown {
+    return this.#total ?? zeroUsage();
+  }
 }
 
 /**
@@ -648,11 +613,19 @@ const TASK_ENDED_STATUSES = new Set(["completed", "failed", "killed", "stopped"]
  */
 const MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/;
 
+/** What one row says of the session's background tasks. */
+interface TaskNews {
+  started: BackgroundTask[];
+  /** Ids of the tasks the model stopped itself. */
+  stopped: string[];
+  notified: Array<{ id: string; ended: boolean }>;
+}
+
 /**
- * The background tasks the session started, in whichever turn, whose ending
- * has not yet reached the model — the evidence that a turn ending in
- * `end_turn` is an interim message, not the answer, or that the session has
- * more to write about an earlier turn's work.
+ * The background tasks the session started, in whichever turn. Those whose
+ * ending has not yet reached the model are `outstanding` — the evidence that
+ * a turn ending in `end_turn` is an interim message, not the answer, or that
+ * the session has more to write about an earlier turn's work.
  *
  * Claude Code backgrounds a long command (`run_in_background`), a Monitor,
  * a native Workflow, or — on its own — a foreground command that outlives
@@ -678,66 +651,74 @@ const MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/
  * tool call's own (`description`, else a bounded `command`, else the tool
  * name), matched to the result by `tool_use_id`.
  */
-export function outstandingBackgroundTasks(entries: TranscriptEntry[]): BackgroundTask[] {
-  const toolCalls = new Map<string, ToolCall>();
-  const outstanding = new Map<string, BackgroundTask>();
-  // Tasks whose ending has reached the model — delivered, or reported by its
-  // own TaskStop — but is not yet answered: they leave the outstanding set
-  // at the next assistant entry, the model's reply.
-  const notified = new Set<string>();
-  for (const entry of entries) {
+class BackgroundTasks {
+  /** The calls whose result can tell of a task and has yet to land. */
+  #calls = new Map<string, ToolCall>();
+  #outstanding = new Map<string, BackgroundTask>();
+  /**
+   * Tasks whose ending has reached the model — delivered, or reported by its
+   * own TaskStop — but is not yet answered: they leave the outstanding set
+   * at the next assistant entry, the model's reply.
+   */
+  #notified = new Set<string>();
+  /** The row each task was first reported started in. */
+  #startedAt = new Map<string, number>();
+
+  /** Takes the entry at row `at`, and returns what it says of any task, or null where it says nothing. */
+  add(entry: TranscriptEntry, at: number): TaskNews | null {
     if (entry.type === "assistant") {
-      for (const id of notified) {
-        outstanding.delete(id);
-      }
-      notified.clear();
-      for (const call of toolUseBlocks(entry.message?.content)) {
-        toolCalls.set(call.id, call);
-      }
-      continue;
+      for (const id of this.#notified) this.#outstanding.delete(id);
+      this.#notified.clear();
+      for (const call of taskCalls(entry.message?.content)) this.#calls.set(call.id, call);
+      return null;
     }
-    for (const task of startedTasks(entry, toolCalls)) {
-      outstanding.set(task.id, task);
+    const results = toolResults(entry, this.#calls);
+    const news = { started: startedTasks(results), stopped: stoppedTasks(results), notified: deliveredNotifications(entry) };
+    for (const { call } of results) this.#calls.delete(call.id);
+    for (const task of news.started) {
+      this.#outstanding.set(task.id, task);
+      if (!this.#startedAt.has(task.id)) this.#startedAt.set(task.id, at);
     }
-    for (const id of stoppedTasks(entry, toolCalls)) {
-      if (outstanding.has(id)) notified.add(id);
+    for (const id of [...news.stopped, ...news.notified.filter(({ ended }) => ended).map(({ id }) => id)]) {
+      if (this.#outstanding.has(id)) this.#notified.add(id);
     }
-    for (const notification of deliveredNotifications(entry)) {
-      if (notification.ended && outstanding.has(notification.id)) {
-        notified.add(notification.id);
-      }
-    }
+    return news.started.length + news.stopped.length + news.notified.length === 0 ? null : news;
   }
-  return [...outstanding.values()];
+
+  get outstanding(): BackgroundTask[] {
+    return [...this.#outstanding.values()];
+  }
+
+  startedBefore(id: string, row: number): boolean {
+    return (this.#startedAt.get(id) ?? Infinity) < row;
+  }
 }
 
 /**
- * The tasks a row reports started. A start result must come from a call that
- * can produce it: a worker reading a file that quotes the phrase has started
- * nothing, and its `cat` must not hold the turn open.
+ * The tasks a row's results report started. A start result must come from a
+ * call that can produce it: a worker reading a file that quotes the phrase has
+ * started nothing, and its `cat` must not hold the turn open.
  */
-function startedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, ToolCall>): BackgroundTask[] {
+function startedTasks(results: ToolResult[]): BackgroundTask[] {
   const tasks: BackgroundTask[] = [];
-  for (const result of toolResults(entry)) {
-    const call = toolCalls.get(result.toolUseId);
-    if (call === undefined) continue;
+  for (const { call, text } of results) {
     for (const start of BACKGROUND_TASK_STARTS) {
-      const id = start.from(call) ? start.pattern.exec(result.text)?.[1] : undefined;
-      if (id !== undefined) tasks.push({ id, description: call.description });
+      const id = start.from(call) ? start.pattern.exec(text)?.[1] : undefined;
+      if (id !== undefined) tasks.push({ id: ownText(id), description: call.description });
     }
   }
   return tasks;
 }
 
 /**
- * The tasks a row reports the model stopped. Only TaskStop's own result ends
- * a task: the success line quoted by any other tool's result — a `cat` of
- * this file — ends nothing.
+ * The tasks a row's results report the model stopped. Only TaskStop's own
+ * result ends a task: the success line quoted by any other tool's result — a
+ * `cat` of this file — ends nothing.
  */
-function stoppedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, ToolCall>): string[] {
-  return toolResults(entry).flatMap(({ toolUseId, text }) => {
-    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : undefined;
-    return stopped === undefined ? [] : [stopped];
+function stoppedTasks(results: ToolResult[]): string[] {
+  return results.flatMap(({ call, text }) => {
+    const stopped = call.stops ? TASK_STOP_RESULT.exec(text)?.[1] : undefined;
+    return stopped === undefined ? [] : [ownText(stopped)];
   });
 }
 
@@ -762,33 +743,236 @@ function stoppedTasks(entry: TranscriptEntry, toolCalls: ReadonlyMap<string, Too
  * Ownership is read from `turnFrom` on whichever attempt is asking, so a
  * retry knows the tasks that began in such a native turn before it.
  */
-export function repliesToTurn(entries: TranscriptEntry[], turnFrom: number, nudges: ReadonlySet<string>): TranscriptEntry[] {
-  const toolCalls = new Map<string, ToolCall>();
-  const earlierTasks = new Set<string>();
-  const ownTasks = new Set<string>();
-  let replied = false;
-  let elsewhere = false;
-  return entries.map((entry, index) => {
+class TurnReplies {
+  readonly rows: TranscriptEntry[];
+  readonly #turnFrom: number;
+  readonly #nudges: ReadonlySet<string>;
+  readonly #tasks: BackgroundTasks;
+  /** The tasks that began in a native turn an earlier turn's task opened. */
+  #elsewhereTasks = new Set<string>();
+  #ownTasks = new Set<string>();
+  #replied = false;
+  #elsewhere = false;
+
+  /** `before` is the transcript's rows up to `turnFrom`, which are none of this turn's. */
+  constructor(turnFrom: number, nudges: ReadonlySet<string>, tasks: BackgroundTasks, before: TranscriptEntry[]) {
+    this.rows = before;
+    this.#turnFrom = turnFrom;
+    this.#nudges = new Set(nudges);
+    this.#tasks = tasks;
+  }
+
+  /** Whether these are the replies to a turn that began at `turnFrom`, resumed by these nudges: a session's nudges only ever grow. */
+  answer(turnFrom: number, nudges: ReadonlySet<string>): boolean {
+    return this.#turnFrom === turnFrom && this.#nudges.size === nudges.size;
+  }
+
+  /** Takes the transcript's next row, with what it says of any background task. */
+  add(entry: TranscriptEntry, news: TaskNews | undefined): void {
+    if (this.rows.length < this.#turnFrom) {
+      this.rows.push(entry);
+      return;
+    }
     if (entry.type === "assistant") {
-      for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
-      if (elsewhere) return {};
-      if (index >= turnFrom) replied = turnComplete([entry]);
-      return entry;
+      if (!this.#elsewhere) this.#replied = turnComplete([entry]);
+      this.rows.push(this.#elsewhere ? BLANK : entry);
+      return;
     }
-    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
-    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
-    const notifications = deliveredNotifications(entry);
+    this.rows.push(entry);
+    for (const task of news?.started ?? []) (this.#elsewhere ? this.#elsewhereTasks : this.#ownTasks).add(task.id);
     const submitted = submittedUserText(entry);
-    if (submitted !== null && !nudges.has(submitted)) {
-      replied = false;
-      elsewhere = false;
-    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
-      elsewhere = false;
-    } else if (notifications.length > 0 && entry.type === "user" && replied) {
-      elsewhere = true;
+    if (submitted !== null && !this.#nudges.has(submitted)) {
+      this.#replied = false;
+      this.#elsewhere = false;
+    } else if (news === undefined) {
+      return;
+    } else if (news.notified.some(({ id }) => !this.#isEarlier(id)) || news.stopped.some((id) => this.#ownTasks.has(id))) {
+      this.#elsewhere = false;
+    } else if (news.notified.length > 0 && entry.type === "user" && this.#replied) {
+      this.#elsewhere = true;
     }
-    return entry;
-  });
+  }
+
+  #isEarlier(id: string): boolean {
+    return this.#elsewhereTasks.has(id) || this.#tasks.startedBefore(id, this.#turnFrom);
+  }
+}
+
+/** A row nothing is read from any more. It holds its place, so that the rows after it keep their index. */
+const BLANK: TranscriptEntry = Object.freeze({});
+
+/**
+ * A session's transcript as a turn is judged from it, taking each entry once.
+ *
+ * What is asked about the whole session — its spend, the model and effort it
+ * serves, its background tasks, the worktrees it entered — is folded in as
+ * each entry arrives. What is asked about a turn is read from `rows`: one row
+ * for each entry, holding only what the readers in this module use, so a tool
+ * result or a tool's input is not held. A row an ended turn has left behind is
+ * blanked by `letGo`. What remains for good is small beside the
+ * transcript: a place in a list for each row, an id and a few counts for
+ * each API call, and each background task's id.
+ */
+export class TranscriptDigest {
+  readonly rows: TranscriptEntry[] = [];
+  #letGoBefore: number;
+  #usage = new CallUsage();
+  #tasks = new BackgroundTasks();
+  /** What the rows still held say of background tasks, by row. */
+  #taskNews = new Map<number, TaskNews>();
+  #replies: TurnReplies | null = null;
+  #worktrees: Array<{ path: string; branch: string | null }> = [];
+  #version: string | null = null;
+  #model: string | null = null;
+  #effort: string | null = null;
+  #lastAssistantRow = -1;
+
+  /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
+  constructor(entries: Iterable<TranscriptEntry> = [], letGoBefore = 0) {
+    this.#letGoBefore = letGoBefore;
+    for (const entry of entries) this.add(entry);
+  }
+
+  add(entry: TranscriptEntry): void {
+    const at = this.rows.length;
+    const held = at >= this.#letGoBefore;
+    this.rows.push(held ? keptOf(entry) : BLANK);
+    const news = this.#tasks.add(entry, at);
+    if (news !== null && held) this.#taskNews.set(at, news);
+    if (typeof entry.version === "string") this.#version = entry.version;
+    this.#noteWorktree(entry);
+    if (entry.type !== "assistant") return;
+    this.#lastAssistantRow = at;
+    this.#model = resolvedModelSince([entry]) ?? this.#model;
+    this.#effort = effortSince([entry]) ?? this.#effort;
+    this.#usage.add(entry.message ?? {});
+  }
+
+  /** Lets go of the rows before `row`, which no turn still to be judged reads. */
+  letGo(row: number): void {
+    for (let at = this.#letGoBefore; at < Math.min(row, this.rows.length); at += 1) {
+      this.rows[at] = BLANK;
+      this.#taskNews.delete(at);
+    }
+    this.#letGoBefore = Math.max(this.#letGoBefore, row);
+    this.#replies = null;
+  }
+
+  /** The Claude Code version the latest entry to name one was written by. */
+  get version(): string | null {
+    return this.#version;
+  }
+
+  /** The model the session last reported serving (`resolvedModelSince`). */
+  get model(): string | null {
+    return this.#model;
+  }
+
+  /** The effort the session last reported serving (`effortSince`). */
+  get effort(): string | null {
+    return this.#effort;
+  }
+
+  /** The session's whole token usage (`CallUsage`). */
+  get usage(): TokenUsageBreakdown {
+    return this.#usage.total;
+  }
+
+  /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
+  get outstandingTasks(): BackgroundTask[] {
+    return this.#tasks.outstanding;
+  }
+
+  /**
+   * Worktrees the session entered, including ones it later left. The history
+   * spans turns so a held session keeps its placement evidence even when its
+   * current turn did not enter the tree.
+   */
+  get enteredWorktrees(): Array<{ path: string; branch: string | null }> {
+    return this.#worktrees.map((worktree) => ({ ...worktree }));
+  }
+
+  /** The row of the last assistant entry, or -1 where there is none. */
+  get lastAssistantRow(): number {
+    return this.#lastAssistantRow;
+  }
+
+  /**
+   * The rows without what the worker wrote about background tasks begun
+   * before the turn that `turnFrom` opens (`TurnReplies`). Null, for a turn
+   * whose prompt no session has taken, leaves every row as it is.
+   */
+  repliesTo(turnFrom: number | null, nudges: ReadonlySet<string>): TranscriptEntry[] {
+    if (turnFrom === null) return this.rows;
+    let replies = this.#replies;
+    if (replies === null || !replies.answer(turnFrom, nudges)) {
+      replies = new TurnReplies(turnFrom, nudges, this.#tasks, this.rows.slice(0, turnFrom));
+      this.#replies = replies;
+    }
+    for (let at = replies.rows.length; at < this.rows.length; at += 1) {
+      replies.add(this.rows[at] ?? BLANK, this.#taskNews.get(at));
+    }
+    return replies.rows;
+  }
+
+  /**
+   * Read native state rows rather than tool requests or prose: a requested
+   * move may fail. Repeated state snapshots name one visit; hook-created trees
+   * may have no branch.
+   */
+  #noteWorktree(entry: TranscriptEntry): void {
+    const state = entry.type === "worktree-state" ? asRecord(entry.worktreeSession) : null;
+    if (typeof state?.worktreePath !== "string" || state.worktreePath.length === 0) return;
+    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
+    if (!this.#worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
+      this.#worktrees.push({ path: state.worktreePath, branch });
+    }
+  }
+}
+
+/** What a digest keeps of an entry: the parts the readers of rows use, and none of what a tool was given or gave back. */
+function keptOf(entry: TranscriptEntry): TranscriptEntry {
+  switch (entry.type) {
+    case "assistant":
+      return {
+        type: entry.type,
+        ...(entry.effort === undefined ? {} : { effort: entry.effort }),
+        ...(entry.isApiErrorMessage === undefined ? {} : {
+          isApiErrorMessage: entry.isApiErrorMessage, apiErrorStatus: entry.apiErrorStatus,
+          apiErrorType: entry.apiErrorType, error: entry.error
+        }),
+        message: {
+          id: entry.message?.id, model: entry.message?.model, stop_reason: entry.message?.stop_reason,
+          content: keptBlocks(entry.message?.content, (block) =>
+            block.type === "text" ? { type: block.type, text: block.text } : { type: block.type })
+        }
+      };
+    case "user": {
+      const { content } = entry.message ?? {};
+      const message = { content: typeof content !== "string"
+        ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type })
+        : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) ? content : "" };
+      return {
+        type: entry.type, message,
+        ...(entry.isMeta === undefined ? {} : { isMeta: entry.isMeta }),
+        ...(entry.isCompactSummary === undefined ? {} : { isCompactSummary: entry.isCompactSummary }),
+        ...(entry.origin === undefined ? {} : { origin: entry.origin })
+      };
+    }
+    case "attachment":
+      return submittedUserText(entry) === null ? BLANK : { type: entry.type, attachment: entry.attachment };
+    case "queue-operation":
+      return { type: entry.type, operation: entry.operation, content: entry.content, reason: entry.reason };
+    case "system":
+      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW))
+        ? { type: entry.type, content: entry.content } : BLANK;
+    default:
+      return BLANK;
+  }
+}
+
+function keptBlocks(content: unknown, keep: (block: Record<string, unknown>) => Record<string, unknown>): unknown {
+  return Array.isArray(content) ? content.map((block: unknown) => keep(asRecord(block) ?? {})) : content;
 }
 
 /** The tools whose call can background work: Bash with `run_in_background`, and Monitor always. */
@@ -798,59 +982,65 @@ const BACKGROUNDING_TOOLS: Record<string, (input: Record<string, unknown> | null
 };
 /** The tool whose successful call ends a task the model started (`task_id` in its input, the id echoed in its result). */
 const STOPPING_TOOL = "TaskStop";
+/** Every tool whose result can tell of a background task: those that start one (`BACKGROUND_TASK_STARTS`), and the one that ends one. */
+const TASK_TOOLS: ReadonlySet<string> = new Set([...Object.keys(BACKGROUNDING_TOOLS), "Workflow", STOPPING_TOOL]);
 
-/** A tool call as the outstanding-task reader needs it: which tool, whether it asked to background work, whether it stops a task, and how to describe what it started. */
+/** A tool call as `BackgroundTasks` needs it: which tool, whether it asked to background work, whether it stops a task, and how to describe what it started. */
 interface ToolCall {
   id: string;
-  tool: string | null;
+  tool: string;
   description: string;
   backgrounds: boolean;
   stops: boolean;
 }
 
-function toolUseBlocks(content: unknown): ToolCall[] {
+/** The calls a message makes whose result can tell of a background task. */
+function taskCalls(content: unknown): ToolCall[] {
   if (!Array.isArray(content)) {
     return [];
   }
   const calls: ToolCall[] = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_use" || typeof record.id !== "string") {
+    if (record?.type !== "tool_use" || typeof record.id !== "string" || typeof record.name !== "string" || !TASK_TOOLS.has(record.name)) {
       continue;
     }
     const input = asRecord(record.input);
-    const backgrounds = typeof record.name === "string" && (BACKGROUNDING_TOOLS[record.name]?.(input) ?? false);
+    const backgrounds = BACKGROUNDING_TOOLS[record.name]?.(input) ?? false;
     const stops = record.name === STOPPING_TOOL;
     const description =
       typeof input?.description === "string" && input.description.length > 0
         ? input.description
         : typeof input?.command === "string" && input.command.length > 0
-          ? input.command.slice(0, 200)
-          : typeof record.name === "string"
-            ? record.name
-            : "background task";
-    calls.push({ id: record.id, tool: typeof record.name === "string" ? record.name : null, description, backgrounds, stops });
+          ? ownText(input.command.slice(0, 200))
+          : record.name;
+    calls.push({ id: record.id, tool: record.name, description, backgrounds, stops });
   }
   return calls;
 }
 
+/** What a call that can tell of a background task got back. */
+interface ToolResult {
+  call: ToolCall;
+  text: string;
+}
+
 /**
- * The tool results a row gave the model. Only a `user` row gives any: Claude
- * Code also writes request bodies (`api-request-blob`), which repeat results
- * from earlier in the session and would start an ended task again.
+ * The results a row gave the model for any of `calls`. Only a `user` row gives
+ * any: Claude Code also writes request bodies (`api-request-blob`), which
+ * repeat results from earlier in the session and would start an ended task
+ * again.
  */
-function toolResults(entry: TranscriptEntry): Array<{ toolUseId: string; text: string }> {
+function toolResults(entry: TranscriptEntry, calls: ReadonlyMap<string, ToolCall>): ToolResult[] {
   const content = entry.message?.content;
   if (entry.type !== "user" || !Array.isArray(content)) {
     return [];
   }
-  const results: Array<{ toolUseId: string; text: string }> = [];
+  const results: ToolResult[] = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_result" || typeof record.tool_use_id !== "string") {
-      continue;
-    }
-    results.push({ toolUseId: record.tool_use_id, text: blockText(record.content) });
+    const call = record?.type === "tool_result" && typeof record.tool_use_id === "string" ? calls.get(record.tool_use_id) : undefined;
+    if (call !== undefined) results.push({ call, text: blockText(record?.content) });
   }
   return results;
 }
@@ -880,7 +1070,7 @@ function deliveredNotifications(entry: TranscriptEntry): Array<{ id: string; end
       const body = block[1] ?? "";
       const id = TASK_NOTIFICATION_ID.exec(body)?.[1];
       if (id !== undefined) {
-        notifications.push({ id, ended: notificationEnded(body) });
+        notifications.push({ id: ownText(id), ended: notificationEnded(body) });
       }
     }
   }
@@ -894,6 +1084,11 @@ function notificationEnded(body: string): boolean {
     return TASK_ENDED_STATUSES.has(status);
   }
   return MONITOR_OWN_NOTICE.test(TASK_NOTIFICATION_EVENT.exec(body)?.[1] ?? "");
+}
+
+/** A copy of a piece cut from a longer text. The engine's own slice of a string keeps the whole of it in memory. */
+function ownText(piece: string): string {
+  return Buffer.from(piece, "utf16le").toString("utf16le");
 }
 
 /** Every text a message carries: its string content, or its text blocks. */
@@ -930,7 +1125,9 @@ function blockText(content: unknown): string {
     .join("\n");
 }
 
-function parseLine(line: string): TranscriptEntry | null {
+/** One line's entry, or null for a blank or garbled line. */
+export function parseTranscriptLine(line: string): TranscriptEntry | null {
+  if (line.trim().length === 0) return null;
   try {
     const parsed = JSON.parse(line) as unknown;
     return asRecord(parsed) === null ? null : (parsed as TranscriptEntry);

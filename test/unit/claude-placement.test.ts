@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
-import { enteredWorktrees, parseTranscriptText } from "../../src/claude-transcript.js";
+import { parseTranscriptText, TranscriptDigest } from "../../src/claude-transcript.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -74,11 +74,11 @@ test("native worktree evidence retains entered trees after exit and ignores fail
     { type: "worktree-state", worktreeSession: "invalid" },
     { type: "worktree-state", worktreeSession: { worktreePath: "" } }
   ];
-  assert.deepEqual(enteredWorktrees(parseTranscriptText(rows.map((row) => JSON.stringify(row)).join("\n"))), [
+  assert.deepEqual(new TranscriptDigest(parseTranscriptText(rows.map((row) => JSON.stringify(row)).join("\n"))).enteredWorktrees, [
     { path: "/repo/.claude/worktrees/one", branch: "worktree-one" },
     { path: "/hook/tree", branch: null }
   ]);
-  assert.deepEqual(enteredWorktrees([]), []);
+  assert.deepEqual(new TranscriptDigest().enteredWorktrees, []);
 });
 
 for (const outcome of ["complete", "refused"] as const) {

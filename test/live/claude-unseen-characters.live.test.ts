@@ -13,6 +13,7 @@ import { parseTranscriptText, submittedUserText } from "../../src/claude-transcr
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
+import { transcriptText } from "../transcript-text.js";
 
 const SLOW = "Take your time";
 /** Asks for a reply that is as slow, and of which nothing but thinking is written until its end. */
@@ -149,7 +150,7 @@ test("a Claude prompt with unseen characters arrives whole or fails at once nami
     check("characters Claude Code keeps reach the worker", async () => {
       const prompt = "Answer heron.\r\n\u26a0\ufe0f \u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u1780\u200b\u1781 \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";
       assert.equal(await ensemble.agent(prompt, { ...options, label: "kept" }), "heron", JSON.stringify(recordOf("kept")?.attempts));
-      const transcript = recordOf("kept")?.attempts[0]?.transcripts?.[0]?.content;
+      const transcript = transcriptText(recordOf("kept")?.attempts[0]?.transcripts[0]);
       assert.ok(transcript);
       assert.ok(parseTranscriptText(transcript).some(entry => submittedUserText(entry)?.includes(prompt)), "the prompt did not arrive whole");
     });

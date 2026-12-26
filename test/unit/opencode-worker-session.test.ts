@@ -10,6 +10,7 @@ import {
   inSessionCorrection, laterTurnPrompt, openingPrompt, WORKER_STANDING_INSTRUCTIONS
 } from "../../src/worker-instructions.js";
 import { testOpenCodeModels } from "../fixtures/opencode/models.js";
+import { transcriptText } from "../transcript-text.js";
 
 import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.js";
 import type { JsonObject, RuntimeEvent, RuntimeOptions, WorkerSessionOptions } from "../../src/types.js";
@@ -177,7 +178,7 @@ for (const release of [1, 2] as const) {
       for (const [index, turn] of turns.entries()) {
         const [transcript] = turn.attempts[0]!.transcripts;
         assert.equal(transcript?.sessionId, "ses_1");
-        const exported = JSON.parse(transcript!.content.trim().split("\n").at(-1)!) as { type: string; data: { messages: unknown[] } };
+        const exported = JSON.parse(transcriptText(transcript).trim().split("\n").at(-1)!) as { type: string; data: { messages: unknown[] } };
         assert.equal(exported.type, "session/export");
         assert.equal(exported.data.messages.length, 2, "the turn's own prompt and answer");
         assert.match(JSON.stringify(exported.data.messages), [/first/, /\\"n\\": 2/, /third/][index]!);

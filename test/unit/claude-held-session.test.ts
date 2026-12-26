@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +10,7 @@ import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
 import { wasUndispatched } from "../../src/errors.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
+import { heldBytes } from "../held-memory.js";
 import { waitForCondition } from "../wait-for-condition.js";
 import type { ClaudeSessionHandle } from "../../src/claude-control-plane.js";
 import type { EngineSessionLoss } from "../../src/engines.js";
@@ -67,11 +69,13 @@ async function fixture(watchMs = 60_000, multiple = false) {
   class Plane extends ClaudeCliControlPlane {
     steers = 0;
     pending = false;
+    /** Rows the worker's work leaves in its transcript before each answer. */
+    work = "";
     handle: ClaudeSessionHandle | undefined;
     override async steer(handle: ClaudeSessionHandle, message: string) {
       this.handle = handle;
       this.steers++;
-      await appendFile(transcript, JSON.stringify({ type: "user", message: { content: message } }) + "\n");
+      await appendFile(transcript, JSON.stringify({ type: "user", message: { content: message } }) + "\n" + this.work);
       if (!this.pending) await appendFile(transcript, JSON.stringify({ type: "assistant", message: {
         model: "claude-fixture", content: [{ type: "text", text: "done" }], stop_reason: "end_turn"
       } }) + "\n");
@@ -395,4 +399,73 @@ test("opening absences keep the watch available until the native worker is estab
     for (let i = 0; i < 3; i++) await f.plane.poll(handle);
     assert.equal(losses.length, 1, "early absence permanently removed the worker's watch");
   } finally { await f.plane.stop(handle); await f.dispose(); }
+});
+
+/** A tool result `bytes` long, as Claude Code writes one, with a character that has V8 keep two bytes for every one. */
+function toolResultRow(bytes: number): string {
+  return JSON.stringify({ type: "user", message: { role: "user", content: [
+    { type: "tool_result", tool_use_id: "call", content: `—${"x".repeat(bytes)}` }
+  ] } }) + "\n";
+}
+
+test("a held Claude session's finished turns leave no transcript in memory, and each stays whole in the archive", { timeout: 60_000 }, async () => {
+  const f = await fixture();
+  const workBytes = 1_000_000;
+  const turns = 10;
+  const writer = await RunRecordWriter.start({ storeDir: path.join(f.dir, "records"), runUuid: "held-long", cwd: f.dir,
+    workflowPath: path.join(f.dir, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: f.plane, config: { pollIntervalMs: 1 } })]) });
+  runtime.setRunRecorder(writer);
+  const held = runtime.createWorkerSession({ engine: "claude" });
+  const ends: number[] = [];
+  const send = async (): Promise<void> => {
+    f.plane.work = toolResultRow(workBytes);
+    assert.equal(await held.send("go on"), "done");
+    ends.push((await stat(await f.plane.transcriptPath())).size);
+  };
+  try {
+    await send();
+    await send();
+    const before = await heldBytes();
+    while (ends.length < turns) await send();
+    const grown = await heldBytes() - before;
+    assert.ok(grown < workBytes, `${turns - 2} finished turns of ${workBytes} bytes still hold ${grown} bytes`);
+    await runtime.close();
+    await writer.finish({ status: "complete", exitCode: 0, result: null });
+
+    const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8")) as { files: Array<{ path: string; sha256: string }> };
+    const whole = await readFile(await f.plane.transcriptPath());
+    for (const [index, end] of ends.entries()) {
+      const record = JSON.parse(await readFile(path.join(writer.archiveDir, `agents/${String(index + 1).padStart(6, "0")}/agent.json`), "utf8")) as { transcripts: Array<{ path: string }> };
+      const archived = await readFile(path.join(writer.archiveDir, record.transcripts[0]!.path));
+      assert.ok(archived.equals(whole.subarray(0, end)), `turn ${index + 1}'s archived transcript is not the session's as that turn left it`);
+      assert.equal(manifest.files.find((file) => file.path === record.transcripts[0]!.path)?.sha256, createHash("sha256").update(archived).digest("hex"));
+    }
+  } finally { await runtime.close(); await f.dispose(); }
+});
+
+test("following a held Claude worker reads what its transcript gained, not the history before it", { timeout: 60_000 }, async (t) => {
+  const f = await fixture();
+  const history = 8_000_000;
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: f.plane, config: { pollIntervalMs: 1 } })]) });
+  const held = runtime.createWorkerSession({ engine: "claude" });
+  try {
+    f.plane.work = toolResultRow(history);
+    assert.equal(await held.send("a long turn"), "done");
+    f.plane.work = "";
+    f.plane.pending = true;
+    const parse = JSON.parse;
+    let parsed = 0;
+    let looks = 0;
+    t.mock.method(JSON, "parse", (text: string, reviver?: Parameters<typeof JSON.parse>[1]) => { parsed += text.length; return parse(text, reviver) as unknown; });
+    const poll = f.plane.poll.bind(f.plane);
+    f.plane.poll = async (handle) => { looks += 1; return poll(handle); };
+    const answer = held.send("a short one");
+    await waitForCondition(async () => looks >= 5, "the worker to be looked at five times", 10_000, 10);
+    await appendFile(await f.plane.transcriptPath(), JSON.stringify({ type: "assistant", message: {
+      model: "claude-fixture", content: [{ type: "text", text: "short answer" }], stop_reason: "end_turn"
+    } }) + "\n");
+    assert.equal(await answer, "short answer");
+    assert.ok(parsed < history / 10, `a short turn after ${history} bytes of history parsed ${parsed} characters`);
+  } finally { await runtime.close(); await f.dispose(); }
 });

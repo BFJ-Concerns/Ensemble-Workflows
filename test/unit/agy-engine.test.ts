@@ -21,6 +21,7 @@ import { summariseUsage } from "../../src/usage-summary.js";
 import { openingPrompt, previousFailureNotice, laterTurnPrompt, inSessionCorrection, LONGEST_CARRIED_FAILURE, taskFilePointer } from "../../src/worker-instructions.js";
 import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
+import { transcriptText } from "../transcript-text.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-preparation.js";
@@ -139,7 +140,7 @@ test("a one-shot agy worker answers with the message after its last tool call, a
   const transcript = result.transcripts?.[0];
   assert.equal(transcript?.filename, "transcript.agy.jsonl");
   assert.equal(transcript?.sessionId, "session-1");
-  const lines = transcript!.content.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string });
+  const lines = transcriptText(transcript).trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string });
   assert.equal(lines[0]?.type, "prompt");
   assert.equal(lines[0]?.text, openingPrompt({ task: "What is the answer?" }));
   assert.equal(lines.at(-1)?.type, "reply");
@@ -669,7 +670,7 @@ test("every tool approval agy asks for is granted", async (t) => {
   const result = await invocation.runAttempt({ attempt: 1 });
   await invocation.close?.();
   assert.equal(result.text, "ran it");
-  assert.match(result.transcripts![0]!.content, /"status":"completed"/);
+  assert.match(transcriptText(result.transcripts![0]), /"status":"completed"/);
 });
 
 test("a held agy worker keeps one session across turns, and later turns carry only their own contract and task", async (t) => {
@@ -1045,7 +1046,7 @@ test("a turn agy leaves stopped is taken up by a blank message, and the attempt 
   assert.equal(result.text, "the answer");
   assert.equal(result.deltaText, "so far\nthe answer");
   assert.deepEqual(result.tokenUsageEvents.map(({ total }) => total.totalTokens), [110, 220]);
-  const prompts = result.transcripts![0]!.content!.trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
+  const prompts = transcriptText(result.transcripts![0]).trim().split("\n").map((line) => JSON.parse(line) as { type: string; text?: string }).filter(({ type }) => type === "prompt");
   assert.deepEqual(prompts.map(({ text }) => text!.trim() === ""), [false, true], "the task is sent once");
 });
 
@@ -1908,7 +1909,7 @@ test("an agy attempt waits for every background command and uses the automatic f
   assert.equal(result.text, "Final answer.");
   assert.equal(result.deltaText, "Command still running. \nShort command done. \nChecking results. \nFinal answer.");
   assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 42);
-  const transcript = result.transcripts?.[0]?.content ?? "";
+  const transcript = transcriptText(result.transcripts?.[0]);
   assert.ok(transcript.indexOf('"type":"reply"') < transcript.indexOf("Short command done."));
   assert.match(transcript, /"status":"failed"/);
   assert.equal(agent.prompts.length, 1, "agy follows up without a new prompt");
@@ -2365,7 +2366,7 @@ test("a one-shot agy turn cut short by its invocation closing keeps its text, us
   assert.ok(failure instanceof EngineShutdownError);
   const result = failedTurnResultOf(failure) as EngineAttemptResult;
   assert.equal(result.text, "partial-evidence");
-  assert.match(result.transcripts![0]!.content, /partial-evidence/);
+  assert.match(transcriptText(result.transcripts![0]), /partial-evidence/);
   assert.equal(result.transcripts![0]!.partial, true);
 });
 
@@ -2380,7 +2381,7 @@ test("a held agy turn cut short by its session closing keeps the stop account an
   const failure = await pending;
   assert.ok(failure instanceof EngineShutdownError);
   const evidence = failedTurnResultOf(failure);
-  assert.match(evidence?.transcripts?.[0]?.content ?? "", /partial-evidence/);
+  assert.match(transcriptText(evidence?.transcripts?.[0]), /partial-evidence/);
   assert.equal((evidence?.diagnostics?.unestablishedStops as unknown[])?.length, 1);
   assert.match(JSON.stringify(evidence?.diagnostics?.unestablishedStops), /agy acp in process group/);
 });

@@ -446,11 +446,25 @@ export interface TokenUsageEvent {
   subagent?: { model: string | null };
 }
 
+/** An attempt's transcript where the engine keeps it: the first `bytes` bytes of its file, which may since have grown. */
+export interface TranscriptExtent {
+  path: string;
+  bytes: number;
+}
+
+/**
+ * What an attempt's transcript holds: its text, or for an engine that writes a
+ * transcript file of its own, the stretch of that file. Null once the archive
+ * holds it, or where the run keeps no archive: a transcript can be as long as
+ * its session, so a finished attempt does not keep it in memory.
+ */
+export type TranscriptContent = string | TranscriptExtent | null;
+
 export interface EngineTranscriptArtifact {
   filename: string;
   format: "jsonl" | "text";
   source: string;
-  content: string;
+  content: TranscriptContent;
   /** True when the turn ended before its transcript proved completion. */
   partial?: boolean;
   threadId?: string;

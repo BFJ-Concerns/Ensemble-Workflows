@@ -15,6 +15,7 @@ import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { CodexEngineAdapter, createDefaultEngineRegistry, type PreviousAttemptFailure } from "../../src/engines.js";
 import { createRuntime, EnsembleRuntime } from "../../src/runtime.js";
 import { RunRecordWriter } from "../../src/run-record.js";
+import { transcriptText } from "../transcript-text.js";
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import {
   AppServerBackpressureError,
@@ -1457,7 +1458,7 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
       onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
-    assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
+    assert.deepEqual(observed, transcriptText(second.transcripts![0]).trim().split("\n").map((line) => JSON.parse(line)),
       "the live observer must retain every captured frame, including abandoned-turn stragglers");
     assert.ok(JSON.stringify(observed).includes('"turnId":"turn-1"'));
     // Settled by its own completion, not the straggler's: the fake's turn-2
@@ -1469,7 +1470,7 @@ test("a terminal frame from an abandoned turn cannot settle the live turn on a r
     assert.equal(second.resolvedModel, undefined);
     // Every frame on the thread still reaches the transcript — correlation
     // gates settlement and identity, never evidence capture.
-    assert.ok(second.transcripts?.[0]?.content.includes('"turnId":"turn-1"'));
+    assert.ok(transcriptText(second.transcripts?.[0]).includes('"turnId":"turn-1"'));
   } finally {
     await transport.close();
   }
@@ -1497,7 +1498,7 @@ test("a straggler arriving before the live turn learns its id is not learned as 
       onPromptRecorded: () => { promptsRecorded += 1; },
       onTranscriptEvent: (event) => observed.push(structuredClone(event))
     });
-    assert.deepEqual(observed, second.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
+    assert.deepEqual(observed, transcriptText(second.transcripts![0]).trim().split("\n").map((line) => JSON.parse(line)),
       "the live observer must retain every captured frame, including abandoned-turn stragglers");
     assert.ok(JSON.stringify(observed).includes('"turnId":"turn-1"'));
     assert.equal(second.text, "the live turn's own answer");
@@ -1777,15 +1778,15 @@ test("Codex app-server gives every reused-thread turn a fresh transcript buffer"
       const result = await transport.runTurn(threadId, prompt, {});
       assert.equal(result.text, "hello");
       assert.equal(result.transcriptCapture, "retained");
-      assert.ok(result.transcripts?.[0]?.content.includes("turn/completed"));
-      assert.ok(result.transcripts?.[0]?.content.includes(prompt));
+      assert.ok(transcriptText(result.transcripts?.[0]).includes("turn/completed"));
+      assert.ok(transcriptText(result.transcripts?.[0]).includes(prompt));
       if (prompt === "third turn") {
         // The third turn is the regression boundary: a buffer retained from
         // either earlier turn still gives it a plausible transcript, so count
         // and identity checks alone would miss the leak. The final app-server
         // consumer must see only the third turn's own protocol traffic.
-        assert.doesNotMatch(result.transcripts?.[0]?.content ?? "", /first turn/);
-        assert.doesNotMatch(result.transcripts?.[0]?.content ?? "", /second turn/);
+        assert.doesNotMatch(transcriptText(result.transcripts?.[0]), /first turn/);
+        assert.doesNotMatch(transcriptText(result.transcripts?.[0]), /second turn/);
       }
       assert.equal(transport.openTranscripts(), 0);
       results.push(result);
@@ -1798,8 +1799,8 @@ test("Codex app-server gives every reused-thread turn a fresh transcript buffer"
       results.map((result) => [result.resolvedModel, result.resolvedEffort]),
       [["gpt-test-default", "medium"], ["gpt-test-default", "medium"], ["gpt-test-default", "medium"]]
     );
-    assert.equal(new Set(results.map((result) => result.transcripts?.[0]?.content)).size, 3);
-    assert.doesNotMatch(results[1]?.transcripts?.[0]?.content ?? "", /first turn/);
+    assert.equal(new Set(results.map((result) => transcriptText(result.transcripts?.[0]))).size, 3);
+    assert.doesNotMatch(transcriptText(results[1]?.transcripts?.[0]), /first turn/);
 
     // A pinned effort rides thread/start as a config overlay, and the served
     // value is the server's confirmation in that answer — the discriminating
@@ -1807,8 +1808,8 @@ test("Codex app-server gives every reused-thread turn a fresh transcript buffer"
     const pinnedThread = await transport.openThread({ effort: "high" });
     const pinned = await transport.runTurn(pinnedThread, "pinned effort", {});
     assert.equal(pinned.resolvedEffort, "high");
-    assert.match(pinned.transcripts?.[0]?.content ?? "", /"model_reasoning_effort":"high"/);
-    assert.match(pinned.transcripts?.[0]?.content ?? "", /"reasoningEffort":"high"/);
+    assert.match(transcriptText(pinned.transcripts?.[0]), /"model_reasoning_effort":"high"/);
+    assert.match(transcriptText(pinned.transcripts?.[0]), /"reasoningEffort":"high"/);
   } finally {
     await transport.close();
   }
@@ -1830,7 +1831,7 @@ test("Codex app-server keeps the server-reported model when a turn requests a di
     const result = await transport.runTurn(threadId, "hello?", { model: "gpt-requested" });
 
     assert.equal(result.resolvedModel, "gpt-served");
-    const threadStart = JSON.parse((result.transcripts?.[0]?.content ?? "{}").split("\n")[0] ?? "{}").params;
+    const threadStart = JSON.parse(transcriptText(result.transcripts?.[0]).split("\n")[0] ?? "{}").params;
     assert.equal(threadStart?.model, "gpt-requested");
   } finally {
     await transport.close();
@@ -1893,7 +1894,7 @@ test("Codex app-server sends full access explicitly on the thread and every turn
   try {
     const threadId = await transport.openThread({});
     const result = await transport.runTurn(threadId, "hello?", {});
-    const transcript = result.transcripts?.[0]?.content;
+    const transcript = transcriptText(result.transcripts?.[0]);
     assert.ok(transcript);
     const events = transcript
       .trim()
@@ -1926,7 +1927,7 @@ test("Codex app-server sends standing instructions after the ones Codex's config
     });
     try {
       const threadId = await transport.openThread({ standingInstructions: "Stand." });
-      const transcript = (await transport.runTurn(threadId, "hello?", {})).transcripts?.[0]?.content ?? "";
+      const transcript = transcriptText((await transport.runTurn(threadId, "hello?", {})).transcripts?.[0]);
       const events = transcript.trim().split("\n").map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
       return events.find((event) => event.method === "thread/start")?.params?.developerInstructions;
     } finally {
@@ -1954,7 +1955,7 @@ test("Codex app-server sends a thread config overlay only when one is given", as
   try {
     const threadId = await transport.openThread({ threadConfig: { agents: { enabled: false } } });
     const result = await transport.runTurn(threadId, "hello?", {});
-    const transcript = result.transcripts?.[0]?.content;
+    const transcript = transcriptText(result.transcripts?.[0]);
     assert.ok(transcript);
     const events = transcript
       .trim()
@@ -3072,7 +3073,7 @@ test("live transcript events stay ordered across concurrent threads and successi
         }
       })));
     for (const [index, result] of results.entries()) {
-      assert.deepEqual(captures[index], result.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)),
+      assert.deepEqual(captures[index], transcriptText(result.transcripts![0]).trim().split("\n").map((line) => JSON.parse(line)),
         "concurrent live observers must receive their own complete ordered capture");
       assert.equal(result.text, "hello");
     }
@@ -3082,7 +3083,7 @@ test("live transcript events stay ordered across concurrent threads and successi
       onTranscriptEvent: (event) => next.push(structuredClone(event))
     });
     assert.deepEqual(captures[0], previous);
-    assert.deepEqual(next, result.transcripts![0]!.content.trim().split("\n").map((line) => JSON.parse(line)));
+    assert.deepEqual(next, transcriptText(result.transcripts![0]).trim().split("\n").map((line) => JSON.parse(line)));
   } finally {
     await transport.close();
   }

@@ -28,6 +28,7 @@ import {
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
+import { AgyModelListing } from "./agy-model-listing.js";
 import { AgyServerLog, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
@@ -188,6 +189,9 @@ const BLANK_MESSAGE = " ";
 /** A model id whose last segment names a canonical level: how a model with a single level spells it (`gpt-oss-120b-medium`). */
 const SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 
+/** How often a model found again may be missing from the very next list before a call stops looking for it. */
+const MODEL_SEARCHES = 3;
+
 /** agy's JSON-RPC code for a request it will not serve without a sign-in. */
 const AGY_AUTHENTICATION_REQUIRED = -32000;
 /** agy's JSON-RPC code for a setting value it does not offer. */
@@ -266,9 +270,13 @@ export const AGY_PERMISSION_POLICY: AcpPermissionPolicy = (request) => acpPermis
 export interface AgyLaunch {
   /** The `agy` binary. Defaults to `agy` on the launch environment's PATH. */
   bin: string;
-  /** Read once for each server started: the adapter's reads the declared values kept in files. */
+  /** Read once for each worker opened: the adapter's reads the declared values kept in files. */
   env: NodeJS.ProcessEnv;
   commands: CommandContainment;
+  /** What the run has seen of agy's model list. */
+  models: AgyModelListing;
+  /** Whether agy's sign-in was found only by a server started as from a local session, which every later one then is. */
+  signIn: { needsLocalSession: boolean };
   clientInfo: { name: string; version: string };
   /** The bound on every request but a prompt. */
   requestTimeoutMs?: number;
@@ -289,6 +297,8 @@ interface AgyWorkerSettings {
   guard?: AgyStripGuard;
   /** Further directories a stripped session works in. */
   workspaces?: readonly string[];
+  /** Ends a wait for a model missing from agy's list. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -342,17 +352,70 @@ class AgyWorker {
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, with its `AgyProviderUnreachableError`
    * where an outage kept agy from renewing its sign-in, or where a setting
-   * was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
-   * for a model agy does not list or a level the model does not offer, and
+   * was asked for and agy has no model list or one that leaves out a model
+   * it may serve (`AgyModelListing`), and with `InvalidAgentOptionValueError`
+   * for a model agy does not serve or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
    * every rejection stops the process first.
    */
   static async open(launch: AgyLaunch, settings: AgyWorkerSettings): Promise<AgyWorker> {
-    let client: AcpClient;
+    try {
+      for (let searches = 0; ; searches += 1) {
+        try {
+          return await AgyWorker.#openSignedIn(launch, settings);
+        } catch (error) {
+          if (!(error instanceof ModelNotListedError)) throw error;
+          if (searches === MODEL_SEARCHES) throw launch.models.omission(error.model, error.offered);
+          await launch.models.appears(error.model, error.offered, settings.signal);
+        }
+      }
+    } catch (error) {
+      settings.guard?.close();
+      throw error;
+    }
+  }
+
+  /**
+   * Opens the worker on whichever sign-in agy has. Under any of
+   * `SSH_VARIABLES` agy 1.6.4 reads its token file alone and answers that it
+   * is signed out where the sign-in is in the desktop's keyring. Without
+   * them it reads the keyring and then the file, so a refusal is met by one
+   * more start without them. They are kept until then: a worker whose
+   * sign-in is in the file never waits on a locked keyring.
+   */
+  static async #openSignedIn(launch: AgyLaunch, settings: AgyWorkerSettings): Promise<AgyWorker> {
     let env: NodeJS.ProcessEnv;
     try {
       env = launch.env;
+    } catch (error) {
+      throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
+    }
+    const local = withoutSshVariables(env);
+    if (launch.signIn.needsLocalSession || !SSH_VARIABLES.some((name) => env[name] !== undefined)) {
+      return AgyWorker.#start(launch, settings, local);
+    }
+    try {
+      return await AgyWorker.#start(launch, settings, env);
+    } catch (error) {
+      if (!foundNoSignIn(error)) throw error;
+    }
+    if (settings.signal?.aborted === true) throw new EngineShutdownError("agy");
+    try {
+      const worker = await AgyWorker.#start(launch, settings, local);
+      launch.signIn.needsLocalSession = true;
+      return worker;
+    } catch (error) {
+      // A session that opened and then lacked its model had found the sign-in too.
+      if (error instanceof ModelNotListedError) launch.signIn.needsLocalSession = true;
+      throw error;
+    }
+  }
+
+  /** Starts the server under `env` and readies its session; every rejection stops the process first. */
+  static async #start(launch: AgyLaunch, settings: AgyWorkerSettings, env: NodeJS.ProcessEnv): Promise<AgyWorker> {
+    let client: AcpClient;
+    try {
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
@@ -370,7 +433,6 @@ class AgyWorker {
         ...(launch.requestTimeoutMs !== undefined ? { requestTimeoutMs: launch.requestTimeoutMs } : {})
       });
     } catch (error) {
-      settings.guard?.close();
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
     const loaded = Promise.withResolvers<boolean>();
@@ -380,24 +442,28 @@ class AgyWorker {
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
+      if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
       return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
-      settings.guard?.close();
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
+      if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
           error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
+      const log = new AgyServerLog(agyHome(env, settings.cwd), client.pid);
       // agy tries an expired sign-in twice, 15 seconds each, so with nothing answering it can outlast the bound on the request.
       if (signInRefused || error instanceof AcpRequestTimeoutError) {
-        const outage = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalOutage();
+        const outage = await log.renewalOutage();
         if (outage !== null) throw new AgyProviderUnreachableError(signInNotRenewed(error, outage), error);
       }
       if (signInRefused) {
-        throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
+        throw refusal(await log.keyringUnanswered()
+          ? "agy could not read its sign-in from this machine's keyring, which gave it no answer, and found none in its token file: " +
+            "unlock the keyring, or run `agy` once from an SSH session and sign in there, which keeps the sign-in in the file"
+          : "agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
       throw refusal(`${AGY_ACP} opened no session in ${settings.cwd}`, error);
     }
@@ -476,6 +542,28 @@ class AgyWorker {
   }
 }
 
+/** What makes agy take its session for one over SSH; `SSH_AUTH_SOCK` does not. */
+const SSH_VARIABLES = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] as const;
+
+function withoutSshVariables(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const local = { ...env };
+  for (const name of SSH_VARIABLES) delete local[name];
+  return local;
+}
+
+/** Whether agy refused to open a session for want of a sign-in, and not for one an outage kept it from renewing. */
+function foundNoSignIn(error: unknown): boolean {
+  return error instanceof AgySubstrateRefusedError && !(error instanceof AgyProviderUnreachableError) &&
+    error.cause instanceof AcpRequestError && error.cause.code === AGY_AUTHENTICATION_REQUIRED;
+}
+
+/** A session's list left out the model asked for. Never leaves `AgyWorker.open`, which finds out why. */
+class ModelNotListedError extends Error {
+  constructor(readonly model: string, readonly offered: readonly string[]) {
+    super(`agy did not list ${model}`);
+  }
+}
+
 function refusal(detail: string, cause: unknown): AgySubstrateRefusedError {
   const reason = cause instanceof Error ? cause.message : String(cause);
   const refused = new AgySubstrateRefusedError(`${detail}: ${reason}`, cause instanceof Error ? cause : undefined);
@@ -515,6 +603,8 @@ async function readPromptSurface(
   try {
     const worker = await AgyWorker.open({
       ...launch,
+      // The stand-in's list says nothing of what the provider serves.
+      models: new AgyModelListing(async () => null),
       env: { ...launch.env, ...env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
     }, { cwd, customisation, workspaces });
     const abort = (): void => { void worker.close(); };
@@ -535,8 +625,8 @@ async function readPromptSurface(
 /**
  * Sets the dispatch's model and level on a fresh session and returns the
  * level it runs at. The model is checked against the session's own list
- * before it is asked for, so a misspelt name is refused with the names agy
- * offers; a level is checked against the levels agy lists once the model is
+ * before it is asked for, and one missing there rejects with
+ * `ModelNotListedError`; a level is checked against the levels agy lists once the model is
  * set. A model with a single level offers no setting: a level asked of it
  * is accepted where it is that model's one level and refused otherwise.
  *
@@ -550,10 +640,7 @@ async function applySettings(session: AcpSession, settings: AgyWorkerSettings): 
   }
   if (settings.model !== undefined) {
     const offered = session.model?.values ?? [];
-    if (!offered.includes(settings.model)) {
-      throw new InvalidAgentOptionValueError("model", settings.model,
-        `one of ${offered.join(" | ")} (the models agy lists; the effort is set apart from the model, so a name carries no level)`);
-    }
+    if (!offered.includes(settings.model)) throw new ModelNotListedError(settings.model, offered);
     try {
       await session.setModel(settings.model);
     } catch (error) {
@@ -623,6 +710,20 @@ async function readCatalogue(launch: AgyLaunch, cwd: string): Promise<AgyModelCa
   } finally {
     await worker.close();
   }
+}
+
+/** The models a fresh session lists, or null where agy could not fetch them. */
+async function readModelList(launch: AgyLaunch, cwd: string): Promise<readonly string[] | null> {
+  let worker: AgyWorker;
+  try {
+    worker = await AgyWorker.open(launch, { cwd });
+  } catch (error) {
+    if (error instanceof AgyProviderUnreachableError) return null;
+    throw error;
+  }
+  const offered = worker.session.model?.values ?? null;
+  await worker.close();
+  return offered;
 }
 
 /** Why the harness cancelled the turn. */
@@ -1282,6 +1383,8 @@ export class AgyEngineInvocation implements EngineInvocation {
   /** The attempt in flight's worker, for a close that cuts it short. */
   #worker: AgyWorker | null = null;
   #closed = false;
+  /** Aborted at the close, which a worker waiting for its model to be listed must not hold up. */
+  #closing = new AbortController();
   #settlement: Promise<unknown> | null = null;
 
   constructor(options: AgyInvocationOptions) {
@@ -1305,7 +1408,7 @@ export class AgyEngineInvocation implements EngineInvocation {
     const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
     if (this.#closed) throw new EngineShutdownError("agy");
-    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options));
+    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options, this.#closing.signal));
     this.#worker = worker;
     try {
       // A close that ran while the worker was opening found nothing to stop.
@@ -1328,6 +1431,7 @@ export class AgyEngineInvocation implements EngineInvocation {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#closing.abort();
     try {
       await this.#worker?.close();
       await this.#settlement?.catch(() => undefined);
@@ -1338,9 +1442,9 @@ export class AgyEngineInvocation implements EngineInvocation {
   }
 }
 
-async function workerSettings(cwd: string, options: EngineTurnOptions): Promise<AgyWorkerSettings> {
+async function workerSettings(cwd: string, options: EngineTurnOptions, signal: AbortSignal): Promise<AgyWorkerSettings> {
   return {
-    cwd,
+    cwd, signal,
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.effort !== undefined ? { effort: options.effort } : {}),
     ...await strippedBy(options)
@@ -1389,6 +1493,8 @@ class AgyWorkerSession implements EngineWorkerSession {
   #lost: EngineSessionLoss | null = null;
   #lostExit: WorkerExitStatus | null = null;
   #closed = false;
+  /** Aborted at the close, which a worker waiting for its model to be listed must not hold up. */
+  #closing = new AbortController();
 
   constructor(options: AgySessionOptions) {
     this.#options = options;
@@ -1508,7 +1614,7 @@ class AgyWorkerSession implements EngineWorkerSession {
     if (this.#worker !== null) return Promise.resolve(this.#worker);
     this.#opening ??= (async () => {
       try {
-        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options));
+        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options, this.#closing.signal));
         if (this.#closed) {
           await worker.close();
           throw new EngineShutdownError("agy");
@@ -1543,6 +1649,7 @@ class AgyWorkerSession implements EngineWorkerSession {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#closing.abort();
     try {
       await this.#opening?.catch(() => undefined);
       await this.#worker?.close();
@@ -1578,6 +1685,8 @@ export interface AgyEngineAdapterOptions {
   requestTimeoutMs?: number;
   /** The bound on a session showing that its strip loaded (10 seconds by default). */
   stripLoadTimeoutMs?: number;
+  /** How long to wait before each further reading of a model list that leaves out the model asked for. */
+  modelRelistPausesMs?: readonly number[];
   /** Routes agy token usage and decode diagnostics into the runtime. */
   onEvent?: (event: RuntimeEvent) => void;
 }
@@ -1617,6 +1726,8 @@ export class AgyEngineAdapter implements EngineAdapter {
       bin: options.bin ?? "agy",
       get env() { return readEnvironment(); },
       commands: options.commands ?? new CommandContainment(new NoWorkerScopes()),
+      models: new AgyModelListing(() => readModelList(this.#launch, this.#cwd), options.modelRelistPausesMs),
+      signIn: { needsLocalSession: false },
       clientInfo: options.clientInfo ?? { name: "ensemble-workflows", version: "0" },
       ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
       ...(options.stripLoadTimeoutMs !== undefined ? { stripLoadTimeoutMs: options.stripLoadTimeoutMs } : {}),
@@ -1639,22 +1750,37 @@ export class AgyEngineAdapter implements EngineAdapter {
   /**
    * agy's own account of a model's levels: read once per adapter from a
    * session that is never prompted, and read again after a failed reading.
-   * Null where agy cannot be read or does not list the model.
+   * A model its list leaves out is looked for as a worker's own would be
+   * (`AgyModelListing`), so a list short for a moment is not kept. Null
+   * where agy cannot be read or does not list the model.
    */
   async effortReport(model: string | undefined): Promise<EngineEffortReport | null> {
     if (this.#closed) return null;
-    this.#catalogue ??= readCatalogue(this.#launch, this.#cwd);
     let catalogue: AgyModelCatalogue;
     try {
-      catalogue = await this.#catalogue;
+      catalogue = await this.#readCatalogue();
+      for (let searches = 0; model !== undefined && !catalogue.levels.has(model) && searches < MODEL_SEARCHES; searches += 1) {
+        const short = this.#catalogue;
+        await this.#launch.models.appears(model, [...catalogue.levels.keys()]);
+        if (this.#catalogue === short) this.#catalogue = null;
+        catalogue = await this.#readCatalogue();
+      }
     } catch {
-      this.#catalogue = null;
       // A reading that failed is not evidence about the worker: its own dispatch refuses as it must.
       return null;
     }
     const identity = model ?? catalogue.defaultModel;
     if (identity === null || !catalogue.levels.has(identity)) return null;
     return { identity, levels: catalogue.levels.get(identity) ?? null };
+  }
+
+  /** The catalogue, whose failed reading is not kept. */
+  #readCatalogue(): Promise<AgyModelCatalogue> {
+    if (this.#catalogue !== null) return this.#catalogue;
+    const reading = readCatalogue(this.#launch, this.#cwd);
+    this.#catalogue = reading;
+    reading.catch(() => { if (this.#catalogue === reading) this.#catalogue = null; });
+    return reading;
   }
 
   createInvocation(prompt: string, options: EngineTurnOptions): EngineInvocation {
@@ -1683,6 +1809,7 @@ export class AgyEngineAdapter implements EngineAdapter {
     // An attempt may be waiting on its strip.
     this.#strips.abort();
     await Promise.allSettled([
+      this.#launch.models.close(),
       ...[...this.#invocations].map((invocation) => invocation.close()),
       ...[...this.#sessions].map((session) => session.close()),
       this.#catalogue?.catch(() => undefined)

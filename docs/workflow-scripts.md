@@ -1900,13 +1900,29 @@ on the session before the first prompt. agy runs on the account it is
 signed in to, and the `agy` binary is found on the worker environment's
 `PATH`.
 
-- **Before any prompt:** a model agy does not list is an
-  `InvalidAgentOptionValueError` naming what agy offers. agy is asked only as
+agy keeps its sign-in in the desktop's keyring or, where it can use none, in
+a file of its own, and in a session over SSH it looks in the file alone.
+Where a run started over SSH (`SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` is
+set) finds no sign-in there, Ensemble starts agy again without those three
+variables, and agy then looks in the keyring too. The rest of the run's agy
+workers start without them, so commands those workers run do not see them
+either. `SSH_AUTH_SOCK` is always passed on.
+
+- **Before any prompt:** agy's list can leave out a model it serves for some
+  seconds. Where the model a call names is missing, Ensemble reads the list
+  again in fresh sessions that it never prompts, and starts the worker once
+  the model is there. A name still missing after four readings, about 20
+  seconds, is an `InvalidAgentOptionValueError` naming what agy offers.
+  Where agy listed that model earlier in the run, or its list is short of
+  another model it listed earlier, the readings go on for about a minute in
+  all, and the call is then refused as an `AgyProviderUnreachableError`,
+  below. agy is asked only as
   the worker opens, so it throws where the call has had no worker; on a
   fallback entry reached after an earlier entry had one, it is a failed attempt
   and the call resolves `null`. A server that
   will not start or initialise, a missing sign-in, or a session agy will
-  not open is an `AgySubstrateRefusedError`, a substrate refusal recorded
+  not open is an `AgySubstrateRefusedError`, whose message says so where the
+  keyring gave agy no answer, as a locked one gives none. It is a substrate refusal recorded
   as `agy.substrate-refused` (availability), which advances a remaining
   chain entry without spending an attempt. With none, it throws where the
   call has had no worker. agy opens a session even where it could not fetch

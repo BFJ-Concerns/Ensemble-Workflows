@@ -1799,8 +1799,7 @@ engine's own diagnostic:
   rule recognised is recorded with `rule: null`.
 
 With a chain declared, a failure that matches no rule leaves the chain
-unconsulted (the chain advances on availability failures only), and stderr
-says so.
+unconsulted, and stderr says so.
 
 ### Claude dispatch
 

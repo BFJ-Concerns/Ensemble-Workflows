@@ -285,7 +285,7 @@ Logs and diagnostics go to stderr. These lines are written there:
 - `[<engine>] agent <id> (<label>) fallback chain not consulted — …` —
   an unclassified failure (including a recognised client refusal), or a final
   output failure, left declared entries untried. The line names the failure's
-  class and matching rule, if any; only availability failures advance the chain.
+  class and matching rule, if any. Neither kind of failure advances the chain.
 - `[effort] agent <id> (<label>) fallback entry <n> (<engine>/<model>) runs at its model's default: …`
   — the entry took the call's effort and its model has no level for it (see
   [Fallback chains](workflow-scripts.md#fallback-chains)).

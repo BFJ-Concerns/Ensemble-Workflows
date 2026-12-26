@@ -28884,6 +28884,101 @@ async function removeSealed(directory) {
   await rm7(directory, { recursive: true, force: true });
 }
 
+// src/agy-model-listing.ts
+import { setTimeout as sleep2 } from "node:timers/promises";
+var RELIST_PAUSES_MS = [1e3, 2e3, 4e3, 8e3, 15e3, 3e4];
+var UNKNOWN_NAME_READINGS = 4;
+var OMISSION_STANDS_MS = 6e4;
+var AgyModelListing = class {
+  #readList;
+  #pauses;
+  #closing = new AbortController();
+  /** Every model a session of this run has listed. */
+  #known = /* @__PURE__ */ new Set();
+  /** The search for each missing name, shared by the calls that wait on it. */
+  #searches = /* @__PURE__ */ new Map();
+  /** The refusal of each name found misspelt, which stands until a session lists it. */
+  #misspelt = /* @__PURE__ */ new Map();
+  /** `readList` gives a fresh session's models, or null where agy could not fetch them. */
+  constructor(readList, pauses = RELIST_PAUSES_MS) {
+    this.#readList = readList;
+    this.#pauses = pauses;
+  }
+  /** Notes the models a session listed. */
+  note(offered) {
+    for (const model of offered) {
+      this.#known.add(model);
+      this.#misspelt.delete(model);
+    }
+  }
+  /**
+   * Resolves once agy lists the model that `offered` left out. Rejects with
+   * `InvalidAgentOptionValueError` for a name agy does not serve, with
+   * `AgyProviderUnreachableError` where agy's lists stay in doubt, and with
+   * `EngineShutdownError` where the caller or the engine closes first.
+   */
+  async appears(model, offered, signal) {
+    const misspelt = this.#misspelt.get(model);
+    if (misspelt !== void 0) throw misspelt;
+    let search = this.#searches.get(model);
+    if (search === void 0) {
+      search = this.#search(model, offered);
+      this.#searches.set(model, search);
+      const forget = () => {
+        this.#searches.delete(model);
+      };
+      search.then(forget, (error) => {
+        if (error instanceof InvalidAgentOptionValueError) this.#misspelt.set(model, error);
+        if (error instanceof AgyProviderUnreachableError) setTimeout(forget, OMISSION_STANDS_MS).unref();
+        else forget();
+      });
+    }
+    if (signal === void 0) return search;
+    const { promise: closed, reject } = Promise.withResolvers();
+    const abort = () => reject(new EngineShutdownError("agy"));
+    if (signal.aborted) abort();
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([search, closed]);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+  /** The failure of a call whose model agy's list leaves out, though agy serves it or may. */
+  omission(model, offered) {
+    const dropped = offered === null ? [] : this.#droppedFrom(offered);
+    const why = this.#known.has(model) ? "which it listed earlier in this run" : dropped.length > 0 ? `and is short of models it listed earlier in this run (${dropped.join(" | ")})` : "and could not be read again to tell whether agy serves it";
+    return new AgyProviderUnreachableError(`agy's model list leaves out ${JSON.stringify(model)}, ${why}; it now offers ${offered === null ? "no models" : offered.join(" | ")}`);
+  }
+  /** Ends every search, and resolves once none holds a session open. */
+  async close() {
+    this.#closing.abort();
+    await Promise.allSettled(this.#searches.values());
+  }
+  #droppedFrom(offered) {
+    return [...this.#known].filter((model) => !offered.includes(model));
+  }
+  async #search(model, first) {
+    let offered = first;
+    const inDoubt = () => offered === null || this.#known.has(model) || this.#droppedFrom(offered).length > 0;
+    for (const [reading, pause] of this.#pauses.entries()) {
+      if (reading >= UNKNOWN_NAME_READINGS && !inDoubt()) break;
+      await sleep2(pause, void 0, { signal: this.#closing.signal }).catch(() => {
+        throw new EngineShutdownError("agy");
+      });
+      offered = await this.#readList();
+      if (this.#closing.signal.aborted) throw new EngineShutdownError("agy");
+      if (offered?.includes(model) === true) return;
+    }
+    if (offered === null || inDoubt()) throw this.omission(model, offered);
+    throw new InvalidAgentOptionValueError(
+      "model",
+      model,
+      `one of ${offered.join(" | ")} (the models agy lists; the effort is set apart from the model, so a name carries no level)`
+    );
+  }
+};
+
 // src/agy-server-log.ts
 import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
 import path23 from "node:path";
@@ -29113,6 +29208,7 @@ function noticeWords(notice) {
 }
 var BLANK_MESSAGE = " ";
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
+var MODEL_SEARCHES = 3;
 var AGY_AUTHENTICATION_REQUIRED = -32e3;
 var AGY_INVALID_PARAMS = -32602;
 var AGY_WRAPPER_RESERVE_BYTES = 4096;
@@ -29193,15 +29289,24 @@ var AgyWorker = class _AgyWorker {
    * Rejects with `AgySubstrateRefusedError` where agy could not start, has
    * no sign-in or opened no session, with its `AgyProviderUnreachableError`
    * where an outage kept agy from renewing its sign-in, or where a setting
-   * was asked for and agy has no model list, and with `InvalidAgentOptionValueError`
-   * for a model agy does not list or a level the model does not offer, and
+   * was asked for and agy has no model list or one that leaves out a model
+   * it may serve (`AgyModelListing`), and with `InvalidAgentOptionValueError`
+   * for a model agy does not serve or a level the model does not offer, and
    * with `CapabilityStripUnsupportedError` where agy did not load the
    * worker's strip;
    * every rejection stops the process first.
    */
   static async open(launch, settings) {
     try {
-      return await _AgyWorker.#openSignedIn(launch, settings);
+      for (let searches = 0; ; searches += 1) {
+        try {
+          return await _AgyWorker.#openSignedIn(launch, settings);
+        } catch (error) {
+          if (!(error instanceof ModelNotListedError)) throw error;
+          if (searches === MODEL_SEARCHES) throw launch.models.omission(error.model, error.offered);
+          await launch.models.appears(error.model, error.offered, settings.signal);
+        }
+      }
     } catch (error) {
       settings.guard?.close();
       throw error;
@@ -29231,9 +29336,15 @@ var AgyWorker = class _AgyWorker {
     } catch (error) {
       if (!foundNoSignIn(error)) throw error;
     }
-    const worker = await _AgyWorker.#start(launch, settings, local);
-    launch.signIn.needsLocalSession = true;
-    return worker;
+    if (settings.signal?.aborted === true) throw new EngineShutdownError("agy");
+    try {
+      const worker = await _AgyWorker.#start(launch, settings, local);
+      launch.signIn.needsLocalSession = true;
+      return worker;
+    } catch (error) {
+      if (error instanceof ModelNotListedError) launch.signIn.needsLocalSession = true;
+      throw error;
+    }
   }
   /** Starts the server under `env` and readies its session; every rejection stops the process first. */
   static async #start(launch, settings, env) {
@@ -29265,6 +29376,7 @@ var AgyWorker = class _AgyWorker {
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
       if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
+      if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation) => agyConversationRecordPath(env, settings.cwd, conversation);
       return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
@@ -29272,7 +29384,7 @@ var AgyWorker = class _AgyWorker {
       });
     } catch (error) {
       await client.close();
-      if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
+      if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
       const log = new AgyServerLog(agyHome(env, settings.cwd), client.pid);
       if (signInRefused || error instanceof AcpRequestTimeoutError) {
@@ -29359,6 +29471,15 @@ function withoutSshVariables(env) {
 function foundNoSignIn(error) {
   return error instanceof AgySubstrateRefusedError && !(error instanceof AgyProviderUnreachableError) && error.cause instanceof AcpRequestError && error.cause.code === AGY_AUTHENTICATION_REQUIRED;
 }
+var ModelNotListedError = class extends Error {
+  constructor(model, offered) {
+    super(`agy did not list ${model}`);
+    this.model = model;
+    this.offered = offered;
+  }
+  model;
+  offered;
+};
 function refusal(detail, cause) {
   const reason = cause instanceof Error ? cause.message : String(cause);
   const refused2 = new AgySubstrateRefusedError(`${detail}: ${reason}`, cause instanceof Error ? cause : void 0);
@@ -29392,6 +29513,8 @@ async function readPromptSurface(launch, { cwd, customisation, workspaces, env, 
   try {
     const worker = await AgyWorker.open({
       ...launch,
+      // The stand-in's list says nothing of what the provider serves.
+      models: new AgyModelListing(async () => null),
       env: { ...launch.env, ...env, AGY_LLM_GATEWAY_URL: provider.origin, AGY_LLM_GATEWAY_API_KEY: "stand-in", AGY_LLM_GATEWAY_MODELS: "gemini-4-hydrogen" }
     }, { cwd, customisation, workspaces });
     const abort = () => {
@@ -29416,13 +29539,7 @@ async function applySettings(session, settings) {
   }
   if (settings.model !== void 0) {
     const offered = session.model?.values ?? [];
-    if (!offered.includes(settings.model)) {
-      throw new InvalidAgentOptionValueError(
-        "model",
-        settings.model,
-        `one of ${offered.join(" | ")} (the models agy lists; the effort is set apart from the model, so a name carries no level)`
-      );
-    }
+    if (!offered.includes(settings.model)) throw new ModelNotListedError(settings.model, offered);
     try {
       await session.setModel(settings.model);
     } catch (error) {
@@ -29485,6 +29602,18 @@ async function readCatalogue(launch, cwd) {
   } finally {
     await worker.close();
   }
+}
+async function readModelList(launch, cwd) {
+  let worker;
+  try {
+    worker = await AgyWorker.open(launch, { cwd });
+  } catch (error) {
+    if (error instanceof AgyProviderUnreachableError) return null;
+    throw error;
+  }
+  const offered = worker.session.model?.values ?? null;
+  await worker.close();
+  return offered;
 }
 function trackCommand(commands, { name, toolCallId, status }) {
   if (typeof toolCallId !== "string") return;
@@ -29944,6 +30073,8 @@ var AgyEngineInvocation = class {
   /** The attempt in flight's worker, for a close that cuts it short. */
   #worker = null;
   #closed = false;
+  /** Aborted at the close, which a worker waiting for its model to be listed must not hold up. */
+  #closing = new AbortController();
   #settlement = null;
   constructor(options) {
     this.#options = options;
@@ -29964,7 +30095,7 @@ var AgyEngineInvocation = class {
     const unsent = unsentOversizedMessage(sent.message);
     if (unsent !== null) return unsent;
     if (this.#closed) throw new EngineShutdownError("agy");
-    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options));
+    const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, options, this.#closing.signal));
     this.#worker = worker;
     try {
       if (this.#closed) throw new EngineShutdownError("agy");
@@ -29983,6 +30114,7 @@ var AgyEngineInvocation = class {
   async close() {
     if (this.#closed) return;
     this.#closed = true;
+    this.#closing.abort();
     try {
       await this.#worker?.close();
       await this.#settlement?.catch(() => void 0);
@@ -29992,9 +30124,10 @@ var AgyEngineInvocation = class {
     }
   }
 };
-async function workerSettings(cwd, options) {
+async function workerSettings(cwd, options, signal) {
   return {
     cwd,
+    signal,
     ...options.model !== void 0 ? { model: options.model } : {},
     ...options.effort !== void 0 ? { effort: options.effort } : {},
     ...await strippedBy(options)
@@ -30019,6 +30152,8 @@ var AgyWorkerSession = class {
   #lost = null;
   #lostExit = null;
   #closed = false;
+  /** Aborted at the close, which a worker waiting for its model to be listed must not hold up. */
+  #closing = new AbortController();
   constructor(options) {
     this.#options = options;
   }
@@ -30117,7 +30252,7 @@ ${message}`;
     if (this.#worker !== null) return Promise.resolve(this.#worker);
     this.#opening ??= (async () => {
       try {
-        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options));
+        const worker = await AgyWorker.open(this.#options.launch, await workerSettings(this.#options.cwd, this.#options.options, this.#closing.signal));
         if (this.#closed) {
           await worker.close();
           throw new EngineShutdownError("agy");
@@ -30154,6 +30289,7 @@ ${message}`;
   async close() {
     if (this.#closed) return;
     this.#closed = true;
+    this.#closing.abort();
     try {
       await this.#opening?.catch(() => void 0);
       await this.#worker?.close();
@@ -30202,6 +30338,7 @@ var AgyEngineAdapter = class {
         return readEnvironment();
       },
       commands: options.commands ?? new CommandContainment(new NoWorkerScopes()),
+      models: new AgyModelListing(() => readModelList(this.#launch, this.#cwd), options.modelRelistPausesMs),
       signIn: { needsLocalSession: false },
       clientInfo: options.clientInfo ?? { name: "ensemble-workflows", version: "0" },
       ...options.requestTimeoutMs !== void 0 ? { requestTimeoutMs: options.requestTimeoutMs } : {},
@@ -30224,13 +30361,21 @@ var AgyEngineAdapter = class {
   /**
    * agy's own account of a model's levels: read once per adapter from a
    * session that is never prompted, and read again after a failed reading.
-   * Null where agy cannot be read or does not list the model.
+   * A model its list leaves out is looked for as a worker's own would be
+   * (`AgyModelListing`), so a list short for a moment is not kept. Null
+   * where agy cannot be read or does not list the model.
    */
   async effortReport(model) {
     if (this.#closed) return null;
     let catalogue;
     try {
       catalogue = await this.#readCatalogue();
+      for (let searches = 0; model !== void 0 && !catalogue.levels.has(model) && searches < MODEL_SEARCHES; searches += 1) {
+        const short = this.#catalogue;
+        await this.#launch.models.appears(model, [...catalogue.levels.keys()]);
+        if (this.#catalogue === short) this.#catalogue = null;
+        catalogue = await this.#readCatalogue();
+      }
     } catch {
       return null;
     }
@@ -30279,6 +30424,7 @@ var AgyEngineAdapter = class {
     this.#scheduler.close(new EngineShutdownError(this.name));
     this.#strips.abort();
     await Promise.allSettled([
+      this.#launch.models.close(),
       ...[...this.#invocations].map((invocation) => invocation.close()),
       ...[...this.#sessions].map((session) => session.close()),
       this.#catalogue?.catch(() => void 0)

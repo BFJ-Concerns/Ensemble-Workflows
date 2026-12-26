@@ -673,7 +673,8 @@ export class AgySubstrateRefusedError extends SubstrateRefusedError {
  * answering with errors, when agy tried to renew it, or it opened a session with no model to run on, having failed
  * to fetch its model list: the provider is out of reach, or answers with an
  * error, and agy does not say which. The call then asked for a model or a
- * level, which cannot be set or judged without the list.
+ * level, which cannot be set or judged without the list. Or that list left
+ * out the model asked for, and is known to be short (`AgyModelListing`).
  */
 export class AgyProviderUnreachableError extends AgySubstrateRefusedError {}
 

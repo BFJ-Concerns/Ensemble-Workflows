@@ -57,6 +57,7 @@ interface AgentScript {
   afterReply?: Record<string, unknown>[];
   onCancel?: Record<string, unknown>[];
   launches?: string;
+  modelLists?: { lists: string[][]; opened: string };
   keyringSignIn?: true | "unanswered";
 }
 
@@ -68,6 +69,9 @@ const say = (text: string) => ({ update: { sessionUpdate: "agent_message_chunk",
 const write = (messageId: string, text: string) => ({ update: { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } } });
 const tool = (toolCallId: string): Record<string, unknown> => ({ update: { sessionUpdate: "tool_call", toolCallId, title: "run", kind: "execute", status: "pending" } });
 const ECHO = { echo: true };
+
+/** Six readings, as the engine makes, without its waits. */
+const RELIST_PAUSES = [1, 1, 1, 1, 1, 1];
 
 /** A directory holding an `agy` that runs the scripted agent, removed when the test ends. */
 async function scriptedAgy(t: TestContext): Promise<{ bin: string; dir: string }> {
@@ -83,7 +87,7 @@ async function scriptedAdapter(t: TestContext, script: AgentScript, events: unkn
   const { bin, dir } = await scriptedAgy(t);
   const commands = new CommandContainment(new NoWorkerScopes());
   const adapter = new AgyEngineAdapter({
-    bin, cwd: dir, commands, stripLoadTimeoutMs: 1_000,
+    bin, cwd: dir, commands, stripLoadTimeoutMs: 1_000, modelRelistPausesMs: RELIST_PAUSES,
     // agy keeps its record of a conversation under HOME; the test's directory holds it.
     workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir, ...workerEnv },
     onEvent: (event) => events.push(event)
@@ -241,6 +245,102 @@ test("a model agy does not list is refused before any prompt, naming the models 
     (error: unknown) => error instanceof InvalidAgentOptionValueError &&
       /tiered-model \| single-level-model \| gpt-oss-120b-medium/.test(error.message) && /a name carries no level/.test(error.message)
   );
+});
+
+const WHOLE = ["tiered-model", "single-level-model", "gpt-oss-120b-medium"];
+const SHORT = ["single-level-model"];
+
+/** An agy whose sessions list these models in turn, beside a codex to fall back on, and how many sessions it has opened. */
+async function listingAgy(t: TestContext, lists: string[][]) {
+  const { dir } = await scriptedAgy(t);
+  const opened = path.join(dir, "opened");
+  const { adapter } = await scriptedAdapter(t, { modelLists: { lists, opened }, turns: [[say("done")]] });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
+  t.after(() => runtime.close());
+  return { adapter, runtime, sessions: async () => (await readFile(opened, "utf8")).length };
+}
+const FROM_CODEX = { fallback: [{ engine: "codex" as const, model: "m" }] };
+
+test("a model missing from one agy session's list is waited for, and the call runs on it", async (t) => {
+  const { runtime, sessions } = await listingAgy(t, [SHORT, SHORT, WHOLE]);
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model", ...FROM_CODEX }), "done");
+  assert.equal(runtime.lastAgentRecord()?.resolvedModel, "tiered-model");
+  assert.equal(await sessions(), 4, "the call's own, two readings, and the worker that ran");
+});
+
+test("a level is clamped by the list agy gives once a model missing from it is back", async (t) => {
+  const { runtime } = await listingAgy(t, [SHORT, SHORT, WHOLE]);
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model", effort: "max" }), "done");
+  assert.equal(runtime.lastAgentRecord()?.resolvedEffort, "high");
+});
+
+test("a model that comes and goes from agy's list is still found, and its level clamped", async (t) => {
+  const { runtime } = await listingAgy(t, [SHORT, WHOLE, SHORT, WHOLE, WHOLE, SHORT, WHOLE, SHORT, WHOLE]);
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model", effort: "max" }), "done");
+  assert.equal(runtime.lastAgentRecord()?.resolvedEffort, "high");
+});
+
+test("a held agy session waits for its model to be listed", async (t) => {
+  const { runtime } = await listingAgy(t, [SHORT, WHOLE]);
+  const session = runtime.createWorkerSession({ engine: "agy", model: "tiered-model" });
+  assert.equal(await session.send("go"), "done");
+  await session.close();
+});
+
+test("a model agy listed earlier in the run and then leaves out is an availability failure, and the chain moves on", async (t) => {
+  const { runtime, sessions } = await listingAgy(t, [WHOLE, SHORT]);
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model" }), "done");
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model", ...FROM_CODEX }), "from codex");
+  const attempt = runtime.lastAgentRecord()?.attempts[0];
+  assert.equal(attempt?.failure?.kind, "AgyProviderUnreachableError");
+  assert.deepEqual(attempt.classification, { class: "availability", rule: "agy.provider-unreachable" });
+  assert.match(attempt.failure.message, /leaves out "tiered-model", which it listed earlier in this run; it now offers single-level-model$/);
+  const before = await sessions();
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "tiered-model", ...FROM_CODEX }), "from codex");
+  assert.equal(await sessions(), before + 1, "a call that meets the same omission straight after does not wait it out again");
+});
+
+test("a name agy never listed is not called misspelt while its list is short", async (t) => {
+  const { runtime } = await listingAgy(t, [WHOLE, SHORT]);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "done");
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "unseen-model", ...FROM_CODEX }), "from codex");
+  assert.match(runtime.lastAgentRecord()?.attempts[0]?.failure?.message ?? "",
+    /leaves out "unseen-model", and is short of models it listed earlier in this run \(tiered-model \| gpt-oss-120b-medium\)/);
+});
+
+test("a name refused as misspelt is one agy serves once a later session lists it", async (t) => {
+  const { runtime } = await listingAgy(t, [SHORT, SHORT, SHORT, SHORT, SHORT, WHOLE, SHORT]);
+  const call = () => runtime.agent("go", { engine: "agy", model: "tiered-model", ...FROM_CODEX });
+  await assert.rejects(call(), InvalidAgentOptionValueError);
+  assert.equal(await runtime.agent("go", { engine: "agy" }), "done");
+  assert.equal(await call(), "from codex");
+  assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "AgyProviderUnreachableError");
+});
+
+test("calls that misspell a model together share one search, and a later one is refused on its own list", async (t) => {
+  const { runtime, sessions } = await listingAgy(t, [WHOLE]);
+  const misspelt = () => assert.rejects(runtime.agent("go", { engine: "agy", model: "tierd-model", ...FROM_CODEX }), InvalidAgentOptionValueError);
+  await Promise.all([misspelt(), misspelt(), misspelt()]);
+  assert.equal(await sessions(), 3 + 4);
+  await misspelt();
+  assert.equal(await sessions(), 3 + 4 + 1);
+});
+
+test("closing agy, or one call on it, ends a wait for a missing model at once", async (t) => {
+  for (const closes of ["adapter", "invocation"] as const) {
+    const { bin, dir } = await scriptedAgy(t);
+    const opened = path.join(dir, "opened");
+    const adapter = new AgyEngineAdapter({
+      bin, cwd: dir, modelRelistPausesMs: [600_000],
+      workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify({ modelLists: { lists: [SHORT], opened } }), HOME: dir }
+    });
+    t.after(() => adapter.close());
+    const invocation = adapter.createInvocation("go", { cwd: dir, model: "tiered-model" });
+    const ended = assert.rejects(invocation.runAttempt({ attempt: 1 }), EngineShutdownError);
+    while (!existsSync(opened)) await new Promise((resolve) => setTimeout(resolve, 10));
+    await (closes === "adapter" ? adapter.close() : invocation.close?.());
+    await ended;
+  }
 });
 
 test("a level asked of a model that offers none is refused before any prompt", async (t) => {

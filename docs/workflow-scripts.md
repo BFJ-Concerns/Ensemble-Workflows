@@ -1908,8 +1908,15 @@ variables, and agy then looks in the keyring too. The rest of the run's agy
 workers start without them, so commands those workers run do not see them
 either. `SSH_AUTH_SOCK` is always passed on.
 
-- **Before any prompt:** a model agy does not list is an
-  `InvalidAgentOptionValueError` naming what agy offers. agy is asked only as
+- **Before any prompt:** agy's list can leave out a model it serves for some
+  seconds. Where the model a call names is missing, Ensemble reads the list
+  again in fresh sessions that it never prompts, and starts the worker once
+  the model is there. A name still missing after four readings, about 20
+  seconds, is an `InvalidAgentOptionValueError` naming what agy offers.
+  Where agy listed that model earlier in the run, or its list is short of
+  another model it listed earlier, the readings go on for about a minute in
+  all, and the call is then refused as an `AgyProviderUnreachableError`,
+  below. agy is asked only as
   the worker opens, so it throws where the call has had no worker; on a
   fallback entry reached after an earlier entry had one, it is a failed attempt
   and the call resolves `null`. A server that

@@ -9,7 +9,7 @@
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
-//     keyringSignIn?: true | "unanswered",
+//     modelLists?: { lists: name[][], opened: path }, keyringSignIn?: true | "unanswered",
 //     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
 //     unhooked?: number[], unhookedOnce?: path, keepsNoRecord?: true,
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
@@ -23,6 +23,9 @@
 // With modelListOnce, a session opened before that file exists offers neither
 // a model nor a level, as agy 1.6.3's does where it could not fetch its model
 // list.
+// With `modelLists`, the nth session opened across processes, counted in the
+// file `opened`, lists only the models of the nth list, the last serving the
+// rest, and refuses to be set to any other.
 // `keyringSignIn` is a sign-in only the desktop's keyring holds: as agy 1.6.4
 // does, a server started under an SSH variable reads its token file alone and
 // so refuses its session. An `unanswered` keyring leaves any server signed out.
@@ -214,6 +217,14 @@ const frame = (value) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
 const send = (value) => process.stdout.write(frame(value));
 const update = (sessionId, body) => frame({ method: "session/update", params: { sessionId, update: body } });
 
+/** The models the session being opened lists. */
+function listedModels() {
+  if (script.modelLists === undefined) return Object.keys(LEVELS);
+  const { lists, opened } = script.modelLists;
+  appendFileSync(opened, ".");
+  return lists[Math.min(readFileSync(opened, "utf8").length, lists.length) - 1];
+}
+
 function configOptions(session) {
   const select = (id, currentValue, values) => ({
     id, name: id, category: id, type: "select", currentValue, options: values.map((value) => ({ value, name: value }))
@@ -221,14 +232,14 @@ function configOptions(session) {
   if (script.modelListOnce !== undefined && !existsSync(script.modelListOnce)) return [select("mode", "default", ["default", "plan"])];
   const levels = LEVELS[session.model];
   return [
-    select("model", session.model, Object.keys(LEVELS)),
+    select("model", session.model, session.offered),
     ...(levels.length > 0 ? [select("thought_level", session.level, levels)] : []),
     select("mode", "default", ["default", "plan"])
   ];
 }
 
 function setConfigOption(id, session, { configId, value }) {
-  if (configId === "model" && value in LEVELS) {
+  if (configId === "model" && session.offered.includes(value)) {
     session.model = value;
     session.level = LEVELS[value].includes(session.level) ? session.level : LEVELS[value].at(-1);
   } else if (configId === "model") {
@@ -367,7 +378,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     // agy names a session by a UUID; with a record, ids differ across agents as agy's do.
     const sessionId = !keepsRecord ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`;
-    const session = { model: "tiered-model", level: "high", cancelled: undefined };
+    const session = { model: "tiered-model", level: "high", cancelled: undefined, offered: listedModels() };
     sessions.set(sessionId, session);
     // One write, so the update can reach the client in the same read as the reply.
     return process.stdout.write(

@@ -20804,13 +20804,52 @@ var PLACES_MENTION = new RegExp(
   `^\\W*(?:(?:is|was|appears?|appeared|found|mentioned|quoted) )*(?:in|within|from) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b`,
   "i"
 );
-var ERROR_FIELD = /(["'])(?:message|msg|error|error_description|detail|title|code|type|status)\1\s*:\s*("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))/gs;
+var ERROR_FIELDS = /* @__PURE__ */ new Set([
+  "message",
+  "msg",
+  "error",
+  "errors",
+  "error_description",
+  "detail",
+  "details",
+  "title",
+  "code",
+  "type",
+  "status"
+]);
+var ERROR_HOLDERS = /* @__PURE__ */ new Set(["error", "errors", "detail", "details", "cause", "data", "response"]);
+var RESPONSE_TOKEN = /("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))(\s*:)?|[{}[\],]/gs;
+function errorFieldsOf(response) {
+  const values = [];
+  const open4 = [];
+  let field = null;
+  for (const [token, string, colon] of response.matchAll(RESPONSE_TOKEN)) {
+    const within = open4.at(-1);
+    if (string !== void 0) {
+      const value = unquoted(string);
+      const name = field ?? within?.list ?? null;
+      if (colon !== void 0) field = value;
+      else if (within?.counts === true && name !== null && ERROR_FIELDS.has(name)) values.push(value);
+    } else if (token === "{" || token === "[") {
+      const under = field ?? within?.list ?? null;
+      open4.push({ list: token === "[" ? under : null, counts: within === void 0 || within.counts && (under === null || ERROR_HOLDERS.has(under)) });
+      field = null;
+    } else {
+      if (token !== ",") open4.pop();
+      field = null;
+    }
+  }
+  return values;
+}
+function unquoted(string) {
+  return string.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n").replace(/\\(["'\\/])/g, "$1");
+}
 function saysOutright(text, pattern) {
-  const unquoted2 = text.replace(QUOTATION, (quotation) => '"'.repeat(quotation.length));
-  if (unquoted2.split(SENTENCE_END).some((sentence) => saysIn(sentence, pattern))) return true;
-  const response = unquoted2.indexOf("{");
-  if (response === -1 || INTRODUCES_MENTION.test(unquoted2.slice(0, response))) return false;
-  return [...text.slice(response).matchAll(ERROR_FIELD)].some(([, , value = ""]) => saysOutright(value.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n").replace(/\\(["'\\/])/g, "$1"), pattern));
+  const blanked = text.replace(QUOTATION, (quotation) => '"'.repeat(quotation.length));
+  if (blanked.split(SENTENCE_END).some((sentence) => saysIn(sentence, pattern))) return true;
+  const response = blanked.indexOf("{");
+  if (response === -1 || INTRODUCES_MENTION.test(blanked.slice(0, response))) return false;
+  return errorFieldsOf(text.slice(response)).some((value) => saysOutright(value, pattern));
 }
 function saysIn(sentence, pattern) {
   const said = pattern.exec(sentence);
@@ -20829,7 +20868,7 @@ function reportsCredentialRefused(messages) {
   return messages.some((message) => saysOutright(message, REPORTED_REFUSAL));
 }
 var REPORTED_REFUSAL = new RegExp([
-  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b`,
+  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b(?: Unauthorized)?`,
   String.raw`\b401 Unauthorized\b`,
   "Missing bearer or basic authentication",
   String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
@@ -20886,7 +20925,7 @@ var LABEL = new RegExp("^(?:" + [
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:(?:opencode|zcode) run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 function sentencesOf(text) {
@@ -31225,11 +31264,11 @@ var REJECTED_DOCUMENT = /\bsource=("(?:[^"\\]|\\.)*"|\S+) path=\$ kind=\S+ actio
 function passedOverConfigurations(log) {
   const sources = log.split(/\r?\n/).flatMap((line) => {
     const source = REJECTED_DOCUMENT.exec(line)?.[1];
-    return source === void 0 ? [] : [unquoted(source)];
+    return source === void 0 ? [] : [unquoted2(source)];
   });
   return [...new Set(sources)];
 }
-function unquoted(value) {
+function unquoted2(value) {
   if (!value.startsWith('"')) return value;
   try {
     return String(JSON.parse(value));

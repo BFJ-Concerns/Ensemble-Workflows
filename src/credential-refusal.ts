@@ -32,7 +32,7 @@ export function reportsCredentialRefused(messages: readonly string[]): boolean {
 
 /** A key that is missing a permission is not a missing key. */
 const REPORTED_REFUSAL = new RegExp([
-  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b`,
+  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b(?: Unauthorized)?`,
   String.raw`\b401 Unauthorized\b`,
   "Missing bearer or basic authentication",
   String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
@@ -113,7 +113,7 @@ const LABEL = new RegExp("^(?:" + [
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:(?:opencode|zcode) run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 

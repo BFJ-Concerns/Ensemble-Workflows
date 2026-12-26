@@ -646,8 +646,9 @@ test("a missing or refused credential an engine reports with no status is an aut
     // Codex 0.177.1's.
     "Gateway OAuth authentication failed; check the gateway configuration and credential store.", "stream error: unexpected status 401 Unauthorized",
     // Statuses in words, and responses passed on inside them, whole or not.
-    "Invalid API key", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
+    "Invalid API key", "Missing API key", "Your access token has expired", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
     'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}', 'upstream: {"error":{"message":"Invalid API key',
+    '{"errors":["Invalid API key"]}', '{"name":"ProviderAuthError","data":{"message":"Invalid API key"}}', '{"error":{"input":{"message":"x"},"message":"Invalid API key"}}',
     '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}', "Error code: 401 - {'error': {'message': 'Invalid API key'}}",
     JSON.stringify({ error: { message: JSON.stringify({ error: { message: "Invalid API key" } }) } }),
     "Failed to send the prompt: HTTP 401", "Error message: access denied: Invalid API key"
@@ -666,9 +667,12 @@ test("a missing or refused credential an engine reports with no status is an aut
 
 test("a credential's refusal that is quoted, or that the sentence places in the prompt, is no refusal without a status either", () => {
   for (const said of [
-    'Prompt refused: "OpenAI API key is missing"', "Prompt rejected: HTTP 401", "Content blocked: it quotes Invalid API key", "HTTP 401 appears in your prompt",
+    'Prompt refused: "OpenAI API key is missing"', "Prompt rejected: HTTP 401", "Content blocked: it quotes Invalid API key", "HTTP 401 appears in your prompt", "HTTP 401 Unauthorized appears in your prompt",
     "The API key is missing the required permissions", "OpenAI API key is missing a scope", 'Prompt refused: {"message":"Invalid API key"}',
     'Refused: `{"message":"Invalid API key"}`', '{"error":{"message":"bad value","input":"Invalid API key"}}',
+    // What a validation error repeats of the request.
+    '{"error":{"message":"Invalid request","input":{"message":"Invalid API key"}}}', '{"error":{"message":"bad","input":{"error":{"code":"invalid_api_key"}}}}',
+    '{"detail":[{"msg":"Field required","type":"missing","input":[{"message":"Invalid API key"}]}]}', "{'error': {'message': 'bad', 'input': {'message': 'Invalid API key'}}}",
     'Unknown model "invalid_api_key" for provider "gateway".'
   ]) {
     for (const engine of ENGINES) {

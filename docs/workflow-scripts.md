@@ -727,7 +727,10 @@ is an availability failure, so a remaining fallback entry runs instead.
   NanoGPT listing that timed out, say); that listing still serves, and serves
   the rest of the run: Ensemble reads the listing once per run, so a provider
   that did not answer costs that wait once. It is read again only to learn why
-  zcode called a run's provider or model unknown.
+  zcode called a run's provider or model unknown, bounded by the attempt's
+  remaining `timeoutMs` when set; a provider listing failure from a server
+  error (`HTTP 5xx` or `408`), rate limit (`HTTP 429`), timeout, failed
+  request, or `HTTP 401` is classified as availability.
 - A `zcode` or `opencode` command that cannot be started (its executable
   gone or not executable, or the system refusing the spawn), or an `opencode`
   whose `--version` fails, is refused as its substrate

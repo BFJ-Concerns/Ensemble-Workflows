@@ -1245,7 +1245,10 @@ The fields present throughout a record's lifetime are:
   provider` diagnostics use kind `model-not-found` and rule
   `<engine>.model-not-found`. zcode also calls a provider unknown where it could
   not list it, so one whose listing was refused with an HTTP 401 is a
-  credential failure. Both keep the engine's
+  credential failure, and one whose listing failed with a server error
+  (HTTP 5xx or 408), rate limit (HTTP 429), timeout or failed request is an
+  availability failure (`zcode.provider-internal-error`, `zcode.rate-limit`
+  or `zcode.provider-unreachable`). Both keep the engine's
   diagnostic and add a recovery step to `failure.message`, which for a
   refused credential names any
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
@@ -1390,14 +1393,14 @@ on the same target.
 | `opencode.run-error` | `unclassified` | `opencode run` exited in error for any other reason |
 | `zcode.substrate-refused` | `availability` | The installed `zcode` could not be run, or lacks per-run model selection or its model listing; *pre-spawn* |
 | `zcode.worker-dead` | `availability` | The run's process ended without zcode's closing `result` line — killed by a signal, or crashed past zcode's own handling (kind `zcode-worker-lost`) |
-| `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries |
+| `zcode.rate-limit` | `availability` | The turn failed on a rate limit (`turn.failed` reason `rate_limited` or code `model_rate_limited`) after zcode's own retries, or zcode called the provider or model unknown and `zcode models` shows that provider's listing was rate-limited (`HTTP 429`) |
 | `zcode.overloaded` | `availability` | The turn failed with the provider overloaded (reason `provider_overloaded`) |
-| `zcode.provider-internal-error` | `availability` | The turn failed on a provider server error (reason `server_error`) |
-| `zcode.provider-unreachable` | `availability` | The turn failed on a network error (reason `network_error`) |
+| `zcode.provider-internal-error` | `availability` | The turn failed on a provider server error (reason `server_error`), or zcode called the provider or model unknown and `zcode models` shows that provider's listing failed with a server error (`HTTP 5xx` or `HTTP 408`) |
+| `zcode.provider-unreachable` | `availability` | The turn failed on a network error (reason `network_error`), or zcode called the provider or model unknown and `zcode models` shows that provider's listing timed out or its request failed |
 | `zcode.authentication-failure` | `availability` | The provider refused its credentials, or none were configured (reason `auth_failed`, or code `model_request_auth_missing`), or zcode called the provider or model unknown and `zcode models` shows that provider's listing refused with an HTTP 401; kind `authentication-failure`, its message naming the step that mends it |
 | `zcode.provider-not-configured` | `availability` | The provider has no usable configuration in ZCode |
 | `zcode.quota` | `availability` | The provider reported its quota exhausted (code `insufficient_quota`) |
-| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model. Where `zcode models` gives a reason for having no listing of the provider, such as `HTTP 502`, the message ends with it; an `HTTP 401` is `zcode.authentication-failure` |
+| `zcode.model-not-found` | `unclassified` | zcode lists no such provider or model. Where `zcode models` gives another reason for having no listing of the provider, such as `HTTP 404`, the message ends with it; `HTTP 401` is `zcode.authentication-failure`, `HTTP 429` is `zcode.rate-limit`, `HTTP 5xx` and `HTTP 408` are `zcode.provider-internal-error`, and a timeout or failed request is `zcode.provider-unreachable` |
 | `zcode.no-model-request` | `unclassified` | The run finished without asking a model for anything, as when a `UserPromptSubmit` hook blocks the prompt (kind `zcode-no-model-request`, its message giving the hook's reason) |
 | `zcode.run-error` | `unclassified` | The run failed for any other reason zcode gave |
 | `zcode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |

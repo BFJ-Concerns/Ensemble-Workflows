@@ -452,14 +452,38 @@ export function isZCodeUnlistedRefusal(message: string): boolean {
 }
 
 /**
+ * The availability rule for a zcode run refused as unlisted whose provider
+ * could not be listed (`diagnostics.zcode.listing_failure`). zcode has no
+ * models for a provider whose listing failed, so it calls one unknown; the
+ * listing failure's HTTP status or transport reason says whether the
+ * provider itself was unavailable or refused credentials.
+ */
+function zcodeListingFailureRule(message: string, diagnostics: JsonObject | undefined): string | undefined {
+  if (!isZCodeUnlistedRefusal(message)) return undefined;
+  const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
+  if (typeof reason !== "string") return undefined;
+  const http = /^HTTP (\d{3})\b/.exec(reason);
+  if (http !== null) {
+    const status = Number(http[1]);
+    if (status === 401) return "zcode.authentication-failure";
+    if (status === 429) return "zcode.rate-limit";
+    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
+    return undefined;
+  }
+  if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
+    return "zcode.provider-unreachable";
+  }
+  return undefined;
+}
+
+/**
  * Whether zcode reported a missing or rejected credential: in its
  * `turn.failed`, or, for a run it refused as unlisted, in the 401 that
- * failed the provider's own listing. zcode has no models for a provider
- * whose listing failed, so it calls a refused one unknown.
+ * failed the provider's own listing.
  */
 function isZCodeCredentialFailure(message: string, diagnostics: JsonObject | undefined): boolean {
-  if (isZCodeUnlistedRefusal(message)) {
-    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
+    return true;
   }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
@@ -481,13 +505,14 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 
-function classifyZCodeFailure(kind: string, diagnostics: JsonObject | undefined): FailureClassification {
+function classifyZCodeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
   if (kind === "zcode-run-error") {
     const turnError = objectField(diagnostics?.zcode, "turn_error");
     const reason = objectField(turnError, "reason");
     const code = objectField(turnError, "code");
     const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : undefined) ??
-      (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : undefined);
+      (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : undefined) ??
+      zcodeListingFailureRule(message, diagnostics);
     if (rule !== undefined) {
       return { class: "availability", rule };
     }
@@ -638,7 +663,7 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "agy":
       return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     case "zcode":
-      return classifyZCodeFailure(kind, evidence.diagnostics);
+      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
   }
 }
 

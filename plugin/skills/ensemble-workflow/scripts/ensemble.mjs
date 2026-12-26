@@ -20993,9 +20993,26 @@ var ZCODE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
 function isZCodeUnlistedRefusal(message) {
   return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
 }
+function zcodeListingFailureRule(message, diagnostics) {
+  if (!isZCodeUnlistedRefusal(message)) return void 0;
+  const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
+  if (typeof reason !== "string") return void 0;
+  const http = /^HTTP (\d{3})\b/.exec(reason);
+  if (http !== null) {
+    const status = Number(http[1]);
+    if (status === 401) return "zcode.authentication-failure";
+    if (status === 429) return "zcode.rate-limit";
+    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
+    return void 0;
+  }
+  if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
+    return "zcode.provider-unreachable";
+  }
+  return void 0;
+}
 function isZCodeCredentialFailure(message, diagnostics) {
-  if (isZCodeUnlistedRefusal(message)) {
-    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
+    return true;
   }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
@@ -21014,12 +21031,12 @@ var ZCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
-function classifyZCodeFailure(kind, diagnostics) {
+function classifyZCodeFailure({ kind, message }, diagnostics) {
   if (kind === "zcode-run-error") {
     const turnError = objectField(diagnostics?.zcode, "turn_error");
     const reason = objectField(turnError, "reason");
     const code = objectField(turnError, "code");
-    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : void 0) ?? (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : void 0);
+    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : void 0) ?? (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : void 0) ?? zcodeListingFailureRule(message, diagnostics);
     if (rule !== void 0) {
       return { class: "availability", rule };
     }
@@ -21126,7 +21143,7 @@ function classifyAttemptFailure(evidence) {
     case "agy":
       return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     case "zcode":
-      return classifyZCodeFailure(kind, evidence.diagnostics);
+      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
   }
 }
 function openCodeProviderRule(evidence) {
@@ -32643,6 +32660,7 @@ ${later}`;
 
 // src/zcode-engine.ts
 import { randomUUID as randomUUID10 } from "node:crypto";
+var INSPECT_TIMEOUT_MS = 6e4;
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -32676,7 +32694,7 @@ var ZCodeCliRunner = class {
       watchLine: watchZCodeLine
     });
   }
-  async inspect(args, signal) {
+  async inspect(args, signal, timeoutMs = INSPECT_TIMEOUT_MS) {
     return runStreamedCommand({
       label: `zcode ${args[0] ?? ""}`.trim(),
       file: this.bin,
@@ -32684,7 +32702,7 @@ var ZCodeCliRunner = class {
       cwd: process.cwd(),
       env: this.#env,
       commands: this.#commands,
-      timeoutMs: 6e4,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal
     });
@@ -32910,11 +32928,11 @@ ${help.stderr}`;
   }
   return usage2;
 }
-async function readZCodeListing(runner, signal) {
+async function readZCodeListing(runner, signal, timeoutMs) {
   signal.throwIfAborted();
   let listed;
   try {
-    listed = await runner.inspect(["models"], signal);
+    listed = await runner.inspect(["models"], signal, timeoutMs);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof SubstrateRefusedError)) throw error;
@@ -33106,12 +33124,21 @@ function supportedLevelsOfRefusal(message) {
   const levels2 = match[1].split(",").map((level) => level.trim()).filter((level) => level.length > 0);
   return levels2.length === 0 ? null : levels2;
 }
-async function listingFailureBehind(refusal2, settings, signal) {
+async function listingFailureBehind(refusal2, settings, signal, remainingMs) {
   if (refusal2 === null || !isZCodeUnlistedRefusal(refusal2.message) || signal.aborted) return null;
+  if (remainingMs !== void 0 && remainingMs <= 0) return null;
+  const timeoutMs = remainingMs === void 0 ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
+  const bound = new AbortController();
+  const onAbort = () => bound.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = remainingMs === void 0 ? void 0 : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+    return (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider) ?? null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 async function runZCodeAttempt(settings, request) {
@@ -33177,7 +33204,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
   const failure = evidence.failure(run);
-  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
+  const remainingMs = options.timeoutMs === void 0 ? void 0 : options.timeoutMs - (Date.now() - stream.startedAt);
+  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true ? null : await listingFailureBehind(failure, settings, request.signal, remainingMs);
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,

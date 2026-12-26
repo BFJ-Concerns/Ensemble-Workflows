@@ -95,10 +95,13 @@ export interface ZCodeRunOptions {
   onCommandStop?: (stop: CommandStop) => void;
 }
 
+/** Default bound on `zcode --help` and `zcode models` inspections. */
+const INSPECT_TIMEOUT_MS = 60_000;
+
 export interface ZCodeRunner {
   run(options: ZCodeRunOptions): Promise<StreamedCommandResult>;
   /** One short command (`--help`, `models`) the adapter reads the installed zcode's abilities from. */
-  inspect(args: readonly string[], signal: AbortSignal): Promise<StreamedCommandResult>;
+  inspect(args: readonly string[], signal: AbortSignal, timeoutMs?: number): Promise<StreamedCommandResult>;
   /** How a refusal names the installed zcode. */
   readonly bin: string;
 }
@@ -140,7 +143,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
     });
   }
 
-  async inspect(args: readonly string[], signal: AbortSignal): Promise<StreamedCommandResult> {
+  async inspect(args: readonly string[], signal: AbortSignal, timeoutMs = INSPECT_TIMEOUT_MS): Promise<StreamedCommandResult> {
     return runStreamedCommand({
       label: `zcode ${args[0] ?? ""}`.trim(),
       file: this.bin,
@@ -148,7 +151,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
       cwd: process.cwd(),
       env: this.#env,
       commands: this.#commands,
-      timeoutMs: 60_000,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal
     });
@@ -451,11 +454,11 @@ async function readZCodeUsage(runner: ZCodeRunner, signal: AbortSignal): Promise
   return usage;
 }
 
-async function readZCodeListing(runner: ZCodeRunner, signal: AbortSignal): Promise<ZCodeListing> {
+async function readZCodeListing(runner: ZCodeRunner, signal: AbortSignal, timeoutMs?: number): Promise<ZCodeListing> {
   signal.throwIfAborted();
   let listed: StreamedCommandResult;
   try {
-    listed = await runner.inspect(["models"], signal);
+    listed = await runner.inspect(["models"], signal, timeoutMs);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof SubstrateRefusedError)) throw error;
@@ -739,14 +742,30 @@ export function supportedLevelsOfRefusal(message: string): string[] | null {
  * Why the provider of a run zcode refused as unlisted has no listing, or
  * null where zcode gives no reason. Read again and not from the run's kept
  * listing, since a key can go bad, or be put right, while the run goes on.
+ * Bounded by the attempt's remaining deadline when `remainingMs` is set, so
+ * a stalling provider cannot hold the slot past `timeoutMs`.
  * The refusal stands whether or not this can be read.
  */
-async function listingFailureBehind(refusal: { message: string } | null, settings: ZCodeTurnSettings, signal: AbortSignal): Promise<string | null> {
+async function listingFailureBehind(
+  refusal: { message: string } | null,
+  settings: ZCodeTurnSettings,
+  signal: AbortSignal,
+  remainingMs: number | undefined
+): Promise<string | null> {
   if (refusal === null || !isZCodeUnlistedRefusal(refusal.message) || signal.aborted) return null;
+  if (remainingMs !== undefined && remainingMs <= 0) return null;
+  const timeoutMs = remainingMs === undefined ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
+  const bound = new AbortController();
+  const onAbort = (): void => bound.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = remainingMs === undefined ? undefined : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+    return (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider) ?? null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -818,7 +837,10 @@ async function runZCodeTurn(
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
   const failure = evidence.failure(run);
-  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
+  const remainingMs = options.timeoutMs === undefined ? undefined : options.timeoutMs - (Date.now() - stream.startedAt);
+  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true
+    ? null
+    : await listingFailureBehind(failure, settings, request.signal, remainingMs);
   // An attempt that gives no answer keeps all the worker wrote.
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {

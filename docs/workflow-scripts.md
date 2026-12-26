@@ -2217,7 +2217,8 @@ await builder.close();
   turn as well as after it, which adds about a second a turn on opencode 1 and
   less on opencode 2. If opencode cannot export the session beforehand, for a
   reason other than its being gone, the turn is not sent and the attempt fails
-  as an opencode run error. opencode 1 can cut a long session's export short,
+  as an opencode run error, or, where opencode could not be started, as the
+  engine being unavailable. opencode 1 can cut a long session's export short,
   from a few hundred kilobytes; the turn then runs, and its answer and usage
   come from the run's own output stream.
 - **Lifetime:** `await handle.close()` ends a session early, once any turn in

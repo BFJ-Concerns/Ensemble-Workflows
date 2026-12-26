@@ -31350,7 +31350,8 @@ var OpenCodeCliRunner = class {
         status: "command-failed",
         exitCode: ending?.exitCode ?? null,
         signal: ending?.signal ?? null,
-        stderr: error.message
+        stderr: error.message,
+        ...ending === null ? { refusal: error } : {}
       };
     }
     if (result.exitCode !== 0) {
@@ -31785,7 +31786,8 @@ var OpenCodeEngineInvocation = class {
     if (read.status === "command-failed") {
       return {
         session: null,
-        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr }
+        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr },
+        ...read.refusal === void 0 ? {} : { refusal: read.refusal }
       };
     }
     const parsed2 = parseExport(read.stdout);
@@ -31795,18 +31797,22 @@ var OpenCodeEngineInvocation = class {
    * The held worker's session as it stands before a run continues it: what the
    * run adds is told from it, and that it is there at all. opencode 2 opens a
    * new, empty session under an id it does not find, and that worker would
-   * answer with none of its context. `session` is null where opencode has the
-   * session and what it printed of it cannot be read: opencode 1 can cut a
-   * long one short.
+   * answer with none of its context. So no turn is sent unless opencode showed
+   * that it has the session. `session` is null where it did, and what it
+   * printed of it cannot be read.
    */
   async #sessionBefore(sessionId, onCommandStop) {
-    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    const { session, diagnostic, refusal: refusal2 } = await this.#readSession(sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       const cancelled = new EngineShutdownError("opencode");
       markUndispatched(cancelled);
       throw cancelled;
     }
-    if (diagnostic.status !== "command-failed" || diagnostic.exit_code === null && diagnostic.signal === null) return { session };
+    if (refusal2 !== void 0) {
+      markUndispatched(refusal2);
+      throw refusal2;
+    }
+    if (diagnostic.status !== "command-failed") return { session };
     const unsent = (kind, message) => ({
       unsent: {
         text: "",

@@ -63,6 +63,8 @@ export type OpenCodeSessionExportResult =
       exitCode: number | null;
       signal: NodeJS.Signals | null;
       stderr: string;
+      /** Set where opencode could not be started at all. */
+      refusal?: SubstrateRefusedError;
     };
 
 export interface OpenCodeRunOptions {
@@ -333,7 +335,8 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         status: "command-failed",
         exitCode: ending?.exitCode ?? null,
         signal: (ending?.signal ?? null) as NodeJS.Signals | null,
-        stderr: error.message
+        stderr: error.message,
+        ...(ending === null ? { refusal: error } : {})
       };
     }
     if (result.exitCode !== 0) {
@@ -834,12 +837,13 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
 
   async #readSession(
     sessionId: string, onCommandStop: (stop: CommandStop) => void
-  ): Promise<{ session: OpenCodeExport | null; diagnostic: OpenCodeExportDiagnostic }> {
+  ): Promise<{ session: OpenCodeExport | null; diagnostic: OpenCodeExportDiagnostic; refusal?: SubstrateRefusedError }> {
     const read = await this.#runner.exportSession(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
     if (read.status === "command-failed") {
       return {
         session: null,
-        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr }
+        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr },
+        ...(read.refusal === undefined ? {} : { refusal: read.refusal })
       };
     }
     const parsed = parseExport(read.stdout);
@@ -852,21 +856,25 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
    * The held worker's session as it stands before a run continues it: what the
    * run adds is told from it, and that it is there at all. opencode 2 opens a
    * new, empty session under an id it does not find, and that worker would
-   * answer with none of its context. `session` is null where opencode has the
-   * session and what it printed of it cannot be read: opencode 1 can cut a
-   * long one short.
+   * answer with none of its context. So no turn is sent unless opencode showed
+   * that it has the session. `session` is null where it did, and what it
+   * printed of it cannot be read.
    */
   async #sessionBefore(
     sessionId: string, onCommandStop: (stop: CommandStop) => void
   ): Promise<{ session: OpenCodeExport | null } | { unsent: EngineAttemptResult }> {
-    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    const { session, diagnostic, refusal } = await this.#readSession(sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       const cancelled = new EngineShutdownError("opencode");
       markUndispatched(cancelled);
       throw cancelled;
     }
-    // One that could not be started refuses the run as well, with its own account.
-    if (diagnostic.status !== "command-failed" || (diagnostic.exit_code === null && diagnostic.signal === null)) return { session };
+    if (refusal !== undefined) {
+      // As it would have refused the run. Asked again, it might start, and the session not be there.
+      markUndispatched(refusal);
+      throw refusal;
+    }
+    if (diagnostic.status !== "command-failed") return { session };
     const unsent = (kind: "session-lost" | "opencode-run-error", message: string): { unsent: EngineAttemptResult } => ({
       unsent: {
         text: "", resolvedModel: this.#providerModel, deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],

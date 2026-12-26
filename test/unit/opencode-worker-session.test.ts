@@ -252,11 +252,21 @@ test("a held turn is not sent while opencode cannot read the session, and one th
     assert.match(unsent?.failure?.message ?? "", /the turn was not sent.*ses_1 first: database is locked/);
     assert.deepEqual(opencode.runs.map(({ prompt }) => prompt), [openingPrompt({ task: "one" }), "two"]);
 
-    opencode.onExport = () => failed("opencode could not be started (ENOENT)", null);
-    opencode.run = async () => { throw new SubstrateRefusedError("opencode could not be started (ENOENT)"); };
-    assert.equal(await session.send("three"), null);
-    assert.equal(session.lost, false);
-    assert.equal(settled(records)[2]?.attempts[0]?.failure?.kind, "SubstrateRefusedError");
+    // opencode would start again by the time of the run, which opencode 2 would send to a new, empty session.
+    opencode.sessions.clear();
+    const refusal = new SubstrateRefusedError("opencode export could not be started (EAGAIN)");
+    for (const [answer, kind] of [
+      [{ ...failed(refusal.message, null), refusal }, "SubstrateRefusedError"],
+      [failed("no temporary file could be opened", null), "opencode-run-error"]
+    ] as const) {
+      opencode.onExport = () => answer;
+      assert.equal(await session.send("three"), null);
+      assert.equal(session.lost, false);
+      const { attempts } = settled(records).at(-1)!;
+      assert.deepEqual(attempts.map(({ failure }) => failure?.kind), [kind, kind]);
+      assert.ok(attempts.every(({ failure }) => failure?.message.includes(answer.stderr)));
+    }
+    assert.equal(opencode.runs.length, 2, "neither turn was sent");
   });
 });
 

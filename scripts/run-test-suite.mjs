@@ -2,6 +2,7 @@ import { failureEvidenceMarker, keepsFailureEvidence, removeTestDirectory, suite
 import { declareUnreportedEvidence, onlyWholeFilesSettled, reportFailureEvidence } from "../dist/test/suite-evidence.js";
 
 import { isRunScopedEnvironmentVariable } from "../dist/src/ambient-settings.js";
+import { outliveLostReader } from "../dist/src/lost-reader.js";
 
 import { glob, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -120,6 +121,10 @@ const child = spawn(
     detached: true
   }
 );
+// Ending with the reader of its output would leave behind what the suite
+// started: its test processes, and a live suite's Claude daemon.
+outliveLostReader(process.stdout);
+outliveLostReader(process.stderr);
 let childOutput = "";
 child.stdout.setEncoding("utf8");
 child.stderr.setEncoding("utf8");
@@ -154,7 +159,9 @@ async function finish(code, signal) {
   await setupComplete;
   if (signal !== null && child.exitCode === null && child.signalCode === null) {
     try {
-      process.kill(-child.pid, signal);
+      // Node's test runner tears down what a live suite set up on SIGINT and
+      // SIGTERM, and dies of a hangup where it stands.
+      process.kill(-child.pid, signal === "SIGHUP" ? "SIGTERM" : signal);
     } catch (error) {
       if (error?.code !== "ESRCH") throw error;
     }
@@ -182,6 +189,7 @@ async function finish(code, signal) {
     }
   }
   if (signal !== null) {
+    process.removeAllListeners(signal);
     process.kill(process.pid, signal);
   }
 }
@@ -234,6 +242,10 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     void finish(null, signal);
   });
 }
+// A closing terminal can send several, and none may cut the tidying up short.
+process.on("SIGHUP", () => {
+  void finish(null, "SIGHUP");
+});
 
 const testPausePath = process.env.ENSEMBLE_SUITE_TEST_PAUSE_AFTER_CHILD_SPAWN_PATH;
 try {

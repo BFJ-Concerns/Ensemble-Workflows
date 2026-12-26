@@ -253,11 +253,21 @@ test("a held turn is not sent while opencode cannot read the session, and one th
     assert.match(unsent?.failure?.message ?? "", /the turn was not sent.*ses_1 first: database is locked/);
     assert.deepEqual(opencode.runs.map(({ prompt }) => prompt), [openingPrompt({ task: "one" }), "two"]);
 
-    opencode.onExport = () => failed("opencode could not be started (ENOENT)", null);
-    opencode.run = async () => { throw new SubstrateRefusedError("opencode could not be started (ENOENT)"); };
-    assert.equal(await session.send("three"), null);
-    assert.equal(session.lost, false);
-    assert.equal(settled(records)[2]?.attempts[0]?.failure?.kind, "SubstrateRefusedError");
+    // opencode would start again by the time of the run, which opencode 2 would send to a new, empty session.
+    opencode.sessions.clear();
+    const refusal = new SubstrateRefusedError("opencode export could not be started (EAGAIN)");
+    for (const [answer, kind] of [
+      [{ ...failed(refusal.message, null), refusal }, "SubstrateRefusedError"],
+      [failed("no temporary file could be opened", null), "opencode-run-error"]
+    ] as const) {
+      opencode.onExport = () => answer;
+      assert.equal(await session.send("three"), null);
+      assert.equal(session.lost, false);
+      const { attempts } = settled(records).at(-1)!;
+      assert.deepEqual(attempts.map(({ failure }) => failure?.kind), [kind, kind]);
+      assert.ok(attempts.every(({ failure }) => failure?.message.includes(answer.stderr)));
+    }
+    assert.equal(opencode.runs.length, 2, "neither turn was sent");
   });
 });
 
@@ -280,6 +290,26 @@ test("a held turn whose session opencode prints cut short is answered and counte
       assert.equal((answered.diagnostics as { opencode: { session_export: { status: string } } }).opencode.session_export.status, status);
     }, { session: { timeoutMs: 9_000 } });
   }
+});
+
+test("no two usage events of a held worker's turns and attempts share an id within their session", async () => {
+  const opencode = new ScriptedOpenCode(1, [
+    { text: "a", tool: "task" }, { text: "half", tool: "task", run: { exitCode: 1 } }, { text: "b", tool: "task" }, { text: "c", tool: "task" }
+  ]);
+  await held(opencode, async ({ session, records }) => {
+    for (const [index, prompt] of ["one", "two", "three"].entries()) {
+      opencode.subagents = [{ id: "ses_sub", tokens: counted({ input: 100 * (index + 1), output: 1 }), cost: 1 }];
+      assert.notEqual(await session.send(prompt), null);
+    }
+    const events = settled(records).flatMap(({ attempts }) => attempts.flatMap(({ tokenUsageEvents }) => tokenUsageEvents));
+    assert.equal(events.filter(({ threadId }) => threadId === "ses_1").length, 3);
+    assert.equal(events.filter(({ threadId }) => threadId === "ses_sub").length, 3);
+    assert.equal(new Set(events.map(({ turnId }) => turnId)).size, events.length);
+    for (const { threadId, turnId, raw } of events) {
+      assert.ok(turnId.startsWith(`${threadId}:opencode-`));
+      assert.equal(raw.turnId, turnId);
+    }
+  });
 });
 
 test("a subagent a held worker puts to work again is charged to each turn for that turn alone", async () => {

@@ -81,7 +81,8 @@ Every failed attempt is classified from the engine's own diagnostic.
 | output | An empty, unparseable or off-schema answer, or a turn that streamed only whitespace for two minutes | Retries on the same target, telling the worker what was wrong |
 | unclassified | Everything else: a deadline, a schema Codex rejected, a request the provider rejected, a bad model name, a diagnostic no rule recognised | Retries on the same target, and leaves any fallback chain unconsulted |
 
-Only an availability failure moves a call down its fallback chain. A bad
+Only an availability failure, or an entry that cannot run at its effort, moves
+a call down its fallback chain. A bad
 answer is evidence about the prompt as much as about the model, so it is
 never passed down the chain.
 

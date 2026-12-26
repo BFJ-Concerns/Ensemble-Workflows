@@ -43,7 +43,7 @@ import type { DischargedEnforcement, StrippableCapability } from "./capability-s
 import type { AppServerDiagnostic } from "./errors.js";
 import type { FailureClassification } from "./failure-classification.js";
 import type { DispatchRemapEvidence } from "./dispatch-remap.js";
-import type { FallbackSource, MachineFallback } from "./fallback-source.js";
+import type { FallbackEntryLeftOut, FallbackSource, MachineFallback } from "./fallback-source.js";
 import type { SingleFamilyJudgement } from "./model-family.js";
 import type { NamedTargetResolution, NamedTargets } from "./named-targets.js";
 import type { UsageSummary } from "./usage-summary.js";
@@ -164,8 +164,9 @@ function namedTargetsRecord(targets: NamedTargets | undefined): NamedTargetsReco
 /**
  * The harness's decision after a failed attempt under a declared chain:
  *
- * - `advanced` — an availability failure while a later entry remained; the
- *   call moved to that entry and the attempt spent none of the bound.
+ * - `advanced` — while a later entry remained, an availability failure, or
+ *   an entry that could not run at the effort it carries; the call moved to
+ *   the later entry and the attempt spent none of the bound.
  * - `retried-in-place` — the call stays on this target for another attempt.
  * - `exhausted` — nothing remains to try: the call settles on this failure.
  * - `chain-not-consulted` — an unclassified failure, or an output failure
@@ -407,6 +408,8 @@ export interface RuntimeAgentRecord {
    * why none did; see {@link FallbackSource}. Written on every record.
    */
   fallbackSource: FallbackSource;
+  /** Entries of a chain from the machine's configuration that this call's effort ruled out; absent where there were none. */
+  fallbackLeftOut?: FallbackEntryLeftOut[];
   /**
    * The named target the call asked for, beside what it resolved to: the
    * name, the file whose binding answered, and the binding's engine and
@@ -1442,6 +1445,7 @@ export class RunRecordWriter {
       effort: record.effort,
       fallback: record.fallback,
       fallback_source: { ...record.fallbackSource },
+      ...(record.fallbackLeftOut === undefined ? {} : { fallback_left_out: record.fallbackLeftOut }),
       named_target: record.namedTarget === null ? null : { ...record.namedTarget },
       ...(record.remap === undefined ? {} : { remap: record.remap }),
       effort_resolution: record.effortResolution ?? null,

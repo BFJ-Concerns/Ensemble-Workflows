@@ -864,7 +864,8 @@ The fields present throughout a record's lifetime are:
   top-level `model` uses the target that answered the first turn, even when
   that was a fallback.
 - `effort_resolution`: the last dispatched target's harness resolution, or
-  `null` for an omitted effort or raw opencode variant. It carries `requested`,
+  `null` for an omitted effort, a raw opencode variant, or a fallback entry
+  whose model had no level for the call's effort. It carries `requested`,
   `bounds` (each of `floor` and `ceiling` is `{ level, key }` or `null`),
   `served` (`{ source, level }` or `null` for pass-through), and `dispatched`
   (the native name). Sources are `machine-map`, `built-in-table` and
@@ -931,6 +932,10 @@ The fields present throughout a record's lifetime are:
   record within schema version 4, so a version-4 agent record from an older
   Ensemble checkout can lack it; read a missing `fallback_source` as
   unrecorded, never as `none`.
+- `fallback_left_out`: present where a chain from the machine's configuration
+  held entries this call went without, because they could not run at the
+  effort they would take: `[{ entry, engine, model, reason }]`, `entry` being
+  the index in `fallback`.
 - `answered_by`: which target answered — `{ entry, engine, model }`, where
   `entry` is `-1` for the call's own target and the chain index after that,
   and `model` is the answering attempt's served model (`null` if unreported) —
@@ -1095,8 +1100,7 @@ The fields present throughout a record's lifetime are:
     was launched with, or `null` in the cases given there, some of which had a
     worker running.
   - `effort_resolution`: the target's harness resolution, with the same shape
-    as the agent-level field; `null` for omitted effort or a raw opencode
-    variant. An abandoned attempt retains the resolution persisted at start.
+    as the agent-level field, and `null` in the same cases. An abandoned attempt retains the resolution persisted at start.
   - `failure`: `{ kind, message }` or `null`.
   - `classification` and `chain_decision` (below).
   - `observed_failure`: when the run's own ending ended the turn, `failure`
@@ -1273,15 +1277,16 @@ The fields present throughout a record's lifetime are:
   close; `run-settlement` describes the run ending under the worker.
   `null` on a complete attempt.
 - `chain_decision` on a failed attempt of a call that declared a `fallback`
-  chain: what Ensemble did next — `"advanced"` (an availability failure with
-  a later entry remaining: the call moved to that entry, spending none of its
-  attempt bound), `"retried-in-place"`, `"exhausted"` (nothing left to try:
+  chain: what Ensemble did next — `"advanced"` (with a later entry remaining,
+  an availability failure, or an entry whose engine found it could not run at
+  its effort: the call moved to the later entry, spending none of its attempt
+  bound), `"retried-in-place"`, `"exhausted"` (nothing left to try:
   the call settles on this failure), or `"chain-not-consulted"` (the failure
   was unclassified, with or without a matching rule, or was an output failure
   with no retry remaining, while a later entry remained untried). The chain
-  advances on availability failures only; an output failure with retries
+  advances on nothing else; an output failure with retries
   remaining is `"retried-in-place"`. `null` on a complete attempt,
-  on every attempt of a call with no chain, and on an attempt cut short by the
+  on every attempt of a call with no chain or none of its entries in play, and on an attempt cut short by the
   run's own ending.
 - `transcripts`: array; each entry has `attempt`, `path`, `format`, `source`,
   `session_id`, `thread_id`, and `partial` (`true` when the turn was stopped,

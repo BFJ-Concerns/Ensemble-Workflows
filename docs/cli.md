@@ -286,6 +286,13 @@ Logs and diagnostics go to stderr. These lines are written there:
   an unclassified failure (including a recognised client refusal), or a final
   output failure, left declared entries untried. The line names the failure's
   class and matching rule, if any; only availability failures advance the chain.
+- `[effort] agent <id> (<label>) fallback entry <n> (<engine>/<model>) runs at its model's default: …`
+  — the entry took the call's effort and its model has no level for it (see
+  [Fallback chains](workflow-scripts.md#fallback-chains)).
+- `[fallback] entry <n> (<engine>/<model>) of the machine's chain <key> is left out where a call's effort rules it out: <reason>`
+  — an entry in the machine configuration cannot run at the effort it would
+  take, so calls go without it. `<key>` is where the file declares the chain.
+  Each entry and reason is said once a run.
 - `[codex] app-server (pid <pid>) scope placement refused: <reason>` — the
   app-server could not be moved into its scope. Placement is best-effort: a
   live app-server can still dispatch threads, but the process may have exited

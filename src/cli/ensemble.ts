@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { programNameFor, runEnsembleCli } from "../cli.js";
+import { outliveLostReader } from "../lost-reader.js";
 import { nodeVersionError } from "../node-version.js";
 
 const isMain =
@@ -25,11 +26,10 @@ function flushed(stream: NodeJS.WriteStream): Promise<void> {
 }
 
 if (isMain) {
-  // A downstream reader may stop before consuming all output. Keep settling
-  // the run and its records; a closed pipe does not change its outcome.
-  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EPIPE") throw error;
-  });
+  // Whoever reads the result or the log may stop, or be cut off, before the
+  // run ends. Keep going and settle the records: its outcome is its own.
+  outliveLostReader(process.stdout);
+  outliveLostReader(process.stderr);
 
   const versionError = nodeVersionError();
   if (versionError !== null) {

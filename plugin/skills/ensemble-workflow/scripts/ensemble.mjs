@@ -46199,6 +46199,16 @@ function isError(error) {
   return Error.isError(error);
 }
 
+// src/lost-reader.ts
+function outliveLostReader(stream) {
+  stream.on("error", (error) => {
+    if (!readerIsGone(stream, error)) throw error;
+  });
+}
+function readerIsGone(stream, error) {
+  return error.code === "EPIPE" || error.code === "ECONNRESET" || error.code === "EIO" && stream.isTTY;
+}
+
 // src/cli/ensemble.ts
 var isMain = process.argv[1] !== void 0 && realpathSync(path30.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
@@ -46207,9 +46217,8 @@ function flushed(stream) {
   });
 }
 if (isMain) {
-  process.stdout.on("error", (error) => {
-    if (error.code !== "EPIPE") throw error;
-  });
+  outliveLostReader(process.stdout);
+  outliveLostReader(process.stderr);
   const versionError = nodeVersionError();
   if (versionError !== null) {
     process.stderr.write(`${versionError}

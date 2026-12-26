@@ -411,10 +411,13 @@ attempt of a call that has had one, with the denied path and its setting named i
 The launcher exits once its own work is done — the result or envelope printed,
 the record sealed, the sentinel written, the workers stopped — even if the
 script left timers or handles pending. A forgotten `setTimeout` does not hold
-your shell open. If a downstream reader closes stdout early (for example,
-`ensemble --help | head -3`), the launcher suppresses the broken-pipe error.
-A workflow still finishes its teardown and records, and retains its normal exit
-code. Other stdout errors remain failures.
+your shell open.
+
+A run does not need anybody to read its output. If whatever reads stdout,
+stderr or both goes away (`ensemble --help | head -3`, or an SSH connection
+that drops), what is written there from then on is lost and the run carries on
+to its own end, with the result, records, sentinel and exit code it would have
+had. Any other error writing to either stream remains a failure.
 
 - **Signals.** The first SIGINT or SIGTERM while the script is running (or
   about to start) marks the run interrupted, and the launcher then ends it

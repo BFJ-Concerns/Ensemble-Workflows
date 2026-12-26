@@ -128,8 +128,8 @@ failure: the allowance is exhausted, the provider is overloaded, answering
 with server errors or out of reach past the engine's own retries, the engine refused the call for want of a valid sign-in,
 the engine's process died or never started, or the launch environment denied
 a resource the engine needs. Output failures (empty, unparseable, or off-schema
-answers) are retried on the same target. Only availability failures advance
-the chain. The run-record reference lists every
+answers) are retried on the same target. Once a target has been asked, only an
+availability failure advances the chain. The run-record reference lists every
 [failure classification rule](run-records.md#failure-classification-rules)
 and its class.
 
@@ -156,11 +156,26 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   a strip or lean start, that worker is not launched: the call throws, and an
   uncaught refusal fails the run, unless an earlier entry had a worker, when
   the refusal is a failed attempt (see [What a call returns](#what-a-call-returns)).
-- An entry with no `effort` inherits the call's effort. If the call uses a raw
-  opencode variant name, a Codex, Claude, agy or ZCode entry uses its
-  engine's default.
-  An opencode entry inherits that variant, and Ensemble refuses the chain
-  before any worker spawns if the entry's model does not declare it.
+- An entry with no `effort` takes the call's, held to the levels its own
+  model serves. Where the model has no level to take it at, the entry runs at
+  the model's default and stderr says so with an `[effort]` line: an opencode
+  model that declares no canonical level, a raw opencode variant on any entry
+  that does not declare it, or a model whose engine lists none.
+- An entry that cannot run at its effort never takes the call down with it.
+  That is an entry whose own `effort` its model does not serve, or one whose
+  effort the [machine's bounds](configuration.md#effort) rule out.
+  - In a chain the script wrote, on the call or in `defaults`, the entry is
+    refused with `FallbackTargetRejectedError`, naming it, before any worker
+    spawns.
+  - In a chain from the machine's configuration, a binding's or the fallback
+    map's, the entry is left out for that call, and the call goes on as if the
+    chain did not hold it. A `[fallback]` line on stderr names the entry once
+    a run, and the record lists it in `fallback_left_out`.
+  - Where only the entry's engine can tell what its model serves, as with an
+    agy or zcode model, the entry is found out when the chain reaches it. The
+    refusal is recorded as an attempt and the call moves to the entry after
+    it, spending none of its bound. The last entry's refusal is the call's own
+    failure.
 - `maxAttempts` counts, across the whole chain, every attempt that did not
   move the call on to its next entry. One that timed out, or whose worker
   was lost on the last target, counts as an answered one does. An
@@ -1767,7 +1782,8 @@ engine's own diagnostic:
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).
-  Only this class advances a fallback chain.
+  Only this class advances a fallback chain, apart from an entry that
+  [cannot run at its effort](#fallback-chains).
 - **output** — the worker gave empty, unparseable or off-schema output, or
   streamed only whitespace past the bound.
 - **unclassified** — anything else, including a deadline, a Codex schema
@@ -1783,8 +1799,7 @@ engine's own diagnostic:
   rule recognised is recorded with `rule: null`.
 
 With a chain declared, a failure that matches no rule leaves the chain
-unconsulted (the chain advances on availability failures only), and stderr
-says so.
+unconsulted, and stderr says so.
 
 ### Claude dispatch
 

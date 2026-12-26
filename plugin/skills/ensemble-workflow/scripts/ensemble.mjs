@@ -14298,6 +14298,7 @@ __export(errors_exports, {
   describeError: () => describeError,
   failedTurnResultOf: () => failedTurnResultOf,
   firstDeltaMsOf: () => firstDeltaMsOf,
+  isEffortRefusal: () => isEffortRefusal,
   isRunEnding: () => isRunEnding,
   markRunEnding: () => markRunEnding,
   markUndispatched: () => markUndispatched,
@@ -14786,8 +14787,13 @@ var InvalidAgentOptionValueError = class extends AgentOptionRejectedError {
     super(
       `Invalid agent() option ${JSON.stringify(option)} value ${formatAgentOptionValue(value)}; expected ${expected}`
     );
+    this.option = option;
   }
+  option;
 };
+function isEffortRefusal(error) {
+  return error instanceof EffortBoundsUnservedError || error instanceof InvalidAgentOptionValueError && error.option === "effort";
+}
 var InvalidAgentOptionsError = class extends AgentOptionRejectedError {
   constructor(errors) {
     super(`Invalid agent() options: ${errors.map((error) => error.message).join("; ")}`);
@@ -14925,16 +14931,29 @@ function effortRank(level) {
   return CANONICAL_EFFORT_DOMAIN.indexOf(level);
 }
 async function resolveEffort(dispatch) {
-  let model = dispatch.model;
-  let identity = dispatch.identity;
-  let report = null;
-  if (model === void 0) {
-    report = await dispatch.engineReport();
-    model = report?.identity ?? void 0;
-    identity = model;
+  if (dispatch.model === void 0) {
+    const report = await dispatch.engineReport();
+    const model = report?.identity ?? void 0;
+    return settleEffort({ ...dispatch, model, identity: model }, report);
   }
-  const section = dispatch.policy?.section ?? {};
-  const keys = effortPolicyKeys(dispatch.engine, model);
+  return settleEffort(dispatch, servedLevels(dispatch, null) === null ? await dispatch.engineReport() : null);
+}
+function resolveEffortAhead(target, report) {
+  if (target.model === void 0 || report === null && servedLevels(target, null) === null) return void 0;
+  return settleEffort(target, report);
+}
+function servedLevels(target, report) {
+  const mapped = target.model === void 0 ? void 0 : target.policy?.section[`${target.engine}:${target.model}`]?.levels;
+  if (mapped !== void 0) return { source: "machine-map", levels: mapped };
+  for (const identity of [target.identity, report?.identity ?? void 0]) {
+    const levels2 = identity === void 0 ? void 0 : builtInServedLevels(identity);
+    if (levels2 !== void 0) return { source: "built-in-table", levels: levels2 };
+  }
+  return report?.levels == null ? null : { source: "engine-report", levels: report.levels };
+}
+function settleEffort(target, report) {
+  const section = target.policy?.section ?? {};
+  const keys = effortPolicyKeys(target.engine, target.model);
   const bound = (field) => {
     for (const key of keys) {
       const level = Object.hasOwn(section, key) ? section[key]?.[field] : void 0;
@@ -14945,32 +14964,21 @@ async function resolveEffort(dispatch) {
   const bounds = { ceiling: bound("ceiling"), floor: bound("floor") };
   const lower = bounds.floor === null ? 0 : effortRank(bounds.floor.level);
   const upper = bounds.ceiling === null ? CANONICAL_EFFORT_DOMAIN.length - 1 : effortRank(bounds.ceiling.level);
-  const bounded2 = Math.min(upper, Math.max(lower, effortRank(dispatch.requested)));
-  let levels2 = model === void 0 ? void 0 : section[`${dispatch.engine}:${model}`]?.levels;
-  let source = "machine-map";
-  if (levels2 === void 0) {
-    levels2 = identity === void 0 ? void 0 : builtInServedLevels(identity);
-    source = "built-in-table";
-  }
-  if (levels2 === void 0) {
-    if (dispatch.model !== void 0) report = await dispatch.engineReport();
-    levels2 = report?.identity == null ? void 0 : builtInServedLevels(report.identity);
-    if (levels2 === void 0) {
-      levels2 = report?.levels ?? void 0;
-      source = "engine-report";
-    }
-  }
+  const bounded2 = Math.min(upper, Math.max(lower, effortRank(target.requested)));
+  const known = servedLevels(target, report);
+  if (known === null && report !== null && target.inherited && bounds.floor === null && bounds.ceiling === null) return null;
+  const levels2 = known?.levels;
   const candidates = CANONICAL_EFFORT_DOMAIN.filter((level) => {
     const rank2 = effortRank(level);
     return rank2 >= lower && rank2 <= upper && (levels2 === void 0 || levels2[level] !== void 0 && levels2[level] !== "ultra");
   });
   if (candidates.length === 0) {
     throw new EffortBoundsUnservedError({
-      engine: dispatch.engine,
-      model: model ?? null,
-      requested: dispatch.requested,
+      engine: target.engine,
+      model: target.model ?? null,
+      requested: target.requested,
       bounds,
-      source: dispatch.policy?.source ?? "the model's served levels",
+      source: target.policy?.source ?? "the model's served levels",
       served: CANONICAL_EFFORT_DOMAIN.filter((level) => levels2?.[level] !== void 0)
     });
   }
@@ -14978,9 +14986,9 @@ async function resolveEffort(dispatch) {
     (best, level) => Math.abs(effortRank(level) - bounded2) < Math.abs(effortRank(best) - bounded2) ? level : best
   );
   return {
-    requested: dispatch.requested,
+    requested: target.requested,
     bounds,
-    served: levels2 === void 0 ? null : { source, level: chosen },
+    served: known === null ? null : { source: known.source, level: chosen },
     dispatched: levels2?.[chosen] ?? chosen
   };
 }
@@ -15336,6 +15344,14 @@ function requireRegisteredOpenCodeModel(model, registry = defaultOpenCodeModelRe
   }
   return registered;
 }
+function assertDeclaredOpenCodeVariant(model, effort) {
+  if (effort !== "ultra" && model.variants.includes(effort)) return;
+  throw new InvalidAgentOptionValueError(
+    "effort",
+    effort,
+    model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `absent \u2014 the registry entry for ${model.key} declares no served variants`
+  );
+}
 function validateEngineDefaults(engine, defaults, openCodeModelRegistry = defaultOpenCodeModelRegistry) {
   assertValidFallbackOption(defaults.fallback);
   if (defaults.effort === "ultra") assertCanonicalEffortSupported(defaults.effort);
@@ -15347,12 +15363,8 @@ function validateEngineDefaults(engine, defaults, openCodeModelRegistry = defaul
   }
   if (engine === "opencode" && defaults.model !== void 0) {
     const model = requireRegisteredOpenCodeModel(defaults.model, openCodeModelRegistry);
-    if (defaults.effort !== void 0 && !isCanonicalEffort(defaults.effort) && !model.variants.includes(defaults.effort)) {
-      throw new InvalidAgentOptionValueError(
-        "effort",
-        defaults.effort,
-        model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `absent \u2014 the registry entry for ${model.key} declares no served variants`
-      );
+    if (defaults.effort !== void 0 && !isCanonicalEffort(defaults.effort)) {
+      assertDeclaredOpenCodeVariant(model, defaults.effort);
     }
   }
 }
@@ -17969,6 +17981,7 @@ var RunRecordWriter = class _RunRecordWriter {
       effort: record.effort,
       fallback: record.fallback,
       fallback_source: { ...record.fallbackSource },
+      ...record.fallbackLeftOut === void 0 ? {} : { fallback_left_out: record.fallbackLeftOut },
       named_target: record.namedTarget === null ? null : { ...record.namedTarget },
       ...record.remap === void 0 ? {} : { remap: record.remap },
       effort_resolution: record.effortResolution ?? null,
@@ -34676,6 +34689,9 @@ var ClaudeEngineAdapter = class {
     return this.#strips.prepare({ strip, ...context });
   }
   async effortReport(model) {
+    return this.effortReportAhead(model);
+  }
+  effortReportAhead(model) {
     return { identity: model ?? null, levels: Object.fromEntries(CLAUDE_NATIVE_EFFORT_LEVELS.map((level) => [level, level])) };
   }
   createInvocation(prompt, options) {
@@ -34769,7 +34785,9 @@ var OpenCodeEngineAdapter = class {
     return routed?.split("/").at(-1);
   }
   async effortReport(model) {
-    if (model === void 0) return null;
+    return model === void 0 ? null : this.effortReportAhead(model);
+  }
+  effortReportAhead(model) {
     const entry = this.#modelRegistry.get(model);
     if (entry === void 0) return null;
     const levels2 = Object.fromEntries(entry.variants.filter(isCanonicalEffort).map((level) => [level, level]));
@@ -34805,12 +34823,8 @@ var OpenCodeEngineAdapter = class {
     const model = requireRegisteredOpenCodeModel(options.model, this.#modelRegistry);
     const resolution = options.effortResolution;
     const modelBackedEffort = resolution !== void 0 && resolution.served !== null && resolution.dispatched === options.effort;
-    if (options.effort !== void 0 && (options.effort === "ultra" || !modelBackedEffort && !model.variants.includes(options.effort))) {
-      throw new InvalidAgentOptionValueError(
-        "effort",
-        options.effort,
-        model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `absent \u2014 the registry entry for ${model.key} declares no served variants`
-      );
+    if (options.effort !== void 0 && (options.effort === "ultra" || !modelBackedEffort)) {
+      assertDeclaredOpenCodeVariant(model, options.effort);
     }
     return {
       cwd: options.cwd ?? this.#cwd,
@@ -34958,12 +34972,14 @@ var ChainAdvance = class {
 };
 function chainTargets(engine, options, chain, namedTarget, remap) {
   return [
-    { entry: -1, engine, model: options.model, effort: options.effort, namedTarget, ...remap === void 0 ? {} : { remap } },
-    ...chain.map((target, index) => ({
-      entry: index,
+    { entry: -1, engine, model: options.model, effort: options.effort, inheritsEffort: false, namedTarget, ...remap === void 0 ? {} : { remap } },
+    ...chain.map((target) => ({
+      entry: target.index,
       engine: target.engine,
       model: target.model,
-      effort: target.effort ?? (target.engine === "opencode" || isCanonicalEffort(options.effort) ? options.effort : void 0),
+      effort: target.effort,
+      inheritsEffort: target.inheritsEffort,
+      effortNotCarried: target.effortNotCarried,
       namedTarget: target.namedTarget,
       ...target.remap === void 0 ? {} : { remap: target.remap }
     }))
@@ -34973,10 +34989,9 @@ function optionsForTarget(options, target) {
   if (target.entry === -1) {
     return options;
   }
-  const overrides = { engine: target.engine, model: target.model, effort: target.effort };
   return new Proxy(options, {
     get(source, property, receiver) {
-      return typeof property === "string" && property in overrides ? overrides[property] : Reflect.get(source, property, receiver);
+      return property === "engine" || property === "model" || property === "effort" ? target[property] : Reflect.get(source, property, receiver);
     }
   });
 }
@@ -35121,6 +35136,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
   #machineFallback;
   #dispatchRemap;
   #effortPolicy;
+  #announcedLeftOut = /* @__PURE__ */ new Set();
   /** The machine's model family assignments, outranking the harness's grouping of model names. */
   #modelFamilies;
   #workerEnvironment;
@@ -35442,7 +35458,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (options.cwd !== void 0) {
       await this.#placement.assertUsableCwd(options);
     }
-    const { effective, chain, fallback, remap, phase: remapPhase } = this.#settleDispatch(passedOptions, options);
+    const { effective, chain, leftOut, fallback, remap, phase: remapPhase } = this.#settleDispatch(passedOptions, options);
     if (remap !== void 0) assertValidAgentOptions(effective);
     options = effective;
     const engine = this.#engineFor(options.engine);
@@ -35451,7 +35467,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const lean = effectiveLean(this.#lean, options.lean);
     const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
     for (const target of chain) {
-      const targetEngine = this.#chainEngineFor(target, options.effort);
+      const targetEngine = this.#chainEngineFor(target);
       if (strip.length > 0) {
         resolveStripEnforcement(targetEngine.name, targetEngine.capabilities, strip);
       }
@@ -35499,7 +35515,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       namedTarget,
       stripRoutes,
       leanRoute,
-      remap
+      remap,
+      leftOut
     );
     const unsettled = { record: agentRecord, stage: "dispatching" };
     this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -35626,7 +35643,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const engine = this.#engineFor(resolved.engine);
     const strip = effectiveStrip(this.#strip, resolved.strip);
     const lean = effectiveLean(this.#lean, resolved.lean);
-    const targets = [engine, ...chain.map((entry) => this.#chainEngineFor(entry, resolved.effort))];
+    const targets = [engine, ...chain.map((entry) => this.#chainEngineFor(entry))];
     for (const target of targets) {
       if (strip.length > 0) {
         resolveStripEnforcement(target.name, target.capabilities, strip);
@@ -35687,8 +35704,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
   settleFallbackChain(chain) {
     const targets = settleChain(this.#namedTargets, chain, chain);
     if (this.#dispatchRemap !== void 0) return;
-    for (const target of targets) {
-      this.#validateModelTarget(this.#engines.get(target.engine), target);
+    for (const [index, target] of targets.entries()) {
+      this.#validateModelTarget(this.#engines.get(target.engine), { model: target.model });
+      if (target.effort === void 0) continue;
+      try {
+        this.#settleEntryEffort(target, void 0);
+      } catch (error) {
+        throw isEffortRefusal(error) ? entryEffortRefusal(index, target, error) : error;
+      }
     }
   }
   createWorkerSession(declared) {
@@ -35703,7 +35726,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       assertValidWorkerSessionOptions(options);
     }
     const namedTarget = namedTargetResolutionOf(options);
-    const { effective, chain, fallback, remap } = this.#settleDispatch(options, options);
+    const { effective, chain, leftOut, fallback, remap } = this.#settleDispatch(options, options);
     if (remap !== void 0) assertValidWorkerSessionOptions(effective);
     options = effective;
     const engine = this.#engineFor(options.engine);
@@ -35715,7 +35738,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const lean = effectiveLean(this.#lean, options.lean);
     const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
     for (const target of chain) {
-      const targetEngine = this.#chainEngineFor(target, options.effort);
+      const targetEngine = this.#chainEngineFor(target);
       if (targetEngine.createSession === void 0) {
         throw new MultiTurnUnsupportedError(targetEngine.name);
       }
@@ -35741,6 +35764,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       fallback,
       namedTarget,
       chain,
+      leftOut,
       remap,
       servingTarget: namedTarget?.name ?? null,
       stalenessThresholdMs: this.#sessionStaleAfterMs(engine.name, sessionOptions.model),
@@ -35845,7 +35869,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
         state.namedTarget,
         state.stripRoutes,
         state.leanRoute,
-        remap
+        remap,
+        state.turnCount === 0 ? state.leftOut : []
       );
       agentRecord.effortResolution = state.effortResolution;
       agentRecord.resolvedModel = state.resolvedModel;
@@ -35914,7 +35939,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const { cwd } = state.placement;
     const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
       if (state.engineSession === null) {
-        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, options);
+        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, target);
       }
       target.effortResolution = state.effortResolution;
       return state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd) : void 0;
@@ -36420,7 +36445,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         target: attempt.target,
         failure: attempt.failure,
         classification: attempt.classification,
-        chainEntries: record.fallback?.length ?? 0
+        chainEntries: (record.fallback?.length ?? 0) - (record.fallbackLeftOut?.length ?? 0)
       },
       receivedAt: Date.now()
     });
@@ -36843,7 +36868,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     let completion;
     try {
       const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
-        const effortResolution = await this.#resolveEffortFor(agentRecord, engine, options);
+        const effortResolution = await this.#resolveEffortFor(agentRecord, engine, target);
         target.effortResolution = effortResolution;
         const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
         if (this.#closed) throw new EngineShutdownError(engine.name);
@@ -37301,7 +37326,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const failure = settlement ?? observed2;
     const appServerDiagnostic = appServerDiagnosticOf(error);
     const classification = this.#classify(attempts.target.engine, failure, appServerDiagnostic, failedResult?.diagnostics);
-    const refused2 = settlement === null && classification.class === "availability" && attempts.chainRemains;
+    const refused2 = settlement === null && (classification.class === "availability" && attempts.chainRemains || this.#passesOver(error, attempts));
     if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
     const leaves = !refused2 && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
     if (!refused2 && !(leaves && error instanceof SubstrateRefusedError)) {
@@ -37330,11 +37355,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         appServerDiagnostic,
         settlement === null ? null : observed2,
         classification,
-        settlement === null ? chainDecisionAfter(attempts, classification, retries) : null
+        settlement === null ? refused2 ? "advanced" : chainDecisionAfter(attempts, classification, retries) : null
       ), ...wasUndispatched(error) ? { dispatched: false } : {} }
     );
     const timeLimit = error instanceof TurnTimeoutError && error.deadline.kind === "turn" ? error.deadline.timeoutMs : null;
     return { refused: refused2, leaves, failure: carriedToRetry(attempts.target.engine, observed2, timeLimit), settles };
+  }
+  /**
+   * Whether the chain steps past an entry that cannot run at the effort it
+   * carries, as only its engine could say. No worker was asked, so nothing
+   * about the call's prompt or answer is in question, and an entry nobody
+   * could have run must not keep the call from the ones after it. The call's
+   * own target is never passed over: that effort is the author's to correct.
+   */
+  #passesOver(error, attempts) {
+    return attempts.target.entry >= 0 && attempts.chainRemains && isEffortRefusal(error);
   }
   /**
    * What a target needs before its attempts can run: a placement, a resolved
@@ -37342,7 +37377,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * accounts. A substrate's is recorded with its class, so the chain can
    * take the call. And once the call has had a worker, any refusal is
    * recorded and settled or retried as a failed attempt is, since the call
-   * is then owed a value. Everything else is thrown whole.
+   * is then owed a value. An effort refusal met on a chain entry with another
+   * behind it is recorded too, and the call moves on. Everything else is
+   * thrown whole.
    */
   async #prepareTarget(record, agentId, attempts, prepare) {
     const { ledger } = attempts;
@@ -37351,7 +37388,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       try {
         return { prepared: await prepare() };
       } catch (error) {
-        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || !(ledger.worker.spawned || error instanceof SubstrateRefusedError)) throw error;
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || !(ledger.worker.spawned || error instanceof SubstrateRefusedError || this.#passesOver(error, attempts))) throw error;
         const attempt = ++ledger.dispatched;
         this.progress.noteAttempt(agentId, attempt);
         const thrown = this.#recordThrownFailure(record, attempt, error, startedAt, attempts);
@@ -37389,38 +37426,98 @@ var EnsembleRuntime = class _EnsembleRuntime {
       }
     }
   }
-  async #resolveEffortFor(record, engine, options) {
+  /** What an effort is resolved against on one engine and model, before the level itself. */
+  #effortSubject(engine, model) {
+    return {
+      engine: engine.name,
+      // Model policy uses the registry key even when the call names its route.
+      // Keep the caller's spelling for dispatch, identity discovery and records.
+      model: engine.name === "opencode" && model !== void 0 ? this.openCodeModelRegistry?.get(model)?.key ?? model : model,
+      identity: model === void 0 ? void 0 : engine.modelIdentity?.(model) ?? model,
+      policy: this.#effortPolicy
+    };
+  }
+  /** Refuses an omitted or raw effort where the machine bounds `model`: neither can be compared with a bound. */
+  #assertUnboundedEffort(engine, model, effort) {
+    const section = this.#effortPolicy?.section;
+    if (section === void 0) return;
+    const key = effortPolicyKeys(engine, model).find((key2) => section[key2]?.ceiling !== void 0 || section[key2]?.floor !== void 0);
+    if (key !== void 0) throw new InvalidAgentOptionValueError(
+      "effort",
+      effort,
+      `an explicit canonical level for ${engine}:${model ?? "default"} under effort key ${JSON.stringify(key)} in ${this.#effortPolicy?.source}; an unspecified or raw effort cannot be compared with machine bounds`
+    );
+  }
+  /**
+   * The effort one chain entry runs at, as far as it can be told with no
+   * engine started: its own, else the call's. An entry that takes the
+   * call's and whose model has no level for it runs at the model's default,
+   * since the call chose that effort for another model. Throws where the
+   * entry cannot run: at an effort of its own that its model does not
+   * serve, or under machine bounds its effort cannot meet. An entry whose
+   * engine or model the run does not have is left for `#chainEngineFor` to
+   * refuse by name.
+   */
+  #settleEntryEffort(entry, callEffort) {
+    const inheritsEffort = entry.effort === void 0;
+    const effort = entry.effort ?? callEffort;
+    const engine = this.#engines.get(entry.engine);
+    const registered = engine instanceof OpenCodeEngineAdapter && entry.model !== void 0 ? engine.modelRegistry.get(entry.model) : void 0;
+    if (engine === void 0 || engine.name === "opencode" && registered === void 0) return { effort, inheritsEffort };
+    const subject = this.#effortSubject(engine, entry.model);
+    const atDefault = { effort: void 0, inheritsEffort, ...effort === void 0 ? {} : { effortNotCarried: effort } };
+    if (!isCanonicalEffort(effort)) {
+      const declared = effort !== void 0 && registered?.variants.includes(effort) === true;
+      if (effort !== void 0 && !declared && !inheritsEffort) {
+        if (registered === void 0) assertCanonicalEffortSupported(effort);
+        else assertDeclaredOpenCodeVariant(registered, effort);
+      }
+      this.#assertUnboundedEffort(engine.name, subject.model, declared ? effort : void 0);
+      return declared ? { effort, inheritsEffort } : atDefault;
+    }
+    const resolution = resolveEffortAhead(
+      { ...subject, requested: effort, inherited: inheritsEffort },
+      entry.model === void 0 ? null : engine.effortReportAhead?.(entry.model) ?? null
+    );
+    if (resolution === null) return atDefault;
+    if (registered !== void 0 && resolution?.served === null) assertDeclaredOpenCodeVariant(registered, resolution.dispatched);
+    return { effort, inheritsEffort };
+  }
+  /**
+   * One target's effort as its engine is dispatched with it. An entry that
+   * took the call's effort and turns out, once its engine is asked, to have
+   * no level for it loses it here, on the target itself.
+   */
+  async #resolveEffortFor(record, engine, target) {
     record.effortResolution = null;
-    const policyModel = engine.name === "opencode" && options.model !== void 0 ? this.openCodeModelRegistry?.get(options.model)?.key ?? options.model : options.model;
+    const subject = this.#effortSubject(engine, target.model);
     const reportEffort = async () => {
       if (engine.effortReport === void 0) return null;
       await this.#resourceGate.require(engine.name, record.resolvedCwd);
-      return engine.effortReport(options.model);
+      return engine.effortReport(target.model);
     };
-    if (!isCanonicalEffort(options.effort)) {
-      const section = this.#effortPolicy?.section;
-      if (section !== void 0) {
-        let model = policyModel;
-        if (model === void 0 && Object.values(section).some((entry) => entry.floor !== void 0 || entry.ceiling !== void 0)) {
-          model = (await reportEffort())?.identity ?? void 0;
-        }
-        const key = effortPolicyKeys(engine.name, model).find((key2) => section[key2]?.ceiling !== void 0 || section[key2]?.floor !== void 0);
-        if (key !== void 0) throw new InvalidAgentOptionValueError(
-          "effort",
-          options.effort,
-          `an explicit canonical level for ${engine.name}:${model ?? "default"} under effort key ${JSON.stringify(key)} in ${this.#effortPolicy?.source}; an unspecified or raw effort cannot be compared with machine bounds`
-        );
+    let resolution = null;
+    if (isCanonicalEffort(target.effort)) {
+      resolution = await resolveEffort({ ...subject, requested: target.effort, inherited: target.inheritsEffort, engineReport: reportEffort });
+      if (resolution === null) {
+        target.effortNotCarried = target.effort;
+        target.effort = void 0;
       }
-      return null;
+    } else {
+      let model = subject.model;
+      if (model === void 0 && Object.values(this.#effortPolicy?.section ?? {}).some((entry) => entry.floor !== void 0 || entry.ceiling !== void 0)) {
+        model = (await reportEffort())?.identity ?? void 0;
+      }
+      this.#assertUnboundedEffort(engine.name, model, target.effort);
     }
-    const resolution = await resolveEffort({
-      requested: options.effort,
-      engine: engine.name,
-      model: policyModel,
-      identity: options.model === void 0 ? void 0 : engine.modelIdentity?.(options.model) ?? options.model,
-      policy: this.#effortPolicy,
-      engineReport: reportEffort
-    });
+    if (target.effortNotCarried !== void 0) {
+      this.#emitEvent({
+        method: "dispatch/effortNotCarried",
+        params: { agentId: record.id, label: record.label, entry: target.entry, engine: engine.name, model: target.model ?? null, effort: target.effortNotCarried },
+        receivedAt: Date.now()
+      });
+      target.effortNotCarried = void 0;
+    }
     record.effortResolution = resolution;
     return resolution;
   }
@@ -37474,16 +37571,25 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** A repeated Codex target shares the app-server, even across an intervening engine. */
   #warnSharedSubstrateFallback(engine, chain, label) {
     let seenCodex = engine === "codex";
-    for (const [entry, target] of chain.entries()) {
+    for (const target of chain) {
       if (target.engine !== "codex") continue;
       if (seenCodex) {
         this.#emitEvent({
           method: "codex/sharedSubstrateFallback",
-          params: { entry, label: label ?? null },
+          params: { entry: target.index, label: label ?? null },
           receivedAt: Date.now()
         });
       }
       seenCodex = true;
+    }
+  }
+  /** The operator's own chain, so each entry and reason is said once a run and not for every call it touches. */
+  #announceLeftOut(source, leftOut) {
+    for (const entry of leftOut) {
+      const key = JSON.stringify([source, entry]);
+      if (this.#announcedLeftOut.has(key)) continue;
+      this.#announcedLeftOut.add(key);
+      this.#emitEvent({ method: "fallback/entryLeftOut", params: { source, ...entry }, receivedAt: Date.now() });
     }
   }
   #emitEvent(event) {
@@ -37544,11 +37650,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: effective.engine,
       model: effective.model
     }, this.#machineFallback?.chains);
-    const chain = settleChain(this.#namedTargets, fallback.chain, passed).map((entry) => {
-      const move = resolve(entry);
-      return move === void 0 ? entry : { ...entry, engine: move.target.engine, model: move.target.model, remap: move };
-    });
-    return { effective, fallback, chain, remap, phase };
+    const authored = fallback.source.kind === "call" || fallback.source.kind === "defaults";
+    const chain = [];
+    const leftOut = [];
+    for (const [index, declared] of settleChain(this.#namedTargets, fallback.chain, passed).entries()) {
+      const move = resolve(declared);
+      const entry = move === void 0 ? declared : { ...declared, engine: move.target.engine, model: move.target.model, remap: move };
+      try {
+        chain.push({ ...entry, index, ...this.#settleEntryEffort(entry, effective.effort) });
+      } catch (error) {
+        if (!isEffortRefusal(error)) throw error;
+        if (authored) throw entryEffortRefusal(index, entry, error);
+        leftOut.push({ entry: index, engine: entry.engine, model: entry.model ?? null, reason: error.message });
+      }
+    }
+    return { effective, fallback, chain, leftOut, remap, phase };
   }
   #engineFor(engine) {
     if (engine === void 0) {
@@ -37564,13 +37680,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
     return adapter;
   }
   /** Validate an effective chain target before any worker spawns. */
-  #chainEngineFor(target, inheritedEffort) {
+  #chainEngineFor(target) {
     const adapter = this.#engines.get(target.engine);
     if (adapter === void 0) {
       throw new FallbackTargetRejectedError(`the ${target.engine} engine is not available to this run`);
     }
-    this.#validateModelTarget(adapter, { model: target.model, effort: target.effort ?? inheritedEffort });
-    if (adapter.name !== "opencode") assertCanonicalEffortSupported(target.effort);
+    this.#validateModelTarget(adapter, { model: target.model });
     return adapter;
   }
   /**
@@ -37602,7 +37717,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       cwd
     };
   }
-  #newAgentRecord(id, engine, prompt, options, fallback, namedTarget, stripRoutes = null, leanRoute = null, remap) {
+  #newAgentRecord(id, engine, prompt, options, fallback, namedTarget, stripRoutes = null, leanRoute = null, remap, leftOut = []) {
+    this.#announceLeftOut(fallback.source, leftOut);
     const record = {
       id,
       engine,
@@ -37616,6 +37732,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       effort: typeof options.effort === "string" ? options.effort : null,
       fallback: fallback.chain?.map((target) => ({ ...target })) ?? null,
       fallbackSource: fallback.source,
+      ...leftOut.length === 0 ? {} : { fallbackLeftOut: leftOut.map((entry) => ({ ...entry })) },
       namedTarget,
       ...remap === void 0 ? {} : { remap: remap.evidence },
       answeredBy: null,
@@ -37669,6 +37786,11 @@ function carriedToRetry(engine, failure, turnLimitMs) {
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;
+}
+function entryEffortRefusal(index, entry, refusal2) {
+  return new FallbackTargetRejectedError(
+    `entry ${index} (${entry.engine}${entry.model === void 0 ? "" : ` ${JSON.stringify(entry.model)}`}) cannot run at the effort it would take: ${refusal2.message}`
+  );
 }
 function chainDecisionAfter(attempts, classification, retries) {
   if (attempts.target.entry === -1 && !attempts.chainRemains) {
@@ -45415,6 +45537,23 @@ async function runEnsembleCli(argv, options = {}) {
         );
         return;
       }
+      if (event.method === "dispatch/effortNotCarried") {
+        const { agentId, label, entry, effort } = event.params;
+        const role = typeof label === "string" ? ` (${label})` : "";
+        stderr.write(
+          `[effort] agent ${String(agentId)}${role} fallback entry ${String(entry)} (${targetName(event.params)}) runs at its model's default: the model has no level for the call's effort ${JSON.stringify(effort)}
+`
+        );
+        return;
+      }
+      if (event.method === "fallback/entryLeftOut") {
+        const { source: source2, entry, reason } = event.params;
+        stderr.write(
+          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of the machine's chain ${machineChainName(source2)} is left out where a call's effort rules it out: ${boundedEvidence(String(reason))}
+`
+        );
+        return;
+      }
       if (event.method === "runRecord/writeFailed") {
         const message = typeof event.params.message === "string" ? event.params.message : "unknown error";
         stderr.write(`[run-record] failed to archive an agent record: ${message}
@@ -45717,6 +45856,10 @@ function writtenAgentRecordFile(runtime, agentId) {
 function completedDirectAgentWithNull(runtime) {
   const completed = runtime.completedOutputs?.() ?? [];
   return completed.some((agent) => agent.output === null);
+}
+function machineChainName(source) {
+  const { kind, target, key } = source ?? {};
+  return kind === "target" ? `targets.${String(target)}.fallback` : `fallback.${String(key)}`;
 }
 function targetName(target) {
   const { engine, model } = target ?? {};

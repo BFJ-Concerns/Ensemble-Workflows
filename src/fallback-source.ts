@@ -33,6 +33,19 @@ export type FallbackSource =
   | { kind: "none" }
   | { kind: "later-turn" };
 
+/**
+ * One entry of a machine-configured chain that a call goes without, because
+ * it could not run at the effort it would take. Every key is a single word,
+ * so the archived shape is this one.
+ */
+export interface FallbackEntryLeftOut {
+  /** The entry's position in the chain as declared. */
+  entry: number;
+  engine: EngineName;
+  model: string | null;
+  reason: string;
+}
+
 export type FallbackMap = Readonly<Record<string, FallbackTarget[]>>;
 
 export interface MachineFallback {

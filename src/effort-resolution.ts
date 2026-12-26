@@ -214,6 +214,8 @@ export interface EngineEffortReport {
 export interface EffortDispatch {
   /** The canonical level the call, its `defaults`, or its fallback-chain entry asked for. */
   requested: CanonicalEffort;
+  /** Whether `requested` is the call's own level, taken by a fallback-chain entry that names none. */
+  inherited: boolean;
   engine: EngineName;
   /** The model as the dispatch names it — the name `engine:model` keys are spelt with — or undefined where it pins none. */
   model: string | undefined;
@@ -235,6 +237,9 @@ export interface EffortDispatch {
    */
   engineReport: () => Promise<EngineEffortReport | null>;
 }
+
+/** An effort question without the means to ask its engine. */
+export type EffortTarget = Omit<EffortDispatch, "engineReport">;
 
 /**
  * How one dispatch's effort was resolved, as its attempt record carries
@@ -277,23 +282,56 @@ export interface EffortResolution {
  * on first use, so a fallback entry's engine is asked only when the chain
  * reaches it.
  *
+ * Resolves null where the level is inherited, the engine knows the model
+ * and names no level for it, and no bound applies: the call chose that level
+ * for another model and this one has none to clamp it to, so the entry runs
+ * at its model's default.
+ *
  * Rejects with `EffortBoundsUnservedError` where the bounds admit no level
  * the model serves: the dispatch is refused before its worker spawns.
  * Rejects with whatever `engineReport` rejects with. Nothing else is
  * thrown: every other input was judged when the option and the section
  * were validated.
  */
-export async function resolveEffort(dispatch: EffortDispatch): Promise<EffortResolution> {
-  let model = dispatch.model;
-  let identity = dispatch.identity;
-  let report: EngineEffortReport | null = null;
-  if (model === undefined) {
-    report = await dispatch.engineReport();
-    model = report?.identity ?? undefined;
-    identity = model;
+export async function resolveEffort(dispatch: EffortDispatch): Promise<EffortResolution | null> {
+  if (dispatch.model === undefined) {
+    const report = await dispatch.engineReport();
+    const model = report?.identity ?? undefined;
+    return settleEffort({ ...dispatch, model, identity: model }, report);
   }
-  const section = dispatch.policy?.section ?? {};
-  const keys = effortPolicyKeys(dispatch.engine, model);
+  return settleEffort(dispatch, servedLevels(dispatch, null) === null ? await dispatch.engineReport() : null);
+}
+
+/**
+ * The same resolution made with no engine asked, for judging a chain entry
+ * before the call's first worker: `report` is what the engine can say with
+ * nothing started, or null. Undefined where only a running engine could
+ * tell, which leaves the judgement to the dispatch. Throws as
+ * `resolveEffort` rejects.
+ */
+export function resolveEffortAhead(target: EffortTarget, report: EngineEffortReport | null): EffortResolution | null | undefined {
+  if (target.model === undefined || (report === null && servedLevels(target, null) === null)) return undefined;
+  return settleEffort(target, report);
+}
+
+/** The first source of `SERVED_LEVEL_SOURCES` that knows the model, with the levels it gives; null where none does. */
+function servedLevels(
+  target: EffortTarget,
+  report: EngineEffortReport | null
+): { source: ServedLevelSource; levels: ServedEffortLevels } | null {
+  const mapped = target.model === undefined ? undefined : target.policy?.section[`${target.engine}:${target.model}`]?.levels;
+  if (mapped !== undefined) return { source: "machine-map", levels: mapped };
+  // A report can identify a routed model that the original name did not.
+  for (const identity of [target.identity, report?.identity ?? undefined]) {
+    const levels = identity === undefined ? undefined : builtInServedLevels(identity);
+    if (levels !== undefined) return { source: "built-in-table", levels };
+  }
+  return report?.levels == null ? null : { source: "engine-report", levels: report.levels };
+}
+
+function settleEffort(target: EffortTarget, report: EngineEffortReport | null): EffortResolution | null {
+  const section = target.policy?.section ?? {};
+  const keys = effortPolicyKeys(target.engine, target.model);
   const bound = (field: "ceiling" | "floor"): EffortBound | null => {
     for (const key of keys) {
       const level = Object.hasOwn(section, key) ? section[key]?.[field] : undefined;
@@ -304,29 +342,17 @@ export async function resolveEffort(dispatch: EffortDispatch): Promise<EffortRes
   const bounds = { ceiling: bound("ceiling"), floor: bound("floor") };
   const lower = bounds.floor === null ? 0 : effortRank(bounds.floor.level);
   const upper = bounds.ceiling === null ? CANONICAL_EFFORT_DOMAIN.length - 1 : effortRank(bounds.ceiling.level);
-  const bounded = Math.min(upper, Math.max(lower, effortRank(dispatch.requested)));
-  let levels = model === undefined ? undefined : section[`${dispatch.engine}:${model}`]?.levels;
-  let source: ServedLevelSource = "machine-map";
-  if (levels === undefined) {
-    levels = identity === undefined ? undefined : builtInServedLevels(identity);
-    source = "built-in-table";
-  }
-  if (levels === undefined) {
-    if (dispatch.model !== undefined) report = await dispatch.engineReport();
-    // A report can identify a routed model that the original name did not.
-    levels = report?.identity == null ? undefined : builtInServedLevels(report.identity);
-    if (levels === undefined) {
-      levels = report?.levels ?? undefined;
-      source = "engine-report";
-    }
-  }
+  const bounded = Math.min(upper, Math.max(lower, effortRank(target.requested)));
+  const known = servedLevels(target, report);
+  if (known === null && report !== null && target.inherited && bounds.floor === null && bounds.ceiling === null) return null;
+  const levels = known?.levels;
   const candidates = CANONICAL_EFFORT_DOMAIN.filter((level) => {
     const rank = effortRank(level);
     return rank >= lower && rank <= upper && (levels === undefined || (levels[level] !== undefined && levels[level] !== "ultra"));
   });
   if (candidates.length === 0) {
-    throw new EffortBoundsUnservedError({ engine: dispatch.engine, model: model ?? null,
-      requested: dispatch.requested, bounds, source: dispatch.policy?.source ?? "the model's served levels",
+    throw new EffortBoundsUnservedError({ engine: target.engine, model: target.model ?? null,
+      requested: target.requested, bounds, source: target.policy?.source ?? "the model's served levels",
       served: CANONICAL_EFFORT_DOMAIN.filter((level) => levels?.[level] !== undefined) });
   }
   // Ascending candidates break an equal-distance tie towards less effort.
@@ -334,9 +360,9 @@ export async function resolveEffort(dispatch: EffortDispatch): Promise<EffortRes
     Math.abs(effortRank(level) - bounded) < Math.abs(effortRank(best) - bounded) ? level : best
   );
   return {
-    requested: dispatch.requested,
+    requested: target.requested,
     bounds,
-    served: levels === undefined ? null : { source, level: chosen },
+    served: known === null ? null : { source: known.source, level: chosen },
     dispatched: levels?.[chosen] ?? chosen
   };
 }

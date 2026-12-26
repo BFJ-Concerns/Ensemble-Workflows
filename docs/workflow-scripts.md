@@ -2014,8 +2014,10 @@ either. `SSH_AUTH_SOCK` is always passed on.
   without waiting for them or for a follow-up, and Ensemble cancels them.
   - A quota or prepaid balance used up (`agy-quota-reached`,
     `agy.quota-reached`) is availability, so the call moves to its next
-    chain entry. With none left it retries within the attempt bound and
-    resolves its failure value.
+    chain entry. A notice that only quotes such words, or whose error's name
+    puts the fault on the request (`INVALID_ARGUMENT`), is not one. With no
+    entry left it retries within the attempt bound and resolves its failure
+    value.
   - A rate limit that outlasted agy's own retries (`agy-rate-limited`,
     `agy.rate-limit`) is availability too, where agy's log or notice gives the
     provider's 429. agy 1.6.3 retried one for over two minutes, inside the

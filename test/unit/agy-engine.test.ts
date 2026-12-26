@@ -800,6 +800,7 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
   const other = { class: "unclassified", rule: "agy.turn-error" };
   const overloaded = { class: "availability", rule: "agy.overloaded" };
   const refused = { class: "availability", rule: "agy.authentication-failure" };
+  const quota = { class: "availability", rule: "agy.quota-reached" };
   const timedOut = "The request timed out waiting for a response from the server. Please try again.";
   const disconnected = "There was a network issue connecting to the server, please try again.";
   const long = "word ".repeat(4_000);
@@ -857,6 +858,17 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["INVALID_ARGUMENT (code 400): Our servers are experiencing high traffic", null, other],
     ["Our servers are experiencing high traffic", "INVALID_ARGUMENT (code 400): Our servers are experiencing high traffic", other],
     ['Prompt refused: "Our servers are experiencing high traffic"', null, other],
+    // A used-up quota is what the notice says of the account, not what a refused request quotes.
+    ["RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 1h.", null, quota],
+    ["Your organization's prepaid balance is insufficient. Contact your administrator to add funds.", null, quota],
+    ["Your organization's prepaid balance is insufficient.", "FAILED_PRECONDITION (code 400): Your organization's prepaid balance is insufficient.", quota],
+    ['request failed (code 429): {"error":{"code":429,"message":"Individual quota reached.","status":"RESOURCE_EXHAUSTED"}}', null, quota],
+    ['INVALID_ARGUMENT (code 400): Prompt refused: "quota reached"', null, other],
+    ['Prompt refused: "quota reached"', 'INVALID_ARGUMENT (code 400): Prompt refused: "quota reached"', other],
+    ['Prompt refused: "quota reached"', null, other],
+    ["Prompt refused: resource_exhausted", "request failed (code 400): Prompt refused: resource_exhausted", other],
+    ["Individual quota reached", "INVALID_ARGUMENT (code 400): Individual quota reached", other],
+    ['Slow down: "quota reached"', 'RESOURCE_EXHAUSTED (code 429): Slow down: "quota reached"', { class: "availability", rule: "agy.rate-limit" }],
     ["authentication failed", "UNAVAILABLE (code 503): authentication failed", refused],
     ["UNAVAILABLE (code 503): authentication failed", null, refused],
     ["UNAVAILABLE (code 503): API key not valid. Please pass a valid API key.", null, refused],

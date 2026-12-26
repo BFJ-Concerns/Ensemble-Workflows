@@ -55,6 +55,7 @@ import {
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
+import { saysOutright } from "./own-words.js";
 import { startCaptureProvider } from "./provider-capture.js";
 import { namesRequestFault } from "./request-fault.js";
 import { Scheduler } from "./scheduler.js";
@@ -1303,7 +1304,9 @@ function reportedStatus({ name, status }: AgyReportedError): string {
 /**
  * What a turn that ended in agy's own notice failed with. `logged` is the
  * provider's error in agy's log, or null where it shows none; the head of the
- * notice then stands in for it. Overload (503 `UNAVAILABLE`), rate limit
+ * notice then stands in for it. A used-up quota is read from the notice's own
+ * words, whatever it quotes, and never where the error's name puts the fault on
+ * the request. Overload (503 `UNAVAILABLE`), rate limit
  * (429) and server errors are judged from that parsed error; agy's own
  * high-traffic, lost-connection, timeout and server-error wordings count
  * only where no provider error was parsed, since a provider can quote the
@@ -1314,9 +1317,10 @@ function reportedStatus({ name, status }: AgyReportedError): string {
  */
 function noticeFailure(notice: string, logged: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
   const message = noticeMessage(notice, logged);
-  if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   const words = agyNoticeWords(notice);
   const error = logged ?? agyReportedError(words);
+  const refusesRequest = error !== null && error.status !== 429 && namesRequestFault([error.name], error.message);
+  if (!refusesRequest && saysOutright(words, QUOTA_REACHED)) return { kind: "agy-quota-reached", message };
   if (error !== null) {
     if (isOverloadError(error)) return { kind: "agy-overloaded", message };
     if (error.status === 429) return { kind: "agy-rate-limited", message };

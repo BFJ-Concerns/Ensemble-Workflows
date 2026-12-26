@@ -30491,9 +30491,10 @@ function reportedStatus({ name, status }) {
 }
 function noticeFailure(notice, logged, modelless) {
   const message = noticeMessage(notice, logged);
-  if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
   const words = agyNoticeWords(notice);
   const error = logged ?? agyReportedError(words);
+  const refusesRequest = error !== null && error.status !== 429 && namesRequestFault([error.name], error.message);
+  if (!refusesRequest && saysOutright(words, QUOTA_REACHED)) return { kind: "agy-quota-reached", message };
   if (error !== null) {
     if (isOverloadError(error)) return { kind: "agy-overloaded", message };
     if (error.status === 429) return { kind: "agy-rate-limited", message };

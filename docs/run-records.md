@@ -952,7 +952,9 @@ The fields present throughout a record's lifetime are:
   `unknown` and a diagnostic naming the retained branch and its commit.
 - `worktrees`: every isolated worktree the call kept, in the order they
   finished; empty where it kept none. A call that moved to a fallback can keep
-  one for each target it tried, and `worktree` is the last alone. Each entry has
+  one for each target it tried, and `worktree` is the last alone. One left by a
+  refused target is written here before the next target waits for a slot or
+  runs, so a run that dies there still names it. Each entry has
   `path`, and `branch`, `base_commit`, `state` and `tip_commit` as in `worktree`.
   Two more fields say whose work it holds, each as
   `{ agent_id, label, engine, model, attempt }`:

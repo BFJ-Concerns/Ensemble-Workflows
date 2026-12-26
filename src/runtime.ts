@@ -1920,6 +1920,7 @@ export class EnsembleRuntime {
                 receivedAt: Date.now()
               });
             }
+            const worktreesBefore = agentRecord.worktrees.length;
             const settled = await runTarget(target, admittedEngine, ledger, position.next + 1 < targets.length);
             if (settled.status !== "refused") {
               return settled;
@@ -1928,6 +1929,11 @@ export class EnsembleRuntime {
             // identity stays on its own attempts and is never the record's.
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            // The refused target's attempts are archived already, but the
+            // worktree it left was finished after them. It is archived before
+            // the next target can wait or run, so that a run which dies there
+            // still names it.
+            if (agentRecord.worktrees.length > worktreesBefore) await this.#recordSettlementSafely(agentId, agentRecord);
           }
           throw new Error("fallback chain ended without a settlement");
         })

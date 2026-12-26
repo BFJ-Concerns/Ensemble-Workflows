@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { EngineRegistry } from "../../src/engines.js";
 import type { EngineAttemptResult, EngineTurnOptions, EngineWorkerSession } from "../../src/engines.js";
 import { WorktreeCreationError } from "../../src/errors.js";
-import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.js";
+import { RunRecordWriter } from "../../src/run-record.js";
+import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import type { RuntimeEvent } from "../../src/types.js";
 import type { WorktreeIsolationManager } from "../../src/worktree-isolation.js";
@@ -60,6 +64,46 @@ test("a call that fell back names the attempt that made each kept worktree, and 
     assert.equal(records.get(1)?.worktree?.branch, "branch-2");
   } finally { await runtime.close(); }
 });
+
+for (const next of ["claude", "codex"] as const) {
+  test(`a refused target's kept worktree is in the archive before a ${next} target takes over`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "refused-worktree-"));
+    const writer = await RunRecordWriter.start({ storeDir: dir, runUuid: "refused-worktree", cwd: dir,
+      workflowPath: path.join(dir, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+    const transcript = '{"said":"working on it"}\n';
+    const refusal = async (): Promise<EngineAttemptResult> => ({
+      ...await rateLimited(), transcripts: [{ filename: "transcript.jsonl", format: "jsonl", source: "a scripted engine", content: transcript }]
+    });
+    type Archived = { status: string; worktrees: unknown[]; transcripts: Array<{ attempt: number; path: string }> };
+    const archived = async (): Promise<Archived> => JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000001/agent.json"), "utf8")) as Archived;
+    let found: Archived | null = null;
+    const takesOver = async (): Promise<EngineAttemptResult> => { found = await archived(); return answer("done")(); };
+    const engines = next === "claude" ? [new ChainEngine("claude", [refusal, takesOver], 1)] : [new ChainEngine("claude", [refusal]), new ChainEngine("codex", [takesOver])];
+    const runtime = new EnsembleRuntime({ engines: new EngineRegistry(engines), cwd: "/fake/repo", defaultMaxAttempts: 1, worktreeManager: committing() });
+    runtime.setRunRecorder(writer);
+    try {
+      assert.equal(await runtime.agent("go", { engine: "claude", model: "first", isolation: "worktree", fallback: [{ engine: next, model: "next" }] }), "done");
+      const kept = {
+        path: "/fake/1", branch: "branch-1", answered_by: null,
+        made_by: { agent_id: 1, label: null, engine: "claude", model: "first", attempt: 1 }
+      };
+      const before = found as Archived | null;
+      assert.equal(before?.status, "in-progress");
+      assert.equal(before?.worktrees.length, 1);
+      assert.partialDeepStrictEqual(before?.worktrees[0], kept);
+      const after = await archived();
+      assert.partialDeepStrictEqual(after.worktrees[0], kept);
+      for (const record of [before!, after]) {
+        const refused = record.transcripts.filter((entry) => entry.attempt === 1);
+        assert.equal(refused.length, 1, "writing the record again dropped the refused attempt's transcript");
+        assert.equal(await readFile(path.join(writer.archiveDir, refused[0]!.path), "utf8"), transcript);
+      }
+    } finally {
+      await runtime.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a retry in one worktree leaves its maker and its answer as two attempts", async () => {
   const { runtime } = runOver([new ChainEngine("codex", [answer(""), answer("done")])]);

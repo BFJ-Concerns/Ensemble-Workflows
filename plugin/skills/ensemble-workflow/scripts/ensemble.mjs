@@ -36082,12 +36082,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
                 receivedAt: Date.now()
               });
             }
+            const worktreesBefore = agentRecord.worktrees.length;
             const settled = await runTarget(target, admittedEngine, ledger, position.next + 1 < targets.length);
             if (settled.status !== "refused") {
               return settled;
             }
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            if (agentRecord.worktrees.length > worktreesBefore) await this.#recordSettlementSafely(agentId, agentRecord);
           }
           throw new Error("fallback chain ended without a settlement");
         })

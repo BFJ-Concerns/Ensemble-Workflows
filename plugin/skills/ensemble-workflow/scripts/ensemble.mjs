@@ -20904,7 +20904,7 @@ function diagnosedCause(evidence) {
   if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
-  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
   if (unsetKey !== void 0) {
     return {
       kind: "authentication-failure",
@@ -20935,11 +20935,17 @@ function saysCredentialRefused(evidence) {
   const { engine, failure, diagnostics } = evidence;
   const agyError = agyProviderError(evidence);
   if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
-  const messages = engine === "codex" ? evidence.appServerDiagnostic?.payload != null ? codexTurnErrorOf(evidence) : [failure.message] : engine === "agy" ? [agyNoticeFailureWords(failure.message) ?? failure.message] : [failure.message];
+  const messages = engine === "codex" ? codexErrorMessages(evidence) : engine === "agy" ? [agyNoticeFailureWords(failure.message) ?? failure.message] : [failure.message];
   return refusesCredential(
     messages,
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+function codexErrorMessages(evidence) {
+  const turnErrors = codexTurnErrorOf(evidence);
+  if (turnErrors.length > 0) return turnErrors;
+  if (typeof evidence.appServerDiagnostic?.message === "string") return [evidence.appServerDiagnostic.message];
+  return [evidence.failure.message];
 }
 function agyProviderError(evidence) {
   const logged = agyLoggedError(evidence);

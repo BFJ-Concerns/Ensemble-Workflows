@@ -40,7 +40,7 @@ export interface FailureClassification {
 export interface AttemptFailureEvidence {
   engine: EngineName;
   failure: { kind: string; message: string };
-  appServerDiagnostic: { code: number | string | null; httpStatusCode?: number | null; payload?: string | null } | null;
+  appServerDiagnostic: { code: number | string | null; httpStatusCode?: number | null; message?: string | null; payload?: string | null } | null;
   diagnostics: JsonObject | undefined;
   /** The worker was started lean. */
   lean?: boolean;
@@ -156,7 +156,7 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
-    ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
+    ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
     : undefined;
   if (unsetKey !== undefined) {
     return {
@@ -210,7 +210,7 @@ function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
   const agyError = agyProviderError(evidence);
   if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
   const messages = engine === "codex"
-    ? (evidence.appServerDiagnostic?.payload != null ? codexTurnErrorOf(evidence) : [failure.message])
+    ? codexErrorMessages(evidence)
     : engine === "agy"
       ? [agyNoticeFailureWords(failure.message) ?? failure.message]
       : [failure.message];
@@ -218,6 +218,14 @@ function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
     messages,
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+
+/** Codex's own error words: the structured turn error when present, else the RPC error message, else the failure message. */
+function codexErrorMessages(evidence: AttemptFailureEvidence): string[] {
+  const turnErrors = codexTurnErrorOf(evidence);
+  if (turnErrors.length > 0) return turnErrors;
+  if (typeof evidence.appServerDiagnostic?.message === "string") return [evidence.appServerDiagnostic.message];
+  return [evidence.failure.message];
 }
 
 /** The provider's error behind an agy notice: from agy's log first (`diagnostics.agy.logged_error`), else parsed from the notice itself. */

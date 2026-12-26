@@ -455,6 +455,26 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     diagnoseAttemptFailure(evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Missing bearer or basic authentication" } })).kind,
     "authentication-failure"
   );
+  // Codex RPC errors without `data` (whose `payload` renders as "undefined") still read the RPC error's own message.
+  for (const [message, expectedKind] of [
+    ["HTTP 401: denied", "authentication-failure"],
+    ["Missing bearer or basic authentication", "authentication-failure"],
+    ["Invalid API key", "authentication-failure"],
+    ['Prompt refused: "HTTP 401"', "AppServerRequestError"],
+    ["Your API key is missing the required permissions for this model", "AppServerRequestError"]
+  ] as const) {
+    const error = appServerErrorFromPayload("turn/start", { code: -32000, message });
+    const input = evidence({
+      engine: "codex",
+      failure: { kind: error.name, message: error.message },
+      appServerDiagnostic: appServerDiagnosticOf(error)
+    });
+    const diagnosed = diagnoseAttemptFailure(input);
+    assert.equal(diagnosed.kind, expectedKind, message);
+    if (expectedKind === "authentication-failure") {
+      assert.deepEqual(classifyAttemptFailure({ ...input, failure: diagnosed }), { class: "availability", rule: "codex.authentication-failure" });
+    }
+  }
 });
 
 test("a 400's body that Codex hands on without the status is read by the provider's own words", () => {

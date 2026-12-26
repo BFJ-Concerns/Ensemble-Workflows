@@ -31496,7 +31496,7 @@ var OpenCodeEngineInvocation = class {
   #runner;
   #onEvent;
   #reportedUsage = null;
-  #budgetEventCounter = 0;
+  #usageEvents;
   #abortController = new AbortController();
   /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
@@ -31505,6 +31505,7 @@ var OpenCodeEngineInvocation = class {
   #onClose;
   constructor(options) {
     this.#turn = options.turn;
+    this.#usageEvents = options.turn?.usageEvents ?? { made: 0 };
     this.#message = options.turn === void 0 ? (_prompts, previousFailure) => this.#openingPrompt(options.prompt, previousFailure) : options.turn.message.bind(options.turn);
     this.#cwd = options.cwd;
     this.#providerModel = options.providerModel;
@@ -32008,8 +32009,8 @@ var OpenCodeEngineInvocation = class {
     if (total.totalTokens === 0) {
       return null;
     }
-    this.#budgetEventCounter += 1;
-    const turnId = `${sessionId}:opencode-${this.#budgetEventCounter}`;
+    this.#usageEvents.made += 1;
+    const turnId = `${sessionId}:opencode-${this.#usageEvents.made}`;
     const event = {
       threadId: sessionId,
       turnId,
@@ -32514,7 +32515,14 @@ function openCodeRetrySign(line) {
 // src/opencode-worker-session.ts
 var OpenCodeWorkerSession = class {
   #settings;
-  #state = { sessionId: null, opened: false, leftOpen: false, lost: null, subagents: /* @__PURE__ */ new Map() };
+  #state = {
+    sessionId: null,
+    opened: false,
+    leftOpen: false,
+    lost: null,
+    subagents: /* @__PURE__ */ new Map(),
+    usageEvents: { made: 0 }
+  };
   #current = null;
   #closing = null;
   constructor(settings) {
@@ -32606,6 +32614,9 @@ var HeldTurn = class {
   }
   get subagents() {
     return this.#state.subagents;
+  }
+  get usageEvents() {
+    return this.#state.usageEvents;
   }
   /**
    * What the session itself holds decides what it still has to be told: a run

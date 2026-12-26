@@ -106,12 +106,19 @@ export interface SubagentAccount {
   cost: unknown;
 }
 
+/** How many usage events have been made, which numbers the next. */
+export interface UsageEventCount {
+  made: number;
+}
+
 /** One turn of a held worker, as a run of it needs to know the worker's session and reports on it. */
 export interface OpenCodeHeldTurn {
   /** The session to continue, or null where no run has opened one. */
   readonly sessionId: string | null;
   /** What is booked of each subagent's session, by its id. */
   readonly subagents: Map<string, SubagentAccount>;
+  /** The worker's own, since its turns share their sessions and an event is told from the others there by its number. */
+  readonly usageEvents: UsageEventCount;
   /** The run's whole prompt, given the ids of the prompts the session holds: none before there is one, null where it could not be read. */
   message(prompts: readonly string[] | null, previousFailure: PreviousAttemptFailure | undefined): string;
   /** opencode named the session the run is in. */
@@ -491,7 +498,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   #runner: OpenCodeRunner;
   #onEvent: ((event: RuntimeEvent) => void) | undefined;
   #reportedUsage: TokenUsageBreakdown | null = null;
-  #budgetEventCounter = 0;
+  readonly #usageEvents: UsageEventCount;
   #abortController = new AbortController();
   /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
@@ -501,6 +508,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
 
   constructor(options: OpenCodeEngineInvocationOptions) {
     this.#turn = options.turn;
+    this.#usageEvents = options.turn?.usageEvents ?? { made: 0 };
     this.#message = options.turn === undefined
       ? (_prompts, previousFailure) => this.#openingPrompt(options.prompt, previousFailure)
       : options.turn.message.bind(options.turn);
@@ -1101,8 +1109,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     if (total.totalTokens === 0) {
       return null;
     }
-    this.#budgetEventCounter += 1;
-    const turnId = `${sessionId}:opencode-${this.#budgetEventCounter}`;
+    this.#usageEvents.made += 1;
+    const turnId = `${sessionId}:opencode-${this.#usageEvents.made}`;
     const event = {
       threadId: sessionId,
       turnId,

@@ -281,6 +281,26 @@ test("a held turn whose session opencode prints cut short is answered and counte
   }
 });
 
+test("no two usage events of a held worker's turns and attempts share an id within their session", async () => {
+  const opencode = new ScriptedOpenCode(1, [
+    { text: "a", tool: "task" }, { text: "half", tool: "task", run: { exitCode: 1 } }, { text: "b", tool: "task" }, { text: "c", tool: "task" }
+  ]);
+  await held(opencode, async ({ session, records }) => {
+    for (const [index, prompt] of ["one", "two", "three"].entries()) {
+      opencode.subagents = [{ id: "ses_sub", tokens: counted({ input: 100 * (index + 1), output: 1 }), cost: 1 }];
+      assert.notEqual(await session.send(prompt), null);
+    }
+    const events = settled(records).flatMap(({ attempts }) => attempts.flatMap(({ tokenUsageEvents }) => tokenUsageEvents));
+    assert.equal(events.filter(({ threadId }) => threadId === "ses_1").length, 3);
+    assert.equal(events.filter(({ threadId }) => threadId === "ses_sub").length, 3);
+    assert.equal(new Set(events.map(({ turnId }) => turnId)).size, events.length);
+    for (const { threadId, turnId, raw } of events) {
+      assert.ok(turnId.startsWith(`${threadId}:opencode-`));
+      assert.equal(raw.turnId, turnId);
+    }
+  });
+});
+
 test("a subagent a held worker puts to work again is charged to each turn for that turn alone", async () => {
   const subagent = (id: string, input: number, cost: number) => ({ id, model: { providerID: "gateway", id: "haiku" }, tokens: counted({ input, output: 1 }), cost });
   for (const [release, tool] of [[1, "task"], [2, "subagent"]] as const) {

@@ -20792,6 +20792,31 @@ var AgyServerLog = class {
   }
 };
 
+// src/own-words.ts
+var QUOTATION = /"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs;
+var SENTENCE_END = /(?<=[.!?;])\s+|\n+/;
+var SENT_TEXT = "(?:prompts?|contents?(?![- ]type)|instructions?|(?:the|your) (?:input|message|text|document))";
+var INTRODUCES_MENTION = new RegExp(
+  `\\b${SENT_TEXT}\\b[^:]*\\b(?:refused|rejected|blocked|flagged|denied|mentions?|contains?|holds?|includes?|quotes?|reads?|says?)\\b|\\b(?:refused|rejected|blocked|flagged|denied) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b|\\b(?:mentions?|mentioned|quotes?|quoted|printed|wrote)\\b`,
+  "i"
+);
+var PLACES_MENTION = new RegExp(
+  `^\\W*(?:(?:is|was|appears?|appeared|found|mentioned|quoted) )*(?:in|within|from) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b`,
+  "i"
+);
+var ERROR_FIELD = /(["'])(?:message|msg|error|error_description|detail|title|code|type|status)\1\s*:\s*("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))/gs;
+function saysOutright(text, pattern) {
+  const unquoted2 = text.replace(QUOTATION, (quotation) => '"'.repeat(quotation.length));
+  if (unquoted2.split(SENTENCE_END).some((sentence) => saysIn(sentence, pattern))) return true;
+  const response = unquoted2.indexOf("{");
+  if (response === -1 || INTRODUCES_MENTION.test(unquoted2.slice(0, response))) return false;
+  return [...text.slice(response).matchAll(ERROR_FIELD)].some(([, , value = ""]) => saysOutright(value.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n").replace(/\\(["'\\/])/g, "$1"), pattern));
+}
+function saysIn(sentence, pattern) {
+  const said = pattern.exec(sentence);
+  return said !== null && !INTRODUCES_MENTION.test(sentence.slice(0, said.index)) && !PLACES_MENTION.test(sentence.slice(said.index + said[0].length));
+}
+
 // src/credential-refusal.ts
 function refusesCredential(messages, codes = []) {
   return codes.some(isRefusalCode) || messages.some((message) => {
@@ -20800,6 +20825,17 @@ function refusesCredential(messages, codes = []) {
     return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
   });
 }
+function reportsCredentialRefused(messages) {
+  return messages.some((message) => saysOutright(message, REPORTED_REFUSAL));
+}
+var REPORTED_REFUSAL = new RegExp([
+  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b`,
+  String.raw`\b401 Unauthorized\b`,
+  "Missing bearer or basic authentication",
+  String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
+  "invalid[_ -]api[_ -]key",
+  "authentication[_ -](?:error|failed)"
+].join("|"), "i");
 function isRefusalCode(code) {
   return typeof code === "string" && REFUSAL_CODE.test(code);
 }
@@ -20854,7 +20890,7 @@ var LABEL = new RegExp("^(?:" + [
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 function sentencesOf(text) {
-  return text.replace(/, url: \S+.*$/s, "").replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
+  return text.replace(/, url: \S+.*$/s, "").replace(QUOTATION, '""').split(SENTENCE_END).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
 }
 function withoutLabels(text) {
   const readings = [text];
@@ -20992,7 +21028,8 @@ function diagnosedCause(evidence) {
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  const authentication = status === 401 || (status != null ? engine === "agy" && isServerErrorStatus(status) && saysCredentialRefused(evidence) : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || saysCredentialRefused(evidence));
+  const wordsCount = status == null || engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null);
+  const authentication = status === 401 || wordsCount && (apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence)));
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -21010,14 +21047,20 @@ function diagnosedCause(evidence) {
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 function saysCredentialRefused(evidence) {
-  const { engine, failure, diagnostics } = evidence;
+  const { engine, diagnostics } = evidence;
   const agyError = agyProviderError(evidence);
   if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
-  const messages = engine === "codex" ? codexErrorMessages(evidence) : engine === "agy" ? [agyNoticeFailureWords(failure.message) ?? failure.message] : [failure.message];
   return refusesCredential(
-    messages,
+    refusalAccounts(evidence),
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+function refusalAccounts(evidence) {
+  const { engine, failure } = evidence;
+  if (engine === "codex") return codexErrorMessages(evidence);
+  if (engine !== "agy") return [failure.message];
+  const logged = agyLoggedError(evidence);
+  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...logged === null ? [] : [logged.message]];
 }
 function codexErrorMessages(evidence) {
   const turnErrors = codexTurnErrorOf(evidence);

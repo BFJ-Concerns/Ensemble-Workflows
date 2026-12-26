@@ -622,6 +622,61 @@ test("an opencode provider's missing API key advances the chain, while a tool's 
   }
 });
 
+/** A failure whose only account of itself is `said`, as each engine's adapter records it. */
+function unstatusedFailure(engine: AttemptFailureEvidence["engine"], said: string): AttemptFailureEvidence {
+  const [kind, introduction] = {
+    codex: ["AppServerRequestError", ""], claude: ["claude-worker-diagnostic", ""],
+    opencode: ["opencode-run-error", "opencode run failed: "], zcode: ["zcode-run-error", "zcode run failed: "],
+    agy: ["agy-turn-error", "agy reported a failure in place of an answer: ⚠ "]
+  }[engine] as [string, string];
+  return evidence({ engine, failure: { kind, message: `${introduction}${said}` } });
+}
+
+const ENGINES = ["codex", "claude", "opencode", "zcode", "agy"] as const;
+
+test("a missing or refused credential an engine reports with no status is an authentication failure, wherever its sentence puts it", () => {
+  for (const said of [
+    // The AI SDK's, on opencode 1.19.6 and zcode 0.17.1, with the names they give their providers.
+    ...["OpenAI", "Anthropic", "Google Generative AI", "Alibaba Cloud (DashScope)", "DeepInfra's API key", "xAI API key"].map((provider) =>
+      `${provider} API key is missing. Pass it using the 'apiKey' parameter or the PROVIDER_API_KEY environment variable.`),
+    "API key is missing", "Gemini API key is missing or not configured", "AI Gateway authentication failed: No authentication provided.",
+    "Provider authentication failed.", "Provider authentication failed (openai): denied", "OAuth2 authentication error",
+    // Claude Code 2.1.358's.
+    "Invalid API key · Please run /login", "Invalid API key · Fix external API key", "AWS authentication failed", "Microsoft Foundry authentication failed · Fix it",
+    // Codex 0.177.1's.
+    "Gateway OAuth authentication failed; check the gateway configuration and credential store.", "stream error: unexpected status 401 Unauthorized",
+    // Statuses in words, and responses passed on inside them, whole or not.
+    "Invalid API key", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
+    'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}', 'upstream: {"error":{"message":"Invalid API key',
+    '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}', "Error code: 401 - {'error': {'message': 'Invalid API key'}}",
+    JSON.stringify({ error: { message: JSON.stringify({ error: { message: "Invalid API key" } }) } }),
+    "Failed to send the prompt: HTTP 401", "Error message: access denied: Invalid API key"
+  ]) {
+    for (const engine of ENGINES) {
+      const input = unstatusedFailure(engine, said);
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(failure.kind, "authentication-failure", `${engine} ${said}`);
+      assert.ok(failure.message.endsWith(input.failure.message));
+      assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
+    }
+    // A status agy's notice gives, with nothing in its log, is only what the notice says.
+    assert.equal(diagnoseAttemptFailure(unstatusedFailure("agy", `request failed (code 400): ${said}`)).kind, "authentication-failure", said);
+  }
+});
+
+test("a credential's refusal that is quoted, or that the sentence places in the prompt, is no refusal without a status either", () => {
+  for (const said of [
+    'Prompt refused: "OpenAI API key is missing"', "Prompt rejected: HTTP 401", "Content blocked: it quotes Invalid API key", "HTTP 401 appears in your prompt",
+    "The API key is missing the required permissions", "OpenAI API key is missing a scope", 'Prompt refused: {"message":"Invalid API key"}',
+    'Refused: `{"message":"Invalid API key"}`', '{"error":{"message":"bad value","input":"Invalid API key"}}',
+    'Unknown model "invalid_api_key" for provider "gateway".'
+  ]) {
+    for (const engine of ENGINES) {
+      assert.notEqual(diagnoseAttemptFailure(unstatusedFailure(engine, said)).kind, "authentication-failure", `${engine} ${said}`);
+    }
+  }
+});
+
 test("credential words do not override an established availability diagnosis", () => {
   const cases: Array<[AttemptFailureEvidence, string]> = [
     [evidence({ engine: "codex", failure: { kind: "AppServerExitedError", message: "Recent stderr: 401 Unauthorized" } }), "codex.substrate-dead"],

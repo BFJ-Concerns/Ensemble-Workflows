@@ -1258,7 +1258,9 @@ The fields present throughout a record's lifetime are:
   first. An explicit
   provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
   422 is one where the provider's words or error code say that the credential
-  itself is refused, as in `Invalid API key`. A credential that lacks a
+  itself is refused, as in `Invalid API key`. Where the engine gives no status,
+  a refusal stated anywhere in its own words is one too, as in `zcode run
+  failed: HTTP 401: Unauthorized` or `OpenAI API key is missing`. A credential that lacks a
   permission, and a refusal that quotes such words from the prompt, are not.
   Codex hands on a 400's body, JSON or plain text, without its status, and it
   is read the same way. An authentication failure is still one when the

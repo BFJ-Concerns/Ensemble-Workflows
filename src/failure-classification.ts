@@ -1,7 +1,7 @@
 import { agyNoticeFailureWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
-import { refusesCredential } from "./credential-refusal.js";
+import { refusesCredential, reportsCredentialRefused } from "./credential-refusal.js";
 import { namesRequestFault } from "./request-fault.js";
 
 /**
@@ -169,12 +169,12 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return { kind: "effort-rejected", message: failure.message };
   }
   // An explicit status outranks incidental error words in a gateway message.
-  // agy's notice can refuse a credential under a server error's status, so
-  // there its words count where the shared reader finds a refusal.
-  const authentication = status === 401 || (status != null
-    ? engine === "agy" && isServerErrorStatus(status) && saysCredentialRefused(evidence)
-    : apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-      saysCredentialRefused(evidence));
+  // agy's notice can refuse a credential under a server error's status, and
+  // where agy's log shows no error its status is one more word of the notice.
+  const wordsCount = status == null || (engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null));
+  const authentication = status === 401 || (wordsCount && (
+    apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
+    saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence))));
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -206,18 +206,22 @@ const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 
 /** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
 function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
-  const { engine, failure, diagnostics } = evidence;
+  const { engine, diagnostics } = evidence;
   const agyError = agyProviderError(evidence);
   if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
-  const messages = engine === "codex"
-    ? codexErrorMessages(evidence)
-    : engine === "agy"
-      ? [agyNoticeFailureWords(failure.message) ?? failure.message]
-      : [failure.message];
   return refusesCredential(
-    messages,
+    refusalAccounts(evidence),
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+
+/** The engine's account of the failure, less what Ensemble puts around it where that can be told apart. */
+function refusalAccounts(evidence: AttemptFailureEvidence): string[] {
+  const { engine, failure } = evidence;
+  if (engine === "codex") return codexErrorMessages(evidence);
+  if (engine !== "agy") return [failure.message];
+  const logged = agyLoggedError(evidence);
+  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...(logged === null ? [] : [logged.message])];
 }
 
 /** Codex's own error words: the structured turn error when present, else the RPC error message, else the failure message. */

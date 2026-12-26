@@ -10,13 +10,28 @@ export interface AgyReportedError {
   message: string;
 }
 
+/** How Ensemble introduces an agy notice in an attempt failure's message. */
+export const AGY_NOTICE_FAILURE_PREFIX = "agy reported a failure in place of an answer: ";
+
+/** What an agy notice says, without its warning sign. */
+export function agyNoticeWords(notice: string): string {
+  return notice.trim().replace(/^⚠\s*/, "");
+}
+
+/** What an agy notice failure message says, without Ensemble's prefix or agy's warning sign; null for other messages. */
+export function agyNoticeFailureWords(message: string): string | null {
+  if (!message.startsWith(AGY_NOTICE_FAILURE_PREFIX)) return null;
+  return agyNoticeWords(message.slice(AGY_NOTICE_FAILURE_PREFIX.length));
+}
+
 /**
  * How agy's words give a provider's error: `INTERNAL (code 500): …`,
  * `request failed (code 502): …` or `request failed with empty body (code 500)`.
  * The name is the provider's own text, in any case and with any spacing.
- * Words with a colon first are read as a message that quotes an error.
+ * Words with a colon, parenthesis, quote or newline first are read as a
+ * message that quotes or wraps an error.
  */
-const REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+const REPORTED_ERROR = /^([^:()"'`\u201c\u201d\n]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
 
 /**
  * The same in agy's log, where whatever stands before the status is the

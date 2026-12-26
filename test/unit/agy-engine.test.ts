@@ -800,6 +800,7 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
   const other = { class: "unclassified", rule: "agy.turn-error" };
   const overloaded = { class: "availability", rule: "agy.overloaded" };
   const refused = { class: "availability", rule: "agy.authentication-failure" };
+  const quota = { class: "availability", rule: "agy.quota-reached" };
   const timedOut = "The request timed out waiting for a response from the server. Please try again.";
   const disconnected = "There was a network issue connecting to the server, please try again.";
   const long = "word ".repeat(4_000);
@@ -840,15 +841,44 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["Internal server error", null, outage],
     ["Bad Gateway", null, outage],
     ["Something odd happened", null, other],
-    // An overload is known by the provider's status and its name for it, not by what else it says.
+    // An overload is known by the provider's status and its exact name for it, not by what else it says.
     ["The model is overloaded", "UNAVAILABLE (code 503): The model is overloaded", overloaded],
     ["The model is overloaded", "transport error (Unavailable, HTTP 503): The model is overloaded: UNAVAILABLE (code 503): The model is overloaded", overloaded],
     ["Something odd happened", "UNAVAILABLE (code 503): Something odd happened", overloaded],
     ["The model is overloaded", "INTERNAL (code 500): The model is overloaded", outage],
     ["The model is overloaded", "request failed (code 503): The model is overloaded", outage],
+    ["The model is overloaded", "SERVICE UNAVAILABLE (code 503): The model is overloaded", outage],
+    ["SERVICE UNAVAILABLE (code 503): busy", null, outage],
     ["The model is overloaded", "UNAVAILABLE (code 502): The model is overloaded", outage],
+    ['Prompt refused: "UNAVAILABLE (code 503)"', 'INVALID_ARGUMENT (code 400): Prompt refused: "UNAVAILABLE (code 503)"', other],
+    ['INVALID_ARGUMENT (code 400): Prompt refused: "UNAVAILABLE (code 503)"', null, other],
+    ['Prompt refused: "UNAVAILABLE (code 503)"', null, other],
+    ['The prompt failed with "UNAVAILABLE (code 503)"', null, other],
+    ["Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): busy)", null, overloaded],
+    ["INVALID_ARGUMENT (code 400): Our servers are experiencing high traffic", null, other],
+    ["Our servers are experiencing high traffic", "INVALID_ARGUMENT (code 400): Our servers are experiencing high traffic", other],
+    ['Prompt refused: "Our servers are experiencing high traffic"', null, other],
+    // A used-up quota is what the notice says of the account, not what a refused request quotes.
+    ["RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 1h.", null, quota],
+    ["Your organization's prepaid balance is insufficient. Contact your administrator to add funds.", null, quota],
+    ["Your organization's prepaid balance is insufficient.", "FAILED_PRECONDITION (code 400): Your organization's prepaid balance is insufficient.", quota],
+    ['request failed (code 429): {"error":{"code":429,"message":"Individual quota reached.","status":"RESOURCE_EXHAUSTED"}}', null, quota],
+    ['INVALID_ARGUMENT (code 400): Prompt refused: "quota reached"', null, other],
+    ['Prompt refused: "quota reached"', 'INVALID_ARGUMENT (code 400): Prompt refused: "quota reached"', other],
+    ['Prompt refused: "quota reached"', null, other],
+    ["Prompt refused: resource_exhausted", "request failed (code 400): Prompt refused: resource_exhausted", other],
+    ["Individual quota reached", "INVALID_ARGUMENT (code 400): Individual quota reached", other],
+    ['Slow down: "quota reached"', 'RESOURCE_EXHAUSTED (code 429): Slow down: "quota reached"', { class: "availability", rule: "agy.rate-limit" }],
     ["authentication failed", "UNAVAILABLE (code 503): authentication failed", refused],
     ["UNAVAILABLE (code 503): authentication failed", null, refused],
+    ["UNAVAILABLE (code 503): API key not valid. Please pass a valid API key.", null, refused],
+    ["UNAUTHENTICATED (code 401): Who are you", null, refused],
+    ["INVALID_ARGUMENT (code 400): API key not valid. Please pass a valid API key.", null, refused],
+    ["request failed (code 429): Slow down", null, { class: "availability", rule: "agy.rate-limit" }],
+    ["Your API key is missing the required permissions for this model", null, other],
+    ['Prompt refused: "Missing bearer or basic authentication"', null, other],
+    ['Prompt refused: "invalid_api_key"', null, other],
+    ['UNAVAILABLE (code 503): Prompt refused: "Missing bearer or basic authentication"', null, overloaded],
     ["The prompt is refused: it quotes INTERNAL (code 500)", null, other],
     ["invalid_argument (code 501): Internal server error", null, other],
     ["request failed with empty body (code 500)", null, outage]

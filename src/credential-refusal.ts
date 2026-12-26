@@ -1,3 +1,5 @@
+import { QUOTATION, SENTENCE_END, saysOutright } from "./own-words.js";
+
 /**
  * Whether a provider that answered with a status it also gives other
  * refusals says that the credential itself is refused. `messages` are the
@@ -16,6 +18,27 @@ export function refusesCredential(messages: readonly string[], codes: readonly u
     return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
   });
 }
+
+/**
+ * Whether an engine says that a credential was missing or refused where no
+ * status contradicts it. Its account can put the refusal anywhere in a
+ * sentence (`OpenAI API key is missing. Pass it …`, `zcode run failed: HTTP
+ * 401: Unauthorized`, `Invalid API key · Please run /login`), so the words
+ * need not open one as they must for `refusesCredential`.
+ */
+export function reportsCredentialRefused(messages: readonly string[]): boolean {
+  return messages.some((message) => saysOutright(message, REPORTED_REFUSAL));
+}
+
+/** A key that is missing a permission is not a missing key. */
+const REPORTED_REFUSAL = new RegExp([
+  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b(?: Unauthorized)?`,
+  String.raw`\b401 Unauthorized\b`,
+  "Missing bearer or basic authentication",
+  String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
+  "invalid[_ -]api[_ -]key",
+  "authentication[_ -](?:error|failed)"
+].join("|"), "i");
 
 function isRefusalCode(code: unknown): boolean {
   return typeof code === "string" && REFUSAL_CODE.test(code);
@@ -58,7 +81,7 @@ function isCode(value: unknown): value is string {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 
-const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
+const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated)$/i;
 
 const REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
@@ -75,6 +98,8 @@ const REFUSAL = (() => {
     // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
     `${determiner}invalid token(?: provided| supplied)?\\.?$`,
     `authentication (?:error|failed|required)${end}`,
+    `missing (?:bearer|basic)(?: or (?:bearer|basic))? authentication${sent}${end}`,
+    `(?:(?:unexpected |upstream (?:returned |answered )?)?(?:HTTP(?: status)?|status(?: code)?)[: ]+401(?: Unauthorized)?|401 Unauthorized)(?=$|[.:!(])`,
     `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
   ].join("|")})`, "i");
 })();
@@ -88,7 +113,7 @@ const LABEL = new RegExp("^(?:" + [
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:(?:opencode|zcode) run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 
@@ -96,9 +121,8 @@ const LABEL = new RegExp("^(?:" + [
 function sentencesOf(text: string): string[] {
   return text
     .replace(/, url: \S+.*$/s, "")
-    // A quotation whose end was cut off runs to the end of the text.
-    .replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, "\"\"")
-    .split(/(?<=[.!?;])\s+|\n+/)
+    .replace(QUOTATION, "\"\"")
+    .split(SENTENCE_END)
     .flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
 }
 

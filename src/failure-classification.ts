@@ -1,6 +1,7 @@
+import { agyNoticeFailureWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
-import { refusesCredential } from "./credential-refusal.js";
+import { refusesCredential, reportsCredentialRefused } from "./credential-refusal.js";
 import { namesRequestFault } from "./request-fault.js";
 
 /**
@@ -39,7 +40,7 @@ export interface FailureClassification {
 export interface AttemptFailureEvidence {
   engine: EngineName;
   failure: { kind: string; message: string };
-  appServerDiagnostic: { code: number | string | null; httpStatusCode?: number | null; payload?: string | null } | null;
+  appServerDiagnostic: { code: number | string | null; httpStatusCode?: number | null; message?: string | null; payload?: string | null } | null;
   diagnostics: JsonObject | undefined;
   /** The worker was started lean. */
   lean?: boolean;
@@ -139,8 +140,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
+  const agyError = agyProviderError(evidence);
   const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ??
-    agyLoggedError(evidence)?.status ?? codexBadRequestStatus(evidence);
+    agyError?.status;
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
       saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
@@ -150,11 +152,11 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   // identifies authentication even when retry-promise bounds wrap the error.
   // agy's notice can refuse a credential in words alone, under a server
   // error's status, an overload's included, or none, so those words are read below.
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
-    ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
+    ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
     : undefined;
   if (unsetKey !== undefined) {
     return {
@@ -167,13 +169,12 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
     return { kind: "effort-rejected", message: failure.message };
   }
   // An explicit status outranks incidental error words in a gateway message.
-  // agy's notice can refuse a credential under a server error's status, so
-  // there its words count where they name a 401 or refuse the credential.
-  const names401 = /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication/i.test(failure.message);
-  const authentication = status === 401 || (status != null
-    ? engine === "agy" && isServerErrorStatus(status) && (names401 || saysCredentialRefused(evidence))
-    : names401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-      /\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message));
+  // agy's notice can refuse a credential under a server error's status, and
+  // where agy's log shows no error its status is one more word of the notice.
+  const wordsCount = status == null || (engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null));
+  const authentication = status === 401 || (wordsCount && (
+    apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
+    saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence))));
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -203,31 +204,45 @@ const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 
  */
 const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
 
-/**
- * Codex hands on the body of a provider's 400, JSON or plain text, as the
- * turn's error, with neither its status nor a word of its own to say so. An
- * error it names no condition for is therefore read as a 400, unless it opens
- * with a 401.
- */
-function codexBadRequestStatus(evidence: AttemptFailureEvidence): 400 | undefined {
-  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return undefined;
-  const said = codexTurnErrorOf(evidence);
-  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : undefined;
-}
-
 /** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
 function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
-  const { engine, failure, diagnostics } = evidence;
-  const logged = agyLoggedError(evidence);
-  if (logged !== null) return refusesCredential([logged.message], [logged.name]);
+  const { engine, diagnostics } = evidence;
+  const agyError = agyProviderError(evidence);
+  if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
   return refusesCredential(
-    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    refusalAccounts(evidence),
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
 }
 
+/** The engine's account of the failure, less what Ensemble puts around it where that can be told apart. */
+function refusalAccounts(evidence: AttemptFailureEvidence): string[] {
+  const { engine, failure } = evidence;
+  if (engine === "codex") return codexErrorMessages(evidence);
+  if (engine !== "agy") return [failure.message];
+  const logged = agyLoggedError(evidence);
+  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...(logged === null ? [] : [logged.message])];
+}
+
+/** Codex's own error words: the structured turn error when present, else the RPC error message, else the failure message. */
+function codexErrorMessages(evidence: AttemptFailureEvidence): string[] {
+  const turnErrors = codexTurnErrorOf(evidence);
+  if (turnErrors.length > 0) return turnErrors;
+  if (typeof evidence.appServerDiagnostic?.message === "string") return [evidence.appServerDiagnostic.message];
+  return [evidence.failure.message];
+}
+
+/** The provider's error behind an agy notice: from agy's log first (`diagnostics.agy.logged_error`), else parsed from the notice itself. */
+function agyProviderError(evidence: AttemptFailureEvidence): AgyReportedError | null {
+  const logged = agyLoggedError(evidence);
+  if (logged !== null) return logged;
+  if (evidence.engine !== "agy") return null;
+  const words = agyNoticeFailureWords(evidence.failure.message);
+  return words === null ? null : agyReportedError(words);
+}
+
 /** The provider's error agy's server logged behind the notice that ended the turn (`diagnostics.agy.logged_error`), or null. */
-function agyLoggedError({ engine, diagnostics }: AttemptFailureEvidence): { status: number; name: string; message: string } | null {
+function agyLoggedError({ engine, diagnostics }: AttemptFailureEvidence): AgyReportedError | null {
   const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : undefined;
   const [status, name, message] = ["status", "name", "message"].map((key) => objectField(logged, key));
   return typeof status === "number" && typeof name === "string" && typeof message === "string" ? { status, name, message } : null;
@@ -452,14 +467,38 @@ export function isZCodeUnlistedRefusal(message: string): boolean {
 }
 
 /**
+ * The availability rule for a zcode run refused as unlisted whose provider
+ * could not be listed (`diagnostics.zcode.listing_failure`). zcode has no
+ * models for a provider whose listing failed, so it calls one unknown; the
+ * listing failure's HTTP status or transport reason says whether the
+ * provider itself was unavailable or refused credentials.
+ */
+function zcodeListingFailureRule(message: string, diagnostics: JsonObject | undefined): string | undefined {
+  if (!isZCodeUnlistedRefusal(message)) return undefined;
+  const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
+  if (typeof reason !== "string") return undefined;
+  const http = /^HTTP (\d{3})\b/.exec(reason);
+  if (http !== null) {
+    const status = Number(http[1]);
+    if (status === 401) return "zcode.authentication-failure";
+    if (status === 429) return "zcode.rate-limit";
+    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
+    return undefined;
+  }
+  if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
+    return "zcode.provider-unreachable";
+  }
+  return undefined;
+}
+
+/**
  * Whether zcode reported a missing or rejected credential: in its
  * `turn.failed`, or, for a run it refused as unlisted, in the 401 that
- * failed the provider's own listing. zcode has no models for a provider
- * whose listing failed, so it calls a refused one unknown.
+ * failed the provider's own listing.
  */
 function isZCodeCredentialFailure(message: string, diagnostics: JsonObject | undefined): boolean {
-  if (isZCodeUnlistedRefusal(message)) {
-    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
+    return true;
   }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
@@ -481,13 +520,14 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
 
-function classifyZCodeFailure(kind: string, diagnostics: JsonObject | undefined): FailureClassification {
+function classifyZCodeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
   if (kind === "zcode-run-error") {
     const turnError = objectField(diagnostics?.zcode, "turn_error");
     const reason = objectField(turnError, "reason");
     const code = objectField(turnError, "code");
     const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : undefined) ??
-      (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : undefined);
+      (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : undefined) ??
+      zcodeListingFailureRule(message, diagnostics);
     if (rule !== undefined) {
       return { class: "availability", rule };
     }
@@ -638,7 +678,7 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
     case "agy":
       return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     case "zcode":
-      return classifyZCodeFailure(kind, evidence.diagnostics);
+      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
   }
 }
 

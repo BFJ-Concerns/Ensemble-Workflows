@@ -202,10 +202,12 @@ export class ZCodeListing {
     return this.#failures.get(provider);
   }
 
-  /** Records the latest completed listing's failure for a provider, or clears it when the provider listed cleanly. */
-  noteFailure(provider: string, reason: string | undefined): void {
-    if (reason === undefined) this.#failures.delete(provider);
-    else this.#failures.set(provider, reason);
+  /** Updates the run's kept listing from a newer completed `zcode models` read across all providers. */
+  updateFrom(fresh: ZCodeListing): void {
+    this.#failures = new Map(fresh.#failures);
+    for (const [key, levels] of fresh.#levels) {
+      this.#levels.set(key, levels);
+    }
   }
 
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
@@ -762,19 +764,18 @@ async function listingFailureBehind(
   remainingMs: number | undefined
 ): Promise<string | null> {
   if (refusal === null || !isZCodeUnlistedRefusal(refusal.message) || signal.aborted) return null;
-  const cached = listing.failure(settings.selection.provider) ?? null;
-  if (remainingMs !== undefined && remainingMs <= 0) return cached;
+  if (remainingMs !== undefined && remainingMs <= 0) return listing.failure(settings.selection.provider) ?? null;
   const timeoutMs = remainingMs === undefined ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
   const bound = new AbortController();
   const onAbort = (): void => bound.abort(signal.reason);
   signal.addEventListener("abort", onAbort, { once: true });
   const timer = remainingMs === undefined ? undefined : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    const fresh = (await readZCodeListing(settings.runner, bound.signal, timeoutMs)).failure(settings.selection.provider);
-    listing.noteFailure(settings.selection.provider, fresh);
-    return fresh ?? null;
+    const fresh = await readZCodeListing(settings.runner, bound.signal, timeoutMs);
+    listing.updateFrom(fresh);
+    return fresh.failure(settings.selection.provider) ?? null;
   } catch {
-    return signal.aborted ? null : cached;
+    return signal.aborted ? null : (listing.failure(settings.selection.provider) ?? null);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);

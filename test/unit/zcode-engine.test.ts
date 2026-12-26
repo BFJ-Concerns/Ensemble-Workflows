@@ -709,6 +709,241 @@ test("zcode keeps the run's recorded listing outage when the diagnostic re-listi
   }
 });
 
+test("a completed diagnostic listing updates all providers, clearing recoveries and propagating outages across a chain", { timeout: 5_000 }, async (t) => {
+  const threeProviders = {
+    models: [
+      { provider: "p1", model: "m1", reasoningLevels: ["low"] },
+      { provider: "p2", model: "m2", reasoningLevels: ["low"] },
+      { provider: "backup", model: "ok", reasoningLevels: ["low"] }
+    ],
+    listings: [
+      { provider: "p1", status: "read" },
+      { provider: "p2", status: "read" },
+      { provider: "backup", status: "read" }
+    ]
+  };
+  // Outage learned for p2 during p1's diagnostic listing advances fallback when p2's own diagnostic listing stalls.
+  for (const [reason, kind, rule] of [
+    ["HTTP 500", "zcode-run-error", "zcode.provider-internal-error"],
+    ["HTTP 401", "authentication-failure", "zcode.authentication-failure"],
+    ["HTTP 429", "zcode-run-error", "zcode.rate-limit"],
+    ["Model listing timed out", "zcode-run-error", "zcode.provider-unreachable"],
+    ["Model listing request failed", "zcode-run-error", "zcode.provider-unreachable"]
+  ] as const) {
+    const runner = new FakeZCodeRunner([
+      failedRun(null, 'Unknown provider "p1". Run zcode models to list usable models.'),
+      failedRun(null, 'Unknown provider "p2". Run zcode models to list usable models.'),
+      finishedRun("sess_backup", "from backup", "ok")
+    ], { models: JSON.stringify(threeProviders) });
+    let modelReads = 0;
+    const inspectOriginal = runner.inspect.bind(runner);
+    t.mock.method(runner, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+      if (args[0] === "models") {
+        modelReads += 1;
+        if (modelReads === 2) {
+          return {
+            exitCode: 1, signal: null, stderr: "", durationMs: 1,
+            stdout: JSON.stringify({
+              models: [threeProviders.models[2]],
+              listings: [
+                { provider: "p1", status: "failed", reason },
+                { provider: "p2", status: "failed", reason },
+                { provider: "backup", status: "read" }
+              ]
+            })
+          };
+        }
+        if (modelReads === 3) {
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) { resolve(); return; }
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+        }
+      }
+      return inspectOriginal(args, signal, timeoutMs);
+    });
+    const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+    try {
+      assert.equal(await runtime.agent("work", {
+        engine: "zcode", model: "p1/m1", timeoutMs: 100,
+        fallback: [{ engine: "zcode", model: "p2/m2" }, { engine: "zcode", model: "backup/ok" }]
+      }), "from backup", reason);
+      const attempts = records.at(-1)!.attempts;
+      assert.equal(attempts.length, 3, reason);
+      assert.equal(attempts[1]?.failure?.kind, kind, reason);
+      assert.deepEqual(attempts[1]?.classification, { class: "availability", rule }, reason);
+    } finally {
+      await runtime.close();
+    }
+  }
+
+  // Recovery learned for p2 during p1's diagnostic listing clears p2's obsolete failure so a genuinely unknown model stays model-not-found.
+  const recovering = new FakeZCodeRunner([
+    failedRun(null, 'Unknown provider "p1". Run zcode models to list usable models.'),
+    failedRun(null, 'Unknown model "nope" for provider "p2". Run zcode models to list usable models.')
+  ], {
+    models: JSON.stringify({
+      models: [threeProviders.models[2]],
+      listings: [
+        { provider: "p1", status: "failed", reason: "HTTP 500" },
+        { provider: "p2", status: "failed", reason: "HTTP 500" },
+        { provider: "backup", status: "read" }
+      ]
+    }),
+    modelsExit: 1
+  });
+  let recoveryReads = 0;
+  const recoveringInspect = recovering.inspect.bind(recovering);
+  t.mock.method(recovering, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+    if (args[0] === "models") {
+      recoveryReads += 1;
+      if (recoveryReads === 2) {
+        return {
+          exitCode: 1, signal: null, stderr: "", durationMs: 1,
+          stdout: JSON.stringify({
+            models: [threeProviders.models[1], threeProviders.models[2]],
+            listings: [
+              { provider: "p1", status: "failed", reason: "HTTP 500" },
+              { provider: "p2", status: "read" },
+              { provider: "backup", status: "read" }
+            ]
+          })
+        };
+      }
+      if (recoveryReads === 3) {
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+      }
+    }
+    return recoveringInspect(args, signal, timeoutMs);
+  });
+  const recoveringRuntime = runtimeWith(recovering, { maxAttempts: 1 });
+  try {
+    assert.equal(await recoveringRuntime.runtime.agent("work", {
+      engine: "zcode", model: "p1/m1", timeoutMs: 100,
+      fallback: [{ engine: "zcode", model: "p2/nope" }, { engine: "zcode", model: "backup/ok" }]
+    }), null);
+    const attempts = recoveringRuntime.records.at(-1)!.attempts;
+    assert.equal(attempts.length, 2, "must not advance to backup on obsolete HTTP 500");
+    assert.equal(attempts[1]?.failure?.kind, "model-not-found");
+    assert.deepEqual(attempts[1]?.classification, { class: "unclassified", rule: "zcode.model-not-found" });
+  } finally {
+    await recoveringRuntime.runtime.close();
+  }
+});
+
+test("a stalled diagnostic listing reads an outage or recovery recorded by a concurrent call while it waited", { timeout: 5_000 }, async (t) => {
+  // Concurrent outage: initial listing is readable; call 1's diagnostic listing stalls while call 2's completes with HTTP 500.
+  const runner = new FakeZCodeRunner([
+    failedRun(null, 'Unknown provider "gateway". Run zcode models to list usable models.'),
+    failedRun(null, 'Unknown provider "gateway". Run zcode models to list usable models.'),
+    finishedRun("sess_b1", "backup-1", "z-ai/glm-5.3-flash"),
+    finishedRun("sess_b2", "backup-2", "z-ai/glm-5.3-flash")
+  ]);
+  const call1Stalled = Promise.withResolvers<void>();
+  let modelReads = 0;
+  const inspectOriginal = runner.inspect.bind(runner);
+  t.mock.method(runner, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+    if (args[0] === "models") {
+      modelReads += 1;
+      if (modelReads === 2) {
+        call1Stalled.resolve();
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+      }
+      if (modelReads === 3) {
+        return {
+          exitCode: 1, signal: null, stderr: "", durationMs: 1,
+          stdout: JSON.stringify({
+            models: LISTING.models.slice(3),
+            listings: [{ provider: "gateway", status: "failed", reason: "HTTP 500" }]
+          })
+        };
+      }
+    }
+    return inspectOriginal(args, signal, timeoutMs);
+  });
+  const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+  try {
+    const first = runtime.agent("one", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 150,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    });
+    await call1Stalled.promise;
+    const second = runtime.agent("two", {
+      engine: "zcode", model: "gateway/gpt-6.2-sol", timeoutMs: 150,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    });
+    const [out1, out2] = await Promise.all([first, second]);
+    assert.ok(out1 !== null && out2 !== null, `both calls must advance to fallback: got ${String(out1)}, ${String(out2)}`);
+    const settled = records.filter((record) => record.status !== "in-progress");
+    assert.equal(settled.length, 2);
+    for (const record of settled) {
+      assert.deepEqual(record.attempts[0]?.classification, { class: "availability", rule: "zcode.provider-internal-error" });
+    }
+  } finally {
+    await runtime.close();
+  }
+
+  // Concurrent recovery: initial listing has HTTP 500; call 1's diagnostic listing stalls while call 2's completes cleanly.
+  const recovering = new FakeZCodeRunner([
+    failedRun(null, 'Unknown model "nope" for provider "gateway". Run zcode models to list usable models.'),
+    failedRun(null, 'Unknown model "nope" for provider "gateway". Run zcode models to list usable models.')
+  ], {
+    models: JSON.stringify({ models: LISTING.models.slice(3), listings: [{ provider: "gateway", status: "failed", reason: "HTTP 500" }] }),
+    modelsExit: 1
+  });
+  const recStalled = Promise.withResolvers<void>();
+  let recReads = 0;
+  const recInspect = recovering.inspect.bind(recovering);
+  t.mock.method(recovering, "inspect", async (args: readonly string[], signal?: AbortSignal, timeoutMs?: number) => {
+    if (args[0] === "models") {
+      recReads += 1;
+      if (recReads === 2) {
+        recStalled.resolve();
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", durationMs: 1 };
+      }
+      if (recReads === 3) {
+        return { exitCode: 0, signal: null, stderr: "", durationMs: 1, stdout: JSON.stringify(LISTING) };
+      }
+    }
+    return recInspect(args, signal, timeoutMs);
+  });
+  const recRuntime = runtimeWith(recovering, { maxAttempts: 1 });
+  try {
+    const first = recRuntime.runtime.agent("one", {
+      engine: "zcode", model: "gateway/nope", timeoutMs: 150,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    });
+    await recStalled.promise;
+    const second = recRuntime.runtime.agent("two", {
+      engine: "zcode", model: "gateway/nope", timeoutMs: 150,
+      fallback: [{ engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash" }]
+    });
+    const [out1, out2] = await Promise.all([first, second]);
+    assert.deepEqual([out1, out2], [null, null], "neither call advances fallback once recovery is observed");
+    const settled = recRuntime.records.filter((record) => record.status !== "in-progress");
+    assert.equal(settled.length, 2);
+    for (const record of settled) {
+      assert.equal(record.attempts[0]?.failure?.kind, "model-not-found");
+      assert.deepEqual(record.attempts[0]?.classification, { class: "unclassified", rule: "zcode.model-not-found" });
+    }
+  } finally {
+    await recRuntime.runtime.close();
+  }
+});
+
 for (const inspecting of ["--help", "models"]) {
   test(`zcode ${inspecting} distinguishes a spawn refusal from another inspection error`, async (t) => {
     for (const fault of [

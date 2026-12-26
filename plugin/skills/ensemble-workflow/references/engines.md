@@ -203,7 +203,7 @@ Each attempt is one run of the opencode CLI.
   worker did no work on it and still has its context, and `handle.lost` stays
   `false`: mend the cause the message gives, then send the same prompt again
   on the same handle. One cause is the launcher's temporary directory being
-  missing, full or not writable, since the read passes through a file there.
+  missing or not writable, since the read passes through a file there.
   Making it usable lets the open session go on; setting `TMPDIR` to another
   directory takes a new run, which starts with new sessions.
 - **Prompt size:** every prompt reaches opencode on its standard input, so

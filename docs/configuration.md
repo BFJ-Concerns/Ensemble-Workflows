@@ -135,7 +135,9 @@ Declares environment variables to inject into the workers Ensemble dispatches,
 per engine: a variable declared for `claude` reaches Claude workers only.
 Injected values override inherited ones for that engine's workers, apart from
 two variables Ensemble sets on every Claude worker itself
-(`CLAUDE_CODE_SANDBOXED` and `ENSEMBLE_CLAUDE_WORKER`). Everything undeclared
+(`CLAUDE_CODE_SANDBOXED` and `ENSEMBLE_CLAUDE_WORKER`) and the SSH
+variables it withholds from [agy workers](workflow-scripts.md#agy-workers)
+where agy finds its sign-in only without them. Everything undeclared
 is still inherited from the launching process, apart from the run settings
 withheld from Claude processes (below). A value is a string, or an object
 naming the file that holds it; unknown engines and any other value fail the

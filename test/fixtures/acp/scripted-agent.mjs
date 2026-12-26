@@ -9,6 +9,7 @@
 //     protocolVersion?: number, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
+//     keyringSignIn?: true | "unanswered",
 //     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
 //     unhooked?: number[], unhookedOnce?: path, keepsNoRecord?: true,
 //     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
@@ -22,6 +23,9 @@
 // With modelListOnce, a session opened before that file exists offers neither
 // a model nor a level, as agy 1.6.3's does where it could not fetch its model
 // list.
+// `keyringSignIn` is a sign-in only the desktop's keyring holds: as agy 1.6.4
+// does, a server started under an SSH variable reads its token file alone and
+// so refuses its session. An `unanswered` keyring leaves any server signed out.
 // The nth `session/prompt` plays the nth turn; a turn past the script's end
 // has no steps. With `counter`, the count is kept in that file, so an agent
 // started after another one exited plays on from where it stopped. A turn
@@ -60,8 +64,8 @@
 // run none, and `unhookedOnce` has only the first turn across processes run
 // none, which leaves that file. A cancel kills the hook a turn waits on. `addsFirst` is a skill directory a session without a
 // gateway creates just before its first prompt.
-// `launches` is a file that gains one JSON line per start: its arguments, and whether a
-// gateway was set.
+// `launches` is a file that gains one JSON line per start: its arguments, whether a
+// gateway was set, and whether an SSH variable was.
 //   { update: {...} }           send one session/update
 //   { log: text }               add a line to the server's log under $HOME, as agy 1.6.3 names it
 //   { permission: toolCallId }  ask approval, then report the answer received
@@ -102,10 +106,11 @@ const DEFAULT_TOOLS = [
   "manage_subagents", "write_file", "edit_file", "search_web", "run_workflow", "swarm", "ask_question"
 ];
 const gateway = process.env.AGY_LLM_GATEWAY_URL;
+const overSsh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].some((name) => process.env[name]);
 const argument = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
 const loadedSurface = (workspaces) => loadSurface(argument("--agent"), argument("--add-dir"), workspaces);
 if (script.launches !== undefined) {
-  appendFileSync(script.launches, `${JSON.stringify({ args: process.argv.slice(2), gateway: gateway !== undefined })}\n`);
+  appendFileSync(script.launches, `${JSON.stringify({ args: process.argv.slice(2), gateway: gateway !== undefined, ssh: overSsh })}\n`);
 }
 
 const entriesOf = (directory) => (directory !== undefined && existsSync(directory) ? readdirSync(directory).map((name) => path.join(directory, name)) : []);
@@ -354,6 +359,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (script.unanswered === true) return;
     if (script.signedOut === true || (script.signInAfterFirstRefusal !== undefined && !existsSync(script.signInAfterFirstRefusal))) {
       if (script.signInAfterFirstRefusal !== undefined) writeFileSync(script.signInAfterFirstRefusal, "");
+      return send({ id, error: { code: -32000, message: "Authentication required" } });
+    }
+    if (script.keyringSignIn !== undefined && (overSsh || script.keyringSignIn === "unanswered")) {
+      serverLog(overSsh ? "Using file-based token storage because SSH session detected" : "Keyring LoadStoredToken timed out after 5s, falling back to file storage");
       return send({ id, error: { code: -32000, message: "Authentication required" } });
     }
     // agy names a session by a UUID; with a record, ids differ across agents as agy's do.

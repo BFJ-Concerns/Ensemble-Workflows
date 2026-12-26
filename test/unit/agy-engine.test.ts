@@ -27,6 +27,9 @@ import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-prep
 import type { PreparedStrip } from "../../src/capability-stripping.js";
 import type { JsonObject, TokenUsageEvent } from "../../src/types.js";
 
+// The tests that need a run started over SSH say so: the shell running them may be one.
+for (const name of ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) delete process.env[name];
+
 const scriptedAgent = path.resolve("test/fixtures/acp/scripted-agent.mjs");
 
 /** What the scripted agent is told to do (`test/fixtures/acp/scripted-agent.mjs` lists the steps). */
@@ -54,6 +57,7 @@ interface AgentScript {
   afterReply?: Record<string, unknown>[];
   onCancel?: Record<string, unknown>[];
   launches?: string;
+  keyringSignIn?: true | "unanswered";
 }
 
 /** A message agy sends in one chunk of its own, as it sends its notices, and the reply it ends such a turn with. */
@@ -75,13 +79,13 @@ async function scriptedAgy(t: TestContext): Promise<{ bin: string; dir: string }
   return { bin, dir };
 }
 
-async function scriptedAdapter(t: TestContext, script: AgentScript, events: unknown[] = []): Promise<{ adapter: AgyEngineAdapter; dir: string }> {
+async function scriptedAdapter(t: TestContext, script: AgentScript, events: unknown[] = [], workerEnv: Record<string, string> = {}): Promise<{ adapter: AgyEngineAdapter; dir: string }> {
   const { bin, dir } = await scriptedAgy(t);
   const commands = new CommandContainment(new NoWorkerScopes());
   const adapter = new AgyEngineAdapter({
     bin, cwd: dir, commands, stripLoadTimeoutMs: 1_000,
     // agy keeps its record of a conversation under HOME; the test's directory holds it.
-    workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir },
+    workerEnv: { SCRIPTED_ACP_AGENT: JSON.stringify(script), HOME: dir, ...workerEnv },
     onEvent: (event) => events.push(event)
   });
   t.after(async () => {
@@ -270,6 +274,46 @@ test("agy with no sign-in is a substrate refusal, classed as availability", asyn
   const attempt = runtime.lastAgentRecord()?.attempts[0];
   assert.equal(attempt?.failure?.kind, "AgySubstrateRefusedError");
   assert.deepEqual(attempt?.classification, { class: "availability", rule: "agy.substrate-refused" });
+});
+
+/** How each server a test started was launched: whether under an SSH variable. */
+const overSsh = async (launches: string) =>
+  (await readFile(launches, "utf8")).trim().split("\n").map((line) => (JSON.parse(line) as { ssh: boolean }).ssh);
+
+test("an agy worker started over SSH runs on a sign-in the desktop's keyring holds, found once for the run", async (t) => {
+  for (const name of ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) {
+    const { dir } = await scriptedAgy(t);
+    const launches = path.join(dir, "launches");
+    const { adapter } = await scriptedAdapter(t, { keyringSignIn: true, launches, turns: [[say("done")]] }, [], { [name]: "x" });
+    const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter]) });
+    t.after(() => runtime.close());
+    assert.equal(await runtime.agent("go", { engine: "agy" }), "done");
+    assert.equal(runtime.lastAgentRecord()?.attempts.length, 1);
+    assert.equal(await runtime.agent("go", { engine: "agy" }), "done");
+    assert.deepEqual(await overSsh(launches), [true, false, false], name);
+  }
+});
+
+test("an agy whose sign-in is in its token file keeps the SSH variables, and one with no sign-in at all is signed out", async (t) => {
+  for (const [script, launched] of [[{ turns: [[say("done")]] }, [true]], [{ signedOut: true }, [true, false]]] as Array<[AgentScript, boolean[]]>) {
+    const { dir } = await scriptedAgy(t);
+    const launches = path.join(dir, "launches");
+    const { adapter } = await scriptedAdapter(t, { ...script, launches }, [], { SSH_CONNECTION: "x" });
+    const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter]) });
+    t.after(() => runtime.close());
+    if (script.signedOut === true) await assert.rejects(runtime.agent("go", { engine: "agy" }), /agy is not signed in: run `agy` once/);
+    else assert.equal(await runtime.agent("go", { engine: "agy" }), "done");
+    assert.deepEqual(await overSsh(launches), launched);
+  }
+});
+
+test("an agy whose keyring gives no answer is refused as that, and not as signed out", async (t) => {
+  const { adapter } = await scriptedAdapter(t, { keyringSignIn: "unanswered" }, [], { SSH_TTY: "x" });
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([adapter]) });
+  t.after(() => runtime.close());
+  await assert.rejects(runtime.agent("go", { engine: "agy" }), (error: unknown) =>
+    error instanceof AgySubstrateRefusedError && /unlock the keyring/.test(error.message) && !/not signed in/.test(error.message));
+  assert.deepEqual(runtime.lastAgentRecord()?.attempts[0]?.classification, { class: "availability", rule: "agy.substrate-refused" });
 });
 
 /** What agy 1.6.3 logs of an expired sign-in it could not renew: with no way to its provider, and where the provider refused it. */

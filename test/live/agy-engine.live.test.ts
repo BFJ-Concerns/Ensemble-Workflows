@@ -51,6 +51,27 @@ test("a held agy worker answers on the named model and level, remembers its firs
   }
 });
 
+// On a machine whose sign-in is in the desktop's keyring this fails unless agy
+// is started again as from a local session; on one that keeps it in agy's file
+// it shows that a run over SSH still finds it there.
+test("an agy worker started over SSH finds the machine's sign-in", { skip, timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
+  let passed = false;
+  t.after(() => removeTestDirectory(dir, !passed));
+  const overSsh = { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", SSH_CLIENT: "192.0.2.1 50000 22" };
+  const runtime = await createRuntime({
+    cwd: dir, defaultMaxAttempts: 1, workerEnvironment: { ...machineWorkerEnvironment(), agy: { ...machineWorkerEnvironment()?.agy, ...overSsh } }
+  });
+  t.after(() => runtime.close());
+  const explain = explainMissingCredentials(runtime);
+  try {
+    assert.equal(typeof await runtime.agent("Reply with the single word: ready. Use no tools.", { engine: "agy", model: liveAgyModel!, effort: "low" }), "string");
+    passed = true;
+  } catch (error) {
+    throw explain(error);
+  }
+});
+
 /**
  * The skills a refused strip names, where every one is in a place agy's
  * exclusions do not reach; null for any other failure. Refusing then is what

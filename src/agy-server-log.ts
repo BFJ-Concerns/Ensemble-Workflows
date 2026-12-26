@@ -65,6 +65,9 @@ const RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpir
 const UNJUDGED_RENEWAL =
   /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
 
+/** What agy 1.6.4 logs where the machine's keyring gave it no answer in 5 seconds, and on every start in the hour after, when it reads its token file alone. */
+const KEYRING_UNANSWERED = /^[IWEF]\d{4} [^\]\n]*\] (?:Keyring LoadStoredToken timed out after |Using file-based token storage because a keyring timeout was recorded )/m;
+
 /**
  * The log agy's server keeps, read for the error behind a notice and for
  * why a sign-in was not renewed. The notice can leave out the provider's status and name: agy 1.6.3 gives only the
@@ -118,6 +121,11 @@ export class AgyServerLog {
       else if (words !== undefined && (expired || words.startsWith("token refresh"))) failed = words;
     }
     return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
+  }
+
+  /** Whether agy could not read its sign-in from the machine's keyring for want of an answer, as from a locked one. */
+  async keyringUnanswered(): Promise<boolean> {
+    return KEYRING_UNANSWERED.test(await this.#read());
   }
 
   /** What the log holds since the turn began; empty where it cannot be read. */

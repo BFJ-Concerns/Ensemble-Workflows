@@ -28902,6 +28902,7 @@ function readError(form, words) {
 var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
 var RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
 var UNJUDGED_RENEWAL = /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
+var KEYRING_UNANSWERED = /^[IWEF]\d{4} [^\]\n]*\] (?:Keyring LoadStoredToken timed out after |Using file-based token storage because a keyring timeout was recorded )/m;
 var AgyServerLog = class {
   #directory;
   #pid;
@@ -28940,6 +28941,10 @@ var AgyServerLog = class {
       else if (words !== void 0 && (expired || words.startsWith("token refresh"))) failed = words;
     }
     return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
+  }
+  /** Whether agy could not read its sign-in from the machine's keyring for want of an answer, as from a locked one. */
+  async keyringUnanswered() {
+    return KEYRING_UNANSWERED.test(await this.#read());
   }
   /** What the log holds since the turn began; empty where it cannot be read. */
   async #read() {
@@ -29195,10 +29200,45 @@ var AgyWorker = class _AgyWorker {
    * every rejection stops the process first.
    */
   static async open(launch, settings) {
-    let client;
+    try {
+      return await _AgyWorker.#openSignedIn(launch, settings);
+    } catch (error) {
+      settings.guard?.close();
+      throw error;
+    }
+  }
+  /**
+   * Opens the worker on whichever sign-in agy has. Under any of
+   * `SSH_VARIABLES` agy 1.6.4 reads its token file alone and answers that it
+   * is signed out where the sign-in is in the desktop's keyring. Without
+   * them it reads the keyring and then the file, so a refusal is met by one
+   * more start without them. They are kept until then: a worker whose
+   * sign-in is in the file never waits on a locked keyring.
+   */
+  static async #openSignedIn(launch, settings) {
     let env;
     try {
       env = launch.env;
+    } catch (error) {
+      throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
+    }
+    const local = withoutSshVariables(env);
+    if (launch.signIn.needsLocalSession || !SSH_VARIABLES.some((name) => env[name] !== void 0)) {
+      return _AgyWorker.#start(launch, settings, local);
+    }
+    try {
+      return await _AgyWorker.#start(launch, settings, env);
+    } catch (error) {
+      if (!foundNoSignIn(error)) throw error;
+    }
+    const worker = await _AgyWorker.#start(launch, settings, local);
+    launch.signIn.needsLocalSession = true;
+    return worker;
+  }
+  /** Starts the server under `env` and readies its session; every rejection stops the process first. */
+  static async #start(launch, settings, env) {
+    let client;
+    try {
       client = await AcpClient.start({
         name: AGY_ACP,
         file: launch.bin,
@@ -29216,7 +29256,6 @@ var AgyWorker = class _AgyWorker {
         ...launch.requestTimeoutMs !== void 0 ? { requestTimeoutMs: launch.requestTimeoutMs } : {}
       });
     } catch (error) {
-      settings.guard?.close();
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
     const loaded = Promise.withResolvers();
@@ -29232,16 +29271,16 @@ var AgyWorker = class _AgyWorker {
         deliver = (update) => worker.#listener?.(update);
       });
     } catch (error) {
-      settings.guard?.close();
       await client.close();
       if (error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
+      const log = new AgyServerLog(agyHome(env, settings.cwd), client.pid);
       if (signInRefused || error instanceof AcpRequestTimeoutError) {
-        const outage = await new AgyServerLog(agyHome(env, settings.cwd), client.pid).renewalOutage();
+        const outage = await log.renewalOutage();
         if (outage !== null) throw new AgyProviderUnreachableError(signInNotRenewed(error, outage), error);
       }
       if (signInRefused) {
-        throw refusal("agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
+        throw refusal(await log.keyringUnanswered() ? "agy could not read its sign-in from this machine's keyring, which gave it no answer, and found none in its token file: unlock the keyring, or run `agy` once from an SSH session and sign in there, which keeps the sign-in in the file" : "agy is not signed in: run `agy` once and sign in to the account its workers should use", error);
       }
       throw refusal(`${AGY_ACP} opened no session in ${settings.cwd}`, error);
     }
@@ -29311,6 +29350,15 @@ var AgyWorker = class _AgyWorker {
     return this.#stop !== null;
   }
 };
+var SSH_VARIABLES = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+function withoutSshVariables(env) {
+  const local = { ...env };
+  for (const name of SSH_VARIABLES) delete local[name];
+  return local;
+}
+function foundNoSignIn(error) {
+  return error instanceof AgySubstrateRefusedError && !(error instanceof AgyProviderUnreachableError) && error.cause instanceof AcpRequestError && error.cause.code === AGY_AUTHENTICATION_REQUIRED;
+}
 function refusal(detail, cause) {
   const reason = cause instanceof Error ? cause.message : String(cause);
   const refused2 = new AgySubstrateRefusedError(`${detail}: ${reason}`, cause instanceof Error ? cause : void 0);
@@ -30154,6 +30202,7 @@ var AgyEngineAdapter = class {
         return readEnvironment();
       },
       commands: options.commands ?? new CommandContainment(new NoWorkerScopes()),
+      signIn: { needsLocalSession: false },
       clientInfo: options.clientInfo ?? { name: "ensemble-workflows", version: "0" },
       ...options.requestTimeoutMs !== void 0 ? { requestTimeoutMs: options.requestTimeoutMs } : {},
       ...options.stripLoadTimeoutMs !== void 0 ? { stripLoadTimeoutMs: options.stripLoadTimeoutMs } : {},
@@ -30179,17 +30228,25 @@ var AgyEngineAdapter = class {
    */
   async effortReport(model) {
     if (this.#closed) return null;
-    this.#catalogue ??= readCatalogue(this.#launch, this.#cwd);
     let catalogue;
     try {
-      catalogue = await this.#catalogue;
+      catalogue = await this.#readCatalogue();
     } catch {
-      this.#catalogue = null;
       return null;
     }
     const identity = model ?? catalogue.defaultModel;
     if (identity === null || !catalogue.levels.has(identity)) return null;
     return { identity, levels: catalogue.levels.get(identity) ?? null };
+  }
+  /** The catalogue, whose failed reading is not kept. */
+  #readCatalogue() {
+    if (this.#catalogue !== null) return this.#catalogue;
+    const reading = readCatalogue(this.#launch, this.#cwd);
+    this.#catalogue = reading;
+    reading.catch(() => {
+      if (this.#catalogue === reading) this.#catalogue = null;
+    });
+    return reading;
   }
   createInvocation(prompt, options) {
     if (this.#closed) throw new EngineShutdownError(this.name);

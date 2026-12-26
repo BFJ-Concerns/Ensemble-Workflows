@@ -34,6 +34,7 @@ import {
 } from "../../src/zcode-engine.js";
 import { parseZCodeModel } from "../../src/zcode-model.js";
 import { taskFilePathOfLength } from "../../src/task-files.js";
+import { transcriptText } from "../transcript-text.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import type { StreamedCommandResult } from "../../src/streamed-command.js";
@@ -241,7 +242,7 @@ test("a zcode worker answers through one run, recording the served model, its sp
     });
     assert.equal(attempt.transcripts[0]?.filename, "transcript.zcode.jsonl");
     assert.equal(attempt.transcripts[0]?.sessionId, "sess_a");
-    assert.equal(attempt.transcripts[0]?.content.trim().split("\n").length, 7);
+    assert.equal(transcriptText(attempt.transcripts[0]).trim().split("\n").length, 7);
     assert.equal(runtime.budget.spent("zcode"), 1230);
   } finally {
     await runtime.close();

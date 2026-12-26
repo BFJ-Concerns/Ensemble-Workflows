@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path32) {
-      let input = path32;
+    function removeDotSegments(path33) {
+      let input = path33;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path32) {
-      if (path32 === "" || path32[0] === "/") {
-        return removeDotSegments(path32);
+    function removeDotSegmentsRelative(path33) {
+      if (path33 === "" || path33[0] === "/") {
+        return removeDotSegments(path33);
       }
-      const segments = path32.split("/");
+      const segments = path33.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path32 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path32 && path32 !== "/" ? path32 : void 0;
+        const path33 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path33 && path33 !== "/" ? path33 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path31 from "node:path";
+import path32 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path30 from "node:path";
+import path31 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -16714,10 +16714,12 @@ function sha256(text) {
 }
 
 // src/run-record.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { appendFile, mkdir as mkdir3, mkdtemp, readdir as readdir3, readFile as readFile4, realpath, rename as rename3, rm as rm2, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import os from "node:os";
 import path8 from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/node-version.ts
@@ -17458,6 +17460,8 @@ var RunRecordWriter = class _RunRecordWriter {
   #currentAttempts = /* @__PURE__ */ new Map();
   /** The archive-held live transcript each attempt wrote, by `<agent>:<attempt>`, kept for the attempt's settlement. */
   #liveTranscripts = /* @__PURE__ */ new Map();
+  /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
+  #transcriptRefs = /* @__PURE__ */ new Map();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = /* @__PURE__ */ new Map();
   constructor(archiveDir, cwd, manifest) {
@@ -17899,8 +17903,18 @@ var RunRecordWriter = class _RunRecordWriter {
       return { id: record.id, engine: record.engine, resolvedModel: record.resolvedModel, attempts, mayHaveUnlistedAttempt: false };
     });
   }
+  /**
+   * Write an agent's record as it now stands, with a copy of each attempt's
+   * transcript. A record can be written any number of times. One whose
+   * transcript content an earlier write archived may come back without it
+   * (`content: null`): the archived copy stays, and stays linked.
+   *
+   * Rejects where a transcript could not be archived, once the record itself
+   * is written without it. The caller then still holds the content, and the
+   * next write tries again.
+   */
   async recordAgent(record) {
-    const entry = { record: structuredClone(record) };
+    const entry = { record: snapshotOf(record) };
     let batch = this.#agentBatch;
     if (batch === null) {
       const entries = [];
@@ -17925,49 +17939,16 @@ var RunRecordWriter = class _RunRecordWriter {
     if (entry.failure !== void 0) throw entry.failure.error;
   }
   async #recordAgent(record) {
-    this.#agents.set(record.id, record);
+    this.#agents.set(record.id, { ...record, attempts: record.attempts.map(withoutTranscriptContent) });
     if (record.status !== "in-progress") this.#currentAttempts.delete(record.id);
     const agentDir = `agents/${padId(record.id)}`;
     const transcriptRefs = [];
+    const lost = [];
     for (const attempt of record.attempts) {
-      let index = 0;
-      const live = this.#liveTranscripts.get(`${record.id}:${attempt.attempt}`);
-      let liveSettled = false;
-      for (const transcript of attempt.transcripts) {
-        if (transcript.content.length === 0) {
-          continue;
-        }
-        index += 1;
-        const relativePath = attemptTranscriptPath(record.id, attempt.attempt, index, transcript.filename, transcript.format);
-        const liveFile = this.#files.get(relativePath);
-        if (live?.path === relativePath) liveSettled = true;
-        const liveMatches = live?.path === relativePath && liveFile?.sha256 === sha256(transcript.content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === liveFile.size;
-        if (liveMatches) {
-          await this.#trackFile(relativePath);
-        } else {
-          await this.#writeText(relativePath, transcript.content);
-        }
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: relativePath,
-          format: transcript.format,
-          source: transcript.source,
-          partial: transcript.partial === true,
-          thread_id: transcript.threadId ?? null,
-          session_id: transcript.sessionId ?? null
-        });
-      }
-      if (live !== void 0 && !liveSettled && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
-        await this.#trackFile(live.path);
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: live.path,
-          format: "jsonl",
-          source: live.source,
-          partial: true,
-          thread_id: null,
-          session_id: null
-        });
+      try {
+        transcriptRefs.push(...await this.#archiveTranscripts(record.id, attempt));
+      } catch (error) {
+        lost.push(error);
       }
     }
     const agentJsonPath = `${agentDir}/agent.json`;
@@ -18077,8 +18058,67 @@ var RunRecordWriter = class _RunRecordWriter {
       // preserves why it is empty, so a consumer can distinguish an absent
       // transcript from one lost by the archive.
       transcripts: transcriptRefs,
-      transcripts_unavailable: transcriptRefs.length > 0 ? null : transcriptAbsenceReason(record)
+      transcripts_unavailable: transcriptRefs.length > 0 ? null : lost.length > 0 ? "archive-write-failed" : transcriptAbsenceReason(record)
     });
+    if (lost.length > 0) throw lost[0];
+  }
+  /** Put an attempt's transcripts in the archive, where an earlier write has not, and return what links them. */
+  async #archiveTranscripts(id, attempt) {
+    const key = `${id}:${attempt.attempt}`;
+    const archived = this.#transcriptRefs.get(key) ?? [];
+    const live = this.#liveTranscripts.get(key);
+    const refs = [];
+    let index = 0;
+    for (const { content, filename, format, source, partial, threadId, sessionId } of attempt.transcripts) {
+      if (content === "") continue;
+      index += 1;
+      const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
+      if (content === null) {
+        const earlier = archived.find((ref2) => ref2.path === relativePath);
+        if (earlier !== void 0) refs.push(earlier);
+        continue;
+      }
+      if (typeof content !== "string") {
+        await this.#copyIn(relativePath, content);
+      } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
+        await this.#trackFile(relativePath);
+      } else {
+        await this.#writeText(relativePath, content);
+      }
+      refs.push({
+        attempt: attempt.attempt,
+        path: relativePath,
+        format,
+        source,
+        partial: partial === true,
+        thread_id: threadId ?? null,
+        session_id: sessionId ?? null
+      });
+    }
+    if (live !== void 0 && !refs.some((ref2) => ref2.path === live.path) && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
+      await this.#trackFile(live.path);
+      refs.push({
+        attempt: attempt.attempt,
+        path: live.path,
+        format: "jsonl",
+        source: live.source,
+        partial: true,
+        thread_id: null,
+        session_id: null
+      });
+    }
+    this.#transcriptRefs.set(key, refs);
+    return refs;
+  }
+  /** Whether the file a live transcript grew in already holds exactly this text. */
+  async #holds(relativePath, content) {
+    const file = this.#files.get(relativePath);
+    return file?.sha256 === sha256(content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
+  }
+  /** Copy a stretch of a file from outside the archive into it. */
+  async #copyIn(relativePath, { path: source, bytes }) {
+    const copy = await copyFileStart(source, path8.join(this.archiveDir, relativePath), bytes);
+    this.#files.set(relativePath, { path: relativePath, ...copy });
   }
   async finish(options) {
     await this.#serialise(async () => {
@@ -18362,11 +18402,10 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
     if (live.transcript !== null && transcript !== void 0) {
       const engineHeld = transcript.held === "engine";
       const source = engineHeld ? live.transcript : path8.join(runDir, live.transcript);
-      const content = await readFile4(source).catch(() => null);
-      if (content !== null) {
-        const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
-        if (engineHeld) await writeStandaloneText(path8.join(runDir, relativePath), content);
-        files.push({ path: relativePath, size: content.length, sha256: createHash2("sha256").update(content).digest("hex") });
+      const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
+      const measured = await stat2(source).then(async ({ size }) => engineHeld ? await copyFileStart(source, path8.join(runDir, relativePath), size) : { size, sha256: await hashFile(source) }).catch(() => null);
+      if (measured !== null) {
+        files.push({ path: relativePath, ...measured });
         const transcripts = reconciled.transcripts;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
@@ -18578,8 +18617,47 @@ function extractTask(meta) {
   return meta.task ?? null;
 }
 async function hashFile(filePath) {
-  const text = await readFile4(filePath);
-  return createHash2("sha256").update(text).digest("hex");
+  const hash = createHash2("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}
+var COPY_PIECE_BYTES = 1024 * 1024;
+async function copyFileStart(source, destination, bytes) {
+  await mkdir3(path8.dirname(destination), { recursive: true });
+  const temporary = path8.join(path8.dirname(destination), `.${path8.basename(destination)}.${process.pid}.${randomUUID2()}.tmp`);
+  const hash = createHash2("sha256");
+  let size = 0;
+  try {
+    await pipeline(
+      async function* () {
+        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+          hash.update(piece);
+          size += piece.length;
+          yield piece;
+        }
+        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+      },
+      createWriteStream(temporary)
+    );
+    await rename3(temporary, destination);
+  } catch (error) {
+    await rm2(temporary, { force: true });
+    throw error;
+  }
+  return { size, sha256: hash.digest("hex") };
+}
+function snapshotOf(record) {
+  const snapshot = structuredClone({ ...record, attempts: record.attempts.map((attempt) => ({ ...attempt, transcripts: [] })) });
+  for (const [index, attempt] of snapshot.attempts.entries()) {
+    attempt.transcripts = record.attempts[index].transcripts.map((transcript) => ({ ...transcript }));
+  }
+  return snapshot;
+}
+function withoutTranscriptContent(attempt) {
+  return {
+    ...attempt,
+    transcripts: attempt.transcripts.map((transcript) => ({ ...transcript, content: transcript.content === "" ? "" : null }))
+  };
 }
 async function writeStandaloneText(destination, content) {
   await mkdir3(path8.dirname(destination), { recursive: true });
@@ -19008,7 +19086,7 @@ function findErrorCode(error, code) {
 }
 
 // src/runtime.ts
-import { randomUUID as randomUUID12 } from "node:crypto";
+import { randomUUID as randomUUID13 } from "node:crypto";
 
 // src/agent-placement.ts
 import { statSync as statSync3 } from "node:fs";
@@ -19016,7 +19094,7 @@ import { stat as stat5 } from "node:fs/promises";
 import path16 from "node:path";
 
 // src/worktree-isolation.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { lstat, mkdir as mkdir6, realpath as realpath2, rm as rm4, rmdir as rmdir2, stat as stat4 } from "node:fs/promises";
 import path15 from "node:path";
 
@@ -19026,7 +19104,7 @@ import path14 from "node:path";
 
 // src/contained-command.ts
 import { spawn as spawn3 } from "node:child_process";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { constants as constants2 } from "node:fs";
 import { access, readFile as readFile7, readdir as readdir6, stat as stat3 } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
@@ -19611,7 +19689,7 @@ var CommandContainment = class {
   #stopBounds;
   #grouping;
   /** Distinguishes this run's command groups on a manager another run may share. */
-  #label = randomUUID2().slice(0, 8);
+  #label = randomUUID3().slice(0, 8);
   #count = 0;
   /** Commands the run's close still answers for: not yet stopped, or stopped with their end unestablished on the run's account. */
   #owned = /* @__PURE__ */ new Set();
@@ -20263,7 +20341,7 @@ var GitWorktreeIsolationManager = class {
   }
   #uniqueName() {
     this.#counter += 1;
-    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID3().slice(0, 8)}`;
+    return `${process.pid}-${Date.now()}-${this.#counter}-${randomUUID4().slice(0, 8)}`;
   }
 };
 async function removeEmptyContainer(container) {
@@ -21665,8 +21743,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path32) {
-    this.#archiveDir = path32;
+  setArchiveDir(path33) {
+    this.#archiveDir = path33;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -21676,16 +21754,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path32) {
+  noteAgentTranscript(id, path33) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path32;
+    record.transcript = path33;
     this.#touch();
   }
-  noteAgentWorktree(id, path32) {
+  noteAgentWorktree(id, path33) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path32;
+    record.worktree = path33;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -22182,7 +22260,7 @@ var EngineResourceGate = class {
 };
 
 // src/claude-engine.ts
-import { createHash as createHash4, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash4, randomUUID as randomUUID6 } from "node:crypto";
 
 // src/claude-transcript.ts
 import { readFile as readFile10 } from "node:fs/promises";
@@ -22309,10 +22387,10 @@ function submissionReceipt(entries, mark, message, ahead = []) {
   return { state: queued ? "queued" : "missing" };
 }
 function interruptedSince(entries, mark) {
-  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) && message.content.some((block) => {
-    const text = asRecord(block)?.text;
-    return typeof text === "string" && text.startsWith("[Request interrupted by user");
-  }));
+  return entries.slice(Math.max(0, mark)).some(({ type, message }) => type === "user" && Array.isArray(message?.content) && message.content.some((block) => isInterruption(asRecord(block)?.text)));
+}
+function isInterruption(text) {
+  return typeof text === "string" && text.startsWith("[Request interrupted by user");
 }
 function isQueued(entries, mark, message) {
   let queued = false;
@@ -22327,15 +22405,17 @@ function openingCommand(message) {
   const command = /^(\/[a-zA-Z0-9_][a-zA-Z0-9:_-]*)(?:\s|$)/.exec(message);
   return command === null ? null : command[1] ?? null;
 }
+var UNKNOWN_COMMAND_ROW = "Unknown command: ";
+var COMMAND_NAME_ROW = "<command-name>";
 function unrunCommand(entries, mark, command) {
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
     const content = entry?.content ?? entry?.message?.content;
     if (typeof content !== "string") continue;
-    if (entry?.type === "system" && (content === `Unknown command: ${command}` || content.startsWith(`Unknown command: ${command}. `))) {
+    if (entry?.type === "system" && (content === `${UNKNOWN_COMMAND_ROW}${command}` || content.startsWith(`${UNKNOWN_COMMAND_ROW}${command}. `))) {
       return "unknown";
     }
-    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`<command-name>${command}</command-name>`)) {
+    if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`${COMMAND_NAME_ROW}${command}</command-name>`)) {
       return "built-in";
     }
   }
@@ -22344,37 +22424,20 @@ function unrunCommand(entries, mark, command) {
 function parseTranscriptText(text) {
   const entries = [];
   for (const line of text.split("\n")) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    const entry = parseLine(line);
-    if (entry !== null) {
-      entries.push(entry);
-    }
+    const entry = parseTranscriptLine(line);
+    if (entry !== null) entries.push(entry);
   }
   return entries;
 }
-function enteredWorktrees(entries) {
-  const worktrees = [];
-  for (const entry of entries) {
-    if (entry.type !== "worktree-state" || entry.worktreeSession === null || typeof entry.worktreeSession !== "object" || Array.isArray(entry.worktreeSession)) continue;
-    const state = entry.worktreeSession;
-    if (typeof state.worktreePath !== "string" || state.worktreePath.length === 0) continue;
-    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
-    if (!worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
-      worktrees.push({ path: state.worktreePath, branch });
-    }
-  }
-  return worktrees;
-}
-async function readTranscriptFile(path32) {
-  let text;
+async function readTranscript(path33) {
   try {
-    text = await readFile10(path32, "utf8");
+    return parseTranscriptText(await readFile10(path33, "utf8"));
   } catch (error) {
-    throw new ClaudeTranscriptError(`could not read Claude transcript at ${path32}`, { cause: error });
+    throw unreadableTranscript(path33, error);
   }
-  return { path: path32, text, entries: parseTranscriptText(text) };
+}
+function unreadableTranscript(path33, cause) {
+  return new ClaudeTranscriptError(`could not read Claude transcript at ${path33}`, { cause });
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22480,33 +22543,25 @@ function finishedReply(entries, fromIndex = 0) {
   const last = entries.slice(Math.max(0, fromIndex)).findLast((entry) => entry.type === "assistant");
   return FINISHED_REPLY.has(last?.message?.stop_reason);
 }
-function usageSince(entries, fromIndex = 0) {
-  const start = Math.max(0, fromIndex);
-  const counted = /* @__PURE__ */ new Set();
-  for (let index = 0; index < Math.min(start, entries.length); index += 1) {
-    const id = entries[index]?.type === "assistant" ? entries[index]?.message?.id : void 0;
-    if (typeof id === "string") {
-      counted.add(id);
-    }
-  }
-  const calls = /* @__PURE__ */ new Map();
-  for (let index = start; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === void 0 || entry.type !== "assistant") {
-      continue;
-    }
-    const { id, usage: usage2, model } = entry.message ?? {};
-    if (typeof id === "string" && counted.has(id) || usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) {
-      continue;
-    }
-    const call = typeof id === "string" ? id : index;
+var CallUsage = class {
+  /** What each call has told, by its id: a row met again, however late, is not counted twice. */
+  #calls = /* @__PURE__ */ new Map();
+  #total = null;
+  add({ id, usage: usage2, model }) {
+    if (usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage2);
-    if (tellsMoreUsage(told, calls.get(call) ?? null)) calls.set(call, told);
+    if (typeof id === "string") {
+      const earlier = this.#calls.get(id) ?? null;
+      if (!tellsMoreUsage(told, earlier)) return;
+      this.#calls.set(id, told);
+      if (earlier !== null && this.#total !== null) this.#total = subtractUsage(this.#total, earlier);
+    }
+    this.#total = addUsage(this.#total, told);
   }
-  let total = null;
-  for (const call of calls.values()) total = addUsage(total, call);
-  return total ?? zeroUsage();
-}
+  get total() {
+    return this.#total ?? zeroUsage();
+  }
+};
 function callUsage(reported) {
   const usage2 = asRecord(reported);
   const counts = new TokenCountReader();
@@ -22536,105 +22591,284 @@ var TASK_NOTIFICATION_STATUS = /<status>([^<]+)<\/status>/;
 var TASK_NOTIFICATION_EVENT = /<event>([\s\S]*?)<\/event>/;
 var TASK_ENDED_STATUSES = /* @__PURE__ */ new Set(["completed", "failed", "killed", "stopped"]);
 var MONITOR_OWN_NOTICE = /^\s*\[Monitor (?:expired after|timed out|stopped)\b/;
-function outstandingBackgroundTasks(entries) {
-  const toolCalls = /* @__PURE__ */ new Map();
-  const outstanding = /* @__PURE__ */ new Map();
-  const notified = /* @__PURE__ */ new Set();
-  for (const entry of entries) {
+var BackgroundTasks = class {
+  /** The calls whose result can tell of a task and has yet to land. */
+  #calls = /* @__PURE__ */ new Map();
+  #outstanding = /* @__PURE__ */ new Map();
+  /**
+   * Tasks whose ending has reached the model — delivered, or reported by its
+   * own TaskStop — but is not yet answered: they leave the outstanding set
+   * at the next assistant entry, the model's reply.
+   */
+  #notified = /* @__PURE__ */ new Set();
+  /** The row each task was first reported started in. */
+  #startedAt = /* @__PURE__ */ new Map();
+  /** Takes the entry at row `at`, and returns what it says of any task, or null where it says nothing. */
+  add(entry, at2) {
     if (entry.type === "assistant") {
-      for (const id of notified) {
-        outstanding.delete(id);
-      }
-      notified.clear();
-      for (const call of toolUseBlocks(entry.message?.content)) {
-        toolCalls.set(call.id, call);
-      }
-      continue;
+      for (const id of this.#notified) this.#outstanding.delete(id);
+      this.#notified.clear();
+      for (const call of taskCalls(entry.message?.content)) this.#calls.set(call.id, call);
+      return null;
     }
-    for (const task of startedTasks(entry, toolCalls)) {
-      outstanding.set(task.id, task);
+    const results = toolResults(entry, this.#calls);
+    const news = { started: startedTasks(results), stopped: stoppedTasks(results), notified: deliveredNotifications(entry) };
+    for (const { call } of results) this.#calls.delete(call.id);
+    for (const task of news.started) {
+      this.#outstanding.set(task.id, task);
+      if (!this.#startedAt.has(task.id)) this.#startedAt.set(task.id, at2);
     }
-    for (const id of stoppedTasks(entry, toolCalls)) {
-      if (outstanding.has(id)) notified.add(id);
+    for (const id of [...news.stopped, ...news.notified.filter(({ ended }) => ended).map(({ id: id2 }) => id2)]) {
+      if (this.#outstanding.has(id)) this.#notified.add(id);
     }
-    for (const notification of deliveredNotifications(entry)) {
-      if (notification.ended && outstanding.has(notification.id)) {
-        notified.add(notification.id);
-      }
-    }
+    return news.started.length + news.stopped.length + news.notified.length === 0 ? null : news;
   }
-  return [...outstanding.values()];
-}
-function startedTasks(entry, toolCalls) {
+  get outstanding() {
+    return [...this.#outstanding.values()];
+  }
+  startedBefore(id, row) {
+    return (this.#startedAt.get(id) ?? Infinity) < row;
+  }
+};
+function startedTasks(results) {
   const tasks = [];
-  for (const result of toolResults(entry)) {
-    const call = toolCalls.get(result.toolUseId);
-    if (call === void 0) continue;
+  for (const { call, text } of results) {
     for (const start of BACKGROUND_TASK_STARTS) {
-      const id = start.from(call) ? start.pattern.exec(result.text)?.[1] : void 0;
-      if (id !== void 0) tasks.push({ id, description: call.description });
+      const id = start.from(call) ? start.pattern.exec(text)?.[1] : void 0;
+      if (id !== void 0) tasks.push({ id: ownText(id), description: call.description });
     }
   }
   return tasks;
 }
-function stoppedTasks(entry, toolCalls) {
-  return toolResults(entry).flatMap(({ toolUseId, text }) => {
-    const stopped = toolCalls.get(toolUseId)?.stops === true ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
-    return stopped === void 0 ? [] : [stopped];
+function stoppedTasks(results) {
+  return results.flatMap(({ call, text }) => {
+    const stopped = call.stops ? TASK_STOP_RESULT.exec(text)?.[1] : void 0;
+    return stopped === void 0 ? [] : [ownText(stopped)];
   });
 }
-function repliesToTurn(entries, turnFrom, nudges) {
-  const toolCalls = /* @__PURE__ */ new Map();
-  const earlierTasks = /* @__PURE__ */ new Set();
-  const ownTasks = /* @__PURE__ */ new Set();
-  let replied = false;
-  let elsewhere = false;
-  return entries.map((entry, index) => {
+var TurnReplies = class {
+  rows;
+  #turnFrom;
+  #nudges;
+  #tasks;
+  /** The tasks that began in a native turn an earlier turn's task opened. */
+  #elsewhereTasks = /* @__PURE__ */ new Set();
+  #ownTasks = /* @__PURE__ */ new Set();
+  #replied = false;
+  #elsewhere = false;
+  /** `before` is the transcript's rows up to `turnFrom`, which are none of this turn's. */
+  constructor(turnFrom, nudges, tasks, before) {
+    this.rows = before;
+    this.#turnFrom = turnFrom;
+    this.#nudges = new Set(nudges);
+    this.#tasks = tasks;
+  }
+  /** Whether these are the replies to a turn that began at `turnFrom`, resumed by these nudges: a session's nudges only ever grow. */
+  answer(turnFrom, nudges) {
+    return this.#turnFrom === turnFrom && this.#nudges.size === nudges.size;
+  }
+  /** Takes the transcript's next row, with what it says of any background task. */
+  add(entry, news) {
+    if (this.rows.length < this.#turnFrom) {
+      this.rows.push(entry);
+      return;
+    }
     if (entry.type === "assistant") {
-      for (const call of toolUseBlocks(entry.message?.content)) toolCalls.set(call.id, call);
-      if (elsewhere) return {};
-      if (index >= turnFrom) replied = turnComplete([entry]);
-      return entry;
+      if (!this.#elsewhere) this.#replied = turnComplete([entry]);
+      this.rows.push(this.#elsewhere ? BLANK : entry);
+      return;
     }
-    const tasksHere = index < turnFrom || elsewhere ? earlierTasks : ownTasks;
-    for (const task of startedTasks(entry, toolCalls)) tasksHere.add(task.id);
-    const notifications = deliveredNotifications(entry);
+    this.rows.push(entry);
+    for (const task of news?.started ?? []) (this.#elsewhere ? this.#elsewhereTasks : this.#ownTasks).add(task.id);
     const submitted = submittedUserText(entry);
-    if (submitted !== null && !nudges.has(submitted)) {
-      replied = false;
-      elsewhere = false;
-    } else if (notifications.some(({ id }) => !earlierTasks.has(id)) || stoppedTasks(entry, toolCalls).some((id) => ownTasks.has(id))) {
-      elsewhere = false;
-    } else if (notifications.length > 0 && entry.type === "user" && replied) {
-      elsewhere = true;
+    if (submitted !== null && !this.#nudges.has(submitted)) {
+      this.#replied = false;
+      this.#elsewhere = false;
+    } else if (news === void 0) {
+      return;
+    } else if (news.notified.some(({ id }) => !this.#isEarlier(id)) || news.stopped.some((id) => this.#ownTasks.has(id))) {
+      this.#elsewhere = false;
+    } else if (news.notified.length > 0 && entry.type === "user" && this.#replied) {
+      this.#elsewhere = true;
     }
-    return entry;
-  });
+  }
+  #isEarlier(id) {
+    return this.#elsewhereTasks.has(id) || this.#tasks.startedBefore(id, this.#turnFrom);
+  }
+};
+var BLANK = Object.freeze({});
+var TranscriptDigest = class {
+  rows = [];
+  #letGoBefore;
+  #usage = new CallUsage();
+  #tasks = new BackgroundTasks();
+  /** What the rows still held say of background tasks, by row. */
+  #taskNews = /* @__PURE__ */ new Map();
+  #replies = null;
+  #worktrees = [];
+  #version = null;
+  #model = null;
+  #effort = null;
+  #lastAssistantRow = -1;
+  /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
+  constructor(entries = [], letGoBefore = 0) {
+    this.#letGoBefore = letGoBefore;
+    for (const entry of entries) this.add(entry);
+  }
+  add(entry) {
+    const at2 = this.rows.length;
+    const held = at2 >= this.#letGoBefore;
+    this.rows.push(held ? keptOf(entry) : BLANK);
+    const news = this.#tasks.add(entry, at2);
+    if (news !== null && held) this.#taskNews.set(at2, news);
+    if (typeof entry.version === "string") this.#version = entry.version;
+    this.#noteWorktree(entry);
+    if (entry.type !== "assistant") return;
+    this.#lastAssistantRow = at2;
+    this.#model = resolvedModelSince([entry]) ?? this.#model;
+    this.#effort = effortSince([entry]) ?? this.#effort;
+    this.#usage.add(entry.message ?? {});
+  }
+  /** Lets go of the rows before `row`, which no turn still to be judged reads. */
+  letGo(row) {
+    for (let at2 = this.#letGoBefore; at2 < Math.min(row, this.rows.length); at2 += 1) {
+      this.rows[at2] = BLANK;
+      this.#taskNews.delete(at2);
+    }
+    this.#letGoBefore = Math.max(this.#letGoBefore, row);
+    this.#replies = null;
+  }
+  /** The Claude Code version the latest entry to name one was written by. */
+  get version() {
+    return this.#version;
+  }
+  /** The model the session last reported serving (`resolvedModelSince`). */
+  get model() {
+    return this.#model;
+  }
+  /** The effort the session last reported serving (`effortSince`). */
+  get effort() {
+    return this.#effort;
+  }
+  /** The session's whole token usage (`CallUsage`). */
+  get usage() {
+    return this.#usage.total;
+  }
+  /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
+  get outstandingTasks() {
+    return this.#tasks.outstanding;
+  }
+  /**
+   * Worktrees the session entered, including ones it later left. The history
+   * spans turns so a held session keeps its placement evidence even when its
+   * current turn did not enter the tree.
+   */
+  get enteredWorktrees() {
+    return this.#worktrees.map((worktree) => ({ ...worktree }));
+  }
+  /** The row of the last assistant entry, or -1 where there is none. */
+  get lastAssistantRow() {
+    return this.#lastAssistantRow;
+  }
+  /**
+   * The rows without what the worker wrote about background tasks begun
+   * before the turn that `turnFrom` opens (`TurnReplies`). Null, for a turn
+   * whose prompt no session has taken, leaves every row as it is.
+   */
+  repliesTo(turnFrom, nudges) {
+    if (turnFrom === null) return this.rows;
+    let replies = this.#replies;
+    if (replies === null || !replies.answer(turnFrom, nudges)) {
+      replies = new TurnReplies(turnFrom, nudges, this.#tasks, this.rows.slice(0, turnFrom));
+      this.#replies = replies;
+    }
+    for (let at2 = replies.rows.length; at2 < this.rows.length; at2 += 1) {
+      replies.add(this.rows[at2] ?? BLANK, this.#taskNews.get(at2));
+    }
+    return replies.rows;
+  }
+  /**
+   * Read native state rows rather than tool requests or prose: a requested
+   * move may fail. Repeated state snapshots name one visit; hook-created trees
+   * may have no branch.
+   */
+  #noteWorktree(entry) {
+    const state = entry.type === "worktree-state" ? asRecord(entry.worktreeSession) : null;
+    if (typeof state?.worktreePath !== "string" || state.worktreePath.length === 0) return;
+    const branch = typeof state.worktreeBranch === "string" && state.worktreeBranch.length > 0 ? state.worktreeBranch : null;
+    if (!this.#worktrees.some((tree) => tree.path === state.worktreePath && tree.branch === branch)) {
+      this.#worktrees.push({ path: state.worktreePath, branch });
+    }
+  }
+};
+function keptOf(entry) {
+  switch (entry.type) {
+    case "assistant":
+      return {
+        type: entry.type,
+        ...entry.effort === void 0 ? {} : { effort: entry.effort },
+        ...entry.isApiErrorMessage === void 0 ? {} : {
+          isApiErrorMessage: entry.isApiErrorMessage,
+          apiErrorStatus: entry.apiErrorStatus,
+          apiErrorType: entry.apiErrorType,
+          error: entry.error
+        },
+        message: {
+          id: entry.message?.id,
+          model: entry.message?.model,
+          stop_reason: entry.message?.stop_reason,
+          content: keptBlocks(entry.message?.content, (block) => block.type === "text" ? { type: block.type, text: block.text } : { type: block.type })
+        }
+      };
+    case "user": {
+      const { content } = entry.message ?? {};
+      const message = { content: typeof content !== "string" ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type }) : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) ? content : "" };
+      return {
+        type: entry.type,
+        message,
+        ...entry.isMeta === void 0 ? {} : { isMeta: entry.isMeta },
+        ...entry.isCompactSummary === void 0 ? {} : { isCompactSummary: entry.isCompactSummary },
+        ...entry.origin === void 0 ? {} : { origin: entry.origin }
+      };
+    }
+    case "attachment":
+      return submittedUserText(entry) === null ? BLANK : { type: entry.type, attachment: entry.attachment };
+    case "queue-operation":
+      return { type: entry.type, operation: entry.operation, content: entry.content, reason: entry.reason };
+    case "system":
+      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW)) ? { type: entry.type, content: entry.content } : BLANK;
+    default:
+      return BLANK;
+  }
+}
+function keptBlocks(content, keep) {
+  return Array.isArray(content) ? content.map((block) => keep(asRecord(block) ?? {})) : content;
 }
 var BACKGROUNDING_TOOLS = {
   Bash: (input) => input?.run_in_background === true,
   Monitor: () => true
 };
 var STOPPING_TOOL = "TaskStop";
-function toolUseBlocks(content) {
+var TASK_TOOLS = /* @__PURE__ */ new Set([...Object.keys(BACKGROUNDING_TOOLS), "Workflow", STOPPING_TOOL]);
+function taskCalls(content) {
   if (!Array.isArray(content)) {
     return [];
   }
   const calls = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_use" || typeof record.id !== "string") {
+    if (record?.type !== "tool_use" || typeof record.id !== "string" || typeof record.name !== "string" || !TASK_TOOLS.has(record.name)) {
       continue;
     }
     const input = asRecord(record.input);
-    const backgrounds = typeof record.name === "string" && (BACKGROUNDING_TOOLS[record.name]?.(input) ?? false);
+    const backgrounds = BACKGROUNDING_TOOLS[record.name]?.(input) ?? false;
     const stops = record.name === STOPPING_TOOL;
-    const description = typeof input?.description === "string" && input.description.length > 0 ? input.description : typeof input?.command === "string" && input.command.length > 0 ? input.command.slice(0, 200) : typeof record.name === "string" ? record.name : "background task";
-    calls.push({ id: record.id, tool: typeof record.name === "string" ? record.name : null, description, backgrounds, stops });
+    const description = typeof input?.description === "string" && input.description.length > 0 ? input.description : typeof input?.command === "string" && input.command.length > 0 ? ownText(input.command.slice(0, 200)) : record.name;
+    calls.push({ id: record.id, tool: record.name, description, backgrounds, stops });
   }
   return calls;
 }
-function toolResults(entry) {
+function toolResults(entry, calls) {
   const content = entry.message?.content;
   if (entry.type !== "user" || !Array.isArray(content)) {
     return [];
@@ -22642,10 +22876,8 @@ function toolResults(entry) {
   const results = [];
   for (const block of content) {
     const record = asRecord(block);
-    if (record?.type !== "tool_result" || typeof record.tool_use_id !== "string") {
-      continue;
-    }
-    results.push({ toolUseId: record.tool_use_id, text: blockText(record.content) });
+    const call = record?.type === "tool_result" && typeof record.tool_use_id === "string" ? calls.get(record.tool_use_id) : void 0;
+    if (call !== void 0) results.push({ call, text: blockText(record?.content) });
   }
   return results;
 }
@@ -22665,7 +22897,7 @@ function deliveredNotifications(entry) {
       const body = block[1] ?? "";
       const id = TASK_NOTIFICATION_ID.exec(body)?.[1];
       if (id !== void 0) {
-        notifications.push({ id, ended: notificationEnded(body) });
+        notifications.push({ id: ownText(id), ended: notificationEnded(body) });
       }
     }
   }
@@ -22677,6 +22909,9 @@ function notificationEnded(body) {
     return TASK_ENDED_STATUSES.has(status);
   }
   return MONITOR_OWN_NOTICE.test(TASK_NOTIFICATION_EVENT.exec(body)?.[1] ?? "");
+}
+function ownText(piece) {
+  return Buffer.from(piece, "utf16le").toString("utf16le");
 }
 function messageTexts(content) {
   if (typeof content === "string") {
@@ -22706,7 +22941,8 @@ function blockText(content) {
     return record?.type === "text" && typeof record.text === "string" ? record.text : "";
   }).join("\n");
 }
-function parseLine(line) {
+function parseTranscriptLine(line) {
+  if (line.trim().length === 0) return null;
   try {
     const parsed2 = JSON.parse(line);
     return asRecord(parsed2) === null ? null : parsed2;
@@ -22741,6 +22977,111 @@ function zeroUsage() {
     totalTokens: 0
   };
 }
+
+// src/claude-transcript-follower.ts
+import { open } from "node:fs/promises";
+var CHUNK_BYTES = 1024 * 1024;
+var TAIL_BYTES = 4096;
+var NEWLINE = 10;
+var ClaudeTranscriptFollower = class {
+  #transcript = { digest: new TranscriptDigest(), content: "" };
+  #letGoBefore = 0;
+  #path = null;
+  #file = null;
+  /** How many of the file's bytes have been read. */
+  #offset = 0;
+  #tail = Buffer.alloc(0);
+  /** What has been read of the last line, where the line is not yet an entry. */
+  #unfinished = [];
+  /** The last line was whole without its newline, and is an entry already. */
+  #takenUnended = false;
+  /** Read what the file has gained. A missing or unreadable file rejects with `ClaudeTranscriptError`. */
+  async look(path33) {
+    try {
+      const handle = await open(path33, "r");
+      try {
+        const file = await handle.stat({ bigint: true });
+        if (path33 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
+        this.#path = path33;
+        this.#file = file;
+        while (!await this.#readTo(handle, path33, Number(file.size))) this.#restart();
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      throw unreadableTranscript(path33, error);
+    }
+    return this.#transcript;
+  }
+  /** Let go of the entries before `row`, which no turn still to be judged reads (`TranscriptDigest.letGo`). */
+  letGo(row) {
+    this.#letGoBefore = Math.max(this.#letGoBefore, row);
+    this.#transcript.digest.letGo(row);
+  }
+  async #hasOnlyGrown(handle, file) {
+    const before = this.#file;
+    if (before === null || file.dev !== before.dev || file.ino !== before.ino || file.size < this.#offset) return false;
+    if (Number(file.size) === this.#offset) return file.mtimeNs === before.mtimeNs;
+    const tail = Buffer.alloc(this.#tail.length);
+    const { bytesRead } = await handle.read(tail, 0, tail.length, this.#offset - tail.length);
+    return bytesRead === tail.length && tail.equals(this.#tail);
+  }
+  #restart() {
+    this.#transcript = { digest: new TranscriptDigest([], this.#letGoBefore), content: "" };
+    this.#offset = 0;
+    this.#tail = Buffer.alloc(0);
+    this.#unfinished = [];
+    this.#takenUnended = false;
+  }
+  /** Read on to `size`. False where the file shows that a line taken as whole was not, so that it has to be read again. */
+  async #readTo(handle, path33, size) {
+    if (this.#offset >= size) return true;
+    const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, size - this.#offset));
+    while (this.#offset < size) {
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - this.#offset), this.#offset);
+      if (bytesRead === 0) break;
+      const read = chunk.subarray(0, bytesRead);
+      this.#offset += bytesRead;
+      this.#transcript.content = { path: path33, bytes: this.#offset };
+      this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
+      if (!this.#take(read)) return false;
+    }
+    this.#takeUnendedLine();
+    return true;
+  }
+  #take(read) {
+    let from = 0;
+    for (let end = read.indexOf(NEWLINE); end !== -1; end = read.indexOf(NEWLINE, from)) {
+      if (!this.#continueLine(read.subarray(from, end))) return false;
+      this.#addEntry(this.#unfinishedLine());
+      this.#unfinished = [];
+      this.#takenUnended = false;
+      from = end + 1;
+    }
+    return from === read.length || this.#continueLine(read.subarray(from));
+  }
+  /** Add to the last line. False where the line had already been taken as whole. */
+  #continueLine(piece) {
+    if (this.#takenUnended) return piece.toString("utf8").trim() === "";
+    this.#unfinished.push(Buffer.from(piece));
+    return true;
+  }
+  #takeUnendedLine() {
+    if (this.#unfinished.length === 0 || !this.#unfinishedLine().trimEnd().endsWith("}")) return;
+    if (this.#addEntry(this.#unfinishedLine())) {
+      this.#unfinished = [];
+      this.#takenUnended = true;
+    }
+  }
+  #unfinishedLine() {
+    return Buffer.concat(this.#unfinished).toString("utf8");
+  }
+  #addEntry(line) {
+    const entry = parseTranscriptLine(line);
+    if (entry !== null) this.#transcript.digest.add(entry);
+    return entry !== null;
+  }
+};
 
 // src/claude-tool-surface.ts
 function claudeToolSurfaceProbePrompt(nonce) {
@@ -23057,7 +23398,7 @@ function laterTurnPrompt(parts) {
 
 // src/claude-control-plane.ts
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { access as access2, mkdtemp as mkdtemp3, readFile as readFile11, readdir as readdir9, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
@@ -23464,7 +23805,7 @@ var ClaudeCliControlPlane = class {
     const provider = await startCaptureProvider().catch((error) => {
       throw new SubstrateRefusedError("Claude tool-surface capture provider could not start", { cause: error });
     });
-    const nonce = randomUUID4();
+    const nonce = randomUUID5();
     let handle;
     let established = false;
     const readSurface = () => {
@@ -24781,6 +25122,8 @@ var ClaudeEngineInvocation = class {
   #blockedRecoveryBound;
   #namePrefix;
   #handle = null;
+  /** Follows the transcript of the session `#handle` names. */
+  #follower = new ClaudeTranscriptFollower();
   #resolvedModel = null;
   #resolvedEffort = null;
   #budgetEventCounter = 0;
@@ -24882,10 +25225,10 @@ var ClaudeEngineInvocation = class {
         const handle = this.#handle;
         const pending = this.#pending;
         const latest = await this.#readTranscript(handle, context);
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         const submission = this.#refused.turnMessage === void 0 ? { ...this.#refused, mark } : { ...this.#refused, ...turnMessageAfter(this.#refused.turnMessage, previousFailure), mark };
         fromIndex = submission.carriesTurn ? submission.mark : this.#collectionMark;
-        const settled = !submission.carriesTurn && this.#answered(latest.entries, fromIndex);
+        const settled = !submission.carriesTurn && this.#answered(latest.digest, fromIndex);
         if (settled) this.#refused = null;
         else await this.#deliver(handle, submission, context);
         if (pending !== null) {
@@ -24910,7 +25253,8 @@ var ClaudeEngineInvocation = class {
         }
         if (this.#turn !== "verified") {
           const before = this.#nativeLifeObserved ? await this.#readTranscript(held, context) : await this.#tryReadTranscript(held, context);
-          fromIndex = before?.entries.length ?? 0;
+          fromIndex = before?.digest.rows.length ?? 0;
+          this.#follower.letGo(this.#turnFrom ?? fromIndex);
           this.#requireValve(await this.#controlPlane.tmuxAvailable());
           return await this.#sendTurnInSession(held, previousFailure, fromIndex, context);
         }
@@ -24918,7 +25262,7 @@ var ClaudeEngineInvocation = class {
       const correcting = previousFailure !== void 0 && this.#handle !== null;
       if (correcting && await this.#controlPlane.tmuxAvailable()) {
         const handle = this.#handle;
-        fromIndex = (await this.#readTranscript(handle, context)).entries.length;
+        fromIndex = (await this.#readTranscript(handle, context)).digest.rows.length;
         return await this.#correctInSession(handle, previousFailure, fromIndex, context);
       }
       if (correcting && this.#multiTurn) {
@@ -25157,18 +25501,18 @@ var ClaudeEngineInvocation = class {
     return Math.max(fromIndex, this.#answerMark);
   }
   /** The transcript without what the worker wrote about background tasks an earlier turn started. */
-  #ownReplies(entries) {
-    return repliesToTurn(entries, this.#turnFrom ?? 0, this.#nudgeTexts);
+  #ownReplies(digest) {
+    return digest.repliesTo(this.#turnFrom, this.#nudgeTexts);
   }
   /**
    * Whether the transcript holds a settled answer, with no message still
    * waiting to be taken in, no background task of the session outstanding,
    * and nothing still being written about one that ended.
    */
-  #answered(entries, fromIndex) {
+  #answered(digest, fromIndex) {
     const answerFrom = this.#answerFrom(fromIndex);
-    const replies = this.#ownReplies(entries);
-    return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(entries, answerFrom));
+    const replies = this.#ownReplies(digest);
+    return this.#queued.length === 0 && (endsInSyntheticReply(replies, answerFrom) || turnComplete(replies, answerFrom) && sessionAtRest(digest, answerFrom));
   }
   /**
    * Require an accepted submission's receipt, whichever of the launch and
@@ -25314,7 +25658,7 @@ var ClaudeEngineInvocation = class {
     do {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      if (transcript !== null && (interruptedSince(transcript.entries, submission.mark) || this.#answered(transcript.entries, this.#collectionMark))) return true;
+      if (transcript !== null && (interruptedSince(transcript.digest.rows, submission.mark) || this.#answered(transcript.digest, this.#collectionMark))) return true;
       const status = await this.#controlPlane.poll(handle);
       idlePolls = status.present && status.status === "idle" && status.waitingFor === void 0 ? idlePolls + 1 : 0;
       if (idlePolls >= INTERRUPTED_REST_POLLS) return true;
@@ -25335,7 +25679,7 @@ var ClaudeEngineInvocation = class {
     for (; ; ) {
       this.#assertOpen();
       const transcript = await this.#tryReadTranscript(handle, observers);
-      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.entries, submission);
+      const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
       let status = null;
       if (command !== null && receipt.state === "missing") {
         status = await this.#controlPlane.poll(handle);
@@ -25364,7 +25708,7 @@ var ClaudeEngineInvocation = class {
     const replacing = await this.#controlPlane.transcriptPath({ ...handle, sessionId: status.sessionId });
     if (replacing === null) return null;
     try {
-      return unrunCommand((await readTranscriptFile(replacing)).entries, 0, command);
+      return unrunCommand(await readTranscript(replacing), 0, command);
     } catch {
       return null;
     }
@@ -25414,7 +25758,7 @@ var ClaudeEngineInvocation = class {
    */
   async #accountForPending(handle, pending, observers) {
     const seen = await this.#readTranscript(handle, observers);
-    const receipt = submissionReceipt(seen.entries, pending.mark, pending.message);
+    const receipt = submissionReceipt(seen.digest.rows, pending.mark, pending.message);
     if (receipt.state === "missing") {
       this.#pending = null;
       this.#neverReceived(pending);
@@ -25476,7 +25820,7 @@ var ClaudeEngineInvocation = class {
    *   retry re-asks.
    *
    * A turn that ends while a background task the session started is still
-   * outstanding (`outstandingBackgroundTasks`) is an interim message, not
+   * outstanding (`TranscriptDigest.outstandingTasks`) is an interim message, not
    * the answer: Claude Code backgrounds a long command or a Monitor, lets
    * the model end its turn, and re-invokes it when the task ends. The wait
    * continues for the reply that follows the wake, reported through
@@ -25491,7 +25835,7 @@ var ClaudeEngineInvocation = class {
    * by an attempt or a turn that ran out of time holds the ones after it.
    * Where an earlier turn started the task, the worker's reply to this
    * turn's message is still the answer, and what it writes on that task's
-   * wake is not (`repliesToTurn`).
+   * wake is not (`TranscriptDigest.repliesTo`).
    *
    * `state: blocked` still drives bounded valve recovery, and a transient
    * roster-query failure reports `present: false` only after
@@ -25509,7 +25853,7 @@ var ClaudeEngineInvocation = class {
     let absences = 0;
     let settledPolls = 0;
     let evidenceReported = false;
-    let assistantEvidence = "";
+    let outputSeen = { digest: null, row: -1 };
     let waitingOn = null;
     let awaitingTask = false;
     const openingCommandName = opening === void 0 ? null : openingCommand(opening.message);
@@ -25523,33 +25867,34 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        const version2 = transcript.entries.findLast((entry) => typeof entry.version === "string")?.version;
-        if (typeof version2 === "string" && version2 !== this.#reportedVersion) {
+        const { digest } = transcript;
+        const { version: version2 } = digest;
+        if (version2 !== null && version2 !== this.#reportedVersion) {
           this.#reportedVersion = version2;
           this.#onVersion?.(version2);
         }
-        this.#reportUsage(handle, transcript.entries, observers);
+        this.#reportUsage(handle, digest, observers);
+        const wrote = digest.lastAssistantRow >= fromIndex;
         try {
-          this.#resolvedModel = resolvedModelSince(transcript.entries, 0) ?? this.#resolvedModel;
-          this.#resolvedEffort = effortSince(transcript.entries, 0) ?? this.#resolvedEffort;
+          this.#resolvedModel = digest.model ?? this.#resolvedModel;
+          this.#resolvedEffort = digest.effort ?? this.#resolvedEffort;
           observers.onIdentity?.({ resolvedModel: this.#resolvedModel, resolvedEffort: this.#resolvedEffort });
-          const evidence = JSON.stringify(transcript.entries.slice(fromIndex).filter((entry) => entry.type === "assistant"));
-          if (evidence !== assistantEvidence && hasAssistantEntrySince(transcript.entries, fromIndex)) {
-            assistantEvidence = evidence;
+          if (wrote && (outputSeen.digest !== digest || outputSeen.row !== digest.lastAssistantRow)) {
+            outputSeen = { digest, row: digest.lastAssistantRow };
             observers.onOutput?.();
           }
         } catch {
         }
-        if (!evidenceReported && hasAssistantEntrySince(transcript.entries, fromIndex)) {
+        if (!evidenceReported && wrote) {
           evidenceReported = true;
           try {
             observers.onLiveEvidence?.();
           } catch {
           }
         }
-        await this.#settleQueued(handle, transcript.entries, observers);
-        const answered = this.#answered(transcript.entries, fromIndex);
-        const outstanding = outstandingBackgroundTasks(transcript.entries);
+        await this.#settleQueued(handle, digest.rows, observers);
+        const answered = this.#answered(digest, fromIndex);
+        const outstanding = digest.outstandingTasks;
         if (answered && outstanding.length > 0) return transcript;
         const current2 = this.#noteWaits(outstanding);
         awaitingTask = current2 !== null;
@@ -25561,7 +25906,7 @@ var ClaudeEngineInvocation = class {
           }
         }
         if (answered) return transcript;
-        for (const output of streamOutputSince(transcript.entries, observedEntries)) {
+        for (const output of streamOutputSince(digest.rows, observedEntries)) {
           if (output === null) {
             whitespace.observeActivity();
           } else {
@@ -25569,7 +25914,7 @@ var ClaudeEngineInvocation = class {
             observedText.add(output.message, output.text);
           }
         }
-        observedEntries = transcript.entries.length;
+        observedEntries = digest.rows.length;
       }
       if (!sawLife && Date.now() >= firstLifeDeadline) {
         throw this.#firstLifeFailure(
@@ -25626,12 +25971,12 @@ var ClaudeEngineInvocation = class {
           await this.#requireReceipt(handle, opening, observers);
         }
         sawLife = true;
-        if (this.#answered(latest.entries, fromIndex)) return latest;
+        if (this.#answered(latest.digest, fromIndex)) return latest;
         if (!canNudge) {
           throw new ClaudeBlockedError("worker blocked awaiting input beyond the recovery bound");
         }
         this.#nudges += 1;
-        const mark = latest.entries.length;
+        const mark = latest.digest.rows.length;
         const waiting = this.#queued.length > 0 ? this.#pending : null;
         try {
           await this.#deliver(handle, {
@@ -25653,7 +25998,7 @@ var ClaudeEngineInvocation = class {
         if (settledPolls >= SETTLED_CONFIRMATION_POLLS) {
           if (queued !== void 0) {
             const latest = await this.#tryReadTranscript(handle, observers);
-            if (latest !== null && this.#receiptOf(latest.entries, queued).state !== "queued") continue;
+            if (latest !== null && this.#receiptOf(latest.digest.rows, queued).state !== "queued") continue;
             throw this.#untakenFailure(queued, "the session settled");
           }
           throw new ClaudeCollectionError(
@@ -25677,9 +26022,9 @@ var ClaudeEngineInvocation = class {
    */
   #noteWaits(outstanding) {
     const now = /* @__PURE__ */ new Date();
-    const open2 = new Set(outstanding.map((task) => task.id));
+    const open4 = new Set(outstanding.map((task) => task.id));
     for (const wait of this.#waits) {
-      if (wait.endedAt === null && !open2.has(wait.taskId)) {
+      if (wait.endedAt === null && !open4.has(wait.taskId)) {
         wait.endedAt = now.toISOString();
       }
     }
@@ -25707,29 +26052,28 @@ var ClaudeEngineInvocation = class {
   /** Collect only a proven answer to this turn from the pre-teardown read. */
   #collectAtShutdown(evidence, fromIndex) {
     const handle = this.#handle;
-    const entries = evidence.transcript.entries;
+    const { digest } = evidence.transcript;
     if (handle === null || this.#lost !== null || this.#deliveryFailure !== null) return null;
     const pending = this.#pending;
     if (pending !== null) {
-      const receipt = submissionReceipt(entries, pending.mark, pending.message);
+      const receipt = submissionReceipt(digest.rows, pending.mark, pending.message);
       if (!pending.answersTurn || receipt.state !== "verified") return null;
       if (pending.carriesTurn) this.#turn = "verified";
       this.#receivedAt(pending, receipt.at);
       this.#queued = [];
     }
     const answerFrom = this.#answerFrom(fromIndex);
-    if (this.#turn !== "verified" || !this.#answered(entries, fromIndex) || endsInSyntheticReply(this.#ownReplies(entries), answerFrom)) return null;
-    this.#noteWaits(outstandingBackgroundTasks(entries));
+    if (this.#turn !== "verified" || !this.#answered(digest, fromIndex) || endsInSyntheticReply(this.#ownReplies(digest), answerFrom)) return null;
+    this.#noteWaits(digest.outstandingTasks);
     this.#pending = null;
     return this.#buildResult(handle, evidence.transcript, fromIndex);
   }
   #firstLifeFailure(handle, message) {
     return handle.launchFailure === void 0 ? new ClaudeFirstLifeTimeoutError(message) : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
-  #buildResult(handle, transcript, collectionMark) {
-    const entries = transcript.entries;
+  #buildResult(handle, { digest, content }, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(entries);
+    const replies = this.#ownReplies(digest);
     const text = finalAssistantText(replies, fromIndex) ?? "";
     if (endsInSyntheticReply(replies, fromIndex)) {
       throw new ClaudeWorkerDiagnosticError(
@@ -25738,8 +26082,8 @@ var ClaudeEngineInvocation = class {
     }
     const resolvedModel = resolvedModelSince(replies, fromIndex);
     const resolvedEffort = effortSince(replies, fromIndex);
-    const usage2 = this.#unaccountedUsage(handle, entries);
-    this.#reportUsage(handle, entries);
+    const usage2 = this.#unaccountedUsage(handle, digest);
+    this.#reportUsage(handle, digest);
     const usageEvent = this.#usageEvent(handle, usage2, usage2);
     return {
       text,
@@ -25751,27 +26095,27 @@ var ClaudeEngineInvocation = class {
       firstDeltaMs: null,
       items: {},
       tokenUsageEvents: usageEvent === null ? [] : [usageEvent],
-      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: enteredWorktrees(entries) },
+      diagnostics: { ...handle.launchFailure?.diagnostics, worktrees: digest.enteredWorktrees },
       transcripts: [
         {
           filename: CLAUDE_TRANSCRIPT.filename,
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
-          content: transcript.text,
-          ...transcriptPartial(entries, replies, fromIndex) ? { partial: true } : {}
+          content,
+          ...transcriptPartial(digest, replies, fromIndex) ? { partial: true } : {}
         }
       ]
     };
   }
   async #readTranscript(handle, observers) {
-    const path32 = await this.#controlPlane.transcriptPath(handle);
-    if (path32 === null) {
+    const path33 = await this.#controlPlane.transcriptPath(handle);
+    if (path33 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await readTranscriptFile(path32);
+    const transcript = await this.#follower.look(path33);
     try {
-      observers?.onTranscriptPath?.(path32);
+      observers?.onTranscriptPath?.(path33);
     } catch {
     }
     return transcript;
@@ -25799,21 +26143,21 @@ var ClaudeEngineInvocation = class {
     let transcript;
     if (this.#handle === null) {
       const retained = failedTurnResultOf(error)?.transcripts?.find((item) => item.source === CLAUDE_TRANSCRIPT.source);
-      if (retained?.sessionId === void 0) return null;
+      if (retained?.sessionId === void 0 || typeof retained.content !== "string") return null;
       handle = { sessionId: retained.sessionId };
-      transcript = { text: retained.content, entries: parseTranscriptText(retained.content) };
+      transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
       transcript = await this.#tryReadTranscript(this.#handle);
     }
     if (handle === null || transcript === null) return null;
-    const replies = this.#ownReplies(transcript.entries);
+    const replies = this.#ownReplies(transcript.digest);
     return {
       handle,
       transcript,
-      partial: transcriptPartial(transcript.entries, replies, fromIndex),
+      partial: transcriptPartial(transcript.digest, replies, fromIndex),
       resolvedModel: resolvedModelSince(replies, fromIndex),
       resolvedEffort: effortSince(replies, fromIndex),
-      usage: this.#unaccountedUsage(handle, transcript.entries),
+      usage: this.#unaccountedUsage(handle, transcript.digest),
       apiError: apiErrorSince(replies, fromIndex),
       backgroundWaits: this.#waits.map((wait) => ({ ...wait }))
     };
@@ -25827,7 +26171,7 @@ var ClaudeEngineInvocation = class {
   }
   #attachWorkerText(error, evidence, collectionMark) {
     const fromIndex = this.#answerFrom(collectionMark);
-    const replies = this.#ownReplies(evidence.transcript.entries);
+    const replies = this.#ownReplies(evidence.transcript.digest);
     if (endsInSyntheticReply(replies, fromIndex)) {
       return;
     }
@@ -25841,8 +26185,8 @@ var ClaudeEngineInvocation = class {
    * failed attempt. Count only growth beyond the session total that earlier
    * attempts already covered, while retaining new API calls in the same work.
    */
-  #unaccountedUsage(handle, entries) {
-    const total = usageSince(entries);
+  #unaccountedUsage(handle, digest) {
+    const total = digest.usage;
     this.#usageAtSettlement = { sessionId: handle.sessionId, total };
     return subtractUsage(total, this.#settledUsage.get(handle.sessionId) ?? null);
   }
@@ -25851,14 +26195,14 @@ var ClaudeEngineInvocation = class {
    * The adapter registration labels it as Claude before the runtime records
    * it, so budget accounting never has to infer engine from the payload.
    *
-   * `usageSince` counts each API call once and sums every figure across the
+   * `TranscriptDigest.usage` counts each API call once and sums every figure across the
    * turn's calls, so the derived total only grows as the transcript grows;
    * the delta reported here is the plain difference from the last report,
    * and the archived event's `total` is the same figure the agent record's
    * usage summarises — budget and archive read one arithmetic.
    */
-  #reportUsage(handle, entries, observers) {
-    const total = this.#unaccountedUsage(handle, entries);
+  #reportUsage(handle, digest, observers) {
+    const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === void 0) {
       return;
@@ -25899,6 +26243,7 @@ var ClaudeEngineInvocation = class {
   async #teardown() {
     const handle = this.#handle;
     this.#handle = null;
+    this.#follower = new ClaudeTranscriptFollower();
     this.#nativeLifeObserved = false;
     this.#pending = null;
     this.#refused = null;
@@ -25971,7 +26316,7 @@ var ClaudeEngineInvocation = class {
   }
   #nextName() {
     dispatchCounter += 1;
-    return `${this.#namePrefix}-${dispatchCounter}-${randomUUID5().slice(0, 8)}`;
+    return `${this.#namePrefix}-${dispatchCounter}-${randomUUID6().slice(0, 8)}`;
   }
 };
 function turnMessageAfter(turnMessage, failure) {
@@ -26015,7 +26360,7 @@ function failedTurnResult(error, evidence, usageEvent) {
     ...evidence !== null ? { diagnostics: {
       ...failedTurnResultOf(error)?.diagnostics,
       ...evidence.apiError !== null ? { apiError: evidence.apiError } : {},
-      worktrees: enteredWorktrees(evidence.transcript.entries)
+      worktrees: evidence.transcript.digest.enteredWorktrees
     } } : {},
     ...evidence === null ? {} : {
       transcripts: [
@@ -26024,18 +26369,18 @@ function failedTurnResult(error, evidence, usageEvent) {
           format: "jsonl",
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: evidence.handle.sessionId,
-          content: evidence.transcript.text,
+          content: evidence.transcript.content,
           partial: evidence.partial
         }
       ]
     }
   };
 }
-function sessionAtRest(entries, from) {
-  return (turnComplete(entries, from) || endsInSyntheticReply(entries, from)) && outstandingBackgroundTasks(entries).length === 0;
+function sessionAtRest(digest, from) {
+  return (turnComplete(digest.rows, from) || endsInSyntheticReply(digest.rows, from)) && digest.outstandingTasks.length === 0;
 }
-function transcriptPartial(entries, replies, from) {
-  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(entries, from);
+function transcriptPartial(digest, replies, from) {
+  return !turnComplete(replies, from) || !finishedReply(replies, from) || endsInSyntheticReply(replies, from) || !sessionAtRest(digest, from);
 }
 function claudeAttemptFailure(error) {
   if (error instanceof WhitespaceStreamError) {
@@ -26094,14 +26439,6 @@ function textIdentity(text) {
 function differenceAccount(sent, received) {
   return `sent ${textIdentity(sent)}; received ${textIdentity(received)}`;
 }
-function hasAssistantEntrySince(entries, fromIndex) {
-  for (let index = Math.max(0, fromIndex); index < entries.length; index += 1) {
-    if (entries[index]?.type === "assistant") {
-      return true;
-    }
-  }
-  return false;
-}
 function delay2(ms, signal, abortError) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -26121,10 +26458,10 @@ function delay2(ms, signal, abortError) {
 }
 
 // src/engines.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 
 // src/app-server.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { spawn as spawn4 } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -26737,7 +27074,7 @@ ${standing}`;
     }
     const state = this.#createTurnState(threadId, options.timeoutMs, options.onFirstOutput);
     state.onPromptRecorded = options.onPromptRecorded;
-    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID6();
+    state.promptId = options.onPromptRecorded === void 0 ? void 0 : randomUUID7();
     state.onTranscriptEvent = options.onTranscriptEvent;
     state.progress = options;
     this.#reportTurnIdentity(threadId, state);
@@ -28359,7 +28696,7 @@ function asObject(value) {
 }
 
 // src/agy-strip-preparation.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir10, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28472,7 +28809,7 @@ async function readAgyModelCalls(record) {
 }
 
 // src/agy-turn-gate.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import net from "node:net";
 var PASS_VARIABLE = "AGY_TURN_GATE";
 var ANSWER_MS = 9e4;
@@ -28512,7 +28849,7 @@ var AgyTurnGate = class {
   #listening = null;
   async admit(judge) {
     const { port } = (await (this.#listening ??= this.#listen())).address();
-    const pass = randomUUID7();
+    const pass = randomUUID8();
     this.#judges.set(pass, judge);
     return { env: { [PASS_VARIABLE]: `${port}:${pass}` }, close: () => {
       this.#judges.delete(pass);
@@ -28925,7 +29262,7 @@ var AgyStripPreparer = class {
   async #write(withoutAgents, withoutSkills) {
     const directory = await mkdtemp4(path24.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
-    const name = `ensemble-${randomUUID8().slice(0, 8)}`;
+    const name = `ensemble-${randomUUID9().slice(0, 8)}`;
     const marker = `${name}-loaded`;
     const root = path24.join(directory, ".agents");
     const markerDirectory = withoutAgents ? path24.join(directory, marker) : path24.join(root, "skills", marker);
@@ -30510,8 +30847,10 @@ var AgyEngineAdapter = class {
 };
 
 // src/opencode-engine.ts
-import { randomBytes as randomBytes2, randomUUID as randomUUID9 } from "node:crypto";
-import { constants as constants4 } from "node:os";
+import { randomBytes as randomBytes2, randomUUID as randomUUID10 } from "node:crypto";
+import { open as open3, rm as rm10 } from "node:fs/promises";
+import { constants as constants4, tmpdir as tmpdir3 } from "node:os";
+import path28 from "node:path";
 
 // src/opencode-command-failure.ts
 import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
@@ -30545,7 +30884,7 @@ async function runStreamedCommand(options) {
       command = await containment.contain(options.label, options.file, options.args, {
         cwd: options.cwd,
         env: options.env,
-        stdio: [options.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"],
+        stdio: [options.stdin === void 0 ? "ignore" : "pipe", options.stdoutFile ?? "pipe", "pipe"],
         ...options.windUpMs === void 0 ? {} : { windUpMs: options.windUpMs }
       });
     } catch (error) {
@@ -30749,7 +31088,7 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat as lstat2, mkdtemp as mkdtemp6, open, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open as open2, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
 import path26 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
@@ -30770,7 +31109,7 @@ async function sweepAbandonedOpenCodeProfiles() {
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
       const recordPath = path26.join(directory, OWNER_FILENAME2);
       if (!(await lstat2(recordPath)).isFile()) continue;
-      const record = await open(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+      const record = await open2(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
       try {
         if (!(await record.stat()).isFile()) continue;
@@ -30813,7 +31152,7 @@ async function createOpenCodeLeanProfile(procRoot = "/proc") {
   };
 }
 async function writeUnnamed(file, text, procRoot) {
-  const handle = await open(file, "wx+", 384);
+  const handle = await open2(file, "wx+", 384);
   try {
     await rm9(file);
     await handle.writeFile(text);
@@ -31381,15 +31720,17 @@ var OpenCodeCliRunner = class {
     let result;
     try {
       const release = await this.#installedRelease(cwd, supervision);
-      result = await this.#command(release.exportArguments(sessionId), cwd, supervision, this.#env, "opencode export");
+      result = await this.#commandThroughFile(release.exportArguments(sessionId), cwd, supervision, "opencode export");
     } catch (error) {
+      if (error instanceof OutputFileError) return { status: "command-failed", exitCode: null, signal: null, stderr: error.message };
       if (!(error instanceof SubstrateRefusedError)) throw error;
       const ending = workerExitStatusOf(error.cause);
       return {
         status: "command-failed",
         exitCode: ending?.exitCode ?? null,
         signal: ending?.signal ?? null,
-        stderr: error.message
+        stderr: error.message,
+        ...ending === null ? { refusal: error } : {}
       };
     }
     if (result.exitCode !== 0) {
@@ -31460,14 +31801,35 @@ var OpenCodeCliRunner = class {
     }
     return this.#release = release;
   }
+  /**
+   * One short opencode command that can print more than a pipe carries whole:
+   * opencode 1 exits with success before a reader has taken all it wrote,
+   * and what was left is lost (1.19.6, from 128 KiB). A file takes every
+   * write as it is made.
+   */
+  async #commandThroughFile(args, cwd, supervision, label) {
+    const file = await openUnnamedFile().catch((error) => {
+      throw new OutputFileError(`\`${label}\` was not run, because no temporary file could be opened for its output: ${messageOf3(error)}`);
+    });
+    try {
+      const result = await this.#command(args, cwd, supervision, this.#env, label, OPENCODE_COMMAND_TIMEOUT_MS, file.fd);
+      const stdout = await readFromStart(file).catch((error) => {
+        throw new OutputFileError(`the output of \`${label}\` could not be read back from its temporary file: ${messageOf3(error)}`);
+      });
+      return { ...result, stdout };
+    } finally {
+      await file.close();
+    }
+  }
   /** One short opencode command, whose output is read whole. */
-  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS) {
+  #command(args, cwd, supervision, env, label = `opencode ${args.find((argument) => argument !== "--standalone")}`, timeoutMs = OPENCODE_COMMAND_TIMEOUT_MS, stdoutFile) {
     return runStreamedCommand({
       label,
       file: this.#bin,
       args,
       cwd,
       env,
+      stdoutFile,
       commands: this.#commands,
       timeoutMs,
       killGraceMs: this.#killGraceMs,
@@ -31523,6 +31885,24 @@ var OpenCodeCliRunner = class {
     return learnt;
   }
 };
+var OutputFileError = class extends Error {
+};
+async function openUnnamedFile() {
+  const name = path28.join(tmpdir3(), `ensemble-opencode-output-${randomUUID10()}`);
+  const file = await open3(name, "wx+", 384);
+  try {
+    await rm10(name);
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+async function readFromStart(file) {
+  let text = "";
+  for await (const chunk of file.createReadStream({ start: 0, encoding: "utf8", autoClose: false })) text += chunk;
+  return text;
+}
 var OpenCodeEngineInvocation = class {
   /** Assembles the run's prompt from the ids of the prompts its session holds and the failure before it. */
   #message;
@@ -31535,7 +31915,7 @@ var OpenCodeEngineInvocation = class {
   #runner;
   #onEvent;
   #reportedUsage = null;
-  #budgetEventCounter = 0;
+  #usageEvents;
   #abortController = new AbortController();
   /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
@@ -31544,6 +31924,7 @@ var OpenCodeEngineInvocation = class {
   #onClose;
   constructor(options) {
     this.#turn = options.turn;
+    this.#usageEvents = options.turn?.usageEvents ?? { made: 0 };
     this.#message = options.turn === void 0 ? (_prompts, previousFailure) => this.#openingPrompt(options.prompt, previousFailure) : options.turn.message.bind(options.turn);
     this.#cwd = options.cwd;
     this.#providerModel = options.providerModel;
@@ -31823,7 +32204,8 @@ var OpenCodeEngineInvocation = class {
     if (read.status === "command-failed") {
       return {
         session: null,
-        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr }
+        diagnostic: { status: "command-failed", exit_code: read.exitCode, signal: read.signal, stderr: read.stderr },
+        ...read.refusal === void 0 ? {} : { refusal: read.refusal }
       };
     }
     const parsed2 = parseExport(read.stdout);
@@ -31833,18 +32215,22 @@ var OpenCodeEngineInvocation = class {
    * The held worker's session as it stands before a run continues it: what the
    * run adds is told from it, and that it is there at all. opencode 2 opens a
    * new, empty session under an id it does not find, and that worker would
-   * answer with none of its context. `session` is null where opencode has the
-   * session and what it printed of it cannot be read: opencode 1 can cut a
-   * long one short.
+   * answer with none of its context. So no turn is sent unless opencode showed
+   * that it has the session. `session` is null where it did, and what it
+   * printed of it cannot be read.
    */
   async #sessionBefore(sessionId, onCommandStop) {
-    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    const { session, diagnostic, refusal: refusal2 } = await this.#readSession(sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
       const cancelled = new EngineShutdownError("opencode");
       markUndispatched(cancelled);
       throw cancelled;
     }
-    if (diagnostic.status !== "command-failed" || diagnostic.exit_code === null && diagnostic.signal === null) return { session };
+    if (refusal2 !== void 0) {
+      markUndispatched(refusal2);
+      throw refusal2;
+    }
+    if (diagnostic.status !== "command-failed") return { session };
     const unsent = (kind, message) => ({
       unsent: {
         text: "",
@@ -32024,7 +32410,7 @@ var OpenCodeEngineInvocation = class {
    * mistakes it for a real opencode session id.
    */
   #syntheticSessionId() {
-    return `opencode-no-session-${randomUUID9()}`;
+    return `opencode-no-session-${randomUUID10()}`;
   }
   #reportUsage(sessionId, total, cost) {
     const last = subtractUsage(total, this.#reportedUsage);
@@ -32047,8 +32433,8 @@ var OpenCodeEngineInvocation = class {
     if (total.totalTokens === 0) {
       return null;
     }
-    this.#budgetEventCounter += 1;
-    const turnId = `${sessionId}:opencode-${this.#budgetEventCounter}`;
+    this.#usageEvents.made += 1;
+    const turnId = `${sessionId}:opencode-${this.#usageEvents.made}`;
     const event = {
       threadId: sessionId,
       turnId,
@@ -32214,7 +32600,7 @@ function streamedMessageText(events) {
 }
 function streamedMessages(events) {
   const messages = [];
-  let open2 = null;
+  let open4 = null;
   const begin = (id) => {
     const message = { id, text: "", finish: void 0 };
     messages.push(message);
@@ -32224,14 +32610,14 @@ function streamedMessages(events) {
     if (!isRecord2(event) || !isRecord2(event.part)) continue;
     const text = runTextPart(event);
     if (event.type === "step_start" && event.part.type === "step-start") {
-      open2 = begin(event.part.messageID);
+      open4 = begin(event.part.messageID);
     } else if (text !== null) {
-      if (open2 === null && answerText(messages).length > 0) continue;
-      open2 ??= begin(event.part.messageID);
-      open2.text += text;
+      if (open4 === null && answerText(messages).length > 0) continue;
+      open4 ??= begin(event.part.messageID);
+      open4.text += text;
     } else if (event.type === "step_finish" && event.part.type === "step-finish") {
-      if (open2 !== null) open2.finish = event.part.reason;
-      open2 = null;
+      if (open4 !== null) open4.finish = event.part.reason;
+      open4 = null;
     }
   }
   return messages;
@@ -32553,7 +32939,14 @@ function openCodeRetrySign(line) {
 // src/opencode-worker-session.ts
 var OpenCodeWorkerSession = class {
   #settings;
-  #state = { sessionId: null, opened: false, leftOpen: false, lost: null, subagents: /* @__PURE__ */ new Map() };
+  #state = {
+    sessionId: null,
+    opened: false,
+    leftOpen: false,
+    lost: null,
+    subagents: /* @__PURE__ */ new Map(),
+    usageEvents: { made: 0 }
+  };
   #current = null;
   #closing = null;
   constructor(settings) {
@@ -32646,6 +33039,9 @@ var HeldTurn = class {
   get subagents() {
     return this.#state.subagents;
   }
+  get usageEvents() {
+    return this.#state.usageEvents;
+  }
   /**
    * What the session itself holds decides what it still has to be told: a run
    * can fail once opencode has opened the session and before the prompt is in
@@ -32672,8 +33068,8 @@ ${later}`;
     this.#seenAtWork = true;
     this.#state.opened = true;
   }
-  leftOpen(open2) {
-    this.#state.leftOpen = open2;
+  leftOpen(open4) {
+    this.#state.leftOpen = open4;
   }
   lost(reason) {
     this.#onLost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
@@ -32681,7 +33077,7 @@ ${later}`;
 };
 
 // src/zcode-engine.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 var INSPECT_TIMEOUT_MS = 6e4;
 var ZCodeCliRunner = class {
   bin;
@@ -33261,7 +33657,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
     const error = run.whitespaceLimitReached === true ? new WhitespaceStreamError() : new TurnTimeoutError(`zcode turn timed out after ${options.timeoutMs}ms`, {
       kind: "turn",
       timeoutMs: options.timeoutMs ?? 0,
-      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID10()}`
+      threadId: evidence.sessionId ?? `zcode-no-session-${randomUUID11()}`
     });
     attachFailedTurnResult(error, { ...base, workerExit });
     if (evidence.sessionId !== null) sessionIdsOfFailures.set(error, evidence.sessionId);
@@ -33277,7 +33673,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   };
 }
 function watchZCodeLine(line, whitespace) {
-  const event = parseLine2(line);
+  const event = parseLine(line);
   if (!isRecord3(event)) return;
   const payload = isRecord3(event.payload) ? event.payload : {};
   if (event.type === "model.streaming") {
@@ -33349,7 +33745,7 @@ var ZCodeStream = class {
     this.#buffer = "";
   }
   #line(line) {
-    const event = parseLine2(line);
+    const event = parseLine(line);
     if (event === void 0) return;
     this.#events.push(event);
     observe(() => this.#context.onTranscriptEvent?.(event));
@@ -33553,7 +33949,7 @@ function observe(callback) {
   } catch {
   }
 }
-function parseLine2(line) {
+function parseLine(line) {
   const trimmed = line.trim();
   if (trimmed.length === 0) return void 0;
   try {
@@ -33683,14 +34079,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path32) => {
+  const visit = (value, path33) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path32]);
+      const seenRefs = /* @__PURE__ */ new Set([path33]);
       let current2 = object2;
-      let currentPath = path32;
+      let currentPath = path33;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -33702,7 +34098,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path32}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -33727,14 +34123,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path32) => {
+  const walk = (value, path33) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path32, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path33, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path32);
+    active.set(value, path33);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path32}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -33848,8 +34244,8 @@ function parseJsonCandidates(source) {
   const structures = [];
   const regions = indexBalancedJsonRegions(trimmed);
   for (let index = 0; index < trimmed.length; index += 1) {
-    const open2 = trimmed[index];
-    if (open2 !== "{" && open2 !== "[") {
+    const open4 = trimmed[index];
+    if (open4 !== "{" && open4 !== "[") {
       continue;
     }
     const region = regions.byStart.get(index);
@@ -33861,7 +34257,7 @@ function parseJsonCandidates(source) {
     if (parsed2.ok) {
       structures.push({
         value: parsed2.value,
-        source: open2 === "{" ? "object-fallback" : "array-fallback",
+        source: open4 === "{" ? "object-fallback" : "array-fallback",
         start: region.start,
         end: region.end
       });
@@ -33934,9 +34330,9 @@ function indexBalancedJsonRegions(source) {
       starts[char][quoteParity].push(index);
       continue;
     }
-    const open2 = char === "}" ? "{" : char === "]" ? "[" : null;
-    if (open2 !== null) {
-      const start = starts[open2][quoteParity].pop();
+    const open4 = char === "}" ? "{" : char === "]" ? "[" : null;
+    if (open4 !== null) {
+      const start = starts[open4][quoteParity].pop();
       if (start !== void 0) {
         regions.push({ start, end: index, quoteParity, children: [] });
       }
@@ -34493,7 +34889,7 @@ var OpenCodeEngineAdapter = class {
 async function createDefaultEngineRegistry(options) {
   const grouping = parseWorkerScopeGrouping(options.workerScope ?? "worker", "workerScope");
   const ownsScopes = options.workerScopes === void 0;
-  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID11()}` });
+  const workerScopes = options.workerScopes ?? await createWorkerScopes({ label: `${process.pid}-${randomUUID12()}` });
   const workerCommands = new CommandContainment(workerScopes, { grouping });
   const transport = new LazyCodexAppServerTransport({
     cwd: options.cwd,
@@ -34912,7 +35308,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.now !== void 0 ? { now: options.now } : {}
     });
     this.progress = new RunProgress({
-      runId: options.runId ?? randomUUID12(),
+      runId: options.runId ?? randomUUID13(),
       budget: this.budget,
       admission: this.#admission,
       ...options.now !== void 0 ? { now: options.now } : {}
@@ -35804,12 +36200,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
                 receivedAt: Date.now()
               });
             }
+            const worktreesBefore = agentRecord.worktrees.length;
             const settled = await runTarget(target, admittedEngine, ledger, position.next + 1 < targets.length);
             if (settled.status !== "refused") {
               return settled;
             }
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            if (agentRecord.worktrees.length > worktreesBefore) await this.#recordSettlementSafely(agentId, agentRecord);
           }
           throw new Error("fallback chain ended without a settlement");
         })
@@ -36107,9 +36505,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
       );
     }
     this.#writtenAgentRecords.delete(record.id);
+    const attempts = [...record.attempts];
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
       this.#writtenAgentRecords.add(record.id);
+      for (const attempt of attempts) attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
     });
   }
   /** The file that holds a worker's record; null where the run is not recorded or the latest write of it failed. */
@@ -36194,21 +36594,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path32 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path32 != null) this.progress.noteAgentTranscript(agentId, path32);
+            const path33 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path33 != null) this.progress.noteAgentTranscript(agentId, path33);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path32) => {
-            if (path32 === transcriptPath || !active) return;
-            transcriptPath = path32;
+          onTranscriptPath: (path33) => {
+            if (path33 === transcriptPath || !active) return;
+            transcriptPath = path33;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path32);
+              this.progress.noteAgentTranscript(agentId, path33);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path32);
-                this.progress.noteAgentTranscript(agentId, path32);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path33);
+                this.progress.noteAgentTranscript(agentId, path33);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -36600,14 +37000,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const { path: path32, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+        const { path: path33, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
           ...unknownWorktreeRecord(error.left),
           madeBy: worktreeMaker(openedFor),
           answeredBy: null
         });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId: agentRecord.id, path: path32, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
+          params: { agentId: agentRecord.id, path: path33, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
@@ -37509,7 +37909,7 @@ function createWorkflowHooks(options) {
     },
     workflow: options.workflow,
     parallel: (thunks) => track(parallel(thunks, writeLog, options.presentError)),
-    pipeline: (items, ...stages) => track(pipeline(items, stages, writeLog, options.presentError)),
+    pipeline: (items, ...stages) => track(pipeline2(items, stages, writeLog, options.presentError)),
     phase: (title) => {
       options.runtime.notePhase(title);
       writeLog(`[phase] ${title}`);
@@ -37557,7 +37957,7 @@ async function parallel(thunks, log, presentError) {
     })
   );
 }
-async function pipeline(items, stages, log, presentError) {
+async function pipeline2(items, stages, log, presentError) {
   return Promise.all(
     items.map(async (item, index) => {
       let previous = item;
@@ -37654,7 +38054,7 @@ import { createHash as createHash6 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
 import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path29 from "node:path";
+import path30 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -43354,7 +43754,7 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 import { constants as constants5 } from "node:fs";
 import { access as access3, readdir as readdir12, readFile as readFile14 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path28 from "node:path";
+import path29 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -43363,10 +43763,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path28.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path29.join(homedir6(), ".local", "share");
   return {
-    project: path28.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path28.join(dataHome2, "ensemble", "workflows")
+    project: path29.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path29.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -43376,7 +43776,7 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path28.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path29.resolve(options.cwd, nameOrRef.scriptPath);
   try {
     await access3(scriptPath, constants5.R_OK);
   } catch (error) {
@@ -43449,7 +43849,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path28.join(dir, entry.name);
+    const scriptPath = path29.join(dir, entry.name);
     try {
       const source = await readFile14(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -43514,14 +43914,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path32, ancestors, honourToJson) {
+function findUnserialisable(value, path33, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path32} is a function`;
+      return `${path33} is a function`;
     case "symbol":
-      return `${path32} is a symbol`;
+      return `${path33} is a symbol`;
     case "bigint":
-      return `${path32} is a BigInt`;
+      return `${path33} is a BigInt`;
     case "object":
       break;
     default:
@@ -43532,16 +43932,16 @@ function findUnserialisable(value, path32, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path32, ancestors, false);
+    return findUnserialisable(toJson.call(value), path33, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path32} closes a cycle`;
+    return `${path33} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path32}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path33}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -43549,7 +43949,7 @@ function findUnserialisable(value, path32, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path32}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path33}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -43604,8 +44004,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path29.resolve(options.filename);
-  const cwd = options.cwd ?? path29.dirname(resolvedFilename);
+  const resolvedFilename = path30.resolve(options.filename);
+  const cwd = options.cwd ?? path30.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -44153,10 +44553,10 @@ function wrappedFrameCitation(frameLine) {
   return null;
 }
 function citedLocationOf(frameLine) {
-  const open2 = frameLine.lastIndexOf("(");
-  if (open2 >= 0) {
-    const close = frameLine.indexOf(")", open2);
-    return close > open2 ? frameLine.slice(open2 + 1, close) : null;
+  const open4 = frameLine.lastIndexOf("(");
+  if (open4 >= 0) {
+    const close = frameLine.indexOf(")", open4);
+    return close > open4 ? frameLine.slice(open4 + 1, close) : null;
   }
   const bare = /^\s+at\s+(?:async\s+)?(\S+)/.exec(frameLine);
   return bare === null ? null : bare[1];
@@ -44820,9 +45220,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path30.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path31.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path30.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path31.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -44830,9 +45230,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path30.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path31.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path30.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path31.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -44919,7 +45319,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path30.resolve(cwd, statusDir),
+        dir: path31.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -45392,7 +45792,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path30.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path31.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat10(requestedCwd)).isDirectory();
@@ -45404,7 +45804,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path30.join(cwd, "<ensemble-agent>"),
+      workflowPath: path31.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -45416,7 +45816,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path30.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path31.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -45432,7 +45832,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path30.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path31.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -45706,7 +46106,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat10(path30.resolve(cwd, "run"));
+      await stat10(path31.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -45801,7 +46201,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path30.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path31.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -46090,7 +46490,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path30.resolve(cwd, filename);
+    const filePath = path31.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile16(filePath, "utf8");
@@ -46352,7 +46752,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path30.resolve(scriptPath);
+  const absolutePath = path31.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -46508,7 +46908,7 @@ function readerIsGone(stream, error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path31.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path32.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

@@ -3293,3 +3293,44 @@ for (const mode of ["text retry", "schema retry", "cross-engine fallback"] as co
     }
   });
 }
+
+test("a transcript an engine keeps in its own file is copied in as far as the turn read it, and survives a later write of the record", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "ensemble-record-extent-"));
+  try {
+    const writer = await RunRecordWriter.start({ storeDir: scratch, cwd: scratch, runUuid: "extent",
+      workflowPath: path.join(scratch, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+    const source = path.join(scratch, "session.jsonl");
+    const turn = '{"said":"é"}\n';
+    const bytes = Buffer.byteLength(turn);
+    const record = agentRecord(1, "claude", null, 3);
+    const [transcript] = record.attempts[0]!.transcripts;
+    const archivedRecord = async (): Promise<{ transcripts: Array<{ path: string }>; transcripts_unavailable: string | null }> =>
+      JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000001/agent.json"), "utf8")) as Awaited<ReturnType<typeof archivedRecord>>;
+
+    // The engine's file is shorter than what was read of it: the record says so, and the next write tries again.
+    transcript!.content = { path: source, bytes };
+    await writeFile(source, turn.slice(0, 4));
+    await assert.rejects(writer.recordAgent(record), /holds 4 bytes/);
+    assert.deepEqual((await archivedRecord()).transcripts, []);
+    assert.equal((await archivedRecord()).transcripts_unavailable, "archive-write-failed");
+
+    await writeFile(source, `${turn}{"said":"a later turn"}\n`);
+    await writer.recordAgent(record);
+    const first = await archivedRecord();
+    assert.equal(first.transcripts.length, 1);
+
+    // Written again with the content let go, and the engine's file gone.
+    await rm(source);
+    transcript!.content = null;
+    record.label = "written again";
+    await writer.recordAgent(record);
+    assert.deepEqual((await archivedRecord()).transcripts, first.transcripts);
+    assert.equal(await readFile(path.join(writer.archiveDir, first.transcripts[0]!.path), "utf8"), turn);
+    assert.deepEqual((await readdir(path.join(writer.archiveDir, "agents/000001"), { recursive: true })).filter((name) => name.endsWith(".tmp")), []);
+
+    await writer.finish({ status: "complete", exitCode: 0, result: null });
+    const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8")) as { files: unknown[] };
+    assert.deepEqual(manifest.files.filter((file) => (file as { path: string }).path === first.transcripts[0]!.path),
+      [{ path: first.transcripts[0]!.path, size: bytes, sha256: sha256(Buffer.from(turn)) }]);
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+});

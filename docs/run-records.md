@@ -952,7 +952,9 @@ The fields present throughout a record's lifetime are:
   `unknown` and a diagnostic naming the retained branch and its commit.
 - `worktrees`: every isolated worktree the call kept, in the order they
   finished; empty where it kept none. A call that moved to a fallback can keep
-  one for each target it tried, and `worktree` is the last alone. Each entry has
+  one for each target it tried, and `worktree` is the last alone. One left by a
+  refused target is written here before the next target waits for a slot or
+  runs, so a run that dies there still names it. Each entry has
   `path`, and `branch`, `base_commit`, `state` and `tip_commit` as in `worktree`.
   Two more fields say whose work it holds, each as
   `{ agent_id, label, engine, model, attempt }`:
@@ -1131,7 +1133,8 @@ The fields present throughout a record's lifetime are:
     `stderr` of the command that failed, which can be the version check
     before the export; where that check failed or opencode could not be
     started, `stderr` is Ensemble's own sentence about the command, and the
-    first two are `null` where opencode could not be started),
+    first two are `null` where opencode could not be started, or where
+    Ensemble could not open or read the temporary file the export goes through),
     `parse-failed` or `unusable` (each with an `error`; a held worker's is
     `unusable` where the session could not be read before the turn, so that
     the turn's part of it is unknown), and on a failure
@@ -1300,17 +1303,18 @@ The fields present throughout a record's lifetime are:
   `"worker-interrupted"`, `"worker-timed-out"`, `"substrate-never-started"`
   (every recorded attempt was refused before its worker existed),
   `"session-client-capture-gap"` (only when `transcript_capture` is
-  `"lost"`), or `"engine-produced-no-transcript"`.
+  `"lost"`), `"archive-write-failed"` (a transcript was captured, but could
+  not be written to the archive), or `"engine-produced-no-transcript"`.
 
 Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
 notification still links its captured request with `partial: true`, as does
 one whose completion notice says it failed or was interrupted. Claude
-transcripts are copied from the background session's JSONL before the
-session is removed; one is marked `partial: true` unless its last reply is
-the model's own, stopped with `end_turn` or `stop_sequence`, and no
-background task was still to wake it. A reply Claude Code wrote itself, such
+transcripts are copied from the background session's own JSONL file, from its
+start to as far as the attempt read it; one is marked `partial: true` unless
+its last reply is the model's own, stopped with `end_turn` or `stop_sequence`,
+and no background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
 run --format json` event stream plus the session export when available, a
 held worker's cut down to what the turn added, and are marked
@@ -1475,7 +1479,7 @@ the disjoint summary vocabulary above.
 |---|---|---|
 | Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
-| opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals: a held worker's later turn counts only what it spent itself, and so does a subagent it puts to work again. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
+| opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals: a held worker's later turn counts only what it spent itself, and so does a subagent it puts to work again. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`, the counter running on through a held worker's turns and attempts). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |
 | zcode | At most one derived event per attempt, with `last` equal to `total`: the run's own usage from its closing result or the sum of its completed model requests, whichever tells more: more tokens, or as many with less that could not be read. A run that ended without a closing result has only the sum. An attempt that ended before zcode reported any spend that could be read has no event. | `{ threadId, turnId, model, tokenUsage: { last, total } }`. `model` is the dispatched `provider/model`; `threadId` is the zcode session id (`zcode-no-session` if none was reported); `turnId` is synthetic (`<session-id>:zcode-<attempt>-<counter>`). Native `inputTokens` (which includes cached input), `outputTokens` (which includes reasoning), `reasoningTokens` and `totalTokens` keep their names; `cacheReadTokens + cacheWriteTokens` becomes `cachedInputTokens`, with writes also in `cacheCreationInputTokens`. |
 

@@ -1,8 +1,10 @@
 import type { EffortPolicy, EffortResolution } from "./effort-resolution.js";
-import { createHash, type Hash } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import type {
@@ -12,7 +14,8 @@ import type {
   FallbackTarget,
   JsonObject,
   JsonSchema,
-  TokenUsageEvent
+  TokenUsageEvent,
+  TranscriptExtent
 } from "./types.js";
 import { DIGEST_RECIPE, canonicalJson, compareCodeUnits, sha256 } from "./canonical-document.js";
 import { RunRecordStartError } from "./errors.js";
@@ -842,6 +845,17 @@ export interface WorkflowInvocationRecord {
   parentOrdinal: number;
 }
 
+/** One entry of an agent record's `transcripts`. */
+interface TranscriptReference {
+  attempt: number;
+  path: string;
+  format: "jsonl" | "text";
+  source: string;
+  partial: boolean;
+  thread_id: string | null;
+  session_id: string | null;
+}
+
 interface AgentPublication {
   record: RuntimeAgentRecord;
   failure?: { error: unknown };
@@ -866,6 +880,8 @@ export class RunRecordWriter {
   #currentAttempts = new Map<number, LiveAttemptRecord>();
   /** The archive-held live transcript each attempt wrote, by `<agent>:<attempt>`, kept for the attempt's settlement. */
   #liveTranscripts = new Map<string, { path: string; source: string }>();
+  /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
+  #transcriptRefs = new Map<string, TranscriptReference[]>();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = new Map<string, { hash: Hash; size: number }>();
 
@@ -1350,13 +1366,23 @@ export class RunRecordWriter {
     });
   }
 
+  /**
+   * Write an agent's record as it now stands, with a copy of each attempt's
+   * transcript. A record can be written any number of times. One whose
+   * transcript content an earlier write archived may come back without it
+   * (`content: null`): the archived copy stays, and stays linked.
+   *
+   * Rejects where a transcript could not be archived, once the record itself
+   * is written without it. The caller then still holds the content, and the
+   * next write tries again.
+   */
   async recordAgent(record: RuntimeAgentRecord): Promise<void> {
     // Snapshot at the boundary: the runtime keeps mutating its live record
     // between the dispatch-time write and settlement, and the manifest
     // roll-up is recomputed from #agents on every later write — a retained
     // alias would let the manifest publish usage the agent's own persisted
     // JSON does not yet contain.
-    const entry: AgentPublication = { record: structuredClone(record) };
+    const entry: AgentPublication = { record: snapshotOf(record) };
     let batch = this.#agentBatch;
     if (batch === null) {
       const entries: AgentPublication[] = [];
@@ -1385,59 +1411,16 @@ export class RunRecordWriter {
   }
 
   async #recordAgent(record: RuntimeAgentRecord): Promise<void> {
-    this.#agents.set(record.id, record);
+    this.#agents.set(record.id, { ...record, attempts: record.attempts.map(withoutTranscriptContent) });
     if (record.status !== "in-progress") this.#currentAttempts.delete(record.id);
     const agentDir = `agents/${padId(record.id)}`;
-    const transcriptRefs = [];
-
+    const transcriptRefs: TranscriptReference[] = [];
+    const lost: unknown[] = [];
     for (const attempt of record.attempts) {
-      let index = 0;
-      const live = this.#liveTranscripts.get(`${record.id}:${attempt.attempt}`);
-      let liveSettled = false;
-      for (const transcript of attempt.transcripts) {
-        // A reference is an assertion that a transcript exists. Codex held
-        // sessions can honestly have no new transcript on a follow-up turn;
-        // preserve that absence through transcripts_unavailable instead of
-        // emitting a 0-byte artefact for consumers to discover later.
-        if (transcript.content.length === 0) {
-          continue;
-        }
-        index += 1;
-        const relativePath = attemptTranscriptPath(record.id, attempt.attempt, index, transcript.filename, transcript.format);
-        const liveFile = this.#files.get(relativePath);
-        if (live?.path === relativePath) liveSettled = true;
-        const liveMatches = live?.path === relativePath &&
-          liveFile?.sha256 === sha256(transcript.content) &&
-          (await stat(path.join(this.archiveDir, relativePath)).catch(() => null))?.size === liveFile.size;
-        if (liveMatches) {
-          await this.#trackFile(relativePath);
-        } else {
-          await this.#writeText(relativePath, transcript.content);
-        }
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: relativePath,
-          format: transcript.format,
-          source: transcript.source,
-          partial: transcript.partial === true,
-          thread_id: transcript.threadId ?? null,
-          session_id: transcript.sessionId ?? null
-        });
-      }
-      // The attempt ended with no artefact where its live transcript grew:
-      // what the file holds is all that was captured, so it is kept and
-      // linked as it stands, re-measured because nothing vouches for it.
-      if (live !== undefined && !liveSettled && (await stat(path.join(this.archiveDir, live.path)).catch(() => null)) !== null) {
-        await this.#trackFile(live.path);
-        transcriptRefs.push({
-          attempt: attempt.attempt,
-          path: live.path,
-          format: "jsonl",
-          source: live.source,
-          partial: true,
-          thread_id: null,
-          session_id: null
-        });
+      try {
+        transcriptRefs.push(...await this.#archiveTranscripts(record.id, attempt));
+      } catch (error) {
+        lost.push(error);
       }
     }
 
@@ -1562,8 +1545,79 @@ export class RunRecordWriter {
       // preserves why it is empty, so a consumer can distinguish an absent
       // transcript from one lost by the archive.
       transcripts: transcriptRefs,
-      transcripts_unavailable: transcriptRefs.length > 0 ? null : transcriptAbsenceReason(record)
+      transcripts_unavailable: transcriptRefs.length > 0 ? null : lost.length > 0 ? "archive-write-failed" : transcriptAbsenceReason(record)
     });
+    if (lost.length > 0) throw lost[0];
+  }
+
+  /** Put an attempt's transcripts in the archive, where an earlier write has not, and return what links them. */
+  async #archiveTranscripts(id: number, attempt: RuntimeAgentAttemptRecord): Promise<TranscriptReference[]> {
+    const key = `${id}:${attempt.attempt}`;
+    const archived = this.#transcriptRefs.get(key) ?? [];
+    const live = this.#liveTranscripts.get(key);
+    const refs: TranscriptReference[] = [];
+    let index = 0;
+    for (const { content, filename, format, source, partial, threadId, sessionId } of attempt.transcripts) {
+      // A reference is an assertion that a transcript exists. Codex held
+      // sessions can honestly have no new transcript on a follow-up turn;
+      // preserve that absence through transcripts_unavailable instead of
+      // emitting a 0-byte artefact for consumers to discover later.
+      if (content === "") continue;
+      index += 1;
+      const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
+      if (content === null) {
+        const earlier = archived.find((ref) => ref.path === relativePath);
+        if (earlier !== undefined) refs.push(earlier);
+        continue;
+      }
+      if (typeof content !== "string") {
+        await this.#copyIn(relativePath, content);
+      } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
+        await this.#trackFile(relativePath);
+      } else {
+        await this.#writeText(relativePath, content);
+      }
+      refs.push({
+        attempt: attempt.attempt,
+        path: relativePath,
+        format,
+        source,
+        partial: partial === true,
+        thread_id: threadId ?? null,
+        session_id: sessionId ?? null
+      });
+    }
+    // The attempt ended with no artefact where its live transcript grew:
+    // what the file holds is all that was captured, so it is kept and
+    // linked as it stands, re-measured because nothing vouches for it.
+    if (live !== undefined && !refs.some((ref) => ref.path === live.path) &&
+      (await stat(path.join(this.archiveDir, live.path)).catch(() => null)) !== null) {
+      await this.#trackFile(live.path);
+      refs.push({
+        attempt: attempt.attempt,
+        path: live.path,
+        format: "jsonl",
+        source: live.source,
+        partial: true,
+        thread_id: null,
+        session_id: null
+      });
+    }
+    this.#transcriptRefs.set(key, refs);
+    return refs;
+  }
+
+  /** Whether the file a live transcript grew in already holds exactly this text. */
+  async #holds(relativePath: string, content: string): Promise<boolean> {
+    const file = this.#files.get(relativePath);
+    return file?.sha256 === sha256(content) &&
+      (await stat(path.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
+  }
+
+  /** Copy a stretch of a file from outside the archive into it. */
+  async #copyIn(relativePath: string, { path: source, bytes }: TranscriptExtent): Promise<void> {
+    const copy = await copyFileStart(source, path.join(this.archiveDir, relativePath), bytes);
+    this.#files.set(relativePath, { path: relativePath, ...copy });
   }
 
   async finish(options: RunRecordFinishOptions): Promise<void> {
@@ -2059,13 +2113,14 @@ export async function reconcileAbandonedAgentRecord(
       // engine's own file may have been removed; an archive-held file's last
       // append may outdate its digest.
       const source = engineHeld ? live.transcript : path.join(runDir, live.transcript);
-      const content = await readFile(source).catch(() => null);
-      if (content !== null) {
-        const relativePath = engineHeld
-          ? attemptTranscriptPath(reconciled.id as number, live.attempt, 1, transcript.filename, "jsonl")
-          : live.transcript;
-        if (engineHeld) await writeStandaloneText(path.join(runDir, relativePath), content);
-        files.push({ path: relativePath, size: content.length, sha256: createHash("sha256").update(content).digest("hex") });
+      const relativePath = engineHeld
+        ? attemptTranscriptPath(reconciled.id as number, live.attempt, 1, transcript.filename, "jsonl")
+        : live.transcript;
+      const measured = await stat(source).then(async ({ size }) => engineHeld
+        ? await copyFileStart(source, path.join(runDir, relativePath), size)
+        : { size, sha256: await hashFile(source) }).catch(() => null);
+      if (measured !== null) {
+        files.push({ path: relativePath, ...measured });
         const transcripts = reconciled.transcripts as Array<Record<string, unknown>>;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
@@ -2329,8 +2384,62 @@ function extractTask(meta: unknown): unknown {
 }
 
 async function hashFile(filePath: string): Promise<string> {
-  const text = await readFile(filePath);
-  return createHash("sha256").update(text).digest("hex");
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+const COPY_PIECE_BYTES = 1024 * 1024;
+
+/**
+ * Copy the first `bytes` bytes of a file, a piece at a time so that its length
+ * costs no memory, and return what the copy holds. Atomic, as
+ * `writeAndRename` is. Rejects where the file is shorter than that.
+ */
+async function copyFileStart(source: string, destination: string, bytes: number): Promise<{ size: number; sha256: string }> {
+  await mkdir(path.dirname(destination), { recursive: true });
+  const temporary = path.join(path.dirname(destination), `.${path.basename(destination)}.${process.pid}.${randomUUID()}.tmp`);
+  const hash = createHash("sha256");
+  let size = 0;
+  try {
+    await pipeline(
+      async function* () {
+        // `end` is the last byte read, so no stream reads none of a file.
+        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+          hash.update(piece as Buffer);
+          size += (piece as Buffer).length;
+          yield piece as Buffer;
+        }
+        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+      },
+      createWriteStream(temporary)
+    );
+    await rename(temporary, destination);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+  return { size, sha256: hash.digest("hex") };
+}
+
+/**
+ * A copy of a record that later changes to it do not reach. Transcript text is
+ * shared, not copied: it can be very long, and a string never changes.
+ */
+function snapshotOf(record: RuntimeAgentRecord): RuntimeAgentRecord {
+  const snapshot = structuredClone({ ...record, attempts: record.attempts.map((attempt) => ({ ...attempt, transcripts: [] })) }) as RuntimeAgentRecord;
+  for (const [index, attempt] of snapshot.attempts.entries()) {
+    attempt.transcripts = record.attempts[index]!.transcripts.map((transcript) => ({ ...transcript }));
+  }
+  return snapshot;
+}
+
+/** An attempt as a run keeps it once its transcripts are archived. An empty one stays empty, since it was never archived. */
+export function withoutTranscriptContent(attempt: RuntimeAgentAttemptRecord): RuntimeAgentAttemptRecord {
+  return {
+    ...attempt,
+    transcripts: attempt.transcripts.map((transcript) => ({ ...transcript, content: transcript.content === "" ? "" : null }))
+  };
 }
 
 async function writeStandaloneText(destination: string, content: string | Uint8Array): Promise<void> {

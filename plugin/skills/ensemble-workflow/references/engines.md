@@ -194,6 +194,18 @@ Each attempt is one run of the opencode CLI.
   model's declaration lists.
 - **Sessions:** each turn of a `session()` is an opencode run that
   continues the session the first turn opened. Nothing runs between turns.
+
+  Before each run that continues the session, a retry's included, the
+  runtime reads the session back from opencode, and sends nothing where that
+  read fails: the attempt fails as `opencode-run-error` with a message that
+  begins `the turn was not sent`, or as `SubstrateRefusedError` where
+  opencode could not be started. Where every attempt of a turn failed so, the
+  worker did no work on it and still has its context, and `handle.lost` stays
+  `false`: mend the cause the message gives, then send the same prompt again
+  on the same handle. One cause is the launcher's temporary directory being
+  missing or not writable, since the read passes through a file there.
+  Making it usable lets the open session go on; setting `TMPDIR` to another
+  directory takes a new run, which starts with new sessions.
 - **Prompt size:** every prompt reaches opencode on its standard input, so
   it may be any length and begin with any character, a `-` included. The
   runtime sets no limit.

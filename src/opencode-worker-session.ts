@@ -1,7 +1,7 @@
 import { EngineShutdownError } from "./errors.js";
 import {
   OpenCodeEngineInvocation, openTurnAccount,
-  type OpenCodeEngineInvocationOptions, type OpenCodeHeldTurn, type OpenCodeRunner, type SubagentAccount
+  type OpenCodeEngineInvocationOptions, type OpenCodeHeldTurn, type OpenCodeRunner, type SubagentAccount, type UsageEventCount
 } from "./opencode-engine.js";
 import { inSessionCorrection, laterTurnPrompt, openingPrompt, previousFailureNotice } from "./worker-instructions.js";
 
@@ -33,6 +33,7 @@ interface HeldState {
   leftOpen: boolean;
   lost: EngineSessionLoss | null;
   readonly subagents: Map<string, SubagentAccount>;
+  readonly usageEvents: UsageEventCount;
 }
 
 /**
@@ -47,7 +48,9 @@ interface HeldState {
  */
 export class OpenCodeWorkerSession implements EngineWorkerSession {
   readonly #settings: OpenCodeWorkerSessionOptions;
-  readonly #state: HeldState = { sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map() };
+  readonly #state: HeldState = {
+    sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 }
+  };
   #current: OpenCodeEngineInvocation | null = null;
   #closing: Promise<void> | null = null;
 
@@ -137,6 +140,10 @@ class HeldTurn implements OpenCodeHeldTurn {
 
   get subagents(): Map<string, SubagentAccount> {
     return this.#state.subagents;
+  }
+
+  get usageEvents(): UsageEventCount {
+    return this.#state.usageEvents;
   }
 
   /**

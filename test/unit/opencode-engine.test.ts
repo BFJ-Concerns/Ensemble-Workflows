@@ -29,6 +29,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import { validateEngineDefaults } from "../../src/engine-option-validation.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { runWorkflowScript } from "../../src/script-runner.js";
+import { transcriptText } from "../transcript-text.js";
 import { ChainEngine, claudeRefusal } from "./chain-engine-fakes.js";
 
 import type { RuntimeAgentRecord } from "../../src/run-record.js";
@@ -544,7 +545,7 @@ test("an opencode deadline keeps the spend and transcript the stream had already
     assert.equal(attempt.tokenUsageEvents.length, 1);
     assert.equal(attempt.tokenUsageEvents[0]?.last.totalTokens, 10);
     assert.equal(attempt.transcripts.length, 1);
-    assert.match(attempt.transcripts[0]?.content ?? "", /ses_deadline_usage/);
+    assert.match(transcriptText(attempt.transcripts[0]), /ses_deadline_usage/);
   } finally {
     await runtime.close();
     await rm(directory, { recursive: true, force: true });
@@ -1381,7 +1382,7 @@ test("opencode run parses final text, usage, transcript, and effort variant", as
   assert.equal(result.tokenUsageEvents[0]?.last.totalTokens, 6);
   assert.deepEqual(events, ["thread/tokenUsage/updated"]);
   assert.equal(result.transcripts?.[0]?.filename, "transcript.opencode.jsonl");
-  assert.match(result.transcripts?.[0]?.content ?? "", /session\/export/);
+  assert.match(transcriptText(result.transcripts?.[0]), /session\/export/);
 });
 
 test("opencode publishes streamed usage and preserves the live transcript at settlement", async () => {

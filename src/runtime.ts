@@ -70,6 +70,7 @@ import {
 import { HoldManager, defaultHoldsDirectory, resolveHoldScope } from "./holds.js";
 import { agentRecordFile, boundedEvidence, boundedFailure, presentOperationalError } from "./operator-diagnosis.js";
 import { RunProgress, workerDisposition } from "./progress.js";
+import { withoutTranscriptContent } from "./run-record.js";
 import { EngineResourceGate } from "./resource-preflight.js";
 
 import type { HoldDecision } from "./holds.js";
@@ -1919,6 +1920,7 @@ export class EnsembleRuntime {
                 receivedAt: Date.now()
               });
             }
+            const worktreesBefore = agentRecord.worktrees.length;
             const settled = await runTarget(target, admittedEngine, ledger, position.next + 1 < targets.length);
             if (settled.status !== "refused") {
               return settled;
@@ -1927,6 +1929,11 @@ export class EnsembleRuntime {
             // identity stays on its own attempts and is never the record's.
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            // The refused target's attempts are archived already, but the
+            // worktree it left was finished after them. It is archived before
+            // the next target can wait or run, so that a run which dies there
+            // still names it.
+            if (agentRecord.worktrees.length > worktreesBefore) await this.#recordSettlementSafely(agentId, agentRecord);
           }
           throw new Error("fallback chain ended without a settlement");
         })
@@ -2305,9 +2312,16 @@ export class EnsembleRuntime {
         record.terminationCause ?? attemptedFailureAccount(record));
     }
     this.#writtenAgentRecords.delete(record.id);
+    const attempts = [...record.attempts];
     await this.#recordArchiveWriteSafely(record.id, async () => {
       await this.#runRecorder?.recordAgent(record);
       this.#writtenAgentRecords.add(record.id);
+      // Every record stays in memory until the run ends, for the judgements
+      // made then and for a later write of it. A transcript is as long as its
+      // session, so it is let go here: the archive holds it now, and a run
+      // that keeps no archive has no use for it. One that could not be
+      // archived is kept for the record's next write.
+      for (const attempt of attempts) attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
     });
   }
 

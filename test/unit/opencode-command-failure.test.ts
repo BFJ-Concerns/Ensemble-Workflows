@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { SubstrateRefusedError } from "../../src/errors.js";
 import { openCodeCommandFailure, safeOpenCodeAccount } from "../../src/opencode-command-failure.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation } from "../../src/opencode-engine.js";
 import { passedOverAccount, passedOverConfigurations, readPassedOver } from "../../src/opencode-passed-over-configuration.js";
@@ -239,4 +240,5 @@ test("an export that failed on the version check carries how that command ended"
   }
   const missing = await new OpenCodeCliRunner(path.join(tmpdir(), "no-such-opencode")).exportSession("ses_a", tmpdir());
   assert.ok(missing.status === "command-failed" && missing.exitCode === null && missing.signal === null, "a command that never started has no ending");
+  assert.ok(missing.refusal instanceof SubstrateRefusedError);
 });

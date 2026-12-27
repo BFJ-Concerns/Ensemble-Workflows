@@ -15109,6 +15109,17 @@ var ENGINE_SUPPORT = {
 function takesEffortVariants(engine) {
   return typeof engine === "string" && Object.hasOwn(ENGINE_SUPPORT, engine) && ENGINE_SUPPORT[engine].effortVariants;
 }
+function engineSupportRows() {
+  const row = (option, has) => ({
+    option,
+    supported: Object.fromEntries(Object.entries(ENGINE_SUPPORT).map(([engine, support]) => [engine, has(support)]))
+  });
+  return [
+    ...STRIPPABLE_CAPABILITIES.map((capability) => row(`strip ${capability}`, ({ strip }) => strip[capability].route !== "unsupported")),
+    row("lean", ({ lean }) => lean.route !== "unsupported"),
+    row("effort variants", ({ effortVariants }) => effortVariants)
+  ];
+}
 
 // src/opencode-model-registry.ts
 var StaticOpenCodeModelRegistry = class {
@@ -45340,6 +45351,7 @@ async function runEnsembleCli(argv, options = {}) {
     stdout.write(
       "\nRuns a JavaScript ensemble workflow over a fleet of engine-pinned agents,\nor dispatches a single agent. Workflow and agent runs return JSON on stdout.\nworkflows and holds list prose on stdout; holds --json lists JSON.\n--help and --version print text on stdout. Diagnostics go to stderr.\nSubcommands: agent (one worker on a named engine; prompt from argv or stdin),\nworkflows (list saved workflows), holds (list open decision holds),\nholds answer (answer one). Each subcommand answers its own --help.\n"
     );
+    stdout.write(engineSupportHelp());
     return 0;
   }
   if (argv[0] === "--version") {
@@ -45381,6 +45393,7 @@ async function runEnsembleCli(argv, options = {}) {
     stdout.write(
       "\nDispatches one worker on the named engine\n(--engine codex|claude|opencode|agy|zcode), or on the engine and model a\nnamed target binds (--target <name>), and\nprints its result as JSON on stdout. The prompt is the single positional\nargument, or stdin when omitted; put flags before the prompt. --schema\nvalidates the reply against a JSON Schema; --identity wraps the result as\n{ label, phase, output, failure, answeredBy }.\n"
     );
+    stdout.write(engineSupportHelp());
     return 0;
   }
   if (argv[0] === "holds" && argv[1] === "answer") {
@@ -47161,6 +47174,22 @@ function usage(program) {
     ""
   );
   return lines.join("\n");
+}
+function engineSupportHelp() {
+  const engines = Object.keys(ENGINE_SUPPORT);
+  const line = (head, cells) => `  ${head.padEnd(17)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
+  return [
+    "",
+    "What each engine supports:",
+    line("", engines),
+    ...engineSupportRows().map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
+    "Asking for one an engine lacks does not stop the run: the worker runs without",
+    "it, a warning goes to stderr and the run record lists it. The same goes for an",
+    "effort its model does not serve. Effort variants are a model's own effort",
+    "names, beside Ensemble's levels. An unknown engine, or a value that no engine",
+    "takes, is refused.",
+    ""
+  ].join("\n");
 }
 function subcommandSynopsis(program, tokens) {
   const continuation = " ".repeat(Math.min(USAGE_LEAD.length + program.length + 1, 24));

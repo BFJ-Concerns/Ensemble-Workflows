@@ -679,7 +679,8 @@ the last one that validates is the answer.
 
 ### Unsupported options
 
-Not every engine supports every option:
+Not every engine supports every option. `ensemble --help` prints this table
+for the version you have:
 
 | | Codex | Claude | opencode | agy | zcode |
 |---|---|---|---|---|---|

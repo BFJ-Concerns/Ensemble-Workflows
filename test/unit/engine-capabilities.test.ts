@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { Writable } from "node:stream";
 import test from "node:test";
 
 import { AgyEngineAdapter } from "../../src/agy-engine.js";
 import { STRIPPABLE_CAPABILITIES } from "../../src/capability-stripping.js";
+import { runEnsembleCli } from "../../src/cli.js";
 import { ENGINE_SUPPORT, engineSupportRows } from "../../src/engine-capabilities.js";
 import { ClaudeEngineAdapter, CodexEngineAdapter, OpenCodeEngineAdapter } from "../../src/engines.js";
 import { ZCodeEngineAdapter } from "../../src/zcode-engine.js";
@@ -41,6 +43,13 @@ function supportIn(file: string): Support {
   return support;
 }
 
+async function help(argv: string[]): Promise<string> {
+  let text = "";
+  const stdout = new Writable({ write: (chunk, _encoding, done) => { text += String(chunk); done(); } });
+  assert.equal(await runEnsembleCli(argv, { stdout, stderr: new Writable({ write: (_chunk, _encoding, done) => done() }) }), 0);
+  return text;
+}
+
 test("each shipped adapter declares the support the table gives its engine", async () => {
   const adapters: Record<EngineName, EngineAdapter> = {
     codex: new CodexEngineAdapter({ concurrency: 1, transport: { cwd: process.cwd(), close: async () => {} } as unknown as RuntimeTransport }),
@@ -56,6 +65,21 @@ test("each shipped adapter declares the support the table gives its engine", asy
     }
     assert.equal(adapter.leanStart?.route, ENGINE_SUPPORT[name].lean.route, `${name} lean`);
     await adapter.close();
+  }
+});
+
+test("both help answers print every engine's support for every option", async () => {
+  for (const argv of [["--help"], ["agent", "--help"]]) {
+    const lines = (await help(argv)).split("\n");
+    const head = lines.find((line) => line.trim().split(/\s+/).join() === engines.join());
+    assert.ok(head !== undefined, `${argv.join(" ")} names the engines at the head of a table`);
+    for (const { option, supported: has } of engineSupportRows()) {
+      const row = lines.find((line) => line.startsWith(`  ${option}  `));
+      assert.ok(row !== undefined, `${argv.join(" ")} has a row for ${option}`);
+      for (const engine of engines) {
+        assert.equal(row.slice(head.indexOf(engine)).split(/\s/)[0], has[engine] ? "yes" : "no", `${argv.join(" ")}: ${option} on ${engine}`);
+      }
+    }
   }
 });
 

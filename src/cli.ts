@@ -9,6 +9,7 @@ import { CompletionSentinel } from "./completion-sentinel.js";
 import { DispatchRemap } from "./dispatch-remap.js";
 import type { SentinelManifestAttestation, SentinelWorkerOutcomes } from "./completion-sentinel.js";
 import { assertValidFallbackOption, MAX_TIMER_DELAY_MS } from "./engine-option-validation.js";
+import { ENGINE_SUPPORT, engineSupportRows } from "./engine-capabilities.js";
 import { describeError, HoldTimeoutError, InvalidAgentSchemaError, PreSpawnAuthorError } from "./errors.js";
 import { answerHold, defaultHoldsDirectory, enumerateHolds, holdListingState, resolveHoldScope } from "./holds.js";
 import { callerIgnoresHangups } from "./ignored-hangup.js";
@@ -123,6 +124,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "workflows (list saved workflows), holds (list open decision holds),\n" +
         "holds answer (answer one). Each subcommand answers its own --help.\n"
     );
+    stdout.write(engineSupportHelp());
     return 0;
   }
   if (argv[0] === "--version") {
@@ -168,6 +170,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "validates the reply against a JSON Schema; --identity wraps the result as\n" +
         "{ label, phase, output, failure, answeredBy }.\n"
     );
+    stdout.write(engineSupportHelp());
     return 0;
   }
 
@@ -2559,6 +2562,25 @@ function usage(program: string): string {
     ""
   );
   return lines.join("\n");
+}
+
+/** The part of the help answers that says which engine supports which option, and what comes of asking for one it lacks. */
+function engineSupportHelp(): string {
+  const engines = Object.keys(ENGINE_SUPPORT) as EngineName[];
+  const line = (head: string, cells: readonly string[]): string =>
+    `  ${head.padEnd(17)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
+  return [
+    "",
+    "What each engine supports:",
+    line("", engines),
+    ...engineSupportRows().map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
+    "Asking for one an engine lacks does not stop the run: the worker runs without",
+    "it, a warning goes to stderr and the run record lists it. The same goes for an",
+    "effort its model does not serve. Effort variants are a model's own effort",
+    "names, beside Ensemble's levels. An unknown engine, or a value that no engine",
+    "takes, is refused.",
+    ""
+  ].join("\n");
 }
 
 /**

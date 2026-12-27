@@ -63,7 +63,9 @@ Run `node /opt/ensemble.mjs --help` for orientation;
 ```
 
 `--help` and `--version` print text on stdout, and each subcommand answers its
-own `--help`.
+own `--help`. `--help` and `agent --help` also print which engine supports
+`strip`, `lean` and effort variants, the table under
+[Unsupported options](workflow-scripts.md#unsupported-options).
 
 ## Running a workflow
 

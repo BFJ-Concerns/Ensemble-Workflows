@@ -20705,6 +20705,157 @@ function attemptTallyWord({ status, failure, classification }) {
   return classification?.class === "availability" ? "refused" : "failed";
 }
 
+// src/agy-server-log.ts
+import { readdir as readdir8, readFile as readFile9, stat as stat6 } from "node:fs/promises";
+import path17 from "node:path";
+var AGY_NOTICE_FAILURE_PREFIX = "agy reported a failure in place of an answer: ";
+function agyNoticeWords(notice) {
+  return notice.trim().replace(/^⚠\s*/, "");
+}
+function agyNoticeFailureWords(message) {
+  if (!message.startsWith(AGY_NOTICE_FAILURE_PREFIX)) return null;
+  return agyNoticeWords(message.slice(AGY_NOTICE_FAILURE_PREFIX.length));
+}
+var REPORTED_ERROR = /^([^:()"'`\u201c\u201d\n]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
+var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
+function agyReportedError(words) {
+  return readError(REPORTED_ERROR, words);
+}
+function readError(form, words) {
+  const reported = form.exec(words);
+  if (reported === null) return null;
+  const [head, name = "", status] = reported;
+  return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
+}
+var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
+var RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
+var UNJUDGED_RENEWAL = /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
+var KEYRING_UNANSWERED = /^[IWEF]\d{4} [^\]\n]*\] (?:Keyring LoadStoredToken timed out after |Using file-based token storage because a keyring timeout was recorded )/m;
+var AgyServerLog = class {
+  #directory;
+  #pid;
+  /** Where the turn's part of the log begins, in bytes. */
+  #turnStart = 0;
+  /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
+  constructor(home, pid) {
+    this.#directory = path17.join(home, "log");
+    this.#pid = pid;
+  }
+  /** Leaves what the log holds so far to the turns before this one. */
+  async startTurn() {
+    try {
+      const file = await this.#file();
+      this.#turnStart = file === null ? 0 : (await stat6(file)).size;
+    } catch {
+      this.#turnStart = 0;
+    }
+  }
+  /** The provider's error that last failed the turn, or null where the log shows none. */
+  async turnError() {
+    const words = [...(await this.#read()).matchAll(FAILED_TURN)].at(-1)?.[1];
+    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
+  }
+  /**
+   * agy's words for its last failed renewal of its sign-in, where the
+   * provider was out of reach or answered with an error; null where the
+   * provider refused the sign-in or the log shows no renewal. Read from the
+   * server's start where no turn has begun.
+   */
+  async renewalOutage() {
+    let expired = false;
+    let failed = null;
+    for (const [, loadedExpired, words] of (await this.#read()).matchAll(RENEWAL)) {
+      if (loadedExpired !== void 0) expired = loadedExpired === "true";
+      else if (words !== void 0 && (expired || words.startsWith("token refresh"))) failed = words;
+    }
+    return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
+  }
+  /** Whether agy could not read its sign-in from the machine's keyring for want of an answer, as from a locked one. */
+  async keyringUnanswered() {
+    return KEYRING_UNANSWERED.test(await this.#read());
+  }
+  /** What the log holds since the turn began; empty where it cannot be read. */
+  async #read() {
+    try {
+      const file = await this.#file();
+      return file === null ? "" : (await readFile9(file)).subarray(this.#turnStart).toString("utf8");
+    } catch {
+      return "";
+    }
+  }
+  /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
+  async #file() {
+    if (this.#pid === null) return null;
+    const name = (await readdir8(this.#directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
+    return name === void 0 ? null : path17.join(this.#directory, name);
+  }
+};
+
+// src/own-words.ts
+var QUOTATION = /"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs;
+var SENTENCE_END = /(?<=[.!?;])\s+|\n+/;
+var SENT_TEXT = "(?:prompts?|contents?(?![- ]type)|instructions?|(?:the|your) (?:input|message|text|document))";
+var INTRODUCES_MENTION = new RegExp(
+  `\\b${SENT_TEXT}\\b[^:]*\\b(?:refused|rejected|blocked|flagged|denied|mentions?|contains?|holds?|includes?|quotes?|reads?|says?)\\b|\\b(?:refused|rejected|blocked|flagged|denied) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b|\\b(?:mentions?|mentioned|quotes?|quoted|printed|wrote)\\b`,
+  "i"
+);
+var PLACES_MENTION = new RegExp(
+  `^\\W*(?:(?:is|was|appears?|appeared|found|mentioned|quoted) )*(?:in|within|from) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b`,
+  "i"
+);
+var ERROR_FIELDS = /* @__PURE__ */ new Set([
+  "message",
+  "msg",
+  "error",
+  "errors",
+  "error_description",
+  "detail",
+  "details",
+  "title",
+  "code",
+  "type",
+  "status"
+]);
+var ERROR_HOLDERS = /* @__PURE__ */ new Set(["error", "errors", "detail", "details", "cause", "data", "response"]);
+var RESPONSE_TOKEN = /("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))(\s*:)?|[{}[\],]/gs;
+function errorFieldsOf(response) {
+  const values = [];
+  const open4 = [];
+  let field = null;
+  for (const [token, string, colon] of response.matchAll(RESPONSE_TOKEN)) {
+    const within = open4.at(-1);
+    if (string !== void 0) {
+      const value = unquoted(string);
+      const name = field ?? within?.list ?? null;
+      if (colon !== void 0) field = value;
+      else if (within?.counts === true && name !== null && ERROR_FIELDS.has(name)) values.push(value);
+    } else if (token === "{" || token === "[") {
+      const under = field ?? within?.list ?? null;
+      open4.push({ list: token === "[" ? under : null, counts: within === void 0 || within.counts && (under === null || ERROR_HOLDERS.has(under)) });
+      field = null;
+    } else {
+      if (token !== ",") open4.pop();
+      field = null;
+    }
+  }
+  return values;
+}
+function unquoted(string) {
+  return string.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n").replace(/\\(["'\\/])/g, "$1");
+}
+function saysOutright(text, pattern) {
+  const blanked = text.replace(QUOTATION, (quotation) => '"'.repeat(quotation.length));
+  if (blanked.split(SENTENCE_END).some((sentence) => saysIn(sentence, pattern))) return true;
+  const response = blanked.indexOf("{");
+  if (response === -1 || INTRODUCES_MENTION.test(blanked.slice(0, response))) return false;
+  return errorFieldsOf(text.slice(response)).some((value) => saysOutright(value, pattern));
+}
+function saysIn(sentence, pattern) {
+  const said = pattern.exec(sentence);
+  return said !== null && !INTRODUCES_MENTION.test(sentence.slice(0, said.index)) && !PLACES_MENTION.test(sentence.slice(said.index + said[0].length));
+}
+
 // src/credential-refusal.ts
 function refusesCredential(messages, codes = []) {
   return codes.some(isRefusalCode) || messages.some((message) => {
@@ -20713,6 +20864,17 @@ function refusesCredential(messages, codes = []) {
     return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
   });
 }
+function reportsCredentialRefused(messages) {
+  return messages.some((message) => saysOutright(message, REPORTED_REFUSAL));
+}
+var REPORTED_REFUSAL = new RegExp([
+  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b(?: Unauthorized)?`,
+  String.raw`\b401 Unauthorized\b`,
+  "Missing bearer or basic authentication",
+  String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
+  "invalid[_ -]api[_ -]key",
+  "authentication[_ -](?:error|failed)"
+].join("|"), "i");
 function isRefusalCode(code) {
   return typeof code === "string" && REFUSAL_CODE.test(code);
 }
@@ -20736,7 +20898,7 @@ function namingFields(response) {
 function isCode(value) {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
-var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)_(?:api_key|token|credentials?)|api_key_(?:invalid|expired|revoked|disabled)|token_(?:expired|revoked)|authentication_(?:error|failed|required)|unauthenticated)$/i;
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated)$/i;
 var REFUSAL = (() => {
   const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
   const end = "(?=$|[.,:!(]|,? or )";
@@ -20750,6 +20912,8 @@ var REFUSAL = (() => {
     // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
     `${determiner}invalid token(?: provided| supplied)?\\.?$`,
     `authentication (?:error|failed|required)${end}`,
+    `missing (?:bearer|basic)(?: or (?:bearer|basic))? authentication${sent}${end}`,
+    `(?:(?:unexpected |upstream (?:returned |answered )?)?(?:HTTP(?: status)?|status(?: code)?)[: ]+401(?: Unauthorized)?|401 Unauthorized)(?=$|[.:!(])`,
     `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
   ].join("|")})`, "i");
 })();
@@ -20761,11 +20925,11 @@ var LABEL = new RegExp("^(?:" + [
   String.raw`unexpected status \d{3}[^:]*: `,
   String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
   String.raw`\d{3}:? `,
-  String.raw`(?:opencode run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
+  String.raw`(?:(?:opencode|zcode) run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
   String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
 ].join("|") + ")", "i");
 function sentencesOf(text) {
-  return text.replace(/, url: \S+.*$/s, "").replace(/"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs, '""').split(/(?<=[.!?;])\s+|\n+/).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
+  return text.replace(/, url: \S+.*$/s, "").replace(QUOTATION, '""').split(SENTENCE_END).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
 }
 function withoutLabels(text) {
   const readings = [text];
@@ -20885,14 +21049,15 @@ function diagnosedCause(evidence) {
     return authenticationFailure(evidence);
   }
   const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? agyLoggedError(evidence)?.status ?? codexBadRequestStatus(evidence);
+  const agyError = agyProviderError(evidence);
+  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? agyError?.status;
   if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
     return authenticationFailure(evidence);
   }
-  if (status !== 401 && !failure.kind.startsWith("agy-provider-") && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
+  if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
     return failure;
   }
-  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexTurnErrorOf(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
+  const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
   if (unsetKey !== void 0) {
     return {
       kind: "authentication-failure",
@@ -20902,8 +21067,8 @@ function diagnosedCause(evidence) {
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  const names401 = /\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b|\b401 Unauthorized\b|Missing bearer or basic authentication/i.test(failure.message);
-  const authentication = status === 401 || (status != null ? engine === "agy" && isServerErrorStatus(status) && (names401 || saysCredentialRefused(evidence)) : names401 || apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || /\bAPI key is missing\b|invalid[_ -]api[_ -]key|authentication[_ -](?:error|failed)/i.test(failure.message));
+  const wordsCount = status == null || engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null);
+  const authentication = status === 401 || wordsCount && (apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence)));
   if (authentication) {
     return authenticationFailure(evidence);
   }
@@ -20920,19 +21085,34 @@ function diagnosedCause(evidence) {
 }
 var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
-function codexBadRequestStatus(evidence) {
-  if (evidence.engine !== "codex" || evidence.appServerDiagnostic?.code !== "other") return void 0;
-  const said = codexTurnErrorOf(evidence);
-  return said.length > 0 && !said.some((text) => /^(?:unexpected status |HTTP |status )?401\b|^Missing bearer or basic authentication/i.test(text)) ? 400 : void 0;
-}
 function saysCredentialRefused(evidence) {
-  const { engine, failure, diagnostics } = evidence;
-  const logged = agyLoggedError(evidence);
-  if (logged !== null) return refusesCredential([logged.message], [logged.name]);
+  const { engine, diagnostics } = evidence;
+  const agyError = agyProviderError(evidence);
+  if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
   return refusesCredential(
-    engine === "codex" ? codexTurnErrorOf(evidence) : [failure.message],
+    refusalAccounts(evidence),
     engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
   );
+}
+function refusalAccounts(evidence) {
+  const { engine, failure } = evidence;
+  if (engine === "codex") return codexErrorMessages(evidence);
+  if (engine !== "agy") return [failure.message];
+  const logged = agyLoggedError(evidence);
+  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...logged === null ? [] : [logged.message]];
+}
+function codexErrorMessages(evidence) {
+  const turnErrors = codexTurnErrorOf(evidence);
+  if (turnErrors.length > 0) return turnErrors;
+  if (typeof evidence.appServerDiagnostic?.message === "string") return [evidence.appServerDiagnostic.message];
+  return [evidence.failure.message];
+}
+function agyProviderError(evidence) {
+  const logged = agyLoggedError(evidence);
+  if (logged !== null) return logged;
+  if (evidence.engine !== "agy") return null;
+  const words = agyNoticeFailureWords(evidence.failure.message);
+  return words === null ? null : agyReportedError(words);
 }
 function agyLoggedError({ engine, diagnostics }) {
   const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : void 0;
@@ -21071,9 +21251,26 @@ var ZCODE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
 function isZCodeUnlistedRefusal(message) {
   return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
 }
+function zcodeListingFailureRule(message, diagnostics) {
+  if (!isZCodeUnlistedRefusal(message)) return void 0;
+  const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
+  if (typeof reason !== "string") return void 0;
+  const http = /^HTTP (\d{3})\b/.exec(reason);
+  if (http !== null) {
+    const status = Number(http[1]);
+    if (status === 401) return "zcode.authentication-failure";
+    if (status === 429) return "zcode.rate-limit";
+    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
+    return void 0;
+  }
+  if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
+    return "zcode.provider-unreachable";
+  }
+  return void 0;
+}
 function isZCodeCredentialFailure(message, diagnostics) {
-  if (isZCodeUnlistedRefusal(message)) {
-    return objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason") === "HTTP 401";
+  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
+    return true;
   }
   const turnError = objectField(diagnostics?.zcode, "turn_error");
   const reason = objectField(turnError, "reason");
@@ -21092,12 +21289,12 @@ var ZCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
-function classifyZCodeFailure(kind, diagnostics) {
+function classifyZCodeFailure({ kind, message }, diagnostics) {
   if (kind === "zcode-run-error") {
     const turnError = objectField(diagnostics?.zcode, "turn_error");
     const reason = objectField(turnError, "reason");
     const code = objectField(turnError, "code");
-    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : void 0) ?? (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : void 0);
+    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : void 0) ?? (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : void 0) ?? zcodeListingFailureRule(message, diagnostics);
     if (rule !== void 0) {
       return { class: "availability", rule };
     }
@@ -21204,7 +21401,7 @@ function classifyAttemptFailure(evidence) {
     case "agy":
       return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
     case "zcode":
-      return classifyZCodeFailure(kind, evidence.diagnostics);
+      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
   }
 }
 function openCodeProviderRule(evidence) {
@@ -21937,23 +22134,23 @@ function rank(state) {
 
 // src/resource-preflight.ts
 import { randomBytes } from "node:crypto";
-import { mkdtemp as mkdtemp2, rm as rm5, stat as stat6 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, rm as rm5, stat as stat7 } from "node:fs/promises";
 import { createServer } from "node:net";
-import path18 from "node:path";
+import path19 from "node:path";
 
 // src/resource-location.ts
-import path17 from "node:path";
+import path18 from "node:path";
 function readSetting(setting, value, base) {
-  return { setting, value, resolvedAgainst: path17.isAbsolute(value) ? null : base };
+  return { setting, value, resolvedAgainst: path18.isAbsolute(value) ? null : base };
 }
 function declaredDirectory(reading, ...below) {
   return { path: directoryOf(reading, below), location: { kind: "declared", reading } };
 }
 function defaultDirectory(chosen, root, ...below) {
-  return typeof root === "string" ? { path: path17.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
+  return typeof root === "string" ? { path: path18.resolve(root, ...below), location: { kind: "default", ...chosen, from: null } } : { path: directoryOf(root, below), location: { kind: "default", ...chosen, from: root } };
 }
 function fixedDirectory(rule, directory) {
-  return { path: path17.resolve(directory), location: { kind: "fixed", rule } };
+  return { path: path18.resolve(directory), location: { kind: "fixed", rule } };
 }
 function settingToChange(location) {
   switch (location.kind) {
@@ -21967,7 +22164,7 @@ function settingToChange(location) {
 }
 function directoryOf(reading, below) {
   const base = reading.resolvedAgainst === null ? [] : [reading.resolvedAgainst];
-  return path17.resolve(...base, reading.value, ...below);
+  return path18.resolve(...base, reading.value, ...below);
 }
 
 // src/resource-preflight.ts
@@ -22049,7 +22246,7 @@ async function probeResource(requirement) {
 async function probeEntryCreation(requirement, dir) {
   let scratch;
   try {
-    scratch = await mkdtemp2(path18.join(dir, ".ensemble-probe-"));
+    scratch = await mkdtemp2(path19.join(dir, ".ensemble-probe-"));
   } catch (error) {
     return denialOf(requirement, dir, error);
   }
@@ -22057,7 +22254,7 @@ async function probeEntryCreation(requirement, dir) {
   return null;
 }
 async function probeSocketBinding(requirement, dir) {
-  const socketPath = path18.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
+  const socketPath = path19.join(dir, `.ep-${randomBytes(4).toString("hex")}`);
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
     return {
       requirement,
@@ -22076,17 +22273,17 @@ async function probeSocketBinding(requirement, dir) {
 }
 var MAX_SOCKET_PATH_BYTES = 107;
 async function nearestExistingDirectory(target) {
-  let current2 = path18.resolve(target);
+  let current2 = path19.resolve(target);
   for (; ; ) {
     try {
-      const entry = await stat6(current2);
+      const entry = await stat7(current2);
       if (entry.isDirectory()) {
         return { path: current2 };
       }
       return { path: current2, code: "ENOTDIR", message: `${current2} exists and is not a directory` };
     } catch (error) {
       const code = errnoOf(error);
-      const parent = path18.dirname(current2);
+      const parent = path19.dirname(current2);
       if (code !== "ENOENT" || parent === current2) {
         return { path: current2, code, message: messageOf2(error) };
       }
@@ -22148,7 +22345,7 @@ var EngineResourceGate = class {
 import { createHash as createHash4, randomUUID as randomUUID6 } from "node:crypto";
 
 // src/claude-transcript.ts
-import { readFile as readFile9 } from "node:fs/promises";
+import { readFile as readFile10 } from "node:fs/promises";
 
 // src/claude-prompt-cleaning.ts
 var UNSEEN = String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]`;
@@ -22316,7 +22513,7 @@ function parseTranscriptText(text) {
 }
 async function readTranscript(path33) {
   try {
-    return parseTranscriptText(await readFile9(path33, "utf8"));
+    return parseTranscriptText(await readFile10(path33, "utf8"));
   } catch (error) {
     throw unreadableTranscript(path33, error);
   }
@@ -23285,25 +23482,25 @@ function laterTurnPrompt(parts) {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID as randomUUID5 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { access as access2, mkdtemp as mkdtemp3, readFile as readFile10, readdir as readdir8, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
+import { access as access2, mkdtemp as mkdtemp3, readFile as readFile11, readdir as readdir9, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import path21 from "node:path";
+import path22 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 
 // src/engine-environment.ts
-import path19 from "node:path";
+import path20 from "node:path";
 var SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
 function launchEnvironment(engine, declared, inherited = process.env) {
   const env = writtenEnvironment(engine, declared, inherited);
   if (engine === "claude") {
     env[SANDBOXED_WORKSPACE_VARIABLE] = "1";
     if (env.CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = path19.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
+      env.CLAUDE_CONFIG_DIR = path20.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
     }
   }
   return env;
@@ -23325,8 +23522,8 @@ function codexResources(env) {
 function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
-  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path20.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path20.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path21.join(env.worker.PREFIX, "tmp") : "/tmp";
+  const daemon = path21.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -23380,10 +23577,10 @@ function zcodeResources(env) {
   ];
 }
 function claudeConfigDirectory(env, cwd) {
-  return path20.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path20.join(homeOf(env), ".claude")).normalize("NFC"));
+  return path21.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path21.join(homeOf(env), ".claude")).normalize("NFC"));
 }
 function claudeValveDirectory(env) {
-  return path20.resolve(env.TMUX_TMPDIR || "/tmp");
+  return path21.resolve(env.TMUX_TMPDIR || "/tmp");
 }
 function temporaryDirectory(env, cwd) {
   return temporaryLocation(env, cwd);
@@ -23662,7 +23859,7 @@ var ClaudeCliControlPlane = class {
     return (this.#launchValues ?? this.#readEnvironment()).env;
   }
   get #projectsDir() {
-    return this.#declaredProjectsDir ?? path21.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
+    return this.#declaredProjectsDir ?? path22.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
   placementOf(handle) {
@@ -23788,7 +23985,7 @@ var ClaudeCliControlPlane = class {
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
     const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
-    args.push("--settings", path21.join(settingsDir, "settings.json"));
+    args.push("--settings", path22.join(settingsDir, "settings.json"));
     let registered = null;
     let candidate = null;
     const dispatch = { result: null };
@@ -23912,7 +24109,7 @@ var ClaudeCliControlPlane = class {
       if (error instanceof Error) {
         const logs = registered === null ? null : await this.#run(this.#claudeBin, ["logs", registered.id], cleanup).catch(() => null);
         const file = registered === null ? null : await this.transcriptPath(registered).catch(() => null);
-        const transcript = file === null ? null : await readFile10(file, "utf8").catch(() => null);
+        const transcript = file === null ? null : await readFile11(file, "utf8").catch(() => null);
         const diagnostics = { claudeLaunch: {
           failure: error.message,
           cleanupConfirmed: registered === null,
@@ -23989,10 +24186,10 @@ var ClaudeCliControlPlane = class {
     };
     const owner = `${JSON.stringify(await captureProcessOwner(this.#procDir, hostname3()))}
 `;
-    const dir = await mkdtemp3(path21.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
+    const dir = await mkdtemp3(path22.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
     try {
-      await writeFile6(path21.join(dir, OWNER_FILENAME), owner, { mode: 384 });
-      await writeFile6(path21.join(dir, "settings.json"), `${JSON.stringify(settings)}
+      await writeFile6(path22.join(dir, OWNER_FILENAME), owner, { mode: 384 });
+      await writeFile6(path22.join(dir, "settings.json"), `${JSON.stringify(settings)}
 `, {
         mode: 384
       });
@@ -24025,15 +24222,15 @@ var ClaudeCliControlPlane = class {
    */
   async #sweepOrphanedSettingsDirs() {
     const root = temporaryDirectory(process.env, process.cwd()).path;
-    const entries = await readdir8(root, { withFileTypes: true }).catch(() => []);
+    const entries = await readdir9(root, { withFileTypes: true }).catch(() => []);
     const host = hostname3();
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
         continue;
       }
-      const dir = path21.join(root, entry.name);
+      const dir = path22.join(root, entry.name);
       try {
-        const owner = JSON.parse(await readFile10(path21.join(dir, OWNER_FILENAME), "utf8"));
+        const owner = JSON.parse(await readFile11(path22.join(dir, OWNER_FILENAME), "utf8"));
         if (owner !== null && typeof owner === "object" && await judgeOwnerGone(owner, this.#procDir, host) !== null) {
           await this.#removeSettingsDir(dir);
         }
@@ -24072,13 +24269,13 @@ var ClaudeCliControlPlane = class {
     const filename = `${handle.sessionId}.jsonl`;
     let projectDirs;
     try {
-      const entries = await readdir8(this.#projectsDir, { withFileTypes: true });
+      const entries = await readdir9(this.#projectsDir, { withFileTypes: true });
       projectDirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
     } catch {
       return null;
     }
     for (const dir of projectDirs) {
-      const candidate = path21.join(this.#projectsDir, dir, filename);
+      const candidate = path22.join(this.#projectsDir, dir, filename);
       try {
         await access2(candidate);
         return candidate;
@@ -24103,20 +24300,20 @@ var ClaudeCliControlPlane = class {
     const valve = `ensemble-valve-${handle.id}-${this.#valveCounter}`;
     let socketDir;
     try {
-      socketDir = await mkdtemp3(path21.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+      socketDir = await mkdtemp3(path22.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error);
       return { submitted: false, reason: `valve socket directory failed: ${boundedEvidence(said)}` };
     }
-    const server = ["-S", path21.join(socketDir, "tmux.sock")];
+    const server = ["-S", path22.join(socketDir, "tmux.sock")];
     let submitAttempted = false;
     try {
-      const payload = path21.join(socketDir, "prompt.txt");
-      const editor = path21.join(socketDir, "editor.cjs");
-      const copied = path21.join(socketDir, "copied");
+      const payload = path22.join(socketDir, "prompt.txt");
+      const editor = path22.join(socketDir, "editor.cjs");
+      const copied = path22.join(socketDir, "copied");
       let sent = message;
       let drafts = /* @__PURE__ */ new Set();
-      const screen = path21.join(socketDir, "screen");
+      const screen = path22.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
         "pipe-pane",
@@ -24174,7 +24371,7 @@ var ClaudeCliControlPlane = class {
         }
         drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         if (attachment === 1) await record();
-        const drawnBefore = (await readFile10(screen).catch(() => Buffer.alloc(0))).length;
+        const drawnBefore = (await readFile11(screen).catch(() => Buffer.alloc(0))).length;
         const opened = await this.#run(this.#tmuxBin, [...server, "send-keys", "-t", valve, "C-g"]);
         if (!opened.ok) return refused("tmux send-keys (editor)", opened);
         const found = await this.#awaitPromptCopy({ handle, editor, copied, screen, drawnBefore, drafts, deadline: copyDeadline }, signal);
@@ -24232,8 +24429,8 @@ var ClaudeCliControlPlane = class {
       await delay(100, signal);
     }
     const deadline = Date.now() + Math.min(PROMPT_REVIEW_TIMEOUT_MS, this.#valveDeliveryTimeoutMs);
-    const review = path21.join(socketDir, "review");
-    const reviewed = path21.join(socketDir, "reviewed");
+    const review = path22.join(socketDir, "review");
+    const reviewed = path22.join(socketDir, "reviewed");
     const openPrompt = async (script) => {
       await rm6(reviewed, { force: true });
       await writeFile6(editor, `#!${process.execPath}
@@ -24252,7 +24449,7 @@ var ClaudeCliControlPlane = class {
     let kept = sent;
     while (kept === sent) {
       if (!await openPrompt(`fs.copyFileSync(process.argv.at(-1), ${JSON.stringify(review)});`)) return null;
-      kept = await readFile10(review, "utf8");
+      kept = await readFile11(review, "utf8");
       if (kept === sent) await delay(250, signal);
     }
     if (cleanedCharacters(sent, kept) === null) return null;
@@ -24283,7 +24480,7 @@ var ClaudeCliControlPlane = class {
       if (now >= nextCheck) {
         const other = (await this.#otherPromptEditors(delivery.handle, delivery.editor)).find(({ pid }) => !delivery.drafts.has(pid));
         if (other !== void 0) return { kind: "open", command: other.command };
-        const drawn = await readFile10(delivery.screen).catch(() => Buffer.alloc(0));
+        const drawn = await readFile11(delivery.screen).catch(() => Buffer.alloc(0));
         const editor = promptEditorState(drawnText(drawn.subarray(delivery.drawnBefore)));
         if (editor === "none" && now >= believeNotice && NO_PROMPT_EDITOR.test(drawnText(drawn))) return { kind: "none" };
         nextCheck = Date.now() + PROMPT_EDITOR_CHECK_MS;
@@ -24303,7 +24500,7 @@ var ClaudeCliControlPlane = class {
   async #otherPromptEditors(handle, helper) {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === void 0 ? null : await this.#terminalOf(session);
-    const commandOf = async (pid) => (await readFile10(path21.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const commandOf = async (pid) => (await readFile11(path22.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
     const own = session === void 0 ? "" : await commandOf(session);
     const onTerminal = /* @__PURE__ */ new Set();
     if (session !== void 0 && terminal !== null) {
@@ -24346,7 +24543,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink2(path21.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink2(path22.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -24492,7 +24689,7 @@ var ClaudeCliControlPlane = class {
       if (directory === void 0) return;
       await this.#run(this.#tmuxBin, [
         "-S",
-        path21.join(directory, "tmux.sock"),
+        path22.join(directory, "tmux.sock"),
         "send-keys",
         "-t",
         `ensemble-held-${handle.id}`,
@@ -24516,14 +24713,14 @@ var ClaudeCliControlPlane = class {
     let directory = this.#heldAttachments.get(handle.sessionId);
     const name = `ensemble-held-${handle.id}`;
     if (directory !== void 0) {
-      const alive = await this.#run(this.#tmuxBin, ["-S", path21.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
+      const alive = await this.#run(this.#tmuxBin, ["-S", path22.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
       signal?.throwIfAborted();
       if (alive.ok) return;
       await this.#releaseHeldAttachment(handle);
     }
-    directory = await mkdtemp3(path21.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+    directory = await mkdtemp3(path22.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     this.#heldAttachments.set(handle.sessionId, directory);
-    const server = ["-S", path21.join(directory, "tmux.sock")];
+    const server = ["-S", path22.join(directory, "tmux.sock")];
     try {
       const created = await this.#launch(this.#tmuxBin, [
         ...server,
@@ -24548,7 +24745,7 @@ var ClaudeCliControlPlane = class {
     const directory = this.#heldAttachments.get(handle.sessionId);
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
-    await this.#run(this.#tmuxBin, ["-S", path21.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    await this.#run(this.#tmuxBin, ["-S", path22.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
     await rm6(directory, { recursive: true, force: true });
   }
   #operationSignal() {
@@ -24693,7 +24890,7 @@ var ClaudeCliControlPlane = class {
     const needle = `${WORKER_MARKER_VARIABLE}=${dispatchName}`;
     let entries;
     try {
-      entries = await readdir8(this.#procDir);
+      entries = await readdir9(this.#procDir);
     } catch {
       return [];
     }
@@ -24708,7 +24905,7 @@ var ClaudeCliControlPlane = class {
       }
       let environ;
       try {
-        environ = await readFile10(path21.join(this.#procDir, entry, "environ"), "utf8");
+        environ = await readFile11(path22.join(this.#procDir, entry, "environ"), "utf8");
       } catch {
         continue;
       }
@@ -24749,9 +24946,9 @@ var ClaudeCliControlPlane = class {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
   }
   async #dispatchExecutable(cwd) {
-    if (this.#claudeBin.includes(path21.sep)) return path21.resolve(cwd, this.#claudeBin);
-    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path21.delimiter)) {
-      const candidate = path21.resolve(cwd, directory, this.#claudeBin);
+    if (this.#claudeBin.includes(path22.sep)) return path22.resolve(cwd, this.#claudeBin);
+    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path22.delimiter)) {
+      const candidate = path22.resolve(cwd, directory, this.#claudeBin);
       try {
         await access2(candidate);
         return candidate;
@@ -24827,7 +25024,7 @@ function promptEditorState(drawn) {
 async function promptEditorNotice(screen, signal) {
   const deadline = Date.now() + PROMPT_EDITOR_NOTICE_WAIT_MS;
   for (; ; ) {
-    const drawn = await readFile10(screen).catch(() => Buffer.alloc(0));
+    const drawn = await readFile11(screen).catch(() => Buffer.alloc(0));
     const notice = [...drawnText(drawn).matchAll(PROMPT_EDITOR_NOTICE)].at(-1)?.[1];
     if (notice !== void 0) return notice;
     if (Date.now() >= deadline) return null;
@@ -28583,22 +28780,22 @@ function asObject(value) {
 // src/agy-strip-preparation.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
-import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir9, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
+import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir10, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path23 from "node:path";
+import path24 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
-import { readFile as readFile11 } from "node:fs/promises";
+import { readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path22 from "node:path";
+import path23 from "node:path";
 var AGY_USER_REQUEST_BYTES = 192e3;
 function agyHome(env, cwd) {
-  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path22.resolve(cwd, env.HOME) : homedir5();
-  return path22.join(home, ".gemini", "antigravity-cli");
+  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path23.resolve(cwd, env.HOME) : homedir5();
+  return path23.join(home, ".gemini", "antigravity-cli");
 }
 function agyConversationRecordPath(env, cwd, sessionId) {
-  return path22.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path23.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
@@ -28616,7 +28813,7 @@ function wholeUserInput(content) {
 async function readAgyConversationRecord(record, judged, sent = null) {
   let text;
   try {
-    text = await readFile11(record, "utf8");
+    text = await readFile12(record, "utf8");
   } catch {
     return { steps: judged, cut: null, received: false, modelMessage: null };
   }
@@ -28653,7 +28850,7 @@ var JSON_ANSWER = /^: (?:[\d{}[\]:,.-]|\d[eE]\+?|true|false|null|[a-z]+\.{3}$|"(
 async function readAgyModelCalls(record) {
   let text;
   try {
-    text = await readFile11(record, "utf8");
+    text = await readFile12(record, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw error;
@@ -29132,34 +29329,34 @@ var AgyStripPreparer = class {
    * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
-    const bundled = path23.join(agyHome(this.#options.env, cwd), "builtin", "skills");
-    const shipped = await readdir9(bundled).catch((error) => {
+    const bundled = path24.join(agyHome(this.#options.env, cwd), "builtin", "skills");
+    const shipped = await readdir10(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const found = [...surface.skillDirectories.map((directory) => path23.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    const found = [...surface.skillDirectories.map((directory) => path24.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
     if (found.length === 0) return;
-    const manifest = path23.join(customisation.directory, ".agents", "skills.json");
+    const manifest = path24.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
-    const directory = await mkdtemp4(path23.join(tmpdir(), "ensemble-agy-strip-"));
+    const directory = await mkdtemp4(path24.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID9().slice(0, 8)}`;
     const marker = `${name}-loaded`;
-    const root = path23.join(directory, ".agents");
-    const markerDirectory = withoutAgents ? path23.join(directory, marker) : path23.join(root, "skills", marker);
-    await mkdir7(path23.join(root, "agents"), { recursive: true });
+    const root = path24.join(directory, ".agents");
+    const markerDirectory = withoutAgents ? path24.join(directory, marker) : path24.join(root, "skills", marker);
+    await mkdir7(path24.join(root, "agents"), { recursive: true });
     await mkdir7(markerDirectory, { recursive: true });
-    await writeFile7(path23.join(markerDirectory, "SKILL.md"), frontmatter({
+    await writeFile7(path24.join(markerDirectory, "SKILL.md"), frontmatter({
       name: marker,
       description: "Shows that this directory was loaded.",
       "disable-model-invocation": true
     }));
     if (withoutAgents) {
-      await writeFile7(path23.join(root, "agents", `${name}.md`), frontmatter({
+      await writeFile7(path24.join(root, "agents", `${name}.md`), frontmatter({
         name,
         description: "A worker without subagents.",
         tools: KEPT_TOOLS,
@@ -29168,10 +29365,10 @@ var AgyStripPreparer = class {
       }));
     }
     if (withoutSkills) {
-      const scriptPath = path23.join(directory, "turn-gate.mjs");
+      const scriptPath = path24.join(directory, "turn-gate.mjs");
       const { script, hooks } = gateHook(scriptPath);
       await writeFile7(scriptPath, script);
-      await writeFile7(path23.join(root, "hooks.json"), hooks);
+      await writeFile7(path24.join(root, "hooks.json"), hooks);
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
@@ -29237,17 +29434,17 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 `;
 }
 async function seal(directory) {
-  for (const entry of await readdir9(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await seal(path23.join(directory, entry.name));
-    else await chmod(path23.join(directory, entry.name), 256);
+  for (const entry of await readdir10(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) await seal(path24.join(directory, entry.name));
+    else await chmod(path24.join(directory, entry.name), 256);
   }
   await chmod(directory, 320);
 }
 async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
-    for (const entry of await readdir9(at2, { withFileTypes: true })) {
-      if (entry.isDirectory()) await unseal(path23.join(at2, entry.name));
+    for (const entry of await readdir10(at2, { withFileTypes: true })) {
+      if (entry.isDirectory()) await unseal(path24.join(at2, entry.name));
     }
   };
   await unseal(directory);
@@ -29346,85 +29543,6 @@ var AgyModelListing = class {
       model,
       `one of ${offered.join(" | ")} (the models agy lists; the effort is set apart from the model, so a name carries no level)`
     );
-  }
-};
-
-// src/agy-server-log.ts
-import { readdir as readdir10, readFile as readFile12, stat as stat7 } from "node:fs/promises";
-import path24 from "node:path";
-var REPORTED_ERROR = /^([^:]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
-var LOGGED_ERROR = /^(?!request failed: )([\s\S]*?) \(code (\d{3})\)(?::(?:\s+|$)|$)/;
-var TRANSPORT_ERROR = /^transport error \([^()]*, HTTP (\d{3})\): [\s\S]*?(?=(?<=: )[^:]*? \(code \1\)(?::\s|$))/;
-function agyReportedError(words) {
-  return readError(REPORTED_ERROR, words);
-}
-function readError(form, words) {
-  const reported = form.exec(words);
-  if (reported === null) return null;
-  const [head, name = "", status] = reported;
-  return { status: Number(status), name: name.trim(), message: words.slice(head.length) };
-}
-var FAILED_TURN = /^E\d{4} [^\]\n]*\] generating and executing: ([\s\S]*?)(?=\n[IWEF]\d{4} \d\d:|(?![\s\S]))/gm;
-var RENEWAL = /^[IWEF]\d{4} [^\]\n]*\] (?:keyringAuth: loaded token, .*\bexpired=(true|false)|(token refresh failed.*|keyringAuth: timed out after .*))$/gm;
-var UNJUDGED_RENEWAL = /^(?:keyringAuth: timed out |token refresh failed(?: due to network error: |: (?:Post "|oauth2: (?:cannot fetch token: (?!401\b)|cannot parse json: |"(?:temporarily_unavailable|server_error)"))))/;
-var KEYRING_UNANSWERED = /^[IWEF]\d{4} [^\]\n]*\] (?:Keyring LoadStoredToken timed out after |Using file-based token storage because a keyring timeout was recorded )/m;
-var AgyServerLog = class {
-  #directory;
-  #pid;
-  /** Where the turn's part of the log begins, in bytes. */
-  #turnStart = 0;
-  /** `home` is agy's own directory (`agyHome`), and `pid` its server's. */
-  constructor(home, pid) {
-    this.#directory = path24.join(home, "log");
-    this.#pid = pid;
-  }
-  /** Leaves what the log holds so far to the turns before this one. */
-  async startTurn() {
-    try {
-      const file = await this.#file();
-      this.#turnStart = file === null ? 0 : (await stat7(file)).size;
-    } catch {
-      this.#turnStart = 0;
-    }
-  }
-  /** The provider's error that last failed the turn, or null where the log shows none. */
-  async turnError() {
-    const words = [...(await this.#read()).matchAll(FAILED_TURN)].at(-1)?.[1];
-    return words === void 0 ? null : readError(LOGGED_ERROR, words.replace(TRANSPORT_ERROR, "").trim());
-  }
-  /**
-   * agy's words for its last failed renewal of its sign-in, where the
-   * provider was out of reach or answered with an error; null where the
-   * provider refused the sign-in or the log shows no renewal. Read from the
-   * server's start where no turn has begun.
-   */
-  async renewalOutage() {
-    let expired = false;
-    let failed = null;
-    for (const [, loadedExpired, words] of (await this.#read()).matchAll(RENEWAL)) {
-      if (loadedExpired !== void 0) expired = loadedExpired === "true";
-      else if (words !== void 0 && (expired || words.startsWith("token refresh"))) failed = words;
-    }
-    return failed !== null && UNJUDGED_RENEWAL.test(failed) ? failed : null;
-  }
-  /** Whether agy could not read its sign-in from the machine's keyring for want of an answer, as from a locked one. */
-  async keyringUnanswered() {
-    return KEYRING_UNANSWERED.test(await this.#read());
-  }
-  /** What the log holds since the turn began; empty where it cannot be read. */
-  async #read() {
-    try {
-      const file = await this.#file();
-      return file === null ? "" : (await readFile12(file)).subarray(this.#turnStart).toString("utf8");
-    } catch {
-      return "";
-    }
-  }
-  /** The server's log, named `acp-server-<date>_<time>-<pid>.log`, or null where it has none. */
-  async #file() {
-    if (this.#pid === null) return null;
-    const name = (await readdir10(this.#directory)).filter((entry) => entry.startsWith("acp-server-") && entry.endsWith(`-${this.#pid}.log`)).sort().at(-1);
-    return name === void 0 ? null : path24.join(this.#directory, name);
   }
 };
 
@@ -29573,9 +29691,6 @@ var STOPPED_TURN_RESTART_MS = 2e3;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
-function noticeWords(notice) {
-  return notice.trim().replace(/^⚠\s*/, "");
-}
 var BLANK_MESSAGE = " ";
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
 var MODEL_SEARCHES = 3;
@@ -30390,7 +30505,10 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
   }
 }
 var QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
-var PROVIDER_OVERLOADED = /\bexperiencing high traffic\b|\bUNAVAILABLE \(code 503\)/i;
+var PROVIDER_HIGH_TRAFFIC = /^(?:our )?servers are experiencing high traffic\b/i;
+function isOverloadError(error) {
+  return error.status === 503 && error.name.toUpperCase() === "UNAVAILABLE";
+}
 var PROVIDER_CONNECTION_LOST = /\bnetwork issue connecting to the server\b/i;
 var PROVIDER_TIMED_OUT = /\btimed out waiting for a response from the server\b/i;
 var SERVER_ERROR_WORDS = /^(?:internal (?:server )?error(?: encountered)?|bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\.?$/i;
@@ -30404,7 +30522,7 @@ function isProviderOutage(error, words) {
   return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
 }
 function noticeMessage(notice, logged) {
-  const message = `agy reported a failure in place of an answer: ${notice}`;
+  const message = `${AGY_NOTICE_FAILURE_PREFIX}${notice}`;
   return logged === null || notice.includes(reportedStatus(logged)) ? message : `${message} (in agy's log: ${reportedStatus(logged)})`;
 }
 function reportedStatus({ name, status }) {
@@ -30412,12 +30530,16 @@ function reportedStatus({ name, status }) {
 }
 function noticeFailure(notice, logged, modelless) {
   const message = noticeMessage(notice, logged);
-  if (QUOTA_REACHED.test(notice)) return { kind: "agy-quota-reached", message };
-  if (PROVIDER_OVERLOADED.test(notice) || logged !== null && PROVIDER_OVERLOADED.test(reportedStatus(logged))) return { kind: "agy-overloaded", message };
-  if (logged?.status === 429) return { kind: "agy-rate-limited", message };
-  const words = noticeWords(notice);
+  const words = agyNoticeWords(notice);
   const error = logged ?? agyReportedError(words);
-  if (error !== null) return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  const refusesRequest = error !== null && error.status !== 429 && namesRequestFault([error.name], error.message);
+  if (!refusesRequest && saysOutright(words, QUOTA_REACHED)) return { kind: "agy-quota-reached", message };
+  if (error !== null) {
+    if (isOverloadError(error)) return { kind: "agy-overloaded", message };
+    if (error.status === 429) return { kind: "agy-rate-limited", message };
+    return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  }
+  if (PROVIDER_HIGH_TRAFFIC.test(words)) return { kind: "agy-overloaded", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
   if (PROVIDER_TIMED_OUT.test(notice) || SERVER_ERROR_WORDS.test(words)) return { kind: "agy-provider-error", message };
@@ -31142,11 +31264,11 @@ var REJECTED_DOCUMENT = /\bsource=("(?:[^"\\]|\\.)*"|\S+) path=\$ kind=\S+ actio
 function passedOverConfigurations(log) {
   const sources = log.split(/\r?\n/).flatMap((line) => {
     const source = REJECTED_DOCUMENT.exec(line)?.[1];
-    return source === void 0 ? [] : [unquoted(source)];
+    return source === void 0 ? [] : [unquoted2(source)];
   });
   return [...new Set(sources)];
 }
-function unquoted(value) {
+function unquoted2(value) {
   if (!value.startsWith('"')) return value;
   try {
     return String(JSON.parse(value));
@@ -33039,6 +33161,7 @@ ${later}`;
 
 // src/zcode-engine.ts
 import { randomUUID as randomUUID11 } from "node:crypto";
+var INSPECT_TIMEOUT_MS = 6e4;
 var ZCodeCliRunner = class {
   bin;
   #killGraceMs;
@@ -33072,7 +33195,7 @@ var ZCodeCliRunner = class {
       watchLine: watchZCodeLine
     });
   }
-  async inspect(args, signal) {
+  async inspect(args, signal, timeoutMs = INSPECT_TIMEOUT_MS) {
     return runStreamedCommand({
       label: `zcode ${args[0] ?? ""}`.trim(),
       file: this.bin,
@@ -33080,7 +33203,7 @@ var ZCodeCliRunner = class {
       cwd: process.cwd(),
       env: this.#env,
       commands: this.#commands,
-      timeoutMs: 6e4,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal
     });
@@ -33115,11 +33238,19 @@ var ZCodeListing = class {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.#failures = failures;
+    this.#failures = new Map(failures);
   }
   /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
   failure(provider) {
     return this.#failures.get(provider);
+  }
+  /**
+   * Takes what a newer `zcode models` says of every provider's failures. The
+   * reasoning levels stay as the run first read them, so calls that name no
+   * effort are not sent different ones as the run goes on.
+   */
+  correctFailures(fresh) {
+    this.#failures = new Map(fresh.#failures);
   }
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
@@ -33306,11 +33437,11 @@ ${help.stderr}`;
   }
   return usage2;
 }
-async function readZCodeListing(runner, signal) {
+async function readZCodeListing(runner, signal, timeoutMs) {
   signal.throwIfAborted();
   let listed;
   try {
-    listed = await runner.inspect(["models"], signal);
+    listed = await runner.inspect(["models"], signal, timeoutMs);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof SubstrateRefusedError)) throw error;
@@ -33372,6 +33503,8 @@ var ZCodeWorkerSession = class {
   #observer;
   #onClose;
   #sessionId = null;
+  /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
+  #level;
   #opened = false;
   #lost = null;
   #abort = new AbortController();
@@ -33390,7 +33523,8 @@ var ZCodeWorkerSession = class {
           this.#opened = false;
           turnDelivered = false;
         }
-        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, () => {
+        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, (level) => {
+          this.#level ??= level;
           turnDelivered = true;
           this.#opened = true;
         });
@@ -33416,6 +33550,7 @@ ${later}`;
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume,
+        level: this.#level,
         signal: this.#abort.signal,
         context,
         dispatched,
@@ -33502,12 +33637,23 @@ function supportedLevelsOfRefusal(message) {
   const levels2 = match[1].split(",").map((level) => level.trim()).filter((level) => level.length > 0);
   return levels2.length === 0 ? null : levels2;
 }
-async function listingFailureBehind(refusal2, settings, signal) {
+async function listingFailureBehind(refusal2, settings, listing, signal, remainingMs) {
   if (refusal2 === null || !isZCodeUnlistedRefusal(refusal2.message) || signal.aborted) return null;
+  if (remainingMs !== void 0 && remainingMs <= 0) return listing.failure(settings.selection.provider) ?? null;
+  const timeoutMs = remainingMs === void 0 ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
+  const bound = new AbortController();
+  const onAbort = () => bound.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = remainingMs === void 0 ? void 0 : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+    const fresh = await readZCodeListing(settings.runner, bound.signal, timeoutMs);
+    listing.correctFailures(fresh);
+    return fresh.failure(settings.selection.provider) ?? null;
   } catch {
-    return null;
+    return signal.aborted ? null : listing.failure(settings.selection.provider) ?? null;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 async function runZCodeAttempt(settings, request) {
@@ -33539,9 +33685,9 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   const { context } = request;
   const listing = await settings.listing();
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
-  const requested = requestedReasoningLevel(options);
+  const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel, earlier) => {
-    const stream2 = new ZCodeStream(settings, context, request.onPromptDelivered, earlier?.stream);
+    const stream2 = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run2 = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -33573,7 +33719,8 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
   const failure = evidence.failure(run);
-  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
+  const remainingMs = options.timeoutMs === void 0 ? void 0 : options.timeoutMs - (Date.now() - stream.startedAt);
+  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true ? null : await listingFailureBehind(failure, settings, listing, request.signal, remainingMs);
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {
     text,

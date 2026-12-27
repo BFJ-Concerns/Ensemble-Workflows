@@ -415,6 +415,7 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     "Invalid token count", "Invalid token count: 9000", "Invalid token in JSON", "Invalid token in JSON at position 4", "Invalid token: unexpected end of input",
     "missing required parameter: api_key", "Invalid parameter api_key", "blocked", "maximum context length is 8192 tokens",
     'The prompt holds "invalid_api_key"', "The prompt holds `Invalid API key`", "Your prompt mentions invalid_api_key, which is not allowed",
+    'Prompt refused: "Missing bearer or basic authentication"', 'Prompt refused: "HTTP 401"', 'Prompt refused: "401 Unauthorized"',
     'Content refused: "x. Invalid API key. y"', 'Prompt refused: "x. Invalid API key. y', 'Prompt refused: "a \\"b\\" c. Invalid API key. d"', "Prompt rejected: invalid_api_key",
     'Prompt refused: `{"error":{"code":"invalid_api_key"}}`', 'Prompt refused: {"error":{"code":"invalid_api_key"}}', 'Prompt refused.\n{"error":{"message":"Invalid API key"}}',
     "Prompt refused: '[{\"error\":{\"type\":\"authentication_error\"}}]'", 'Prompt rejected: ```\n{"code":"invalid_token"}\n```',
@@ -427,12 +428,52 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
         const input = refusalOf(engine, status, said);
         assert.deepEqual(diagnoseAttemptFailure(input), input.failure, `${engine} ${status} ${said}`);
       }
+      // Without a logged or structured HTTP status, the same non-refusal and quoted wordings still keep their kind.
+      const noStatus = evidence({
+        engine,
+        failure: {
+          kind: engine === "agy" ? "agy-turn-error" : engine === "claude" ? "claude-worker-diagnostic" : engine === "opencode" ? "opencode-run-error" : "AppServerRequestError",
+          message: engine === "agy" ? `agy reported a failure in place of an answer: ⚠ ${said}` : said
+        }
+      });
+      assert.deepEqual(diagnoseAttemptFailure(noStatus), noStatus.failure, `${engine} no-status ${said}`);
     }
   }
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
   // A provider's 401 that a gateway hands on under a status of its own.
   for (const [status, kind] of [[500, "authentication-failure"], [404, "agy-turn-error"]] as const) {
     assert.equal(diagnoseAttemptFailure(refusalOf("agy", status, "upstream answered HTTP 401")).kind, kind);
+  }
+  // Notice-only agy 503 refusing a credential is diagnosed from the parsed notice error even when nothing was logged.
+  const noticeOnly503 = evidence({
+    engine: "agy",
+    failure: { kind: "agy-overloaded", message: "agy reported a failure in place of an answer: ⚠ UNAVAILABLE (code 503): API key not valid. Please pass a valid API key." }
+  });
+  assert.equal(diagnoseAttemptFailure(noticeOnly503).kind, "authentication-failure");
+  // Unquoted "Missing bearer or basic authentication" without a structured status still diagnoses as authentication-failure.
+  assert.equal(
+    diagnoseAttemptFailure(evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Missing bearer or basic authentication" } })).kind,
+    "authentication-failure"
+  );
+  // Codex RPC errors without `data` (whose `payload` renders as "undefined") still read the RPC error's own message.
+  for (const [message, expectedKind] of [
+    ["HTTP 401: denied", "authentication-failure"],
+    ["Missing bearer or basic authentication", "authentication-failure"],
+    ["Invalid API key", "authentication-failure"],
+    ['Prompt refused: "HTTP 401"', "AppServerRequestError"],
+    ["Your API key is missing the required permissions for this model", "AppServerRequestError"]
+  ] as const) {
+    const error = appServerErrorFromPayload("turn/start", { code: -32000, message });
+    const input = evidence({
+      engine: "codex",
+      failure: { kind: error.name, message: error.message },
+      appServerDiagnostic: appServerDiagnosticOf(error)
+    });
+    const diagnosed = diagnoseAttemptFailure(input);
+    assert.equal(diagnosed.kind, expectedKind, message);
+    if (expectedKind === "authentication-failure") {
+      assert.deepEqual(classifyAttemptFailure({ ...input, failure: diagnosed }), { class: "availability", rule: "codex.authentication-failure" });
+    }
   }
 });
 
@@ -578,6 +619,65 @@ test("an opencode provider's missing API key advances the chain, while a tool's 
     });
     const failure = diagnoseAttemptFailure(input);
     assert.deepEqual(classifyAttemptFailure({ ...input, failure }), expected);
+  }
+});
+
+/** A failure whose only account of itself is `said`, as each engine's adapter records it. */
+function unstatusedFailure(engine: AttemptFailureEvidence["engine"], said: string): AttemptFailureEvidence {
+  const [kind, introduction] = {
+    codex: ["AppServerRequestError", ""], claude: ["claude-worker-diagnostic", ""],
+    opencode: ["opencode-run-error", "opencode run failed: "], zcode: ["zcode-run-error", "zcode run failed: "],
+    agy: ["agy-turn-error", "agy reported a failure in place of an answer: ⚠ "]
+  }[engine] as [string, string];
+  return evidence({ engine, failure: { kind, message: `${introduction}${said}` } });
+}
+
+const ENGINES = ["codex", "claude", "opencode", "zcode", "agy"] as const;
+
+test("a missing or refused credential an engine reports with no status is an authentication failure, wherever its sentence puts it", () => {
+  for (const said of [
+    // The AI SDK's, on opencode 1.19.6 and zcode 0.17.1, with the names they give their providers.
+    ...["OpenAI", "Anthropic", "Google Generative AI", "Alibaba Cloud (DashScope)", "DeepInfra's API key", "xAI API key"].map((provider) =>
+      `${provider} API key is missing. Pass it using the 'apiKey' parameter or the PROVIDER_API_KEY environment variable.`),
+    "API key is missing", "Gemini API key is missing or not configured", "AI Gateway authentication failed: No authentication provided.",
+    "Provider authentication failed.", "Provider authentication failed (openai): denied", "OAuth2 authentication error",
+    // Claude Code 2.1.358's.
+    "Invalid API key · Please run /login", "Invalid API key · Fix external API key", "AWS authentication failed", "Microsoft Foundry authentication failed · Fix it",
+    // Codex 0.177.1's.
+    "Gateway OAuth authentication failed; check the gateway configuration and credential store.", "stream error: unexpected status 401 Unauthorized",
+    // Statuses in words, and responses passed on inside them, whole or not.
+    "Invalid API key", "Missing API key", "Your access token has expired", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
+    'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}', 'upstream: {"error":{"message":"Invalid API key',
+    '{"errors":["Invalid API key"]}', '{"name":"ProviderAuthError","data":{"message":"Invalid API key"}}', '{"error":{"input":{"message":"x"},"message":"Invalid API key"}}',
+    '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}', "Error code: 401 - {'error': {'message': 'Invalid API key'}}",
+    JSON.stringify({ error: { message: JSON.stringify({ error: { message: "Invalid API key" } }) } }),
+    "Failed to send the prompt: HTTP 401", "Error message: access denied: Invalid API key"
+  ]) {
+    for (const engine of ENGINES) {
+      const input = unstatusedFailure(engine, said);
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(failure.kind, "authentication-failure", `${engine} ${said}`);
+      assert.ok(failure.message.endsWith(input.failure.message));
+      assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
+    }
+    // A status agy's notice gives, with nothing in its log, is only what the notice says.
+    assert.equal(diagnoseAttemptFailure(unstatusedFailure("agy", `request failed (code 400): ${said}`)).kind, "authentication-failure", said);
+  }
+});
+
+test("a credential's refusal that is quoted, or that the sentence places in the prompt, is no refusal without a status either", () => {
+  for (const said of [
+    'Prompt refused: "OpenAI API key is missing"', "Prompt rejected: HTTP 401", "Content blocked: it quotes Invalid API key", "HTTP 401 appears in your prompt", "HTTP 401 Unauthorized appears in your prompt",
+    "The API key is missing the required permissions", "OpenAI API key is missing a scope", 'Prompt refused: {"message":"Invalid API key"}',
+    'Refused: `{"message":"Invalid API key"}`', '{"error":{"message":"bad value","input":"Invalid API key"}}',
+    // What a validation error repeats of the request.
+    '{"error":{"message":"Invalid request","input":{"message":"Invalid API key"}}}', '{"error":{"message":"bad","input":{"error":{"code":"invalid_api_key"}}}}',
+    '{"detail":[{"msg":"Field required","type":"missing","input":[{"message":"Invalid API key"}]}]}', "{'error': {'message': 'bad', 'input': {'message': 'Invalid API key'}}}",
+    'Unknown model "invalid_api_key" for provider "gateway".'
+  ]) {
+    for (const engine of ENGINES) {
+      assert.notEqual(diagnoseAttemptFailure(unstatusedFailure(engine, said)).kind, "authentication-failure", `${engine} ${said}`);
+    }
   }
 });
 

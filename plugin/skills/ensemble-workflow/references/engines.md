@@ -451,7 +451,8 @@ Each worker is one session of Google's Antigravity CLI.
   rate limit that outlasted `agy`'s own retries does the same as
   `agy-rate-limited`, a credential the provider refuses as
   `authentication-failure`, an overloaded provider (a 503 named
-  `UNAVAILABLE`, or `agy`'s own words for high traffic) as `agy-overloaded`, one that answers
+  `UNAVAILABLE`, or, where the notice and the log give no provider error,
+  `agy`'s own words for high traffic) as `agy-overloaded`, one that answers
   with any other server error as `agy-provider-error`, and one `agy` cannot reach as
   `agy-provider-unreachable`. Any other such
   notice fails as `agy-turn-error` and is retried on `agy`, unless its words

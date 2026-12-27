@@ -19,7 +19,7 @@ import type {
   EngineAdapter, EngineAttemptContext, EngineAttemptResult, EngineInvocation, EngineSessionObserver, EngineTurnOptions, EngineWorkerSession
 } from "../../src/engines.js";
 import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
-import type { EngineName, RuntimeEvent, RuntimeOptions } from "../../src/types.js";
+import type { EngineName, RuntimeEvent, RuntimeOptions, RuntimeTransport, TurnResult } from "../../src/types.js";
 
 type Step = (context: EngineAttemptContext) => Promise<EngineAttemptResult>;
 
@@ -289,6 +289,36 @@ test("settings are judged against the engine a fallback chain settles on, and on
   assert.deepEqual(records.at(-1)?.compaction?.unavailable, { prompt: "this provider writes its own summary" });
   assert.deepEqual(sessionEvents.map((event) => event.event === "compaction-unavailable" && [event.engine, event.control]),
     [["claude", "atTokens"], ["claude", "prompt"], ["codex", "prompt"]]);
+});
+
+test("a prompt that Ensemble cannot tell whether Codex will use is said to be in doubt, and the session runs", async (t) => {
+  const reads: Record<string, Pick<RuntimeTransport, "readModelProvider">> = {
+    "Codex names no provider": {},
+    "its configuration cannot be read": { readModelProvider: () => Promise.reject(new Error("config/read failed")) },
+    "it is a built-in provider not known here": { readModelProvider: async (id) => ({ id, name: null, baseUrl: null, remoteCompaction: null }) }
+  };
+  for (const [what, read] of Object.entries(reads)) {
+    const sessionEvents: SessionEventRecord[] = [];
+    const transport: RuntimeTransport = {
+      cwd: "/fake/repo",
+      openThread: async ({ onModelProvider }) => {
+        if (read.readModelProvider !== undefined) onModelProvider?.("someone");
+        return "thread-1";
+      },
+      ...read,
+      runTurn: async () => ({ ...result("one"), threadId: "thread-1" }) as unknown as TurnResult,
+      close: async () => {}
+    };
+    const runtime = new EnsembleRuntime({ transport, cwd: "/fake/repo", defaultMaxAttempts: 1 });
+    t.after(() => runtime.close());
+    runtime.setRunRecorder({
+      recordAttemptStart: async () => {}, recordAttemptEnd: async () => {}, recordAgent: async () => {},
+      recordSessionEvent: async (event: SessionEventRecord) => { sessionEvents.push(event); }
+    } as unknown as RunRecordWriter);
+    const session = runtime.createWorkerSession({ engine: "codex", model: "held-model", compaction: { prompt: "Keep the plan." } });
+    assert.equal(await session.send("a"), "one", what);
+    assert.deepEqual(sessionEvents.map((event) => event.event === "compaction-unavailable" && event.control), ["prompt"], what);
+  }
 });
 
 class CaptureStream extends Writable {

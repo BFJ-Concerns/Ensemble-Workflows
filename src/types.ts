@@ -651,6 +651,16 @@ export interface ThreadStartOptions {
   onModelProvider?: (provider: string) => void;
 }
 
+/** The model provider a Codex thread runs on, as Codex's configuration has it. */
+export interface CodexModelProvider {
+  id: string;
+  /** Null for a provider built into Codex, which its configuration does not name. */
+  name: string | null;
+  baseUrl: string | null;
+  /** The provider's declared `remote_compaction` capability, null where it declares none. */
+  remoteCompaction: string | null;
+}
+
 export interface CodexModelListing {
   model: string;
   isDefault: boolean;
@@ -690,6 +700,8 @@ export interface RuntimeTransport {
    */
   readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;
+  /** What Codex's configuration, as it stands in `cwd`, says of the model provider `id`. */
+  readModelProvider?(id: string, cwd?: string): Promise<CodexModelProvider>;
   runTurn(threadId: string, prompt: string, options: TurnStartOptions): Promise<TurnResult>;
   /** Compacts a thread's conversation, which Codex runs as a turn of its own. */
   compactThread?(threadId: string, options: TurnStartOptions): Promise<TurnResult>;

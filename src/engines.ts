@@ -41,6 +41,7 @@ import {
   defaultOpenCodeConcurrency
 } from "./concurrency-defaults.js";
 
+import { unusedCompactionPrompt } from "./codex-compaction-prompt.js";
 import { compactionNotMade } from "./compaction.js";
 import type { CompactionControl, CompactionGaps, CompactionSettings } from "./compaction.js";
 import type { LeanStartSupport } from "./lean-start.js";
@@ -782,12 +783,11 @@ class CodexWorkerSession implements EngineWorkerSession {
     }
     this.#opening ??= (async () => {
       try {
+        const prompted = this.#options.compaction?.prompt !== undefined;
+        let provider: string | null = null;
         const threadId = await openCodexThread(this.#transport, this.#options, this.#options.cwd,
-          this.#options.compaction?.prompt === undefined ? undefined : (provider) => {
-            if (provider !== OPENAI_PROVIDER) return;
-            try { this.#observer?.onCompactionUnavailable?.("prompt", OPENAI_WRITES_ITS_OWN_SUMMARY); }
-            catch { /* Observability cannot fail a turn. */ }
-          });
+          prompted ? (id) => { provider = id; } : undefined);
+        if (prompted) await this.#judgeCompactionPrompt(provider);
         this.#threadId = threadId;
         if (this.#transportFailure !== undefined) this.#noteLost(this.#transportFailure);
         return threadId;
@@ -796,6 +796,22 @@ class CodexWorkerSession implements EngineWorkerSession {
       }
     })();
     return this.#opening;
+  }
+
+  /**
+   * Says where the session's compaction prompt goes unused on the provider
+   * its thread opened on. Read once the thread is open, as Codex takes a
+   * project's configuration only then.
+   */
+  async #judgeCompactionPrompt(id: string | null): Promise<void> {
+    try {
+      const provider = id === null ? null : await this.#transport.readModelProvider?.(id, this.#options.cwd) ?? null;
+      const unused = unusedCompactionPrompt(provider);
+      if (unused !== null) this.#observer?.onCompactionUnavailable?.("prompt", unused);
+    } catch (error) {
+      this.#observer?.onCompactionUnavailable?.("prompt",
+        `whether Codex uses the prompt is not known, as its configuration could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   async close(): Promise<void> {
@@ -808,15 +824,11 @@ class CodexWorkerSession implements EngineWorkerSession {
   }
 }
 
-/** Codex's id for the provider it reaches OpenAI's own service through. */
-const OPENAI_PROVIDER = "openai";
-const OPENAI_WRITES_ITS_OWN_SUMMARY =
-  "on Codex's own OpenAI provider the service writes the summary, and Codex sends it no prompt; the prompt applies on any other model provider";
-
 /** The compaction settings as Codex's own configuration names them. */
 function codexCompactionOverlay({ atTokens, prompt }: CompactionSettings = {}): Record<string, unknown> {
   return {
-    ...(atTokens !== undefined ? { model_auto_compact_token_limit: atTokens } : {}),
+    // An operator's own scope can have the limit count only what follows the thread's opening context.
+    ...(atTokens !== undefined ? { model_auto_compact_token_limit: atTokens, model_auto_compact_token_limit_scope: "total" } : {}),
     ...(prompt !== undefined ? { compact_prompt: prompt } : {})
   };
 }

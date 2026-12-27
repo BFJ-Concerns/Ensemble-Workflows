@@ -78,7 +78,12 @@ the conversation with the engine's own summary of it:
   gets before the engine compacts it by itself, and the instructions the
   summary is written to, both on `codex` only. `atTokens` can bring
   compaction forward, never put it off past Codex's own limit. `prompt` does
-  not apply on Codex's own OpenAI provider.
+  not apply where the model provider's service writes the summary: Codex's own
+  `openai` and Amazon Bedrock providers, and a configured provider named
+  `OpenAI` or `azure`, at an Azure address, or declared with
+  `remote_compaction = "v2"`. Declaring `"unsupported"` on a configured
+  provider makes it apply. Codex reports no usage for a summary the service
+  writes, so the budget does not count it.
 
 Whatever an engine cannot do is said once on stderr and recorded, and the
 session carries on without it. After a compaction `handle.contextTokens` is

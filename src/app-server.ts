@@ -29,6 +29,7 @@ import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS } from "./retry-promises.js";
 
 import type { CompactionReport } from "./compaction.js";
 import type {
+  CodexModelProvider,
   ContextOccupancy,
   JsonObject,
   RuntimeEvent,
@@ -270,6 +271,11 @@ export class LazyCodexAppServerTransport implements RuntimeTransport {
   async runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
     const transport = await this.#transport();
     return transport.runTurn(threadId, prompt, options);
+  }
+
+  async readModelProvider(id: string, cwd?: string): Promise<CodexModelProvider> {
+    const transport = await this.#transport();
+    return transport.readModelProvider(id, cwd);
   }
 
   async compactThread(threadId: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
@@ -557,6 +563,18 @@ export class CodexAppServerTransport implements RuntimeTransport {
       instructions: typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null,
       projectLeftOut: Array.isArray(layers) && layers.map(asJsonObject).some((layer) =>
         asJsonObject(layer?.name)?.type === "project" && typeof layer?.disabledReason === "string")
+    };
+  }
+
+  async readModelProvider(id: string, cwd = this.cwd): Promise<CodexModelProvider> {
+    const { config } = await this.#readConfiguration({ cwd });
+    const provider = asJsonObject(asJsonObject(config.model_providers)?.[id]);
+    const told = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+    return {
+      id,
+      name: told(provider?.name),
+      baseUrl: told(provider?.base_url),
+      remoteCompaction: told(asJsonObject(provider?.capabilities)?.remote_compaction)
     };
   }
 

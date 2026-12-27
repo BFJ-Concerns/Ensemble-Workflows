@@ -2236,9 +2236,19 @@ await builder.close();
 
   | Engine | `atTokens` | `prompt` | `compact()` | `focus` |
   |---|---|---|---|---|
-  | Codex | Yes, at the latest as the next turn starts. It can bring compaction forward, not put it off past Codex's own limit, about 90% of the model's window | Yes, for automatic and requested compactions, except on Codex's own OpenAI provider, where the service writes the summary | Yes | No: the session's `prompt` applies |
+  | Codex | Yes, at the latest as the next turn starts. It can bring compaction forward, not put it off past Codex's own limit, about 90% of the model's window | Yes, for automatic and requested compactions, except where the model provider's service writes the summary | Yes | No: the session's `prompt` applies |
   | agy | No | No | Yes | Yes |
   | Claude, opencode, zcode | No | No | No | No |
+
+  Codex has the provider's service write the summary, with no prompt of the
+  session's, on its own `openai` and Amazon Bedrock providers, and on a
+  provider of your own named `OpenAI` or `azure`, at an Azure address, or
+  declared with `capabilities = { remote_compaction = "v2" }` in Codex's
+  configuration. Declaring `"unsupported"` there instead makes the `prompt`
+  apply, on a provider of your own. Codex reports no usage for a summary the
+  service writes, so the budget does not count that compaction. Where Ensemble
+  cannot tell which kind a provider is, it says that the `prompt` may go
+  unused.
 
   Asking an engine for something it cannot do never stops the session. The
   run says so once on stderr, records it in the manifest's
@@ -2250,9 +2260,9 @@ await builder.close();
   conversation. It resolves `false` where the engine did not, where the engine
   cannot be asked, and before the session's first turn. A compaction runs as
   one of the session's turns: `send()` throws until it settles, it holds an
-  engine slot, its spend counts towards the budget, the session's `timeoutMs`
-  bounds it, `handle.turns` counts it, and it has an agent record of its own.
-  It is attempted once, whatever `maxAttempts` says. It throws where `send()`
+  engine slot, the spend the engine reports for it counts towards the budget,
+  the session's `timeoutMs` bounds it, `handle.turns` counts it, and it has an
+  agent record of its own. It is attempted once, whatever `maxAttempts` says. It throws where `send()`
   would: while another turn is unsettled, after `close()` and past the budget.
 
   After a compaction `contextTokens` is what the engine says is left, or

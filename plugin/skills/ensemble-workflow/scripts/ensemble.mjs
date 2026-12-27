@@ -26805,6 +26805,10 @@ var LazyCodexAppServerTransport = class {
     const transport = await this.#transport();
     return transport.runTurn(threadId, prompt, options);
   }
+  async readModelProvider(id, cwd) {
+    const transport = await this.#transport();
+    return transport.readModelProvider(id, cwd);
+  }
   async compactThread(threadId, options) {
     const transport = await this.#transport();
     return transport.compactThread(threadId, options);
@@ -27051,6 +27055,17 @@ ${standing}`;
     return {
       instructions: typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null,
       projectLeftOut: Array.isArray(layers) && layers.map(asJsonObject).some((layer) => asJsonObject(layer?.name)?.type === "project" && typeof layer?.disabledReason === "string")
+    };
+  }
+  async readModelProvider(id, cwd = this.cwd) {
+    const { config } = await this.#readConfiguration({ cwd });
+    const provider = asJsonObject(asJsonObject(config.model_providers)?.[id]);
+    const told = (value) => typeof value === "string" && value.length > 0 ? value : null;
+    return {
+      id,
+      name: told(provider?.name),
+      baseUrl: told(provider?.base_url),
+      remoteCompaction: told(asJsonObject(provider?.capabilities)?.remote_compaction)
     };
   }
   async #readConfiguration(params) {
@@ -34736,6 +34751,27 @@ function classifyDescendants(source, region) {
   }
 }
 
+// src/codex-compaction-prompt.ts
+var SERVICE_COMPACTS = /* @__PURE__ */ new Set(["openai", "amazon-bedrock", "amazon-bedrock-runtime"]);
+var PROMPT_IS_SENT = /* @__PURE__ */ new Set(["ollama", "lmstudio"]);
+var AZURE_ADDRESSES = ["openai.azure.", "cognitiveservices.azure.", "aoai.azure.", "azure-api.", "azurefd.", "windows.net/openai"];
+var PROVIDER_DECLARATION = `declare remote_compaction = "unsupported" in the provider's capabilities in Codex's configuration to have the prompt used`;
+function unusedCompactionPrompt(provider) {
+  if (provider === null) return "Codex did not say which model provider the session runs on, so whether it uses the prompt is not known";
+  const { id, name, baseUrl, remoteCompaction } = provider;
+  if (SERVICE_COMPACTS.has(id)) return `the service behind Codex's ${id} provider writes the summary, and Codex sends it no prompt`;
+  if (PROMPT_IS_SENT.has(id) || remoteCompaction === "unsupported") return null;
+  if (remoteCompaction !== null) {
+    return `the ${id} provider is declared to compact by itself (remote_compaction = ${JSON.stringify(remoteCompaction)}), and Codex sends it no prompt`;
+  }
+  if (name === null) return `whether Codex sends its ${id} provider a compaction prompt is not known`;
+  const address = baseUrl?.toLowerCase() ?? "";
+  if (name === "OpenAI" || name.toLowerCase() === "azure" || AZURE_ADDRESSES.some((part) => address.includes(part))) {
+    return `Codex takes the ${id} provider for OpenAI's or Azure's service, by its name or address, and has it write the summary with no prompt; ${PROVIDER_DECLARATION}`;
+  }
+  return null;
+}
+
 // src/engines.ts
 var EngineRegistry = class {
   #engines = /* @__PURE__ */ new Map();
@@ -35024,18 +35060,17 @@ var CodexWorkerSession = class {
     }
     this.#opening ??= (async () => {
       try {
+        const prompted = this.#options.compaction?.prompt !== void 0;
+        let provider = null;
         const threadId = await openCodexThread(
           this.#transport,
           this.#options,
           this.#options.cwd,
-          this.#options.compaction?.prompt === void 0 ? void 0 : (provider) => {
-            if (provider !== OPENAI_PROVIDER) return;
-            try {
-              this.#observer?.onCompactionUnavailable?.("prompt", OPENAI_WRITES_ITS_OWN_SUMMARY);
-            } catch {
-            }
-          }
+          prompted ? (id) => {
+            provider = id;
+          } : void 0
         );
+        if (prompted) await this.#judgeCompactionPrompt(provider);
         this.#threadId = threadId;
         if (this.#transportFailure !== void 0) this.#noteLost(this.#transportFailure);
         return threadId;
@@ -35045,6 +35080,23 @@ var CodexWorkerSession = class {
     })();
     return this.#opening;
   }
+  /**
+   * Says where the session's compaction prompt goes unused on the provider
+   * its thread opened on. Read once the thread is open, as Codex takes a
+   * project's configuration only then.
+   */
+  async #judgeCompactionPrompt(id) {
+    try {
+      const provider = id === null ? null : await this.#transport.readModelProvider?.(id, this.#options.cwd) ?? null;
+      const unused = unusedCompactionPrompt(provider);
+      if (unused !== null) this.#observer?.onCompactionUnavailable?.("prompt", unused);
+    } catch (error) {
+      this.#observer?.onCompactionUnavailable?.(
+        "prompt",
+        `whether Codex uses the prompt is not known, as its configuration could not be read: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
   async close() {
     if (this.#closed) return;
     this.#closed = true;
@@ -35052,11 +35104,10 @@ var CodexWorkerSession = class {
     this.#onClose(this);
   }
 };
-var OPENAI_PROVIDER = "openai";
-var OPENAI_WRITES_ITS_OWN_SUMMARY = "on Codex's own OpenAI provider the service writes the summary, and Codex sends it no prompt; the prompt applies on any other model provider";
 function codexCompactionOverlay({ atTokens, prompt } = {}) {
   return {
-    ...atTokens !== void 0 ? { model_auto_compact_token_limit: atTokens } : {},
+    // An operator's own scope can have the limit count only what follows the thread's opening context.
+    ...atTokens !== void 0 ? { model_auto_compact_token_limit: atTokens, model_auto_compact_token_limit_scope: "total" } : {},
     ...prompt !== void 0 ? { compact_prompt: prompt } : {}
   };
 }

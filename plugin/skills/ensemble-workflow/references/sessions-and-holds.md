@@ -69,21 +69,28 @@ from, and `null` until the engine tells it. `handle.contextWindow` is the size
 of the window on `codex`, `agy` and `zcode`, and `null` elsewhere. Compaction replaces
 the conversation with the engine's own summary of it:
 
-- `await handle.compact(focus?)` compacts the session now, on `codex` and
-  `agy`. It resolves `true` once the engine shows it compacted, and `false`
+- `await handle.compact(focus?)` compacts the session now, on every engine.
+  It resolves `true` once the engine shows it compacted, and `false`
   otherwise. It runs as one of the session's turns, with a budget check, a
   concurrency slot and an agent record of its own, and is attempted once.
-  `focus` says what the summary should keep, on `agy` only.
+  `focus` says what the summary should keep, on every engine but `codex`.
 - `compaction: { atTokens, prompt }` at creation sets how full the context
-  gets before the engine compacts it by itself, and the instructions the
-  summary is written to, both on `codex` only. `atTokens` can bring
-  compaction forward, never put it off past Codex's own limit. `prompt` does
-  not apply where the model provider's service writes the summary: Codex's own
-  `openai` and Amazon Bedrock providers, and a configured provider named
-  `OpenAI` or `azure`, at an Azure address, or declared with
-  `remote_compaction = "v2"`. Declaring `"unsupported"` on a configured
-  provider makes it apply. Codex reports no usage for a summary the service
-  writes, so the budget does not count it.
+  gets before the engine compacts it by itself, and what its summaries are
+  written to, both on `codex`, `claude` and `opencode`. `agy` and `zcode`
+  have no setting for either: compare `handle.contextTokens` and call
+  `compact()`. `atTokens` can bring compaction forward, never put it off past
+  the engine's own limit.
+- `prompt` takes the place of the engine's own instructions on `codex` and
+  opencode 1, and is added to them on `claude` and opencode 2. On `claude` it
+  can be 10,000 characters long, and a `lean` session cannot have one. On
+  `codex` it does not apply where the model provider's service writes the
+  summary: Codex's own `openai` and Amazon Bedrock providers, and a
+  configured provider named `OpenAI` or `azure`, at an Azure address, or
+  declared with `remote_compaction = "v2"`. Declaring `"unsupported"` on a
+  configured provider makes it apply.
+
+The budget does not count what a summary cost on `claude`, or on `codex`
+where the provider's service writes it.
 
 Whatever an engine cannot do is said once on stderr and recorded, and the
 session carries on without it. After a compaction `handle.contextTokens` is

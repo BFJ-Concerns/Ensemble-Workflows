@@ -7,7 +7,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
-import type { CompactionControl, SessionCompaction } from "./compaction.js";
+import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
 import type {
   BackgroundTaskWait,
   ContextOccupancy,
@@ -832,7 +832,6 @@ interface SessionEventEntry {
   at: string;
 }
 
-type CompactionTrigger = "requested" | "automatic";
 
 /** The parts of compaction a script can ask for, as the record names them. */
 const COMPACTION_CONTROL_NAMES: Record<CompactionControl, string> = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };

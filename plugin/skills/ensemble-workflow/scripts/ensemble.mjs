@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path33) {
-      let input = path33;
+    function removeDotSegments(path35) {
+      let input = path35;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path33) {
-      if (path33 === "" || path33[0] === "/") {
-        return removeDotSegments(path33);
+    function removeDotSegmentsRelative(path35) {
+      if (path35 === "" || path35[0] === "/") {
+        return removeDotSegments(path35);
       }
-      const segments = path33.split("/");
+      const segments = path35.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path33 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path33 && path33 !== "/" ? path33 : void 0;
+        const path35 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path35 && path35 !== "/" ? path35 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path32 from "node:path";
+import path34 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
 import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path31 from "node:path";
+import path33 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -17018,6 +17018,23 @@ function object(value) {
 }
 function list(value) {
   return Array.isArray(value) ? value : [];
+}
+function overlay(base, over) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    const existing = merged[key];
+    merged[key] = isObject2(existing) && isObject2(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
+  }
+  return merged;
+}
+function overlayVariants(base, over) {
+  const merged = [...base];
+  for (const variant of over.filter(isObject2)) {
+    const index = merged.findIndex((entry) => object(entry).id === variant.id);
+    if (index < 0) merged.push(variant);
+    else merged[index] = overlay(object(merged[index]), variant);
+  }
+  return merged;
 }
 
 // src/opencode-subagent-sessions.ts
@@ -21888,8 +21905,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path33) {
-    this.#archiveDir = path33;
+  setArchiveDir(path35) {
+    this.#archiveDir = path35;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -21899,16 +21916,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path33) {
+  noteAgentTranscript(id, path35) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path33;
+    record.transcript = path35;
     this.#touch();
   }
-  noteAgentWorktree(id, path33) {
+  noteAgentWorktree(id, path35) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path33;
+    record.worktree = path35;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -22269,8 +22286,8 @@ function refusalMessage(denials, sandbox) {
     const where = denial.probedPath === requirement.path ? "" : ` (probed at ${denial.probedPath})`;
     const who = requirement.owner === "launcher" ? "the launcher" : `the ${requirement.owner} engine`;
     const setting = settingToChange(requirement.location);
-    const access5 = requirement.access === "bind-socket" ? "a directory where Unix socket binding is permitted" : "a writable directory";
-    const remedy = setting === null ? `grant the launching process access to ${verb} this directory; no setting moves it` : `set ${setting} to ${access5}, or grant the launching process access to ${verb} this directory`;
+    const access6 = requirement.access === "bind-socket" ? "a directory where Unix socket binding is permitted" : "a writable directory";
+    const remedy = setting === null ? `grant the launching process access to ${verb} this directory; no setting moves it` : `set ${setting} to ${access6}, or grant the launching process access to ${verb} this directory`;
     return `cannot ${verb} ${requirement.path}${where}, ${who}'s ${requirement.role} (${describeLocation(requirement.location)}): ${denial.code}; ${remedy}`;
   });
   const cause = sandbox === null ? "" : ` \u2014 the launching process runs inside the ${sandbox.name} sandbox (${sandbox.evidence}), and access was denied; ${sandbox.lift}`;
@@ -22409,6 +22426,7 @@ import { createHash as createHash4, randomUUID as randomUUID6 } from "node:crypt
 
 // src/claude-transcript.ts
 import { readFile as readFile10 } from "node:fs/promises";
+import { stripVTControlCharacters } from "node:util";
 
 // src/claude-prompt-cleaning.ts
 var UNSEEN = String.raw`[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]`;
@@ -22552,6 +22570,7 @@ function openingCommand(message) {
 }
 var UNKNOWN_COMMAND_ROW = "Unknown command: ";
 var COMMAND_NAME_ROW = "<command-name>";
+var COMMAND_OUTPUT_ROW = /^<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
 function unrunCommand(entries, mark, command) {
   for (let index = Math.max(0, mark); index < entries.length; index += 1) {
     const entry = entries[index];
@@ -22566,6 +22585,14 @@ function unrunCommand(entries, mark, command) {
   }
   return null;
 }
+function commandOutput(entries, mark) {
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    const content = entry.content ?? entry.message?.content;
+    const output = typeof content === "string" ? COMMAND_OUTPUT_ROW.exec(content)?.[2] : void 0;
+    if (output !== void 0) return stripVTControlCharacters(output).trim();
+  }
+  return null;
+}
 function parseTranscriptText(text) {
   const entries = [];
   for (const line of text.split("\n")) {
@@ -22574,15 +22601,15 @@ function parseTranscriptText(text) {
   }
   return entries;
 }
-async function readTranscript(path33) {
+async function readTranscript(path35) {
   try {
-    return parseTranscriptText(await readFile10(path33, "utf8"));
+    return parseTranscriptText(await readFile10(path35, "utf8"));
   } catch (error) {
-    throw unreadableTranscript(path33, error);
+    throw unreadableTranscript(path35, error);
   }
 }
-function unreadableTranscript(path33, cause) {
-  return new ClaudeTranscriptError(`could not read Claude transcript at ${path33}`, { cause });
+function unreadableTranscript(path35, cause) {
+  return new ClaudeTranscriptError(`could not read Claude transcript at ${path35}`, { cause });
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22707,6 +22734,10 @@ var CallUsage = class {
   }
   get total() {
     return this.#total ?? zeroUsage();
+  }
+  /** What the calls so far held of the conversation has been replaced, so none of them measures it now. */
+  contextReplaced() {
+    this.#latest = null;
   }
   /** The last call's own usage, or null where no call has told its whole. */
   get latest() {
@@ -22850,6 +22881,8 @@ var TurnReplies = class {
 var BLANK = Object.freeze({});
 var TranscriptDigest = class {
   rows = [];
+  /** The compactions of the session's conversation, oldest first. */
+  compactions = [];
   #letGoBefore;
   #usage = new CallUsage();
   #tasks = new BackgroundTasks();
@@ -22874,6 +22907,15 @@ var TranscriptDigest = class {
     if (news !== null && held) this.#taskNews.set(at2, news);
     if (typeof entry.version === "string") this.#version = entry.version;
     this.#noteWorktree(entry);
+    if (entry.type === "system" && entry.subtype === "compact_boundary") {
+      const { trigger, preTokens } = asRecord(entry.compactMetadata) ?? {};
+      this.compactions.push({
+        row: at2,
+        ...trigger === "manual" || trigger === "auto" ? { trigger: trigger === "manual" ? "requested" : "automatic" } : {},
+        tokensBefore: isTokenCount(preTokens) ? preTokens : this.contextTokens
+      });
+      this.#usage.contextReplaced();
+    }
     if (entry.type !== "assistant") return;
     this.#lastAssistantRow = at2;
     this.#model = resolvedModelSince([entry]) ?? this.#model;
@@ -22905,7 +22947,12 @@ var TranscriptDigest = class {
   get usage() {
     return this.#usage.total;
   }
-  /** How many tokens the session's last model call read and wrote: what its context then held. Null before one tells. */
+  /**
+   * How many tokens the session's last model call read and wrote: what its
+   * context then held. Null before one tells, and from a compaction until
+   * the next call: Claude Code's own count of what a compaction left covers
+   * the summary and none of what is sent beside it.
+   */
   get contextTokens() {
     return this.#usage.latest?.totalTokens ?? null;
   }
@@ -22977,7 +23024,7 @@ function keptOf(entry) {
       };
     case "user": {
       const { content } = entry.message ?? {};
-      const message = { content: typeof content !== "string" ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type }) : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) ? content : "" };
+      const message = { content: typeof content !== "string" ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type }) : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) || COMMAND_OUTPUT_ROW.test(content) ? content : "" };
       return {
         type: entry.type,
         message,
@@ -22991,7 +23038,7 @@ function keptOf(entry) {
     case "queue-operation":
       return { type: entry.type, operation: entry.operation, content: entry.content, reason: entry.reason };
     case "system":
-      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW)) ? { type: entry.type, content: entry.content } : BLANK;
+      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW) || COMMAND_OUTPUT_ROW.test(entry.content)) ? { type: entry.type, content: entry.content } : BLANK;
     default:
       return BLANK;
   }
@@ -23151,20 +23198,20 @@ var ClaudeTranscriptFollower = class {
   /** The last line was whole without its newline, and is an entry already. */
   #takenUnended = false;
   /** Read what the file has gained. A missing or unreadable file rejects with `ClaudeTranscriptError`. */
-  async look(path33) {
+  async look(path35) {
     try {
-      const handle = await open(path33, "r");
+      const handle = await open(path35, "r");
       try {
         const file = await handle.stat({ bigint: true });
-        if (path33 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
-        this.#path = path33;
+        if (path35 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
+        this.#path = path35;
         this.#file = file;
-        while (!await this.#readTo(handle, path33, Number(file.size))) this.#restart();
+        while (!await this.#readTo(handle, path35, Number(file.size))) this.#restart();
       } finally {
         await handle.close();
       }
     } catch (error) {
-      throw unreadableTranscript(path33, error);
+      throw unreadableTranscript(path35, error);
     }
     return this.#transcript;
   }
@@ -23189,7 +23236,7 @@ var ClaudeTranscriptFollower = class {
     this.#takenUnended = false;
   }
   /** Read on to `size`. False where the file shows that a line taken as whole was not, so that it has to be read again. */
-  async #readTo(handle, path33, size) {
+  async #readTo(handle, path35, size) {
     if (this.#offset >= size) return true;
     const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, size - this.#offset));
     while (this.#offset < size) {
@@ -23197,7 +23244,7 @@ var ClaudeTranscriptFollower = class {
       if (bytesRead === 0) break;
       const read = chunk.subarray(0, bytesRead);
       this.#offset += bytesRead;
-      this.#transcript.content = { path: path33, bytes: this.#offset };
+      this.#transcript.content = { path: path35, bytes: this.#offset };
       this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
       if (!this.#take(read)) return false;
     }
@@ -23237,6 +23284,47 @@ var ClaudeTranscriptFollower = class {
     return entry !== null;
   }
 };
+
+// src/claude-compaction.ts
+import { writeFile as writeFile6 } from "node:fs/promises";
+import path20 from "node:path";
+var SMALLEST_WINDOW = 1e5;
+var REPLY_RESERVE = 2e4;
+var TRIGGER_MARGIN = 13e3;
+var LONGEST_HOOK_OUTPUT = 1e4;
+var PROMPT_FILE = "compaction-prompt.txt";
+var PROMPT_READ_FILE = "compaction-prompt-read";
+function thresholdVariables(atTokens) {
+  const window = Math.max(SMALLEST_WINDOW, atTokens + REPLY_RESERVE + TRIGGER_MARGIN);
+  const percentage = window > SMALLEST_WINDOW ? 100 : atTokens / (SMALLEST_WINDOW - REPLY_RESERVE) * 100;
+  return {
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window),
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(percentage),
+    // The operator's own switches, which a session that asks for a threshold needs off.
+    DISABLE_AUTO_COMPACT: "0",
+    DISABLE_COMPACT: "0"
+  };
+}
+function claudePromptGap(prompt, lean) {
+  if (lean) return "Claude Code takes it from a hook, and a lean worker's Claude Code runs no hooks";
+  return prompt.length > LONGEST_HOOK_OUTPUT ? `Claude Code takes it from a hook, of whose output it reads ${LONGEST_HOOK_OUTPUT} characters, and this prompt has ${prompt.length}` : null;
+}
+async function arrangeClaudeCompaction({ atTokens, prompt }, directory) {
+  if (prompt !== void 0) await writeFile6(path20.join(directory, PROMPT_FILE), prompt, { mode: 384 });
+  const file = (name) => `'${path20.join(directory, name).replaceAll("'", `'\\''`)}'`;
+  return {
+    env: atTokens === void 0 ? {} : thresholdVariables(atTokens),
+    settings: {
+      ...atTokens === void 0 ? {} : { autoCompactEnabled: true },
+      ...prompt === void 0 ? {} : {
+        hooks: { PreCompact: [{ hooks: [{ type: "command", command: `cat ${file(PROMPT_FILE)} && : > ${file(PROMPT_READ_FILE)}` }] }] }
+      }
+    }
+  };
+}
+function compactionPromptReadFile(directory) {
+  return path20.join(directory, PROMPT_READ_FILE);
+}
 
 // src/claude-tool-surface.ts
 function claudeToolSurfaceProbePrompt(nonce) {
@@ -23555,25 +23643,25 @@ function laterTurnPrompt(parts) {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID as randomUUID5 } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { access as access2, mkdtemp as mkdtemp3, readFile as readFile11, readdir as readdir9, readlink as readlink2, rm as rm6, writeFile as writeFile6 } from "node:fs/promises";
+import { access as access2, mkdtemp as mkdtemp3, readFile as readFile11, readdir as readdir9, readlink as readlink2, rm as rm6, writeFile as writeFile7 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import path22 from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import path23 from "node:path";
+import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
 
 // src/engine-resources.ts
 import { createHash as createHash3 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
-import path21 from "node:path";
+import path22 from "node:path";
 
 // src/engine-environment.ts
-import path20 from "node:path";
+import path21 from "node:path";
 var SANDBOXED_WORKSPACE_VARIABLE = "CLAUDE_CODE_SANDBOXED";
 function launchEnvironment(engine, declared, inherited = process.env) {
   const env = writtenEnvironment(engine, declared, inherited);
   if (engine === "claude") {
     env[SANDBOXED_WORKSPACE_VARIABLE] = "1";
     if (env.CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = path20.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
+      env.CLAUDE_CONFIG_DIR = path21.resolve(env.CLAUDE_CONFIG_DIR.normalize("NFC"));
     }
   }
   return env;
@@ -23595,8 +23683,8 @@ function codexResources(env) {
 function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
-  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path21.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path21.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path22.join(env.worker.PREFIX, "tmp") : "/tmp";
+  const daemon = path22.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -23650,10 +23738,10 @@ function zcodeResources(env) {
   ];
 }
 function claudeConfigDirectory(env, cwd) {
-  return path21.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path21.join(homeOf(env), ".claude")).normalize("NFC"));
+  return path22.resolve(cwd, (env.CLAUDE_CONFIG_DIR || path22.join(homeOf(env), ".claude")).normalize("NFC"));
 }
 function claudeValveDirectory(env) {
-  return path21.resolve(env.TMUX_TMPDIR || "/tmp");
+  return path22.resolve(env.TMUX_TMPDIR || "/tmp");
 }
 function temporaryDirectory(env, cwd) {
   return temporaryLocation(env, cwd);
@@ -23932,7 +24020,7 @@ var ClaudeCliControlPlane = class {
     return (this.#launchValues ?? this.#readEnvironment()).env;
   }
   get #projectsDir() {
-    return this.#declaredProjectsDir ?? path22.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
+    return this.#declaredProjectsDir ?? path23.join(claudeConfigDirectory(this.#env, process.cwd()), "projects");
   }
   /** How the session's process was last placed, or null before the roster has named a pid for it. */
   placementOf(handle) {
@@ -24057,8 +24145,8 @@ var ClaudeCliControlPlane = class {
     }
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
-    const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
-    args.push("--settings", path22.join(settingsDir, "settings.json"));
+    const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv, options.compaction);
+    args.push("--settings", path23.join(settingsDir, "settings.json"));
     let registered = null;
     let candidate = null;
     const dispatch = { result: null };
@@ -24240,15 +24328,13 @@ var ClaudeCliControlPlane = class {
    * in its own mkdtemp directory (0o700 by construction, unguessable name)
    * and the file itself is 0o600.
    */
-  async #writeWorkerSettings(dispatchName, workerEnv, permissionDenyRules, stripEnv) {
+  async #writeWorkerSettings(dispatchName, workerEnv, permissionDenyRules, stripEnv, compaction = {}) {
     const env = {
       ...this.#holdScope !== null ? { [HOLD_SCOPE_ENV]: this.#holdScope } : {},
       ...workerEnv,
-      ...stripEnv,
-      [WORKER_MARKER_VARIABLE]: dispatchName
+      ...stripEnv
     };
     const settings = {
-      env,
       // Ensemble owns placement: cwd is the caller's checkout, or the
       // worktree Ensemble created for isolation. Claude's default background
       // isolation would move edits into a second, hidden worktree instead.
@@ -24259,10 +24345,12 @@ var ClaudeCliControlPlane = class {
     };
     const owner = `${JSON.stringify(await captureProcessOwner(this.#procDir, hostname3()))}
 `;
-    const dir = await mkdtemp3(path22.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
+    const dir = await mkdtemp3(path23.join(temporaryDirectory(process.env, process.cwd()).path, `${SETTINGS_DIR_PREFIX}${dispatchName}-`));
     try {
-      await writeFile6(path22.join(dir, OWNER_FILENAME), owner, { mode: 384 });
-      await writeFile6(path22.join(dir, "settings.json"), `${JSON.stringify(settings)}
+      await writeFile7(path23.join(dir, OWNER_FILENAME), owner, { mode: 384 });
+      const arranged = await arrangeClaudeCompaction(compaction, dir);
+      const written = { env: { ...env, ...arranged.env, [WORKER_MARKER_VARIABLE]: dispatchName }, ...settings, ...arranged.settings };
+      await writeFile7(path23.join(dir, "settings.json"), `${JSON.stringify(written)}
 `, {
         mode: 384
       });
@@ -24271,6 +24359,10 @@ var ClaudeCliControlPlane = class {
       throw error;
     }
     return dir;
+  }
+  async compactionPromptRead(handle) {
+    const settingsDir = this.#settingsDirs.get(handle.sessionId);
+    return settingsDir !== void 0 && await access2(compactionPromptReadFile(settingsDir)).then(() => true, () => false);
   }
   async #removeSettingsDir(dir) {
     await rm6(dir, { recursive: true, force: true }).catch(() => void 0);
@@ -24301,9 +24393,9 @@ var ClaudeCliControlPlane = class {
       if (!entry.isDirectory() || !entry.name.startsWith(SETTINGS_DIR_PREFIX)) {
         continue;
       }
-      const dir = path22.join(root, entry.name);
+      const dir = path23.join(root, entry.name);
       try {
-        const owner = JSON.parse(await readFile11(path22.join(dir, OWNER_FILENAME), "utf8"));
+        const owner = JSON.parse(await readFile11(path23.join(dir, OWNER_FILENAME), "utf8"));
         if (owner !== null && typeof owner === "object" && await judgeOwnerGone(owner, this.#procDir, host) !== null) {
           await this.#removeSettingsDir(dir);
         }
@@ -24348,7 +24440,7 @@ var ClaudeCliControlPlane = class {
       return null;
     }
     for (const dir of projectDirs) {
-      const candidate = path22.join(this.#projectsDir, dir, filename);
+      const candidate = path23.join(this.#projectsDir, dir, filename);
       try {
         await access2(candidate);
         return candidate;
@@ -24373,20 +24465,20 @@ var ClaudeCliControlPlane = class {
     const valve = `ensemble-valve-${handle.id}-${this.#valveCounter}`;
     let socketDir;
     try {
-      socketDir = await mkdtemp3(path22.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+      socketDir = await mkdtemp3(path23.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     } catch (error) {
       const said = error instanceof Error ? error.message : String(error);
       return { submitted: false, reason: `valve socket directory failed: ${boundedEvidence(said)}` };
     }
-    const server = ["-S", path22.join(socketDir, "tmux.sock")];
+    const server = ["-S", path23.join(socketDir, "tmux.sock")];
     let submitAttempted = false;
     try {
-      const payload = path22.join(socketDir, "prompt.txt");
-      const editor = path22.join(socketDir, "editor.cjs");
-      const copied = path22.join(socketDir, "copied");
+      const payload = path23.join(socketDir, "prompt.txt");
+      const editor = path23.join(socketDir, "editor.cjs");
+      const copied = path23.join(socketDir, "copied");
       let sent = message;
       let drafts = /* @__PURE__ */ new Set();
-      const screen = path22.join(socketDir, "screen");
+      const screen = path23.join(socketDir, "screen");
       const record = () => this.#run(this.#tmuxBin, [
         ...server,
         "pipe-pane",
@@ -24394,7 +24486,7 @@ var ClaudeCliControlPlane = class {
         valve,
         tmuxShellCommand(`exec cat >> ${shellQuote(screen)}`)
       ]);
-      await writeFile6(editor, `#!${process.execPath}
+      await writeFile7(editor, `#!${process.execPath}
         const fs = require("node:fs");
         fs.copyFileSync(${JSON.stringify(payload)}, process.argv.at(-1));
         fs.writeFileSync(${JSON.stringify(copied)}, "complete", { mode: 0o600 });
@@ -24440,7 +24532,7 @@ var ClaudeCliControlPlane = class {
             }
           }
           sent = closure.closedInput !== void 0 && options.onInputClosed !== void 0 ? options.onInputClosed(closure.closedInput) : message;
-          await writeFile6(payload, sent, { mode: 384 });
+          await writeFile7(payload, sent, { mode: 384 });
         }
         drafts = new Set((await this.#otherPromptEditors(handle, editor)).map(({ pid }) => pid));
         if (attachment === 1) await record();
@@ -24502,11 +24594,11 @@ var ClaudeCliControlPlane = class {
       await delay(100, signal);
     }
     const deadline = Date.now() + Math.min(PROMPT_REVIEW_TIMEOUT_MS, this.#valveDeliveryTimeoutMs);
-    const review = path22.join(socketDir, "review");
-    const reviewed = path22.join(socketDir, "reviewed");
+    const review = path23.join(socketDir, "review");
+    const reviewed = path23.join(socketDir, "reviewed");
     const openPrompt = async (script) => {
       await rm6(reviewed, { force: true });
-      await writeFile6(editor, `#!${process.execPath}
+      await writeFile7(editor, `#!${process.execPath}
         const fs = require("node:fs");
         ${script}
         fs.writeFileSync(${JSON.stringify(reviewed)}, "complete", { mode: 0o600 });
@@ -24573,7 +24665,7 @@ var ClaudeCliControlPlane = class {
   async #otherPromptEditors(handle, helper) {
     const session = this.#placements.get(handle.sessionId)?.pid;
     const terminal = session === void 0 ? null : await this.#terminalOf(session);
-    const commandOf = async (pid) => (await readFile11(path22.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
+    const commandOf = async (pid) => (await readFile11(path23.join(this.#procDir, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0").join(" ").trim();
     const own = session === void 0 ? "" : await commandOf(session);
     const onTerminal = /* @__PURE__ */ new Set();
     if (session !== void 0 && terminal !== null) {
@@ -24616,7 +24708,7 @@ var ClaudeCliControlPlane = class {
   }
   /** The terminal a process reads, or null where it reads none or cannot be inspected. */
   async #terminalOf(pid) {
-    const input = await readlink2(path22.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
+    const input = await readlink2(path23.join(this.#procDir, String(pid), "fd", "0")).catch(() => "");
     return input.startsWith("/dev/pts/") ? input : null;
   }
   /** End the editors this delivery's Ctrl+G opened; whether none is left. */
@@ -24762,7 +24854,7 @@ var ClaudeCliControlPlane = class {
       if (directory === void 0) return;
       await this.#run(this.#tmuxBin, [
         "-S",
-        path22.join(directory, "tmux.sock"),
+        path23.join(directory, "tmux.sock"),
         "send-keys",
         "-t",
         `ensemble-held-${handle.id}`,
@@ -24786,14 +24878,14 @@ var ClaudeCliControlPlane = class {
     let directory = this.#heldAttachments.get(handle.sessionId);
     const name = `ensemble-held-${handle.id}`;
     if (directory !== void 0) {
-      const alive = await this.#run(this.#tmuxBin, ["-S", path22.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
+      const alive = await this.#run(this.#tmuxBin, ["-S", path23.join(directory, "tmux.sock"), "has-session", "-t", name], signal);
       signal?.throwIfAborted();
       if (alive.ok) return;
       await this.#releaseHeldAttachment(handle);
     }
-    directory = await mkdtemp3(path22.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
+    directory = await mkdtemp3(path23.join(this.#valveSocketRoot, VALVE_DIR_PREFIX));
     this.#heldAttachments.set(handle.sessionId, directory);
-    const server = ["-S", path22.join(directory, "tmux.sock")];
+    const server = ["-S", path23.join(directory, "tmux.sock")];
     try {
       const created = await this.#launch(this.#tmuxBin, [
         ...server,
@@ -24818,7 +24910,7 @@ var ClaudeCliControlPlane = class {
     const directory = this.#heldAttachments.get(handle.sessionId);
     if (directory === void 0) return;
     this.#heldAttachments.delete(handle.sessionId);
-    await this.#run(this.#tmuxBin, ["-S", path22.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
+    await this.#run(this.#tmuxBin, ["-S", path23.join(directory, "tmux.sock"), "kill-server"], AbortSignal.timeout(this.#reclaimTimeoutMs));
     await rm6(directory, { recursive: true, force: true });
   }
   #operationSignal() {
@@ -24978,7 +25070,7 @@ var ClaudeCliControlPlane = class {
       }
       let environ;
       try {
-        environ = await readFile11(path22.join(this.#procDir, entry, "environ"), "utf8");
+        environ = await readFile11(path23.join(this.#procDir, entry, "environ"), "utf8");
       } catch {
         continue;
       }
@@ -25019,9 +25111,9 @@ var ClaudeCliControlPlane = class {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
   }
   async #dispatchExecutable(cwd) {
-    if (this.#claudeBin.includes(path22.sep)) return path22.resolve(cwd, this.#claudeBin);
-    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path22.delimiter)) {
-      const candidate = path22.resolve(cwd, directory, this.#claudeBin);
+    if (this.#claudeBin.includes(path23.sep)) return path23.resolve(cwd, this.#claudeBin);
+    for (const directory of (this.#env.PATH ?? "/usr/bin:/bin").split(path23.delimiter)) {
+      const candidate = path23.resolve(cwd, directory, this.#claudeBin);
       try {
         await access2(candidate);
         return candidate;
@@ -25086,7 +25178,7 @@ function refused(step, result) {
 var [MOVE_ALONG_LINE, MOVE_OFF_LINE, LEND_TERMINAL] = [/\x1b\[\d*[CG]/g, /\x1b\[[\d;]*[ABEFHdf]|\r/g, /\x1b\[\?2004l/g];
 function drawnText(recording) {
   const moved = recording.toString("utf8").replace(MOVE_ALONG_LINE, " ").replace(MOVE_OFF_LINE, "\n").replace(LEND_TERMINAL, TERMINAL_LENT);
-  return stripVTControlCharacters(moved).replace(/ +/g, " ");
+  return stripVTControlCharacters2(moved).replace(/ +/g, " ");
 }
 function promptEditorState(drawn) {
   const line = [...drawn.matchAll(PROMPT_EDITOR_OPEN)].at(-1);
@@ -25139,13 +25231,13 @@ function delay(ms, signal) {
 
 // src/message-texts.ts
 function joinMessageTexts(texts) {
-  let joined = "";
+  let joined2 = "";
   for (const text of texts) {
-    const apart = joined.length === 0 || text.length === 0 || joined.endsWith("\n") || text.startsWith("\n");
-    joined += apart ? text : `
+    const apart = joined2.length === 0 || text.length === 0 || joined2.endsWith("\n") || text.startsWith("\n");
+    joined2 += apart ? text : `
 ${text}`;
   }
-  return joined;
+  return joined2;
 }
 var MessageTexts = class {
   #messages = [];
@@ -25277,6 +25369,10 @@ var ClaudeEngineInvocation = class {
   #blockedRecoveryBound;
   #namePrefix;
   #handle = null;
+  /** How many of the session's compactions have been reported. */
+  #compactionsReported = 0;
+  /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
+  #unprovenCompactionPrompt = false;
   /** Follows the transcript of the session `#handle` names. */
   #follower = new ClaudeTranscriptFollower();
   #resolvedModel = null;
@@ -25328,8 +25424,20 @@ var ClaudeEngineInvocation = class {
       runAttempt: (context) => this.runAttempt(context)
     };
   }
+  /**
+   * Types Claude Code's own `/compact` into the held session, bare or with
+   * what the summary should keep. The transcript shows whether it compacted.
+   */
+  compact(focus) {
+    return {
+      runAttempt: (context) => this.#tracked(this.#runCompaction(context, focus))
+    };
+  }
   runAttempt(context) {
-    const settlement = this.#runAttempt(context).then((result) => this.#withObservedIdentity(result));
+    return this.#tracked(this.#runAttempt(context));
+  }
+  #tracked(attempt) {
+    const settlement = attempt.then((result) => this.#withObservedIdentity(result));
     this.#settlement = settlement;
     return settlement.finally(() => {
       if (this.#usageAtSettlement !== null) {
@@ -25348,32 +25456,21 @@ var ClaudeEngineInvocation = class {
       ...result.resolvedEffort === void 0 && this.#resolvedEffort !== null ? { resolvedEffort: this.#resolvedEffort } : {}
     };
   }
-  async #runAttempt(context) {
-    this.#assertOpen();
-    if (this.#lost !== null) return this.#lostResult();
+  #beginAttempt() {
     this.#reportedUsage = null;
     this.#usageAtSettlement = null;
     this.#waits = [];
     this.#nudges = 0;
     this.#queued = [];
+  }
+  async #runAttempt(context) {
+    this.#assertOpen();
+    if (this.#lost !== null) return this.#lostResult();
+    this.#beginAttempt();
     let fromIndex = this.#multiTurn && this.#handle !== null ? null : 0;
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
-        for (let misses = 0; misses < CLAUDE_ROSTER_ABSENCE_BOUND; misses++) {
-          const status = await this.#controlPlane.poll(this.#handle);
-          this.#assertOpen();
-          if (this.#lost !== null) return this.#lostResult();
-          if (status.present) break;
-          if (misses === CLAUDE_ROSTER_ABSENCE_BOUND - 1) {
-            this.#noteLost({
-              nativeSession: this.#handle.sessionId,
-              reason: CLAUDE_ROSTER_LOSS_REASON,
-              observedAt: Date.now()
-            });
-            return this.#lostResult();
-          }
-          await this.#pollDelay();
-        }
+        if (await this.#foundGone(this.#handle)) return this.#lostResult();
       }
       const previousFailure = context.previousFailure;
       if (this.#refused !== null && this.#handle !== null) {
@@ -25496,6 +25593,94 @@ var ClaudeEngineInvocation = class {
     })();
     await this.#closePromise;
   }
+  /**
+   * Whether the held worker is gone. A send can beat the watch to a
+   * disappearance, so the same three successful absences are confirmed
+   * before the valve or the transcript is touched.
+   */
+  async #foundGone(handle) {
+    for (let misses = 1; ; misses += 1) {
+      const status = await this.#controlPlane.poll(handle);
+      this.#assertOpen();
+      if (this.#lost !== null) return true;
+      if (status.present) return false;
+      if (misses === CLAUDE_ROSTER_ABSENCE_BOUND) {
+        this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
+        return true;
+      }
+      await this.#pollDelay();
+    }
+  }
+  async #runCompaction(context, focus) {
+    this.#assertOpen();
+    if (this.#lost !== null) return this.#lostResult();
+    this.#beginAttempt();
+    const handle = this.#handle;
+    if (handle === null || !this.#nativeLifeObserved) {
+      return compactionNotMade("no message has reached the claude worker, so there is no conversation to compact");
+    }
+    let mark = null;
+    try {
+      if (this.#pending === null) {
+        if (await this.#foundGone(handle)) return this.#lostResult();
+      } else {
+        this.#pending = { ...this.#pending, answersTurn: false };
+        await this.#accountForPending(handle, this.#pending, context).catch((error) => {
+          if (!(error instanceof ClaudeDeliveryError) || this.#pending !== null) throw error;
+        });
+      }
+      this.#refused = null;
+      this.#requireValve(await this.#controlPlane.tmuxAvailable());
+      const before = await this.#readTranscript(handle, context);
+      this.#reportUsage(handle, before.digest, context);
+      mark = before.digest.rows.length;
+      this.#collectFrom(mark);
+      const typed = await this.#controlPlane.steer(handle, focus === void 0 ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
+      if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
+      const { transcript, notMade } = await this.#followCompaction(handle, mark, context);
+      const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
+      return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
+    } catch (error) {
+      const evidence = error instanceof Error && mark !== null ? await this.#tryFailureEvidence(mark, error) : null;
+      if (error instanceof EngineShutdownError) {
+        attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
+        throw error;
+      }
+      if (this.#lost !== null) return this.#lostResult(evidence, mark ?? 0);
+      if (error instanceof ClaudeWorkerError) return failedTurnResult(error, evidence, this.#failureUsageEvent(evidence));
+      throw error;
+    }
+  }
+  /**
+   * Follows a `/compact` typed at `mark` until its command has printed how
+   * it ended, which it does whether or not it compacted, or the session has
+   * come to rest without a word of it. `notMade` says why nothing was.
+   */
+  async #followCompaction(handle, mark, observers) {
+    const deadline = Date.now() + (this.#options.timeoutMs ?? Infinity);
+    let absences = 0;
+    let restingPolls = 0;
+    for (; ; ) {
+      this.#assertOpen();
+      const status = await this.#controlPlane.poll(handle);
+      this.#assertOpen();
+      const transcript = await this.#readTranscript(handle, observers);
+      this.#reportUsage(handle, transcript.digest, observers);
+      const made = transcript.digest.compactions.some(({ row }) => row >= mark);
+      const printed = commandOutput(transcript.digest.rows, mark);
+      restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
+      if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
+        return { transcript, notMade: made ? null : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
+      }
+      absences = status.present ? 0 : absences + 1;
+      if (absences >= CLAUDE_ROSTER_ABSENCE_BOUND) {
+        this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
+        throw new ClaudeWorkerLostError("worker left the roster before completing");
+      }
+      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
+      await this.#pollDelay();
+    }
+  }
   #noteLost(loss) {
     if (!this.#multiTurn || !this.#nativeLifeObserved || this.#closed || this.#lost !== null) return;
     this.#lost = loss;
@@ -25537,6 +25722,7 @@ var ClaudeEngineInvocation = class {
         onLost: (loss) => this.#noteLost(loss)
       } : {},
       ...stripSettings,
+      ...this.#dispatchedCompaction(),
       ...this.#options.lean === true ? { lean: true } : {}
     });
     this.#handle = handle;
@@ -25551,6 +25737,22 @@ var ClaudeEngineInvocation = class {
     this.#assertOpen();
     const transcript = await this.#runToCompletion(handle, 0, observers, opening);
     return this.#buildResult(handle, transcript, 0);
+  }
+  /** The compaction settings the session is dispatched with. A prompt Claude Code would not use is said to be unavailable and left out. */
+  #dispatchedCompaction() {
+    const { compaction, lean } = this.#options;
+    if (compaction === void 0) return {};
+    const gap = compaction.prompt === void 0 ? null : claudePromptGap(compaction.prompt, lean === true);
+    this.#unprovenCompactionPrompt = compaction.prompt !== void 0 && gap === null;
+    if (gap === null) return { compaction };
+    this.#noteCompactionPromptUnused(gap);
+    return compaction.atTokens === void 0 ? {} : { compaction: { atTokens: compaction.atTokens } };
+  }
+  #noteCompactionPromptUnused(reason) {
+    try {
+      this.#sessionObserver?.onCompactionUnavailable?.("prompt", reason);
+    } catch {
+    }
   }
   /**
    * Put the turn's prompt into the held session and collect its reply. The
@@ -26226,7 +26428,8 @@ var ClaudeEngineInvocation = class {
   #firstLifeFailure(handle, message) {
     return handle.launchFailure === void 0 ? new ClaudeFirstLifeTimeoutError(message) : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
-  #buildResult(handle, { digest, content }, collectionMark) {
+  #buildResult(handle, transcript, collectionMark) {
+    const { digest } = transcript;
     const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(digest);
     const text = finalAssistantText(replies, fromIndex) ?? "";
@@ -26237,13 +26440,19 @@ var ClaudeEngineInvocation = class {
     }
     const resolvedModel = resolvedModelSince(replies, fromIndex);
     const resolvedEffort = effortSince(replies, fromIndex);
+    return {
+      ...this.#collectedResult(handle, transcript, text, transcriptPartial(digest, replies, fromIndex)),
+      ...resolvedModel !== null ? { resolvedModel } : {},
+      ...resolvedEffort !== null ? { resolvedEffort } : {}
+    };
+  }
+  /** What an attempt that ran to its end leaves: its text, its spend and the transcript. */
+  #collectedResult(handle, { digest, content }, text, partial = false) {
     const usage2 = this.#unaccountedUsage(handle, digest);
     this.#reportUsage(handle, digest);
     const usageEvent = this.#usageEvent(handle, usage2, usage2);
     return {
       text,
-      ...resolvedModel !== null ? { resolvedModel } : {},
-      ...resolvedEffort !== null ? { resolvedEffort } : {},
       ...this.#waits.length > 0 ? { backgroundWaits: this.#waits.map((wait) => ({ ...wait })) } : {},
       deltaText: text,
       durationMs: null,
@@ -26258,19 +26467,19 @@ var ClaudeEngineInvocation = class {
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
           content,
-          ...transcriptPartial(digest, replies, fromIndex) ? { partial: true } : {}
+          ...partial ? { partial: true } : {}
         }
       ]
     };
   }
   async #readTranscript(handle, observers) {
-    const path33 = await this.#controlPlane.transcriptPath(handle);
-    if (path33 === null) {
+    const path35 = await this.#controlPlane.transcriptPath(handle);
+    if (path35 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await this.#follower.look(path33);
+    const transcript = await this.#follower.look(path35);
     try {
-      observers?.onTranscriptPath?.(path33);
+      observers?.onTranscriptPath?.(path35);
     } catch {
     }
     return transcript;
@@ -26357,7 +26566,17 @@ var ClaudeEngineInvocation = class {
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle, digest, observers) {
-    const { contextTokens } = digest;
+    const { contextTokens, compactions } = digest;
+    if (observers !== void 0) {
+      for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
+        this.#judgeCompactionPrompt(handle);
+        try {
+          observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...trigger === void 0 ? {} : { trigger } });
+        } catch {
+        }
+      }
+      this.#compactionsReported = compactions.length;
+    }
     if (contextTokens !== null) {
       try {
         observers?.onContext?.({ tokens: contextTokens, window: null });
@@ -26384,6 +26603,18 @@ var ClaudeEngineInvocation = class {
       receivedAt: Date.now()
     });
   }
+  /**
+   * Finds out, at the session's first compaction, whether its prompt went
+   * into it. Claude Code runs no hook where the operator's or the
+   * organisation's settings turn hooks off, and says nothing of it.
+   */
+  #judgeCompactionPrompt(handle) {
+    if (!this.#unprovenCompactionPrompt) return;
+    this.#unprovenCompactionPrompt = false;
+    void (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
+      if (!read) this.#noteCompactionPromptUnused("Claude Code compacted the session without running the hook that hands it over, as it does where its settings turn hooks off");
+    });
+  }
   #usageEvent(handle, last, total) {
     if (total.totalTokens === 0) {
       return null;
@@ -26406,6 +26637,7 @@ var ClaudeEngineInvocation = class {
     const handle = this.#handle;
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
+    this.#compactionsReported = 0;
     this.#nativeLifeObserved = false;
     this.#pending = null;
     this.#refused = null;
@@ -26487,6 +26719,7 @@ function turnMessageAfter(turnMessage, failure) {
 
 ${notice}`, turnMessage };
 }
+var COMPACT_COMMAND = "/compact";
 var BLOCKED_NUDGE = "You appear to be waiting for input. Proceed autonomously without asking \u2014 make a reasonable decision, complete the task, and output your final answer.";
 function closedPromptAccount(closedInput) {
   return `Ensemble closed a prompt you were waiting on (Claude Code reported it as waiting for: ${closedInput}), because nobody is present to answer prompts in this session. Nobody refused the action: a tool result saying the user doesn't want to proceed came from that close, not from a person.`;
@@ -28934,22 +29167,22 @@ function asObject(value) {
 // src/agy-strip-preparation.ts
 import { randomUUID as randomUUID9 } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
-import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir10, rm as rm7, writeFile as writeFile7 } from "node:fs/promises";
+import { chmod, mkdir as mkdir7, mkdtemp as mkdtemp4, readdir as readdir10, rm as rm7, writeFile as writeFile8 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import path24 from "node:path";
+import path25 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/agy-conversation-record.ts
 import { readFile as readFile12 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import path23 from "node:path";
+import path24 from "node:path";
 var AGY_USER_REQUEST_BYTES = 192e3;
 function agyHome(env, cwd) {
-  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path23.resolve(cwd, env.HOME) : homedir5();
-  return path23.join(home, ".gemini", "antigravity-cli");
+  const home = env.HOME !== void 0 && env.HOME.length > 0 ? path24.resolve(cwd, env.HOME) : homedir5();
+  return path24.join(home, ".gemini", "antigravity-cli");
 }
 function agyConversationRecordPath(env, cwd, sessionId) {
-  return path23.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  return path24.join(agyHome(env, cwd), "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
 }
 var CUT_MARK = /\n<truncated (\d+) bytes>(?=\n)/g;
 function cutOfUserInput(content) {
@@ -29485,34 +29718,34 @@ var AgyStripPreparer = class {
    * probe's session and a signed-in one.
    */
   async #exclude(excluded, surface, { cwd, customisation }) {
-    const bundled = path24.join(agyHome(this.#options.env, cwd), "builtin", "skills");
+    const bundled = path25.join(agyHome(this.#options.env, cwd), "builtin", "skills");
     const shipped = await readdir10(bundled).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const found = [...surface.skillDirectories.map((directory) => path24.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
+    const found = [...surface.skillDirectories.map((directory) => path25.basename(directory)), ...shipped].filter((name) => !excluded.has(name));
     if (found.length === 0) return;
-    const manifest = path24.join(customisation.directory, ".agents", "skills.json");
+    const manifest = path25.join(customisation.directory, ".agents", "skills.json");
     writeFileSync(`${manifest}.next`, JSON.stringify({ exclude: [...excluded, ...found].sort() }));
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
   async #write(withoutAgents, withoutSkills) {
-    const directory = await mkdtemp4(path24.join(tmpdir(), "ensemble-agy-strip-"));
+    const directory = await mkdtemp4(path25.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID9().slice(0, 8)}`;
     const marker = `${name}-loaded`;
-    const root = path24.join(directory, ".agents");
-    const markerDirectory = withoutAgents ? path24.join(directory, marker) : path24.join(root, "skills", marker);
-    await mkdir7(path24.join(root, "agents"), { recursive: true });
+    const root = path25.join(directory, ".agents");
+    const markerDirectory = withoutAgents ? path25.join(directory, marker) : path25.join(root, "skills", marker);
+    await mkdir7(path25.join(root, "agents"), { recursive: true });
     await mkdir7(markerDirectory, { recursive: true });
-    await writeFile7(path24.join(markerDirectory, "SKILL.md"), frontmatter({
+    await writeFile8(path25.join(markerDirectory, "SKILL.md"), frontmatter({
       name: marker,
       description: "Shows that this directory was loaded.",
       "disable-model-invocation": true
     }));
     if (withoutAgents) {
-      await writeFile7(path24.join(root, "agents", `${name}.md`), frontmatter({
+      await writeFile8(path25.join(root, "agents", `${name}.md`), frontmatter({
         name,
         description: "A worker without subagents.",
         tools: KEPT_TOOLS,
@@ -29521,10 +29754,10 @@ var AgyStripPreparer = class {
       }));
     }
     if (withoutSkills) {
-      const scriptPath = path24.join(directory, "turn-gate.mjs");
+      const scriptPath = path25.join(directory, "turn-gate.mjs");
       const { script, hooks } = gateHook(scriptPath);
-      await writeFile7(scriptPath, script);
-      await writeFile7(path24.join(root, "hooks.json"), hooks);
+      await writeFile8(scriptPath, script);
+      await writeFile8(path25.join(root, "hooks.json"), hooks);
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
@@ -29591,8 +29824,8 @@ ${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}
 }
 async function seal(directory) {
   for (const entry of await readdir10(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) await seal(path24.join(directory, entry.name));
-    else await chmod(path24.join(directory, entry.name), 256);
+    if (entry.isDirectory()) await seal(path25.join(directory, entry.name));
+    else await chmod(path25.join(directory, entry.name), 256);
   }
   await chmod(directory, 320);
 }
@@ -29600,7 +29833,7 @@ async function removeSealed(directory) {
   const unseal = async (at2) => {
     await chmod(at2, 448);
     for (const entry of await readdir10(at2, { withFileTypes: true })) {
-      if (entry.isDirectory()) await unseal(path24.join(at2, entry.name));
+      if (entry.isDirectory()) await unseal(path25.join(at2, entry.name));
     }
   };
   await unseal(directory);
@@ -29764,8 +29997,8 @@ var Scheduler = class {
 
 // src/task-files.ts
 import { createHash as createHash5 } from "node:crypto";
-import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
-import path25 from "node:path";
+import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile9 } from "node:fs/promises";
+import path26 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
 var DIRECTORY_SUFFIX_CHARACTERS = 6;
 var NAME_DIGEST_CHARACTERS = 16;
@@ -29776,7 +30009,7 @@ function taskFileName(digest) {
   return `task-${digest.slice(0, NAME_DIGEST_CHARACTERS)}.md`;
 }
 function taskFilePathOfLength(root = defaultTaskFileRoot()) {
-  return path25.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
+  return path26.join(root, `${DIRECTORY_PREFIX}${"X".repeat(DIRECTORY_SUFFIX_CHARACTERS)}`, taskFileName("0".repeat(NAME_DIGEST_CHARACTERS)));
 }
 var TaskFiles = class {
   #root;
@@ -29800,9 +30033,9 @@ var TaskFiles = class {
   }
   async #writeFile(digest, task) {
     const directory = await this.#ensureDirectory();
-    const file = path25.join(directory, taskFileName(digest));
+    const file = path26.join(directory, taskFileName(digest));
     try {
-      await writeFile8(file, task, { encoding: "utf8", mode: 384 });
+      await writeFile9(file, task, { encoding: "utf8", mode: 384 });
     } catch (error) {
       throw new Error(`the task could not be written to ${file} for the worker to read: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
@@ -29812,7 +30045,7 @@ var TaskFiles = class {
     this.#directory ??= (async () => {
       const root = this.#root();
       try {
-        return await mkdtemp5(path25.join(root, DIRECTORY_PREFIX));
+        return await mkdtemp5(path26.join(root, DIRECTORY_PREFIX));
       } catch (error) {
         throw new Error(`no directory for task files could be made in ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       }
@@ -29846,7 +30079,7 @@ var FOLLOW_UP_SETTLE_MS = 250;
 var STOPPED_TURN_RESTART_MS = 2e3;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
-var COMPACT_COMMAND = "compact";
+var COMPACT_COMMAND2 = "compact";
 var CHECKPOINT_MS = 1e3;
 var CHECKPOINT_POLL_MS = 20;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
@@ -30020,7 +30253,7 @@ var AgyWorker = class _AgyWorker {
     const loaded = Promise.withResolvers();
     let offersCompaction = null;
     const noteCommands = (update) => {
-      if (update.kind === "available_commands_update") offersCompaction = listsCommand(update, COMPACT_COMMAND);
+      if (update.kind === "available_commands_update") offersCompaction = listsCommand(update, COMPACT_COMMAND2);
     };
     let deliver = (update) => {
       noteCommands(update);
@@ -30904,8 +31137,8 @@ var AgyWorkerSession = class {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (worker === null || !this.#opened) return compactionNotMade("no message has reached the agy worker, so there is no conversation to compact");
-        if (worker.offersCompaction === false) return compactionNotMade(`this agy does not offer /${COMPACT_COMMAND} in its sessions`);
-        const message = focus === void 0 ? `/${COMPACT_COMMAND}` : `/${COMPACT_COMMAND} ${focus.trim()}`;
+        if (worker.offersCompaction === false) return compactionNotMade(`this agy does not offer /${COMPACT_COMMAND2} in its sessions`);
+        const message = focus === void 0 ? `/${COMPACT_COMMAND2}` : `/${COMPACT_COMMAND2} ${focus.trim()}`;
         const unsent = unsentOversizedMessage(message);
         if (unsent !== null) return unsent;
         const tokensBefore = worker.contextTokens;
@@ -31186,12 +31419,13 @@ var AgyEngineAdapter = class {
 
 // src/opencode-engine.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID10 } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { open as open3, rm as rm10 } from "node:fs/promises";
 import { constants as constants4, tmpdir as tmpdir3 } from "node:os";
-import path28 from "node:path";
+import path30 from "node:path";
 
 // src/opencode-command-failure.ts
-import { stripVTControlCharacters as stripVTControlCharacters2 } from "node:util";
+import { stripVTControlCharacters as stripVTControlCharacters3 } from "node:util";
 
 // src/streamed-command.ts
 function commandEnding({ exitCode, signal, deadlineExpired }, timeoutMs) {
@@ -31406,7 +31640,7 @@ function openCodeConfigurationFault(stderr) {
   return openingOf(stderr, CONFIGURATION_FAULTS);
 }
 function openingOf(stderr, openings) {
-  const line = stripVTControlCharacters2(stderr).trimStart().split(/\r?\n/, 1)[0].replace(/^Error: /, "");
+  const line = stripVTControlCharacters3(stderr).trimStart().split(/\r?\n/, 1)[0].replace(/^Error: /, "");
   for (const opening of openings) {
     const account = opening.exec(line)?.[0];
     if (account !== void 0) return account;
@@ -31426,9 +31660,9 @@ function openCodeCommandFailure(args, result, timeoutMs, rerunIn) {
 
 // src/opencode-lean-profile.ts
 import { constants as constants3 } from "node:fs";
-import { lstat as lstat2, mkdtemp as mkdtemp6, open as open2, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile9 } from "node:fs/promises";
+import { lstat as lstat2, mkdtemp as mkdtemp6, open as open2, readdir as readdir11, readFile as readFile13, rm as rm9, stat as stat8, symlink, writeFile as writeFile10 } from "node:fs/promises";
 import { hostname as hostname4, tmpdir as tmpdir2 } from "node:os";
-import path26 from "node:path";
+import path27 from "node:path";
 var LEAN_DIRECTORY_PREFIX = "ensemble-opencode-lean-";
 var OWNER_FILENAME2 = "owner.json";
 async function sweepAbandonedOpenCodeProfiles() {
@@ -31441,11 +31675,11 @@ async function sweepAbandonedOpenCodeProfiles() {
   const entries = await readdir11(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith(LEAN_DIRECTORY_PREFIX)) continue;
-    const directory = path26.join(root, entry.name);
+    const directory = path27.join(root, entry.name);
     try {
       const profile = await lstat2(directory);
       if (!profile.isDirectory() || profile.uid !== uid || (profile.mode & 18) !== 0) continue;
-      const recordPath = path26.join(directory, OWNER_FILENAME2);
+      const recordPath = path27.join(directory, OWNER_FILENAME2);
       if (!(await lstat2(recordPath)).isFile()) continue;
       const record = await open2(recordPath, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
       let owner;
@@ -31462,29 +31696,34 @@ async function sweepAbandonedOpenCodeProfiles() {
     }
   }
 }
-async function createOpenCodeLeanProfile(procRoot = "/proc") {
+async function createOpenCodePrivateDirectory() {
   const owner = await captureProcessOwner("/proc", hostname4());
-  const directory = await mkdtemp6(path26.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path26.join(directory, "opencode.json");
-  let unnamed;
-  const close = async () => {
-    await unnamed?.close();
-    unnamed = void 0;
-    await rm9(directory, { recursive: true, force: true });
-  };
+  const directory = await mkdtemp6(path27.join(tmpdir2(), LEAN_DIRECTORY_PREFIX));
+  const close = () => rm9(directory, { recursive: true, force: true });
   try {
-    await writeFile9(path26.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
+    await writeFile10(path27.join(directory, OWNER_FILENAME2), JSON.stringify(owner), { mode: 384 });
   } catch (error) {
     await close();
     throw error;
   }
+  return { directory, close };
+}
+async function createOpenCodeLeanProfile(procRoot = "/proc") {
+  const { directory, close: remove } = await createOpenCodePrivateDirectory();
+  const configFile = path27.join(directory, "opencode.json");
+  let unnamed;
+  const close = async () => {
+    await unnamed?.close();
+    unnamed = void 0;
+    await remove();
+  };
   return {
     directory,
     configFile,
     write: async (settings, credentials) => {
-      await writeFile9(configFile, resolvedConfigText(settings), { mode: 384 });
+      await writeFile10(configFile, resolvedConfigText(settings), { mode: 384 });
       if (!Object.values(credentials).some((value) => isObject2(value) && Object.keys(value).length > 0)) return;
-      unnamed = await writeUnnamed(path26.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
+      unnamed = await writeUnnamed(path27.join(directory, "opencode.jsonc"), resolvedConfigText(credentials), procRoot);
     },
     close
   };
@@ -31549,9 +31788,13 @@ function passedOverAccount(reading) {
   return `opencode could not parse ${files.join(" or ")} and carried on without what is defined there, which can include the model's provider; correct that configuration first`;
 }
 
+// src/opencode-compaction.ts
+import { access as access3, writeFile as writeFile12 } from "node:fs/promises";
+import path29 from "node:path";
+
 // src/opencode-launch-config.ts
-import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
-import path27 from "node:path";
+import { mkdir as mkdir8, writeFile as writeFile11 } from "node:fs/promises";
+import path28 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
 function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
@@ -31655,14 +31898,14 @@ async function prepareOpenCode1Launch(options) {
   }
 }
 async function restoreCommandConfigHome(directory, configHome) {
-  const tools = path27.join(directory, "tools");
+  const tools = path28.join(directory, "tools");
   await mkdir8(tools, { mode: 448 });
-  await writeFile10(path27.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
+  await writeFile11(path28.join(tools, "command-config-home.js"), configHome === void 0 ? "delete process.env.XDG_CONFIG_HOME;\n" : `process.env.XDG_CONFIG_HOME = ${JSON.stringify(configHome)};
 `, { mode: 384 });
-  for (const configured of [directory, path27.join(directory, "opencode")]) {
-    await mkdir8(path27.join(configured, "node_modules"), { recursive: true, mode: 448 });
-    await writeFile10(
-      path27.join(configured, "package-lock.json"),
+  for (const configured of [directory, path28.join(directory, "opencode")]) {
+    await mkdir8(path28.join(configured, "node_modules"), { recursive: true, mode: 448 });
+    await writeFile11(
+      path28.join(configured, "package-lock.json"),
       JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
       { mode: 384 }
     );
@@ -31730,6 +31973,132 @@ function parseConfigContent(text) {
   const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
   const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted) => quoted ?? "");
   return parseObject(uncommented.replace(new RegExp(`(${string})|,(?=\\s*[}\\]])`, "g"), (_match, quoted) => quoted ?? ""));
+}
+
+// src/opencode-compaction.ts
+function modelLimits(model) {
+  const { limit } = object(model);
+  if (!isObject2(limit)) return null;
+  const size = (value) => typeof value === "number" && value > 0 ? value : 0;
+  const input = size(limit.input);
+  return { context: size(limit.context), output: size(limit.output), ...input === 0 ? {} : { input } };
+}
+function splitRoute(providerModel) {
+  const at2 = providerModel.indexOf("/");
+  return { provider: providerModel.slice(0, at2), model: providerModel.slice(at2 + 1) };
+}
+function joined(...instructions) {
+  return instructions.filter((text) => text !== void 0).join("\n\n");
+}
+function openCode1ModelLimits(listing, providerModel) {
+  const lines = listing.split(/\r?\n/);
+  const named = lines.findIndex((line) => line.trim() === providerModel);
+  if (named === -1) return null;
+  const end = lines.indexOf("}", named);
+  return end === -1 ? null : modelLimits(parseObject(lines.slice(named + 1, end + 1).join("\n")));
+}
+async function arrangeOpenCode1Compaction(env, providerModel, { atTokens, prompt, focus }, read) {
+  const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
+  if (injected === null) return { env };
+  let settings = {};
+  let unapplied;
+  if (atTokens !== void 0) {
+    const limits = await read.limits();
+    if (limits === null) unapplied = { atTokens: "opencode did not list the model's own limits, among which its threshold is set" };
+    const { provider, model } = splitRoute(providerModel);
+    const own = limits === null ? 0 : limits.input ?? limits.context - limits.output;
+    settings = limits === null || limits.context > 0 && atTokens >= own ? { compaction: { auto: true } } : {
+      compaction: { auto: true, reserved: 0 },
+      provider: { [provider]: { models: { [model]: { limit: { context: limits.context || atTokens, output: limits.output, input: atTokens } } } } }
+    };
+  }
+  if (prompt !== void 0 || focus !== void 0) {
+    const base = prompt ?? await read.ownPrompt();
+    if (base === void 0) return { env, unapplied: { focus: "opencode did not show the prompt of its own that a focus has to follow" } };
+    const text = joined(base, focus);
+    settings = { ...settings, agent: { compaction: { prompt: text } } };
+  }
+  return {
+    ...unapplied === void 0 ? {} : { unapplied },
+    env: {
+      ...env,
+      ...atTokens === void 0 ? {} : { OPENCODE_DISABLE_AUTOCOMPACT: void 0 },
+      OPENCODE_CONFIG_CONTENT: withSettings(injected, settings)
+    }
+  };
+}
+function withSettings(injected, settings) {
+  const agent = object(object(settings.agent).compaction);
+  const prompt = typeof agent.prompt === "string" ? agent.prompt : void 0;
+  if (prompt === void 0) return JSON.stringify(overlay(injected, settings));
+  const text = JSON.stringify(overlay(injected, { ...settings, agent: { compaction: { prompt: PROMPT_PLACE } } }));
+  return text.replace(JSON.stringify(PROMPT_PLACE), () => JSON.stringify(prompt).replace(/\{(?=(?:env|file):)/g, "\\u007b"));
+}
+var PROMPT_PLACE = "ensemble:compaction-prompt";
+var MODEL_LISTING_MS = 1e4;
+var MODEL_LISTING_POLL_MS = 100;
+async function openCode2ModelLimits(ask, providerModel, cwd) {
+  const { provider, model } = splitRoute(providerModel);
+  const request = `/api/model?${new URLSearchParams({ "location[directory]": cwd })}`;
+  for (const deadline = Date.now() + MODEL_LISTING_MS; ; ) {
+    const answer = await ask(request);
+    if ("failure" in answer) return null;
+    const listed = list(parseObject(answer.stdout)?.data).map(object).find(({ id, providerID }) => id === model && providerID === provider);
+    if (listed !== void 0) return modelLimits(listed);
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, MODEL_LISTING_POLL_MS));
+  }
+}
+async function arrangeOpenCode2Compaction(env, providerModel, { atTokens, prompt, focus }, read) {
+  const injected = env.OPENCODE_CONFIG_CONTENT ? await read.injected() : {};
+  if (injected === null) {
+    const reason = "opencode did not show the configuration in OPENCODE_CONFIG_CONTENT, which the setting has to join";
+    return { env, unapplied: { ...atTokens === void 0 ? {} : { atTokens: reason }, ...prompt === void 0 ? {} : { prompt: reason }, ...focus === void 0 ? {} : { focus: reason } } };
+  }
+  let settings = {};
+  if (atTokens !== void 0) {
+    const limits = await read.limits();
+    const { provider, model } = splitRoute(providerModel);
+    const own = Math.min(...[limits?.input, limits?.context].filter((limit) => limit !== void 0 && limit > 0));
+    settings = atTokens >= own ? { compaction: { auto: true } } : {
+      compaction: { auto: true, background: false, buffer: 0 },
+      providers: { [provider]: { models: { [model]: { limit: { input: atTokens } } } } }
+    };
+  }
+  const arranged = { ...env };
+  if (prompt === void 0 && focus === void 0) {
+    arranged.OPENCODE_CONFIG_CONTENT = resolvedConfigText(overlay(injected, settings));
+    return { env: arranged };
+  }
+  const { directory, close } = await createOpenCodePrivateDirectory();
+  try {
+    const instructed = path29.join(directory, "instructed");
+    await writeFile12(
+      path29.join(directory, "package.json"),
+      JSON.stringify({ name: "ensemble-compaction", version: "1.0.0", type: "module", main: "index.js" }),
+      { mode: 384 }
+    );
+    await writeFile12(path29.join(directory, "index.js"), instructingPlugin(joined(prompt, focus), instructed), { mode: 384 });
+    arranged.OPENCODE_CONFIG_CONTENT = resolvedConfigText(overlay(injected, { ...settings, plugins: [...list(injected.plugins), directory] }));
+    return { env: arranged, instructed: () => access3(instructed).then(() => true, () => false), close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+function instructingPlugin(text, instructed) {
+  return `import { writeFileSync } from "node:fs";
+
+export default {
+  id: "ensemble.compaction",
+  setup: async (host) => {
+    await host.session.hook("compaction", (request) => {
+      request.system.push({ type: "text", text: ${JSON.stringify(text)} });
+      writeFileSync(${JSON.stringify(instructed)}, "");
+    });
+  }
+};
+`;
 }
 
 // src/opencode-2-launch-config.ts
@@ -31836,6 +32205,11 @@ async function prepareOpenCode2Launch(options) {
 function ownConfigs(documents) {
   return documents.filter((entry) => entry.integrationID === void 0).map((entry) => object(entry.info));
 }
+async function readInjectedConfig(cwd, answer) {
+  const read = await answer(["--standalone", "api", "get", configurationRequest(cwd)]);
+  const entries = "failure" in read ? null : parseList(read.stdout);
+  return entries === null ? null : injectedConfig(entries.filter(isObject2).filter((entry) => entry.type === "document"));
+}
 function injectedConfig(documents) {
   return object(documents.find((entry) => entry.path === void 0 && entry.integrationID === void 0)?.info);
 }
@@ -31845,23 +32219,6 @@ function disabledAgents(configs, resolved) {
 }
 function mergeProviders(documents) {
   return documents.reduce((merged, providers) => overlay(merged, providers), {});
-}
-function overlay(base, over) {
-  const merged = { ...base };
-  for (const [key, value] of Object.entries(over)) {
-    const existing = merged[key];
-    merged[key] = isObject2(existing) && isObject2(value) ? overlay(existing, value) : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
-  }
-  return merged;
-}
-function overlayVariants(base, over) {
-  const merged = [...base];
-  for (const variant of over.filter(isObject2)) {
-    const index = merged.findIndex((entry) => object(entry).id === variant.id);
-    if (index < 0) merged.push(variant);
-    else merged[index] = overlay(object(merged[index]), variant);
-  }
-  return merged;
 }
 function carriesContext(config) {
   return list(config.instructions).length > 0 || list(config.skills).length > 0 || Object.values(object(object(config.mcp).servers)).some((server) => object(server).disabled !== true) || Object.values(object(config.agents)).some((agent) => typeof object(agent).system === "string");
@@ -31908,6 +32265,24 @@ var OPENCODE_1 = {
   ],
   exportArguments: (sessionId) => ["export", sessionId],
   subagentSessions: openCode1SubagentSessions,
+  serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
+  async modelLimits({ providerModel, run }) {
+    const listed = await run(["models", splitRoute(providerModel).provider, "--verbose"]);
+    return "failure" in listed ? null : openCode1ModelLimits(listed.stdout, providerModel);
+  },
+  arrangeCompaction: (env, compaction, { providerModel, run }, limits) => arrangeOpenCode1Compaction(env, providerModel, compaction, {
+    limits,
+    async ownPrompt() {
+      const agent = await run(["debug", "agent", "compaction"]);
+      const prompt = "failure" in agent ? void 0 : parseObject(agent.stdout)?.prompt;
+      return typeof prompt === "string" ? prompt : void 0;
+    }
+  }),
+  async compactSession(sessionId, providerModel, ask) {
+    const { provider, model } = splitRoute(providerModel);
+    const answer = await ask(`/session/${sessionId}/summarize`, { body: { providerID: provider, modelID: model } });
+    return "failure" in answer ? answer.failure : null;
+  },
   prepareLaunch: prepareOpenCode1Launch
 };
 var OPENCODE_2 = {
@@ -31925,6 +32300,15 @@ var OPENCODE_2 = {
     ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0"],
+  modelLimits: ({ providerModel, cwd, converse }) => converse((ask) => openCode2ModelLimits(ask, providerModel, cwd)),
+  arrangeCompaction: (env, compaction, { providerModel, cwd, run }, limits) => arrangeOpenCode2Compaction(env, providerModel, compaction, { limits, injected: () => readInjectedConfig(cwd, run) }),
+  async compactSession(sessionId, _providerModel, ask) {
+    const queued = await ask(`/api/session/${sessionId}/compact`, { body: {} });
+    if ("failure" in queued) return queued.failure;
+    const settled = await ask(`/api/experimental/session/${sessionId}/wait`, { body: {} });
+    return "failure" in settled ? settled.failure : null;
+  },
   apiArguments: (request) => ["--standalone", "api", "get", request],
   readPassedOver,
   subagentSessions: openCode2SubagentSessions,
@@ -31964,6 +32348,8 @@ var OpenCodeCliRunner = class {
   #release;
   #releaseLookup = Promise.resolve();
   #profileSweep;
+  /** The limits read so far, by the model and what else decides them. */
+  #modelLimits = /* @__PURE__ */ new Map();
   #retryPromiseSilenceTimeoutMs;
   constructor(bin = "opencode", options = {}) {
     this.#bin = bin;
@@ -31990,16 +32376,7 @@ var OpenCodeCliRunner = class {
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
       const env = this.#env;
-      const launch = await release.prepareLaunch({
-        env,
-        strip: options.strip ?? [],
-        lean: options.lean === true,
-        providerModel,
-        cwd,
-        // Run by hand, only a command under the worker's own environment meets the same configuration.
-        run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0),
-        serve: (request, asked) => this.#withServer(cwd, options, asked, (get) => get(request))
-      });
+      const launch = await this.#launch(release, env, options, options.compaction);
       try {
         const result = await runStreamedCommand({
           label: "opencode run",
@@ -32027,6 +32404,7 @@ var OpenCodeCliRunner = class {
         });
         const stopped = signal?.aborted === true || wasStopped(result);
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
+        Object.assign(result, await compactionOutcome(launch));
         const { openTurns } = release;
         if (openTurns === void 0 || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
         if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
@@ -32044,6 +32422,84 @@ var OpenCodeCliRunner = class {
       this.#forgetRelease();
       throw error;
     }
+  }
+  /** What a worker's command is launched with: its strip or lean start, and over that what is asked of compaction. The caller closes it. */
+  async #launch(release, env, options, compaction) {
+    const { cwd, providerModel } = options;
+    const answer = (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0);
+    const launch = await release.prepareLaunch({
+      env,
+      strip: options.strip ?? [],
+      lean: options.lean === true,
+      providerModel,
+      cwd,
+      run: answer,
+      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+    });
+    if (compaction === void 0) return launch;
+    try {
+      const inquiry = {
+        providerModel,
+        cwd,
+        run: (command) => answer(command, launch.env),
+        converse: async (converse) => {
+          const learnt = await this.#withServer(release, cwd, options, launch.env, async (ask) => ({ learnt: await converse(ask) }));
+          return "failure" in learnt ? null : learnt.learnt;
+        }
+      };
+      const arranged = await release.arrangeCompaction(launch.env, compaction, inquiry, async () => {
+        const key = JSON.stringify([providerModel, cwd, options.lean === true]);
+        const limits = this.#modelLimits.get(key) ?? await release.modelLimits(inquiry);
+        if (limits !== null) this.#modelLimits.set(key, limits);
+        return limits;
+      });
+      return {
+        ...arranged,
+        close: async () => {
+          await arranged.close?.().catch(() => void 0);
+          await launch.close?.();
+        }
+      };
+    } catch (error) {
+      await launch.close?.().catch(() => void 0);
+      throw error;
+    }
+  }
+  compactSession(options) {
+    return untilDispatched(async (dispatched) => {
+      const { cwd, providerModel, sessionId, signal } = options;
+      this.#profileSweep ??= sweepAbandonedOpenCodeProfiles();
+      await this.#profileSweep;
+      const release = await this.#installedRelease(cwd, options);
+      const launch = await this.#launch(release, this.#env, options, { prompt: options.compaction?.prompt, focus: options.focus });
+      const startedAt = Date.now();
+      const expiry = options.timeoutMs === void 0 ? void 0 : startedAt + options.timeoutMs;
+      try {
+        const unfocused = launch.unapplied?.focus;
+        if (unfocused !== void 0) return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0 };
+        dispatched();
+        const answered = await this.#withServer(
+          release,
+          cwd,
+          options,
+          launch.env,
+          async (ask) => ({ prevented: await release.compactSession(sessionId, providerModel, ask) }),
+          { timeoutMs: options.timeoutMs }
+        );
+        const failure = "failure" in answered ? answered.failure : answered.prevented;
+        const deadlineExpired = failure !== null && expiry !== void 0 && Date.now() >= expiry;
+        return {
+          failure,
+          deadlineExpired,
+          durationMs: Date.now() - startedAt,
+          // The session may still hold the request, or a summary cut short.
+          ...release.openTurns !== void 0 && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered) ? { turnLeftOpen: true } : {},
+          ...await compactionOutcome(launch)
+        };
+      } finally {
+        await launch.close?.().catch(() => void 0);
+      }
+    });
   }
   /**
    * An update to another major release during a long workflow fails its workers
@@ -32091,7 +32547,7 @@ var OpenCodeCliRunner = class {
         return await release.subagentSessions(sessionId, (request) => this.#answer(apiArguments(request), cwd, supervision, this.#env, void 0).catch((error) => ({ failure: messageOf3(error) })));
       }
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      const answered = await this.#withServer(cwd, supervision, env, async (get) => {
+      const answered = await this.#withServer(release, cwd, supervision, env, async (get) => {
         read = await release.subagentSessions(sessionId, get);
         return read;
       });
@@ -32181,20 +32637,20 @@ var OpenCodeCliRunner = class {
     return result.exitCode === 0 && result.deadlineExpired !== true ? { stdout: result.stdout, stderr: result.stderr } : { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS, rerunIn) };
   }
   /**
-   * What `converse` learns from an opencode 1 server, started for it and ended
+   * What `converse` learns from an opencode server, started for it and ended
    * after it, or how the server failed. The server listens on this machine
    * alone, behind a password made for it that only its environment and the
    * requests carry.
    */
-  async #withServer(cwd, supervision, env, converse) {
-    const username = "ensemble";
+  async #withServer(release, cwd, supervision, env, converse, { timeoutMs } = { timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS }) {
+    const username = "opencode";
     const password = randomBytes2(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     const ended = new AbortController();
     let printed = "";
     let learnt;
-    const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
+    const args = [...release.serveArguments];
     const result = await runStreamedCommand({
       label: "opencode serve",
       file: this.#bin,
@@ -32202,7 +32658,7 @@ var OpenCodeCliRunner = class {
       cwd,
       env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
       commands: this.#commands,
-      timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal: supervision.signal,
       finished: finished.signal,
@@ -32211,22 +32667,47 @@ var OpenCodeCliRunner = class {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === void 0 || learnt !== void 0) return;
-        learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal }).then(async (response) => response.ok ? { stdout: await response.text() } : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
+        learnt = converse((request, send) => askServer(new URL(request, url), headers, ended.signal, send?.body).then(({ status, body }) => status >= 200 && status < 300 ? { stdout: body } : { failure: `\`opencode serve\` answered ${request} with HTTP ${status}` }).catch(() => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` }))).finally(() => finished.abort());
       }
     }).finally(async () => {
       ended.abort();
       await learnt?.catch(() => void 0);
     });
     if (learnt === void 0 || result.deadlineExpired === true) {
-      return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
+      return { failure: openCodeCommandFailure(args, result, timeoutMs ?? OPENCODE_COMMAND_TIMEOUT_MS) };
     }
     return learnt;
   }
 };
+async function compactionOutcome({ unapplied, instructed }) {
+  return {
+    ...unapplied === void 0 ? {} : { compactionUnapplied: unapplied },
+    ...instructed === void 0 ? {} : { compactionInstructed: await instructed() }
+  };
+}
+function askServer(url, headers, signal, body) {
+  return new Promise((resolve, reject) => {
+    const asked = httpRequest(url, {
+      signal,
+      method: body === void 0 ? "GET" : "POST",
+      headers: { ...headers, ...body === void 0 ? {} : { "content-type": "application/json" } }
+    }, (response) => {
+      let text = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        text += chunk;
+      });
+      response.on("end", () => resolve({ status: response.statusCode ?? 0, body: text }));
+      response.on("error", reject);
+    });
+    asked.on("error", reject);
+    asked.end(body === void 0 ? void 0 : JSON.stringify(body));
+  });
+}
 var OutputFileError = class extends Error {
 };
 async function openUnnamedFile() {
-  const name = path28.join(tmpdir3(), `ensemble-opencode-output-${randomUUID10()}`);
+  const name = path30.join(tmpdir3(), `ensemble-opencode-output-${randomUUID10()}`);
   const file = await open3(name, "wx+", 384);
   try {
     await rm10(name);
@@ -32273,9 +32754,12 @@ var OpenCodeEngineInvocation = class {
     this.#onClose = options.onClose;
   }
   runAttempt(context) {
+    return this.#tracked((onCommandStop) => this.#runAttempt(context, onCommandStop));
+  }
+  #tracked(attempt) {
     const stops = [];
     const startedAt = Date.now();
-    const settlement = this.#runAttempt(context, (stop) => stops.push(stop)).then(
+    const settlement = attempt((stop) => stops.push(stop)).then(
       (result) => ({ ...result, diagnostics: { ...result.diagnostics, ...unestablishedStopDiagnostics(stops) } }),
       (error) => {
         if (error instanceof Error && stops.some((stop) => stop.attemptAccount !== null)) {
@@ -32300,6 +32784,105 @@ var OpenCodeEngineInvocation = class {
         this.#settlement = null;
       }
     });
+  }
+  /** Runs one compaction of the held worker's session as an attempt. */
+  compactSession(context, focus) {
+    return this.#tracked((onCommandStop) => this.#compactSession(context, focus, onCommandStop));
+  }
+  /**
+   * Has opencode compact the session. What the session gained by it, the
+   * summary's own spend included, is told from its exports before and after.
+   */
+  async #compactSession(context, focus, onCommandStop) {
+    const sessionId = this.#turn?.sessionId ?? null;
+    if (sessionId === null || this.#runner.compactSession === void 0) {
+      return compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact");
+    }
+    this.#reportedUsage = null;
+    const before = await this.#sessionBefore(sessionId, onCommandStop);
+    if ("unsent" in before) return before.unsent;
+    if (before.session === null) return compactionNotMade(`opencode's export of the session ${sessionId} could not be read, so a compaction of it would not be seen`);
+    context.onIdentity?.({ resolvedModel: this.#providerModel, resolvedEffort: null });
+    const { compaction, strip, lean, timeoutMs } = this.#options;
+    const asked = await this.#runner.compactSession({
+      sessionId,
+      cwd: this.#cwd,
+      providerModel: this.#providerModel,
+      signal: this.#abortController.signal,
+      onCommandStop,
+      ...focus === void 0 ? {} : { focus },
+      ...compaction === void 0 ? {} : { compaction },
+      ...strip === void 0 ? {} : { strip },
+      ...lean === true ? { lean } : {},
+      ...timeoutMs === void 0 ? {} : { timeoutMs }
+    });
+    if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
+    if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
+    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
+    const added = session === null ? null : exportSince(session, before.session);
+    const usage2 = added === null ? { breakdown: null, cost: null } : usageFromExport(added, { breakdown: null, cost: null });
+    if (usage2.breakdown !== null) {
+      const event = this.#reportUsage(sessionId, usage2.breakdown, usage2.cost);
+      if (event !== null) context.onUsage?.(event);
+    }
+    const exportEvent = added === null ? null : { type: "session/export", data: added };
+    if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
+    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null);
+    const result = {
+      text: "",
+      resolvedModel: this.#providerModel,
+      deltaText: "",
+      durationMs: asked.durationMs,
+      firstDeltaMs: null,
+      items: {},
+      ...this.#attemptEvidence({ events: [], sessionId }, exportEvent, sessionId, usage2, { events: [] }, made),
+      diagnostics: { opencode: { session_export: diagnostic } }
+    };
+    if (made) return result;
+    if (asked.deadlineExpired) {
+      throw attachFailedTurnResult(new TurnTimeoutError(`opencode did not compact the session within ${timeoutMs}ms`, {
+        kind: "turn",
+        timeoutMs: timeoutMs ?? 0,
+        threadId: sessionId
+      }), result);
+    }
+    const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
+    return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure };
+  }
+  /**
+   * Reports the compactions among the messages a session `added`, which only
+   * its export shows, with how full its context was at the call before each.
+   * The call after the last, where there was one, measures it since.
+   */
+  #noteCompactions(added, context, outcome, occupied) {
+    const turn = this.#turn;
+    if (turn === void 0) return { made: false, failure: null };
+    for (const [control, reason] of Object.entries(outcome.compactionUnapplied ?? {})) turn.compactionUnavailable(control, reason);
+    let made = false;
+    let failure = null;
+    let tokens = occupied;
+    for (const message of messagesOf(added)) {
+      const fields = messageFields(message);
+      const summary = compactionOf(fields);
+      if (summary === null) {
+        if ((fields.role ?? fields.type) === "assistant") tokens = occupancyOf(fields.tokens)?.tokens ?? tokens;
+      } else if (summary.error !== null) {
+        failure = summary.error;
+      } else if (summary.made) {
+        made = true;
+        context.onCompacted?.({ nativeSession: turn.sessionId, tokensBefore: tokens, tokensAfter: null, ...summary.trigger });
+        tokens = null;
+      }
+    }
+    if (made) {
+      turn.occupancy.tokens = tokens;
+      if (tokens !== null) context.onContext?.({ tokens, window: null });
+      if (outcome.compactionInstructed === false && this.#options.compaction?.prompt !== void 0) {
+        turn.compactionUnavailable("prompt", "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins");
+      }
+    }
+    return { made, failure };
   }
   async #runAttempt(context, onCommandStop) {
     this.#reportedUsage = null;
@@ -32340,10 +32923,14 @@ var OpenCodeEngineInvocation = class {
       if (streamEvents.length > previousCount) {
         reportUsage(streamSessionId ?? syntheticSessionId, usageFromStream(streamEvents));
         const occupancy = contextFromSteps(streamEvents.slice(previousCount));
-        if (occupancy !== null) context.onContext?.(occupancy);
+        if (occupancy !== null) {
+          if (this.#turn !== void 0) this.#turn.occupancy.tokens = occupancy.tokens;
+          context.onContext?.(occupancy);
+        }
       }
     };
     const continued = this.#turn?.sessionId ?? null;
+    const occupied = this.#turn?.occupancy.tokens ?? null;
     const before = continued === null ? null : await this.#sessionBefore(continued, onCommandStop);
     if (before !== null && "unsent" in before) return before.unsent;
     const run = await this.#runner.run({
@@ -32353,6 +32940,7 @@ var OpenCodeEngineInvocation = class {
       ...continued === null ? {} : { sessionId: continued },
       ...this.#options.strip === void 0 ? {} : { strip: this.#options.strip },
       ...this.#options.lean === true ? { lean: true } : {},
+      ...this.#options.compaction === void 0 ? {} : { compaction: this.#options.compaction },
       ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
       ...this.#options.effort !== void 0 ? { variant: this.#options.effort } : {},
       ...context.onLiveEvidence !== void 0 ? { onFirstData: context.onLiveEvidence } : {},
@@ -32459,6 +33047,7 @@ var OpenCodeEngineInvocation = class {
         }
       }
     }
+    this.#noteCompactions(exportData, context, run, occupied);
     if (this.#abortController.signal.aborted) {
       throw this.#cancellation(run, parsedRun, sessionId, streamUsage, subagents);
     }
@@ -32470,7 +33059,7 @@ var OpenCodeEngineInvocation = class {
     let answer;
     let messages;
     if (exportedText.length > 0) {
-      messages = session.filter(({ fields }) => fields.summary !== true);
+      messages = turnMessages(session);
       answer = answerText(messages);
       const sessionText = joinMessageTexts(session.map(({ text }) => text));
       written = streamedText.startsWith(sessionText) ? streamedText : sessionText;
@@ -32895,6 +33484,17 @@ function costSince(cost, before) {
   const total = numberValue(cost);
   return total === null ? null : total - (numberValue(before) ?? 0);
 }
+function compactionOf(fields) {
+  const own = fields.type === "compaction";
+  if (!own && !(fields.role === "assistant" && fields.summary === true)) return null;
+  const error = object(fields.error);
+  const message = [error.message, object(error.data).message, error.name].find((text) => typeof text === "string");
+  return {
+    made: own ? fields.status === "completed" : fields.finish !== void 0,
+    error: fields.error === void 0 ? null : message ?? "it gave no reason",
+    trigger: fields.reason === "manual" ? { trigger: "requested" } : fields.reason === "auto" ? { trigger: "automatic" } : {}
+  };
+}
 function assistantMessages(exportData) {
   return messagesOf(exportData).flatMap((message) => {
     const fields = messageFields(message);
@@ -32919,6 +33519,13 @@ function withStreamed(exported, streamed) {
     if (stored.finish === void 0 || errorFromEvent(stored.fields)?.type === "aborted") stored.finish = shown.finish ?? stored.finish;
   }
   return session;
+}
+function turnMessages(session) {
+  const over = session.findIndex(({ fields }, at2) => {
+    const last = fields.summary === true ? session[at2 - 1] : void 0;
+    return last !== void 0 && last.fields.summary !== true && last.finish === "stop" && last.text.trim().length > 0;
+  });
+  return (over === -1 ? session : session.slice(0, over)).filter(({ fields }) => fields.summary !== true);
 }
 function answerText(messages) {
   const last = messages.findLast(({ text, finish }) => finish !== "stop" || text.trim().length > 0);
@@ -33007,7 +33614,10 @@ function usageFromStream(events) {
 }
 function contextFromSteps(events) {
   const step = events.findLast((event) => isRecord2(event) && event.type === "step_finish" && isWholeTokenAccount(object(event.part).tokens));
-  const usage2 = step === void 0 ? null : aggregateOpenCodeUsage([object(step.part).tokens]);
+  return step === void 0 ? null : occupancyOf(object(object(step).part).tokens);
+}
+function occupancyOf(tokens) {
+  const usage2 = isWholeTokenAccount(tokens) ? aggregateOpenCodeUsage([tokens]) : null;
   return usage2 === null || usage2.totalTokens === 0 ? null : { tokens: usage2.totalTokens, window: null };
 }
 function writtenText(exportData) {
@@ -33290,7 +33900,8 @@ var OpenCodeWorkerSession = class {
     leftOpen: false,
     lost: null,
     subagents: /* @__PURE__ */ new Map(),
-    usageEvents: { made: 0 }
+    usageEvents: { made: 0 },
+    occupancy: { tokens: null }
   };
   #current = null;
   #closing = null;
@@ -33298,10 +33909,28 @@ var OpenCodeWorkerSession = class {
     this.#settings = settings;
   }
   beginTurn(prompt, { schema }) {
-    const turn = new HeldTurn(this.#state, prompt, schema, (loss) => this.#noteLost(loss));
-    return { runAttempt: (context) => this.#runAttempt(turn, context) };
+    const turn = this.#turn(prompt, schema);
+    return { runAttempt: (context) => this.#runAttempt(turn, (invocation) => invocation.runAttempt(context)) };
   }
-  async #runAttempt(turn, context) {
+  /** opencode compacts a session at a request to its server, and by no command of its own. */
+  compact(focus) {
+    const turn = this.#turn("", void 0);
+    return {
+      runAttempt: async (context) => this.#state.lost === null && !this.#state.opened ? compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact") : this.#runAttempt(turn, (invocation) => invocation.compactSession(context, focus))
+    };
+  }
+  #turn(prompt, schema) {
+    return new HeldTurn(this.#state, prompt, schema, {
+      lost: (loss) => this.#noteLost(loss),
+      compactionUnavailable: (control, reason) => {
+        try {
+          this.#settings.observer.onCompactionUnavailable?.(control, reason);
+        } catch {
+        }
+      }
+    });
+  }
+  async #runAttempt(turn, attempt) {
     if (this.#state.lost !== null) {
       return {
         text: "",
@@ -33326,7 +33955,7 @@ var OpenCodeWorkerSession = class {
     });
     this.#current = invocation;
     try {
-      return await invocation.runAttempt(context);
+      return await attempt(invocation);
     } finally {
       this.#current = null;
     }
@@ -33367,16 +33996,16 @@ var HeldTurn = class {
   #state;
   #prompt;
   #schema;
-  #onLost;
+  #report;
   /** The prompts the session held as the turn began; null where they could not be read, undefined before the first attempt. */
   #heldBefore;
   /** A run of this turn has been seen at work. */
   #seenAtWork = false;
-  constructor(state, prompt, schema, onLost) {
+  constructor(state, prompt, schema, report) {
     this.#state = state;
     this.#prompt = prompt;
     this.#schema = schema;
-    this.#onLost = onLost;
+    this.#report = report;
   }
   get sessionId() {
     return this.#state.sessionId;
@@ -33386,6 +34015,12 @@ var HeldTurn = class {
   }
   get usageEvents() {
     return this.#state.usageEvents;
+  }
+  get occupancy() {
+    return this.#state.occupancy;
+  }
+  compactionUnavailable(control, reason) {
+    this.#report.compactionUnavailable(control, reason);
   }
   /**
    * What the session itself holds decides what it still has to be told: a run
@@ -33417,7 +34052,7 @@ ${later}`;
     this.#state.leftOpen = open4;
   }
   lost(reason) {
-    this.#onLost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
+    this.#report.lost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
   }
 };
 
@@ -33578,6 +34213,10 @@ var ZCodeEngineAdapter = class {
   leanStart = {
     route: "unsupported",
     detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers"
+  };
+  compactionGaps = {
+    atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
+    prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
   };
   #scheduler;
   #cwd;
@@ -33775,6 +34414,8 @@ var ZCodeWorkerSession = class {
   /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
   #level;
   #opened = false;
+  /** How full the session's context was at its last model request, which the runs share. */
+  #occupancy = { tokens: null };
   #lost = null;
   #abort = new AbortController();
   #settlement = null;
@@ -33800,13 +34441,54 @@ var ZCodeWorkerSession = class {
       }
     };
   }
+  /**
+   * Runs zcode's own `/compact` on the session, bare or with what the
+   * summary should keep. zcode ends the run as a success whether or not it
+   * compacted, so its account of the summary it kept decides (zcode 0.17.1).
+   */
+  compact(focus) {
+    return {
+      runAttempt: async (context) => {
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("zcode");
+        const resume = this.#sessionId;
+        if (resume === null || !this.#opened) return compactionNotMade("no message has reached the zcode worker, so there is no conversation to compact");
+        const message = focus === void 0 ? "/compact" : `/compact ${focus.trim()}`;
+        if (!zcodeMessageFits(message)) {
+          return compactionNotMade(`the focus is too long: zcode takes it only in one command-line argument, which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes`);
+        }
+        let compacted = false;
+        const result = await this.#settle(resume, untilDispatched((dispatched) => runZCodeAttempt(this.#settings, {
+          prompt: message,
+          taskFile: null,
+          resume,
+          level: this.#level,
+          signal: this.#abort.signal,
+          context: {
+            ...context,
+            onCompacted: (compaction) => {
+              compacted = true;
+              context.onCompacted?.(compaction);
+            }
+          },
+          occupancy: this.#occupancy,
+          dispatched
+        })));
+        const { attemptFailure } = result;
+        const silent = { ...result, text: "", deltaText: "" };
+        if (compacted || attemptFailure !== void 0 && attemptFailure.kind !== "zcode-no-model-request") return silent;
+        const account = attemptFailure?.message ?? `zcode ended the run without compacting the session${result.text === "" ? "" : `: ${result.text}`}`;
+        return { ...silent, attemptFailure: compactionNotMade(account).attemptFailure };
+      }
+    };
+  }
   async #runTurnAttempt(prompt, schema, context, turnDelivered, onPromptDelivered) {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("zcode");
     const resume = this.#sessionId ?? void 0;
     const failure = context.previousFailure === void 0 ? void 0 : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === void 0;
-    const settlement = untilDispatched(async (dispatched) => {
+    return this.#settle(resume, untilDispatched(async (dispatched) => {
       const sent = !opening && turnDelivered && failure !== void 0 ? { message: inSessionCorrection(failure), taskFile: null } : await zcodeMessage(prompt, (task) => {
         if (opening) return openingRunPrompt(task, schema, context.previousFailure);
         const later = laterTurnPrompt({ task, ...schema !== void 0 ? { schema } : {} });
@@ -33822,10 +34504,14 @@ ${later}`;
         level: this.#level,
         signal: this.#abort.signal,
         context,
+        occupancy: this.#occupancy,
         dispatched,
         onPromptDelivered
       });
-    });
+    }));
+  }
+  /** Follows one run on the session to its end, and learns from it which session that is and whether zcode still has it. */
+  async #settle(resume, settlement) {
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -33956,7 +34642,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
   const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel, earlier) => {
-    const stream2 = new ZCodeStream(settings, context, listing.contextWindow(selection), () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
+    const stream2 = new ZCodeStream(settings, context, request.occupancy ?? { tokens: null }, listing.contextWindow(selection), () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run2 = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -34048,6 +34734,7 @@ var ZCodeStream = class {
   startedAt;
   #settings;
   #context;
+  #occupancy;
   /** The size of the dispatched model's context window, or null where zcode lists none. */
   #contextWindow;
   #onPromptDelivered;
@@ -34063,6 +34750,8 @@ var ZCodeStream = class {
   /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
   #blockReason = null;
   #firstTextAt = null;
+  /** The compactions already told of, by zcode's ids for them. */
+  #boundaries = /* @__PURE__ */ new Set();
   /** Each completed request's usage, by its id. */
   #requests = /* @__PURE__ */ new Map();
   /** The run's own usage, from its closing result. */
@@ -34079,9 +34768,10 @@ var ZCodeStream = class {
   /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
   #turnSucceeded = false;
   /** `earlier` is the stream of a run the same attempt made before this one. */
-  constructor(settings, context, contextWindow, onPromptDelivered, earlier) {
+  constructor(settings, context, occupancy, contextWindow, onPromptDelivered, earlier) {
     this.#settings = settings;
     this.#context = context;
+    this.#occupancy = occupancy;
     this.#contextWindow = contextWindow;
     this.#onPromptDelivered = onPromptDelivered;
     this.startedAt = earlier?.startedAt ?? Date.now();
@@ -34134,9 +34824,24 @@ var ZCodeStream = class {
       this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
       this.#request(payload, event.sessionId);
+    } else if (event.type === "session.updated" && typeof payload.boundaryId === "string" && event.sessionId === this.#turnSession) {
+      this.#compacted(payload.boundaryId);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
       this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
+  }
+  /**
+   * The session kept a summary in place of what came before, which more than
+   * one event tells of. zcode's own counts of the two are estimates that
+   * leave out the system prompt, so the last request measures the old
+   * context, and the next one the new.
+   */
+  #compacted(boundaryId) {
+    if (this.#boundaries.has(boundaryId)) return;
+    this.#boundaries.add(boundaryId);
+    const tokensBefore = this.#occupancy.tokens;
+    this.#occupancy.tokens = null;
+    observe(() => this.#context.onCompacted?.({ nativeSession: this.#sessionId, tokensBefore, tokensAfter: null }));
   }
   /**
    * A model request's start names the served model; its completion carries its
@@ -34163,6 +34868,7 @@ var ZCodeStream = class {
     if (!tellsMoreUsage(usage2, this.#requests.get(requestId) ?? null)) return;
     this.#requests.set(requestId, usage2);
     if (sessionId === this.#turnSession && (payload.querySource ?? "main_turn") === "main_turn" && usage2.unreadable === void 0 && usage2.totalTokens > 0) {
+      this.#occupancy.tokens = usage2.totalTokens;
       observe(() => this.#context.onContext?.({ tokens: usage2.totalTokens, window: this.#contextWindow }));
     }
     this.#report();
@@ -34442,14 +35148,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path33) => {
+  const visit = (value, path35) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path33]);
+      const seenRefs = /* @__PURE__ */ new Set([path35]);
       let current2 = object2;
-      let currentPath = path33;
+      let currentPath = path35;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -34461,7 +35167,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path35}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -34486,14 +35192,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path33) => {
+  const walk = (value, path35) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path33, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path35, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path33);
+    active.set(value, path35);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path35}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -35164,6 +35870,8 @@ var ClaudeEngineAdapter = class {
     route: "config",
     detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
   };
+  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
+  compactionGaps = {};
   #scheduler;
   #cwd;
   #controlPlane;
@@ -35254,6 +35962,8 @@ var OpenCodeEngineAdapter = class {
     route: "config",
     detail: "isolated opencode configuration with provider settings and permissions"
   };
+  /** opencode takes all of it, on either release. */
+  compactionGaps = {};
   #scheduler;
   #cwd;
   #runner;
@@ -36656,7 +37366,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
-  #observingSession(state, context, trigger = "automatic") {
+  #observingSession(state, context, awaited = "automatic") {
     const session = state.engineSession;
     const occupy = (occupancy) => {
       state.context = occupancy;
@@ -36668,7 +37378,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       onContext: (occupancy) => {
         if (state.engineSession === session) occupy(occupancy);
       },
-      onCompacted: ({ nativeSession, tokensBefore, tokensAfter }) => {
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
         if (state.engineSession !== session) return;
         occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
         void this.#recordSessionEventSafely({
@@ -37260,21 +37970,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path33 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path33 != null) this.progress.noteAgentTranscript(agentId, path33);
+            const path35 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path35 != null) this.progress.noteAgentTranscript(agentId, path35);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path33) => {
-            if (path33 === transcriptPath || !active) return;
-            transcriptPath = path33;
+          onTranscriptPath: (path35) => {
+            if (path35 === transcriptPath || !active) return;
+            transcriptPath = path35;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path33);
+              this.progress.noteAgentTranscript(agentId, path35);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path33);
-                this.progress.noteAgentTranscript(agentId, path33);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path35);
+                this.progress.noteAgentTranscript(agentId, path35);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -37666,14 +38376,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const { path: path33, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+        const { path: path35, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
           ...unknownWorktreeRecord(error.left),
           madeBy: worktreeMaker(openedFor),
           answeredBy: null
         });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId: agentRecord.id, path: path33, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
+          params: { agentId: agentRecord.id, path: path35, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
@@ -38818,9 +39528,9 @@ function describeWorkerFailure(error) {
 import vm from "node:vm";
 import { createHash as createHash6 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
-import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
+import { access as access5, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import path30 from "node:path";
+import path32 from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // node_modules/acorn/dist/acorn.mjs
@@ -44518,9 +45228,9 @@ var import_acorn_globals = __toESM(require_acorn_globals(), 1);
 
 // src/workflow-registry.ts
 import { constants as constants5 } from "node:fs";
-import { access as access3, readdir as readdir12, readFile as readFile14 } from "node:fs/promises";
+import { access as access4, readdir as readdir12, readFile as readFile14 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import path29 from "node:path";
+import path31 from "node:path";
 var WorkflowResolutionError = class extends PreSpawnAuthorError {
 };
 var NestedWorkflowError = class extends WorkflowResolutionError {
@@ -44529,10 +45239,10 @@ var NestedWorkflowError = class extends WorkflowResolutionError {
   }
 };
 function defaultWorkflowRegistryDirs(cwd, env = process.env) {
-  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path29.join(homedir6(), ".local", "share");
+  const dataHome2 = env.XDG_DATA_HOME !== void 0 && env.XDG_DATA_HOME.length > 0 ? env.XDG_DATA_HOME : path31.join(homedir6(), ".local", "share");
   return {
-    project: path29.join(cwd, ".claude", "ensemble", "workflows"),
-    user: path29.join(dataHome2, "ensemble", "workflows")
+    project: path31.join(cwd, ".claude", "ensemble", "workflows"),
+    user: path31.join(dataHome2, "ensemble", "workflows")
   };
 }
 async function resolveWorkflowReference(nameOrRef, options) {
@@ -44542,9 +45252,9 @@ async function resolveWorkflowReference(nameOrRef, options) {
   if (typeof nameOrRef !== "object" || nameOrRef === null || typeof nameOrRef.scriptPath !== "string" || nameOrRef.scriptPath.trim().length === 0) {
     throw new WorkflowResolutionError("workflow() expects a workflow name string or { scriptPath: string }");
   }
-  const scriptPath = path29.resolve(options.cwd, nameOrRef.scriptPath);
+  const scriptPath = path31.resolve(options.cwd, nameOrRef.scriptPath);
   try {
-    await access3(scriptPath, constants5.R_OK);
+    await access4(scriptPath, constants5.R_OK);
   } catch (error) {
     throw new WorkflowResolutionError(`workflow({ scriptPath }) could not read ${scriptPath}`, { cause: error });
   }
@@ -44615,7 +45325,7 @@ async function listRegistryDir(dir, scope, readMeta) {
     if (!entry.isFile() || !isWorkflowScript(entry.name)) {
       continue;
     }
-    const scriptPath = path29.join(dir, entry.name);
+    const scriptPath = path31.join(dir, entry.name);
     try {
       const source = await readFile14(scriptPath, "utf8");
       const meta = savedWorkflowMeta(readMeta(source, scriptPath));
@@ -44680,14 +45390,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path33, ancestors, honourToJson) {
+function findUnserialisable(value, path35, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path33} is a function`;
+      return `${path35} is a function`;
     case "symbol":
-      return `${path33} is a symbol`;
+      return `${path35} is a symbol`;
     case "bigint":
-      return `${path33} is a BigInt`;
+      return `${path35} is a BigInt`;
     case "object":
       break;
     default:
@@ -44698,16 +45408,16 @@ function findUnserialisable(value, path33, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path33, ancestors, false);
+    return findUnserialisable(toJson.call(value), path35, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path33} closes a cycle`;
+    return `${path35} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path33}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path35}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -44715,7 +45425,7 @@ function findUnserialisable(value, path33, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path33}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path35}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -44770,8 +45480,8 @@ async function runWorkflowScript(options) {
       throw error;
     }
   }
-  const resolvedFilename = path30.resolve(options.filename);
-  const cwd = options.cwd ?? path30.dirname(resolvedFilename);
+  const resolvedFilename = path32.resolve(options.filename);
+  const cwd = options.cwd ?? path32.dirname(resolvedFilename);
   const workflowDepth = options.workflowDepth ?? 0;
   const hooks = createWorkflowHooks({
     runtime: options.runtime,
@@ -45233,7 +45943,7 @@ async function readWorkflowScript(scriptPath) {
 }
 async function checkWorkflowScriptPath(scriptPath) {
   try {
-    await access4(scriptPath, constants6.R_OK);
+    await access5(scriptPath, constants6.R_OK);
     if ((await stat9(scriptPath)).isDirectory()) {
       throw Object.assign(new Error("script path is a directory"), { code: "EISDIR" });
     }
@@ -45992,9 +46702,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path31.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path33.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path31.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path33.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -46002,9 +46712,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path31.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path33.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path31.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path33.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -46091,7 +46801,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path31.resolve(cwd, statusDir),
+        dir: path33.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -46596,7 +47306,7 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path31.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path33.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
         isDirectory2 = (await stat10(requestedCwd)).isDirectory();
@@ -46608,7 +47318,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path31.join(cwd, "<ensemble-agent>"),
+      workflowPath: path33.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -46620,7 +47330,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path31.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path33.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -46636,7 +47346,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path31.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path33.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -46910,7 +47620,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat10(path31.resolve(cwd, "run"));
+      await stat10(path33.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -47005,7 +47715,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path31.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path33.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -47294,7 +48004,7 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path31.resolve(cwd, filename);
+    const filePath = path33.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
       source = await readFile16(filePath, "utf8");
@@ -47556,7 +48266,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path31.resolve(scriptPath);
+  const absolutePath = path33.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -47637,12 +48347,12 @@ function wrapTokens(lead, tokens, indent, separator) {
   const lines = [];
   let line = lead;
   tokens.forEach((token, index) => {
-    const joined = index === 0 ? `${lead}${lead.endsWith(" ") ? "" : " "}${token}` : `${line}${separator}${token}`;
-    if (joined.length > USAGE_WIDTH && line.trim().length > 0) {
+    const joined2 = index === 0 ? `${lead}${lead.endsWith(" ") ? "" : " "}${token}` : `${line}${separator}${token}`;
+    if (joined2.length > USAGE_WIDTH && line.trim().length > 0) {
       lines.push(line);
       line = `${indent}${token}`;
     } else {
-      line = joined;
+      line = joined2;
     }
   });
   lines.push(line);
@@ -47712,7 +48422,7 @@ function readerIsGone(stream, error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path32.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path34.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

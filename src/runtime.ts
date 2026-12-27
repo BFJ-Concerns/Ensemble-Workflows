@@ -26,7 +26,7 @@ import type { NamedTargetResolution, NamedTargets, SettledChainEntry } from "./n
 import type { DischargedEnforcement, PreparedStrip } from "./capability-stripping.js";
 import type { FallbackEntryLeftOut, FallbackSource, MachineFallback, SelectedFallback } from "./fallback-source.js";
 import { compactionGap } from "./compaction.js";
-import type { CompactionControl, SessionCompaction } from "./compaction.js";
+import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
 import { harnessVersion } from "./harness-version.js";
 import {
   assertCanonicalEffortSupported,
@@ -1936,7 +1936,7 @@ export class EnsembleRuntime {
   }
 
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
-  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, trigger: "requested" | "automatic" = "automatic"): EngineAttemptContext {
+  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, awaited: CompactionTrigger = "automatic"): EngineAttemptContext {
     const session = state.engineSession;
     const occupy = (occupancy: ContextOccupancy | null): void => {
       state.context = occupancy;
@@ -1948,7 +1948,7 @@ export class EnsembleRuntime {
       onContext: (occupancy) => {
         if (state.engineSession === session) occupy(occupancy);
       },
-      onCompacted: ({ nativeSession, tokensBefore, tokensAfter }) => {
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
         if (state.engineSession !== session) return;
         occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
         void this.#recordSessionEventSafely({

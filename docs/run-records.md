@@ -689,8 +689,7 @@ families; their versions are listed in [Schema versions](#schema-versions).
     The entry adds `trigger` (`"requested"` by `handle.compact()`, or
     `"automatic"`), and `tokens_before` and `tokens_after`, how full the
     context was on each side of it, each `null` where the engine did not
-    tell. Automatic compactions are seen on Codex and agy; one on another
-    engine leaves no entry.
+    tell.
   - `"compaction-unavailable"`: something the script asked of compaction is
     not done for this session, which carries on without it. The entry adds
     `setting`: `"at_tokens"`, `"prompt"`, `"request"` (`handle.compact()`

@@ -11,7 +11,7 @@ import type { EngineName } from "./types.js";
 export interface CompactionSettings {
   /** Compact once the session's context holds this many tokens. */
   atTokens?: number;
-  /** The instructions the engine's summary is written to, in place of the engine's own. */
+  /** What the engine's summaries are to be written to, taking the place of its own instructions or joining them as the engine allows. */
   prompt?: string;
 }
 
@@ -30,8 +30,13 @@ export interface SessionCompaction {
   unavailable: Partial<Record<CompactionControl, string>>;
 }
 
+/** What set a compaction off: the script asked for it, or the engine made it by itself. */
+export type CompactionTrigger = "requested" | "automatic";
+
 /** One compaction an engine made. A size is null where the engine has not told it. */
 export interface CompactionReport {
+  /** What set it off, where the engine tells that. Left out, a compaction made while the script waits for one is the script's. */
+  trigger?: CompactionTrigger;
   /** The engine's own identity for the held worker, as its transcripts carry it. */
   nativeSession: string | null;
   tokensBefore: number | null;

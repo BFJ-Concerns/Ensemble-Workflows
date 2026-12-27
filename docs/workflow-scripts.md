@@ -2230,25 +2230,36 @@ await builder.close();
   if (builder.contextTokens > 80_000) await builder.compact();
   ```
 
-  `atTokens` is how full the context gets before the engine compacts it, and
-  `prompt` replaces the instructions its summary is written to. `focus` says
-  what this one summary should keep. Each engine does what it can:
+  `atTokens` is how full the context gets before the engine compacts it.
+  `prompt` is what every summary of the session is written to, and `focus`
+  says what this one summary should keep. Each engine does what it can:
 
   | Engine | `atTokens` | `prompt` | `compact()` | `focus` |
   |---|---|---|---|---|
-  | Codex | Yes, at the latest as the next turn starts. It can bring compaction forward, not put it off past Codex's own limit, about 90% of the model's window | Yes, for automatic and requested compactions, except where the model provider's service writes the summary | Yes | No: the session's `prompt` applies |
-  | agy | No | No | Yes | Yes |
-  | Claude, opencode, zcode | No | No | No | No |
+  | Codex | Yes, at the latest as the next turn starts | Yes, in place of Codex's own, except where the model provider's service writes the summary | Yes | No: the session's `prompt` applies |
+  | Claude | Yes | Yes, added to Claude Code's own, up to 10,000 characters. Not on a `lean` session | Yes | Yes |
+  | opencode | Yes | Yes, in place of opencode 1's own and added to opencode 2's | Yes | Yes |
+  | agy | No: it has no setting for it | No: it has no setting for it | Yes | Yes |
+  | zcode | No: it compacts at a point it works out from the model's limits, with no setting for it | No: its instructions are fixed, with no setting for them | Yes | Yes |
+
+  A threshold brings compaction forward. It never puts it off past the point
+  the engine keeps to by itself, which is about 90% of the model's window on
+  Codex and is set by the model's own limits on Claude and opencode. On an
+  engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the
   session's, on its own `openai` and Amazon Bedrock providers, and on a
   provider of your own named `OpenAI` or `azure`, at an Azure address, or
   declared with `capabilities = { remote_compaction = "v2" }` in Codex's
   configuration. Declaring `"unsupported"` there instead makes the `prompt`
-  apply, on a provider of your own. Codex reports no usage for a summary the
-  service writes, so the budget does not count that compaction. Where Ensemble
-  cannot tell which kind a provider is, it says that the `prompt` may go
-  unused.
+  apply, on a provider of your own. Where Ensemble cannot tell which kind a
+  provider is, it says that the `prompt` may go unused.
+
+  Claude Code takes the `prompt` from a `PreCompact` hook in the settings of
+  the worker's own session, and opencode 2 from a plugin written for each
+  launch. Where hooks or plugins are turned off in the operator's settings,
+  the session's first compaction shows it, and the run then says that the
+  `prompt` is not applied.
 
   Asking an engine for something it cannot do never stops the session. The
   run says so once on stderr, records it in the manifest's
@@ -2257,20 +2268,23 @@ await builder.close();
   fallback step they are judged again on the next one.
 
   `compact()` resolves `true` once the engine shows that it compacted the
-  conversation. It resolves `false` where the engine did not, where the engine
-  cannot be asked, and before the session's first turn. A compaction runs as
-  one of the session's turns: `send()` throws until it settles, it holds an
-  engine slot, the spend the engine reports for it counts towards the budget,
-  the session's `timeoutMs` bounds it, `handle.turns` counts it, and it has an
-  agent record of its own. It is attempted once, whatever `maxAttempts` says. It throws where `send()`
+  conversation. It resolves `false` where the engine did not, and before the
+  session's first turn. An engine can refuse, as opencode 2 does while there
+  is little to summarise. A compaction runs as one of the session's turns:
+  `send()` throws until it settles, it holds an engine slot, the spend the
+  engine reports for it counts towards the budget, the session's `timeoutMs`
+  bounds it, `handle.turns` counts it, and it has an agent record of its own.
+  It is attempted once, whatever `maxAttempts` says. It throws where `send()`
   would: while another turn is unsettled, after `close()` and past the budget.
+  The budget does not count what a summary cost on Claude, whose transcript
+  does not tell it, or on Codex where the provider's service writes it.
 
   After a compaction `contextTokens` is what the engine says is left, or
-  `null` where it does not say, as after agy's without a `focus`, until the
-  next turn. A comparison such as `handle.contextTokens > 80_000` is then
-  false, so it does not ask again at once. Codex and agy keep the messages
-  the worker was sent, or part of them, beside the summary, so a session
-  whose bulk is one long prompt gets little smaller.
+  `null` until the next turn where it does not say: on Claude, opencode and
+  zcode, and on agy without a `focus`. A comparison such as
+  `handle.contextTokens > 80_000` is then false, so it does not ask again at
+  once. An engine can keep the latest messages, or part of them, beside the
+  summary, so a session whose bulk is one long prompt gets little smaller.
 - **Claude idle lifetime:** Ensemble keeps a private, input-free attach
   client for the held worker's lifetime and repairs that attachment if the
   client exits. Repair failures are reported per session and do not stop

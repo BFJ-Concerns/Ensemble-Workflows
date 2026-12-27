@@ -928,6 +928,9 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
   };
 
+  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
+  readonly compactionGaps: CompactionGaps = {};
+
   #scheduler: Scheduler;
   #cwd: string;
   #controlPlane: ClaudeControlPlane;
@@ -1054,6 +1057,9 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
     route: "config",
     detail: "isolated opencode configuration with provider settings and permissions"
   };
+
+  /** opencode takes all of it, on either release. */
+  readonly compactionGaps: CompactionGaps = {};
 
   #scheduler: Scheduler;
   #cwd: string;

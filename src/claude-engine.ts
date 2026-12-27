@@ -1652,6 +1652,10 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle: ClaudeSessionHandle, digest: TranscriptDigest, observers?: AttemptObservers): void {
+    const { contextTokens } = digest;
+    if (contextTokens !== null) {
+      try { observers?.onContext?.({ tokens: contextTokens, window: null }); } catch { /* Observability cannot fail a turn. */ }
+    }
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === undefined) {
@@ -1919,7 +1923,7 @@ interface FailureEvidence {
 }
 
 /** The per-attempt observers the runtime hands an attempt (`EngineAttemptContext`'s callbacks). */
-type AttemptObservers = Pick<EngineAttemptContext, "onLiveEvidence" | "onWaiting" | "onTranscriptPath" | "onOutput" | "onIdentity" | "onUsage">;
+type AttemptObservers = Pick<EngineAttemptContext, "onLiveEvidence" | "onWaiting" | "onTranscriptPath" | "onOutput" | "onIdentity" | "onUsage" | "onContext">;
 
 
 function claudeAttemptFailure(error: ClaudeWorkerError | WhitespaceStreamError): EngineAttemptFailure {

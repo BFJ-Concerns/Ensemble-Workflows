@@ -47,7 +47,7 @@ import type {
   EngineTurnOptions
 } from "./engines.js";
 import { joinMessageTexts, MessageTexts } from "./message-texts.js";
-import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
+import type { ContextOccupancy, EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
@@ -639,6 +639,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       }
       if (streamEvents.length > previousCount) {
         reportUsage(streamSessionId ?? syntheticSessionId, usageFromStream(streamEvents));
+        const occupancy = contextFromSteps(streamEvents.slice(previousCount));
+        if (occupancy !== null) context.onContext?.(occupancy);
       }
     };
     const continued = this.#turn?.sessionId ?? null;
@@ -1475,6 +1477,13 @@ function usageFromStream(events: unknown[]): OpenCodeUsage {
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
+}
+
+/** How full the worker's context was at the last model call these events tell of whole, or null where they tell of none. */
+function contextFromSteps(events: unknown[]): ContextOccupancy | null {
+  const step = events.findLast((event) => isRecord(event) && event.type === "step_finish" && isWholeTokenAccount(object(event.part).tokens));
+  const usage = step === undefined ? null : aggregateOpenCodeUsage([object((step as Record<string, unknown>).part).tokens]);
+  return usage === null || usage.totalTokens === 0 ? null : { tokens: usage.totalTokens, window: null };
 }
 
 /** All the worker wrote, as its export shows it; empty where it shows only blank text, which leaves the export unusable. */

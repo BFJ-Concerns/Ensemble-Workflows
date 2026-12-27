@@ -2153,7 +2153,7 @@ await builder.close();
 
 - **Fixed at creation:** `engine` or `target`, `model`, `effort`, `fallback`, `cwd`,
   `isolation`, `timeoutMs`, `maxAttempts`, `label`, `phase`, `strip`, `lean`,
-  `stalenessMark`, and `identity`. `session()` refuses any other key, `schema`
+  `stalenessMark`, `compaction`, and `identity`. `session()` refuses any other key, `schema`
   included, before the worker spawns. The fallback chain applies to the first turn
   only: the target that answers it fixes the session's engine and model for its life
   (`handle.engine` reports it), and a later turn's availability failure fails
@@ -2199,6 +2199,68 @@ await builder.close();
   threshold, or `null` when marking is disabled or the engine has no
   threshold for the session's model. A Claude session below this
   idle threshold may still miss the prompt cache.
+- **How full the context is:** `handle.contextTokens` is the number of tokens
+  the worker's context held at its last model call, as its engine reported it,
+  and so about what the next turn starts from. It is one call's figure, never
+  a sum over a turn's calls, and `handle.contextWindow` is the size of the
+  window it fills. Both follow the turn as it runs, and a failed or retried
+  turn updates them too. Either is `null` while the engine has not told it:
+
+  | Engine | `contextTokens` | `contextWindow` |
+  |---|---|---|
+  | Codex | Yes | Yes, as Codex counts it |
+  | agy | Yes | Yes |
+  | Claude | Yes, from the worker's own calls, not its subagents' | `null` |
+  | opencode | Yes, from the worker's own steps | `null` |
+  | zcode | Yes, from the worker's own requests | Yes, as `zcode models` lists it for the session's model |
+
+  Each turn's agent record keeps its last figure in
+  [`context`](run-records.md#agent-records).
+- **Compaction:** an engine compacts a conversation by replacing it with a
+  summary, so later turns no longer pay to read all of it. `compaction` at
+  creation sets how the engine's own automatic compaction runs, and
+  `handle.compact(focus?)` compacts the session now:
+
+  ```js
+  const builder = session({
+    engine: "codex",
+    compaction: { atTokens: 120_000, prompt: "Summarise the plan, the open questions and every file changed." },
+  });
+  await builder.send("Implement the parser described in docs/parser.md.");
+  if (builder.contextTokens > 80_000) await builder.compact();
+  ```
+
+  `atTokens` is how full the context gets before the engine compacts it, and
+  `prompt` replaces the instructions its summary is written to. `focus` says
+  what this one summary should keep. Each engine does what it can:
+
+  | Engine | `atTokens` | `prompt` | `compact()` | `focus` |
+  |---|---|---|---|---|
+  | Codex | Yes, at the latest as the next turn starts. It can bring compaction forward, not put it off past Codex's own limit, about 90% of the model's window | Yes, for automatic and requested compactions, except on Codex's own OpenAI provider, where the service writes the summary | Yes | No: the session's `prompt` applies |
+  | agy | No | No | Yes | Yes |
+  | Claude, opencode, zcode | No | No | No | No |
+
+  Asking an engine for something it cannot do never stops the session. The
+  run says so once on stderr, records it in the manifest's
+  [`session_events`](run-records.md#manifest), and carries on without it. The
+  settings are judged on the engine that takes the session, so after a
+  fallback step they are judged again on the next one.
+
+  `compact()` resolves `true` once the engine shows that it compacted the
+  conversation. It resolves `false` where the engine did not, where the engine
+  cannot be asked, and before the session's first turn. A compaction runs as
+  one of the session's turns: `send()` throws until it settles, it holds an
+  engine slot, its spend counts towards the budget, the session's `timeoutMs`
+  bounds it, `handle.turns` counts it, and it has an agent record of its own.
+  It is attempted once, whatever `maxAttempts` says. It throws where `send()`
+  would: while another turn is unsettled, after `close()` and past the budget.
+
+  After a compaction `contextTokens` is what the engine says is left, or
+  `null` where it does not say, as after agy's without a `focus`, until the
+  next turn. A comparison such as `handle.contextTokens > 80_000` is then
+  false, so it does not ask again at once. Codex and agy keep the messages
+  the worker was sent, or part of them, beside the summary, so a session
+  whose bulk is one long prompt gets little smaller.
 - **Claude idle lifetime:** Ensemble keeps a private, input-free attach
   client for the held worker's lifetime and repairs that attachment if the
   client exits. Repair failures are reported per session and do not stop

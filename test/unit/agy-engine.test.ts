@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -54,6 +54,7 @@ interface AgentScript {
   unhooked?: number[];
   unhookedOnce?: string;
   keepsNoRecord?: true;
+  commands?: string[];
   addsFirst?: string;
   afterReply?: Record<string, unknown>[];
   onCancel?: Record<string, unknown>[];
@@ -2916,4 +2917,91 @@ test("a held agy turn that ended without a reply leaves its cut message behind, 
   assert.equal(await session.send("x".repeat(2_000)), null);
   assert.equal(runtime.lastAgentRecord()?.attempts[0]?.failure?.kind, "agy-prompt-error");
   assert.equal(await session.send("short"), "whole");
+});
+
+/** agy's report after a model call of what the context holds, and the step its record keeps of a compaction. */
+const holds = (used: number) => ({ update: { sessionUpdate: "usage_update", used, size: 1_000_000 } });
+const CHECKPOINT = { checkpoint: "The code word is HERON-42." };
+
+test("a held agy session tells how full its context is, and is compacted bare and with a focus in one attempt each", async (t) => {
+  const { runtime, dir } = await scriptedRuntime(t, {
+    commands: ["compact"], record: { bound: 192_000 },
+    turns: [
+      [holds(60_000), tool("t1"), holds(90_000), say("read it")],
+      // agy ends a bare compaction with no text, and its one report is the compaction call's own.
+      [holds(91_000), CHECKPOINT],
+      [holds(12_000), say("HERON-42")],
+      // With a focus the model answers after it, and that call measures the context left.
+      [holds(13_000), CHECKPOINT, say("Compacted. Ready for your next instruction."), holds(9_000)]
+    ]
+  });
+  const events: { method: string }[] = [];
+  runtime.onEvent((event) => events.push(event));
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  assert.equal(await session.send("read the files"), "read it");
+  assert.deepEqual([session.contextTokens, session.contextWindow], [90_000, 1_000_000], "the last call alone, not the turn's sum");
+
+  assert.equal(await session.compact(), true);
+  const bare = runtime.lastAgentRecord()!;
+  assert.deepEqual(bare.attempts.map(({ status, failure }) => [status, failure]), [["complete", null]], "an empty reply is no failure here");
+  assert.deepEqual([session.contextTokens, session.contextWindow], [null, 1_000_000], "the compaction's own size is not what it left");
+
+  assert.equal(await session.send("what was the word?"), "HERON-42");
+  assert.equal(session.contextTokens, 12_000);
+  assert.equal(await session.compact("the code word"), true);
+  assert.equal(session.contextTokens, 9_000);
+  await session.close();
+  assert.deepEqual(events.filter(({ method }) => method === "agy/agentFailed" || method === "agy/attemptRetried"), []);
+
+  const brain = path.join(dir, ".gemini", "antigravity-cli", "brain");
+  const [conversation] = await readdir(brain);
+  const steps = (await readFile(path.join(brain, conversation!, ".system_generated", "logs", "transcript_full.jsonl"), "utf8")).trim().split("\n");
+  const received = steps.map((line) => JSON.parse(line) as { type: string; content: string }).filter(({ type }) => type === "USER_INPUT")
+    .map(({ content }) => /<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>/.exec(content)![1]);
+  assert.deepEqual([received[1], received[3]], ["/compact", "/compact the code word"], "agy takes a command only as a message of its own");
+});
+
+test("an agy compaction its record does not show is not one, and the session goes on", async (t) => {
+  const { runtime } = await scriptedRuntime(t, {
+    record: { bound: 192_000 }, turns: [[holds(5_000), say("one")], [say("There is not enough to compact.")], [notice("Rate limited."), UNMETERED], [holds(5_500), say("two")]]
+  });
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  assert.equal(await session.send("go"), "one");
+  assert.equal(await session.compact(), false);
+  assert.deepEqual(runtime.lastAgentRecord()!.attempts.map(({ failure }) => failure?.kind), ["compaction-not-made"]);
+  assert.equal(await session.compact(), false);
+  assert.match(runtime.lastAgentRecord()!.attempts[0]!.failure!.message, /Rate limited/, "agy's own notice is the reason where it gave one");
+  assert.equal(session.contextTokens, 5_000);
+  assert.equal(await session.send("again"), "two");
+  await session.close();
+});
+
+test("an agy session that does not offer /compact is not sent it", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { commands: ["review"], turns: [[say("one")], [ECHO]] });
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  assert.equal(await session.send("go"), "one");
+  assert.equal(await session.compact(), false);
+  assert.equal(runtime.lastAgentRecord()!.attempts[0]!.failure?.kind, "compaction-not-made");
+  assert.equal(await session.send("what did I say?"), "what did I say?", "the message agy sees next is this one");
+  await session.close();
+});
+
+test("a compaction agy makes by itself is told of with the turn it came in", async (t) => {
+  const { adapter, dir } = await scriptedAdapter(t, { record: { bound: 192_000 }, turns: [[holds(700_000), CHECKPOINT, holds(20_000), say("done")]] });
+  const compactions: unknown[] = [];
+  const session = adapter.createSession({ cwd: dir });
+  const { text } = await session.beginTurn("go", {}).runAttempt({ attempt: 1, onCompacted: ({ tokensAfter }) => compactions.push(tokensAfter) });
+  await session.close();
+  assert.equal(text, "done");
+  assert.deepEqual(compactions, [20_000]);
+});
+
+test("a held agy worker stripped of skills is compacted, though agy runs no hook for a compaction, and its next turn is still checked", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { commands: ["compact"], unhooked: [1], turns: [[say("one")], [holds(9_000), CHECKPOINT], [{ listSkills: true }]] });
+  const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
+  assert.equal(await session.send("go"), "one");
+  assert.equal(await session.compact(), true);
+  assert.equal(await session.send("list"), NOTHING_LISTED);
+  assert.equal(session.lost, false);
+  await session.close();
 });

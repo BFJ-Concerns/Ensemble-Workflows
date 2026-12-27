@@ -501,11 +501,13 @@ class CallUsage {
   /** What each call has told, by its id: a row met again, however late, is not counted twice. */
   #calls = new Map<string, TokenUsageBreakdown>();
   #total: TokenUsageBreakdown | null = null;
+  #latest: TokenUsageBreakdown | null = null;
 
   add({ id, usage, model }: TranscriptMessage): void {
     // A reply Claude Code composed itself was no call, so it has no spend to tell.
     if (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage);
+    if (told.unreadable === undefined && told.totalTokens > 0) this.#latest = told;
     if (typeof id === "string") {
       const earlier = this.#calls.get(id) ?? null;
       // Another row of the call can tell what the first did not.
@@ -518,6 +520,11 @@ class CallUsage {
 
   get total(): TokenUsageBreakdown {
     return this.#total ?? zeroUsage();
+  }
+
+  /** The last call's own usage, or null where no call has told its whole. */
+  get latest(): TokenUsageBreakdown | null {
+    return this.#latest;
   }
 }
 
@@ -876,6 +883,11 @@ export class TranscriptDigest {
   /** The session's whole token usage (`CallUsage`). */
   get usage(): TokenUsageBreakdown {
     return this.#usage.total;
+  }
+
+  /** How many tokens the session's last model call read and wrote: what its context then held. Null before one tells. */
+  get contextTokens(): number | null {
+    return this.#usage.latest?.totalTokens ?? null;
   }
 
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */

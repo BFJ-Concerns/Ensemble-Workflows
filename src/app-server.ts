@@ -27,7 +27,9 @@ import type { AppServerDiagnostic, WorkerExitStatus } from "./errors.js";
 import { CODEX_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS } from "./retry-promises.js";
 
+import type { CompactionReport } from "./compaction.js";
 import type {
+  ContextOccupancy,
   JsonObject,
   RuntimeEvent,
   RuntimeTransport,
@@ -41,6 +43,7 @@ import type {
 } from "./types.js";
 import { readBoundedLines } from "./bounded-line-reader.js";
 import { tokenUsageEventFromParams } from "./budget.js";
+import { isTokenCount } from "./usage-summary.js";
 import { launchEnvironment } from "./engine-environment.js";
 import { MessageTexts } from "./message-texts.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
@@ -74,6 +77,10 @@ export interface TurnProgressObserver {
   onOutput?: () => void;
   onIdentity?: (identity: { resolvedModel: string | null; resolvedEffort: string | null }) => void;
   onUsage?: (event: TokenUsageEvent) => void;
+  /** How full the worker's context is, each time its engine tells; null where it is known to have changed and not by how much. */
+  onContext?: (occupancy: ContextOccupancy | null) => void;
+  /** The engine compacted the worker's conversation, by itself or as asked. */
+  onCompacted?: (compaction: CompactionReport) => void;
 }
 
 /** One server notification about a thread's turn, with when it arrived. */
@@ -81,6 +88,8 @@ interface TurnFrame {
   method: string;
   params: JsonObject;
   receivedAt: number;
+  /** A usage report that tells of no spend (`#tellsSpend`). */
+  spendless?: boolean;
 }
 
 interface TurnState {
@@ -109,6 +118,8 @@ interface TurnState {
   written: MessageTexts;
   itemText?: string;
   items: Map<string, number>;
+  /** How full the context was as the compaction under way began. */
+  tokensBeforeCompaction: number | null;
   tokenUsageEvents: TokenUsageEvent[];
   consecutiveRetryPromises: number;
   retryPromiseSilenceDeadline: NodeJS.Timeout | undefined;
@@ -261,6 +272,11 @@ export class LazyCodexAppServerTransport implements RuntimeTransport {
     return transport.runTurn(threadId, prompt, options);
   }
 
+  async compactThread(threadId: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    const transport = await this.#transport();
+    return transport.compactThread(threadId, options);
+  }
+
   async close(): Promise<void> {
     // Latch: teardown is terminal. A straggler reaching the substrate after
     // close must fail, not spawn a fresh app-server nothing will ever stop.
@@ -333,6 +349,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * served under it.
    */
   readonly #threadIdentity = new Map<string, Pick<ThreadTranscript, "resolvedModel" | "resolvedEffort">>();
+  /** Each thread's cumulative spend and the size of its context, as Codex last told them. */
+  readonly #threadUsage = new Map<string, { total: number; context: ContextOccupancy | null }>();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = new Set<string>();
   /**
@@ -483,6 +501,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
         resolvedEffort: typeof resolvedEffort === "string" && resolvedEffort.length > 0 ? resolvedEffort : null
       };
       this.#threadIdentity.set(threadId, identity);
+      const provider = resultObject?.modelProvider;
+      if (typeof provider === "string") options.onModelProvider?.(provider);
       this.#transcripts.set(threadId, {
         ...identity,
         events: [
@@ -742,7 +762,34 @@ export class CodexAppServerTransport implements RuntimeTransport {
     return [...names].sort();
   }
 
-  async runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+  runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    return this.#runThreadTurn(threadId, options, "turn/start", (promptId) => ({
+      threadId,
+      input: [{ type: "text", text: prompt }],
+      sandboxPolicy: { type: "dangerFullAccess" },
+      ...(options.schema !== undefined ? { outputSchema: options.schema } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(promptId !== undefined ? { clientUserMessageId: promptId } : {})
+    }));
+  }
+
+  /**
+   * Codex answers this request with nothing and then runs the compaction as
+   * a turn: `turn/started` names it, a `contextCompaction` item is the work,
+   * and it ends, fails and is interrupted as any turn does (codex-cli
+   * 0.177.1).
+   */
+  compactThread(threadId: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    return this.#runThreadTurn(threadId, options, "thread/compact/start", () => ({ threadId }));
+  }
+
+  /** Runs one turn on a thread, begun by the request `method` with the parameters `begin` gives. */
+  async #runThreadTurn(
+    threadId: string,
+    options: TurnStartOptions & TurnProgressObserver,
+    method: "turn/start" | "thread/compact/start",
+    begin: (promptId: string | undefined) => JsonObject
+  ): Promise<TurnResult> {
     // A held Codex session reuses its thread, but each runtime turn writes a
     // separate agent record. #completeTurn prunes the previous turn's buffer,
     // so register a fresh capture before a follow-up turn begins rather than
@@ -772,28 +819,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
     state.promise.catch(() => undefined);
 
     try {
-      const params: JsonObject = {
-        threadId,
-        input: [{ type: "text", text: prompt }],
-        sandboxPolicy: { type: "dangerFullAccess" }
-      };
-      if (options.schema !== undefined) {
-        params.outputSchema = options.schema;
-      }
-      if (options.model !== undefined) {
-        params.model = options.model;
-      }
-      if (state.promptId !== undefined) {
-        params.clientUserMessageId = state.promptId;
-      }
-
+      const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
-        method: "turn/start",
+        method,
         params,
         recordedAt: new Date().toISOString()
       });
-      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) =>
+      await this.#request(method, params, this.#requestTimeoutMs, (answer) =>
         this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
@@ -824,6 +857,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       this.#failAll(new AppServerExitedError("codex app-server closed"));
     }
     this.#threadIdentity.clear();
+    this.#threadUsage.clear();
     this.#transcripts.clear();
 
     // A failed pipe can terminalise the transport while its child is still
@@ -1067,7 +1101,10 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   #handleNotification(method: string, params: JsonObject): void {
-    this.#onEvent?.({ method, params, receivedAt: Date.now() });
+    const usage = method === "thread/tokenUsage/updated" ? tokenUsageEventFromParams(params) : null;
+    const spendless = usage !== null && !this.#noteThreadUsage(usage);
+    // Told apart by name, so nothing that sums the usage events counts it.
+    this.#onEvent?.({ method: spendless ? "thread/contextUsage/updated" : method, params, receivedAt: Date.now() });
 
     const threadId = params.threadId;
     if (typeof threadId !== "string") {
@@ -1088,7 +1125,26 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (turnId !== undefined && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
       return;
     }
-    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now(), spendless });
+  }
+
+  /**
+   * Keeps what a usage report says of its thread, and returns whether it tells
+   * of spend. Around a compaction Codex repeats the last request's usage, and
+   * then gives its own estimate of what the compacted context holds, in reports
+   * that leave the thread's cumulative total where it was (codex-cli 0.177.1).
+   * Those say how full the context is and nothing of what was spent.
+   */
+  #noteThreadUsage({ threadId, last, total, raw }: TokenUsageEvent): boolean {
+    const before = this.#threadUsage.get(threadId);
+    const window = asJsonObject(raw.tokenUsage)?.modelContextWindow;
+    this.#threadUsage.set(threadId, {
+      total: total.unreadable === undefined ? total.totalTokens : before?.total ?? 0,
+      context: last.unreadable === undefined
+        ? { tokens: last.totalTokens, window: isTokenCount(window) ? window : null }
+        : before?.context ?? null
+    });
+    return total.unreadable !== undefined || total.totalTokens !== (before?.total ?? 0);
   }
 
   #applyToTurn(threadId: string, turn: TurnState, frame: TurnFrame): void {
@@ -1163,6 +1219,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
       const item = asJsonObject(params.item);
       const itemType = itemTypeFromItem(item);
       turn.items.set(itemType, (turn.items.get(itemType) ?? 0) + 1);
+      if (itemType === "contextCompaction") {
+        turn.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+      }
       return;
     }
 
@@ -1190,6 +1249,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
           turn.whitespace.observeText(item.text);
         }
       }
+      if (itemType === "contextCompaction") {
+        const compaction = {
+          nativeSession: threadId,
+          tokensBefore: turn.tokensBeforeCompaction,
+          tokensAfter: this.#threadUsage.get(threadId)?.context?.tokens ?? null
+        };
+        try { turn.progress.onCompacted?.(compaction); } catch { /* Observability cannot fail a turn. */ }
+      }
       // Codex emits the prompt as a userMessage item once it has written it
       // to the thread's history, whatever then becomes of the turn.
       if (recordsPromptOf(turn, params)) {
@@ -1200,7 +1267,11 @@ export class CodexAppServerTransport implements RuntimeTransport {
 
     if (method === "thread/tokenUsage/updated") {
       const event = tokenUsageEventFromParams(params);
-      if (event !== null) {
+      const context = this.#threadUsage.get(threadId)?.context ?? null;
+      if (context !== null) {
+        try { turn.progress.onContext?.(context); } catch { /* Observability cannot fail a turn. */ }
+      }
+      if (event !== null && frame.spendless !== true) {
         turn.tokenUsageEvents.push(event);
         try { turn.progress.onUsage?.(event); } catch { /* Observability cannot fail a turn. */ }
       }
@@ -1669,6 +1740,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: new Map<string, number>(),
+      tokensBeforeCompaction: null,
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,
       retryPromiseSilenceDeadline: undefined,

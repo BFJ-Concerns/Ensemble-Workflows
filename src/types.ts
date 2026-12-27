@@ -1,3 +1,4 @@
+import type { CompactionSettings } from "./compaction.js";
 import type { EffortPolicy } from "./effort-resolution.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
@@ -184,6 +185,12 @@ export interface WorkerSessionCallOptions {
    * information only — it never blocks or reroutes a send.
    */
   stalenessMark?: boolean;
+  /**
+   * How the engine's own automatic compaction runs for the session. An
+   * engine that cannot apply a setting runs the session without it: the run
+   * says so on stderr and in its record.
+   */
+  compaction?: CompactionSettings;
 }
 
 /**
@@ -446,6 +453,13 @@ export interface TokenUsageEvent {
   subagent?: { model: string | null };
 }
 
+/** How full a worker's context was at its engine's latest report of one model request. */
+export interface ContextOccupancy {
+  tokens: number;
+  /** The size of the context window, null where the engine does not tell it. */
+  window: number | null;
+}
+
 /** An attempt's transcript where the engine keeps it: the first `bytes` bytes of its file, which may since have grown. */
 export interface TranscriptExtent {
   path: string;
@@ -633,6 +647,8 @@ export interface ThreadStartOptions {
    * worker keeps the machine's own default tool surface.
    */
   threadConfig?: Record<string, unknown>;
+  /** Called as the thread opens with the model provider Codex says it runs on, where it says. */
+  onModelProvider?: (provider: string) => void;
 }
 
 export interface CodexModelListing {
@@ -675,5 +691,7 @@ export interface RuntimeTransport {
   readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;
   runTurn(threadId: string, prompt: string, options: TurnStartOptions): Promise<TurnResult>;
+  /** Compacts a thread's conversation, which Codex runs as a turn of its own. */
+  compactThread?(threadId: string, options: TurnStartOptions): Promise<TurnResult>;
   close(): Promise<void>;
 }

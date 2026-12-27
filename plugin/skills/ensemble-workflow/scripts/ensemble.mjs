@@ -15239,6 +15239,7 @@ var WORKER_SESSION_OPTION_KEYS = Object.keys({
   strip: true,
   lean: true,
   stalenessMark: true,
+  compaction: true,
   identity: true
 });
 var WORKER_SESSION_OPTION_KEY_SET = new Set(WORKER_SESSION_OPTION_KEYS);
@@ -15274,7 +15275,30 @@ function assertValidWorkerSessionOptions(options) {
   if (values.strip !== void 0) {
     assertValidStripOption(values.strip);
   }
+  assertValidCompactionOption(values.compaction);
   assertValidFallbackOption(values.fallback);
+}
+var COMPACTION_SETTING_KEYS = Object.keys({ atTokens: true, prompt: true });
+function assertValidCompactionOption(value) {
+  if (value === void 0) return;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new InvalidAgentOptionValueError("compaction", value, "an object of { atTokens?, prompt? }");
+  }
+  for (const key of Object.keys(value)) {
+    if (!COMPACTION_SETTING_KEYS.includes(key)) throw new UnrecognisedAgentOptionError(`compaction.${key}`, COMPACTION_SETTING_KEYS);
+  }
+  const { atTokens, prompt } = value;
+  if (atTokens !== void 0 && !(Number.isSafeInteger(atTokens) && atTokens > 0)) {
+    throw new InvalidAgentOptionValueError("compaction.atTokens", atTokens, "a positive whole number of tokens");
+  }
+  if (prompt !== void 0 && (typeof prompt !== "string" || prompt.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("compaction.prompt", prompt, "a non-empty string");
+  }
+}
+function assertValidCompactionFocus(focus) {
+  if (focus !== void 0 && (typeof focus !== "string" || focus.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("focus", focus, "a non-empty string saying what the summary should keep");
+  }
 }
 function assertValidTargetName(target) {
   if (target !== void 0 && (typeof target !== "string" || target.trim().length === 0)) {
@@ -17459,6 +17483,7 @@ function abandonedAttemptEntry(live) {
     diagnostics: {}
   };
 }
+var COMPACTION_CONTROL_NAMES = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };
 var RunRecordWriter = class _RunRecordWriter {
   archiveDir;
   manifest;
@@ -17725,6 +17750,8 @@ var RunRecordWriter = class _RunRecordWriter {
       turns_settled: event.turnsSettled,
       turn_in_flight: event.turnInFlight,
       reason: event.reason,
+      ...event.event === "compacted" ? { trigger: event.trigger, tokens_before: event.tokensBefore, tokens_after: event.tokensAfter } : {},
+      ...event.event === "compaction-unavailable" ? { setting: COMPACTION_CONTROL_NAMES[event.control] } : {},
       at: new Date(event.observedAt).toISOString()
     };
     await this.#serialise(async () => {
@@ -18017,6 +18044,12 @@ var RunRecordWriter = class _RunRecordWriter {
       strip: record.strip,
       lean: record.lean,
       session: record.session,
+      compaction: record.compaction === null ? null : {
+        at_tokens: record.compaction.settings.atTokens ?? null,
+        prompt: record.compaction.settings.prompt ?? null,
+        unavailable: Object.entries(record.compaction.unavailable).map(([control, reason]) => ({ setting: COMPACTION_CONTROL_NAMES[control], reason }))
+      },
+      context: record.context,
       transcript_capture: record.transcriptCapture,
       parse_route: record.parseRoute,
       decode_failure: record.decodeFailure === null ? null : {
@@ -21769,6 +21802,23 @@ function singleFamilyOf(families) {
   return families.length > 0 && distinct.size === 1 && typeof family === "string" ? { family, workers: families.length } : null;
 }
 
+// src/compaction.ts
+function compactionGap(engine, gaps, control) {
+  if (gaps === void 0) return `Ensemble has no way to control compaction on ${engine}`;
+  return gaps[control] ?? null;
+}
+function compactionNotMade(message) {
+  return {
+    text: "",
+    deltaText: "",
+    durationMs: null,
+    firstDeltaMs: null,
+    items: {},
+    tokenUsageEvents: [],
+    attemptFailure: { kind: "compaction-not-made", message }
+  };
+}
+
 // src/progress.ts
 function workerDisposition(record, shutdownStatus) {
   switch (record.status) {
@@ -22642,9 +22692,11 @@ var CallUsage = class {
   /** What each call has told, by its id: a row met again, however late, is not counted twice. */
   #calls = /* @__PURE__ */ new Map();
   #total = null;
+  #latest = null;
   add({ id, usage: usage2, model }) {
     if (usage2 === void 0 && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage2);
+    if (told.unreadable === void 0 && told.totalTokens > 0) this.#latest = told;
     if (typeof id === "string") {
       const earlier = this.#calls.get(id) ?? null;
       if (!tellsMoreUsage(told, earlier)) return;
@@ -22655,6 +22707,10 @@ var CallUsage = class {
   }
   get total() {
     return this.#total ?? zeroUsage();
+  }
+  /** The last call's own usage, or null where no call has told its whole. */
+  get latest() {
+    return this.#latest;
   }
 };
 function callUsage(reported) {
@@ -22848,6 +22904,10 @@ var TranscriptDigest = class {
   /** The session's whole token usage (`CallUsage`). */
   get usage() {
     return this.#usage.total;
+  }
+  /** How many tokens the session's last model call read and wrote: what its context then held. Null before one tells. */
+  get contextTokens() {
+    return this.#usage.latest?.totalTokens ?? null;
   }
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
   get outstandingTasks() {
@@ -26297,6 +26357,13 @@ var ClaudeEngineInvocation = class {
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle, digest, observers) {
+    const { contextTokens } = digest;
+    if (contextTokens !== null) {
+      try {
+        observers?.onContext?.({ tokens: contextTokens, window: null });
+      } catch {
+      }
+    }
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === void 0) {
@@ -26738,6 +26805,10 @@ var LazyCodexAppServerTransport = class {
     const transport = await this.#transport();
     return transport.runTurn(threadId, prompt, options);
   }
+  async compactThread(threadId, options) {
+    const transport = await this.#transport();
+    return transport.compactThread(threadId, options);
+  }
   async close() {
     this.#closed = true;
     this.#terminationListeners.clear();
@@ -26802,6 +26873,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
    * served under it.
    */
   #threadIdentity = /* @__PURE__ */ new Map();
+  /** Each thread's cumulative spend and the size of its context, as Codex last told them. */
+  #threadUsage = /* @__PURE__ */ new Map();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = /* @__PURE__ */ new Set();
   /**
@@ -26923,6 +26996,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
         resolvedEffort: typeof resolvedEffort === "string" && resolvedEffort.length > 0 ? resolvedEffort : null
       };
       this.#threadIdentity.set(threadId, identity);
+      const provider = resultObject?.modelProvider;
+      if (typeof provider === "string") options.onModelProvider?.(provider);
       this.#transcripts.set(threadId, {
         ...identity,
         events: [
@@ -27160,7 +27235,27 @@ ${standing}`;
     }
     return [...names].sort();
   }
-  async runTurn(threadId, prompt, options) {
+  runTurn(threadId, prompt, options) {
+    return this.#runThreadTurn(threadId, options, "turn/start", (promptId) => ({
+      threadId,
+      input: [{ type: "text", text: prompt }],
+      sandboxPolicy: { type: "dangerFullAccess" },
+      ...options.schema !== void 0 ? { outputSchema: options.schema } : {},
+      ...options.model !== void 0 ? { model: options.model } : {},
+      ...promptId !== void 0 ? { clientUserMessageId: promptId } : {}
+    }));
+  }
+  /**
+   * Codex answers this request with nothing and then runs the compaction as
+   * a turn: `turn/started` names it, a `contextCompaction` item is the work,
+   * and it ends, fails and is interrupted as any turn does (codex-cli
+   * 0.177.1).
+   */
+  compactThread(threadId, options) {
+    return this.#runThreadTurn(threadId, options, "thread/compact/start", () => ({ threadId }));
+  }
+  /** Runs one turn on a thread, begun by the request `method` with the parameters `begin` gives. */
+  async #runThreadTurn(threadId, options, method, begin) {
     if (!this.#transcripts.has(threadId)) {
       this.#transcripts.set(threadId, {
         ...this.#threadIdentity.get(threadId) ?? { resolvedModel: null, resolvedEffort: null },
@@ -27180,27 +27275,14 @@ ${standing}`;
     }
     state.promise.catch(() => void 0);
     try {
-      const params = {
-        threadId,
-        input: [{ type: "text", text: prompt }],
-        sandboxPolicy: { type: "dangerFullAccess" }
-      };
-      if (options.schema !== void 0) {
-        params.outputSchema = options.schema;
-      }
-      if (options.model !== void 0) {
-        params.model = options.model;
-      }
-      if (state.promptId !== void 0) {
-        params.clientUserMessageId = state.promptId;
-      }
+      const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
-        method: "turn/start",
+        method,
         params,
         recordedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) => this.#turnStartAnswered(threadId, state, answer));
+      await this.#request(method, params, this.#requestTimeoutMs, (answer) => this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
       if (this.#turns.get(threadId) === state) {
@@ -27223,6 +27305,7 @@ ${standing}`;
       this.#failAll(new AppServerExitedError("codex app-server closed"));
     }
     this.#threadIdentity.clear();
+    this.#threadUsage.clear();
     this.#transcripts.clear();
     if (this.#exitStatus !== null || this.#process.pid === void 0) {
       return;
@@ -27421,7 +27504,9 @@ ${standing}`;
     pending.resolve(message.result);
   }
   #handleNotification(method, params) {
-    this.#onEvent?.({ method, params, receivedAt: Date.now() });
+    const usage2 = method === "thread/tokenUsage/updated" ? tokenUsageEventFromParams(params) : null;
+    const spendless = usage2 !== null && !this.#noteThreadUsage(usage2);
+    this.#onEvent?.({ method: spendless ? "thread/contextUsage/updated" : method, params, receivedAt: Date.now() });
     const threadId = params.threadId;
     if (typeof threadId !== "string") {
       return;
@@ -27438,7 +27523,23 @@ ${standing}`;
       if (turnId !== void 0 && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
       return;
     }
-    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now(), spendless });
+  }
+  /**
+   * Keeps what a usage report says of its thread, and returns whether it tells
+   * of spend. Around a compaction Codex repeats the last request's usage, and
+   * then gives its own estimate of what the compacted context holds, in reports
+   * that leave the thread's cumulative total where it was (codex-cli 0.177.1).
+   * Those say how full the context is and nothing of what was spent.
+   */
+  #noteThreadUsage({ threadId, last, total, raw }) {
+    const before = this.#threadUsage.get(threadId);
+    const window = asJsonObject(raw.tokenUsage)?.modelContextWindow;
+    this.#threadUsage.set(threadId, {
+      total: total.unreadable === void 0 ? total.totalTokens : before?.total ?? 0,
+      context: last.unreadable === void 0 ? { tokens: last.totalTokens, window: isTokenCount(window) ? window : null } : before?.context ?? null
+    });
+    return total.unreadable !== void 0 || total.totalTokens !== (before?.total ?? 0);
   }
   #applyToTurn(threadId, turn, frame) {
     if (turn.start === "refused") return;
@@ -27492,6 +27593,9 @@ ${standing}`;
       const item = asJsonObject(params.item);
       const itemType = itemTypeFromItem(item);
       turn.items.set(itemType, (turn.items.get(itemType) ?? 0) + 1);
+      if (itemType === "contextCompaction") {
+        turn.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+      }
       return;
     }
     if (method === "item/agentMessage/delta") {
@@ -27517,6 +27621,17 @@ ${standing}`;
           turn.whitespace.observeText(item.text);
         }
       }
+      if (itemType === "contextCompaction") {
+        const compaction = {
+          nativeSession: threadId,
+          tokensBefore: turn.tokensBeforeCompaction,
+          tokensAfter: this.#threadUsage.get(threadId)?.context?.tokens ?? null
+        };
+        try {
+          turn.progress.onCompacted?.(compaction);
+        } catch {
+        }
+      }
       if (recordsPromptOf(turn, params)) {
         try {
           turn.onPromptRecorded?.();
@@ -27527,7 +27642,14 @@ ${standing}`;
     }
     if (method === "thread/tokenUsage/updated") {
       const event = tokenUsageEventFromParams(params);
-      if (event !== null) {
+      const context = this.#threadUsage.get(threadId)?.context ?? null;
+      if (context !== null) {
+        try {
+          turn.progress.onContext?.(context);
+        } catch {
+        }
+      }
+      if (event !== null && frame.spendless !== true) {
         turn.tokenUsageEvents.push(event);
         try {
           turn.progress.onUsage?.(event);
@@ -27924,6 +28046,7 @@ ${standing}`;
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: /* @__PURE__ */ new Map(),
+      tokensBeforeCompaction: null,
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,
       retryPromiseSilenceDeadline: void 0,
@@ -28332,6 +28455,9 @@ function agentToolsRetainedBy({ multiAgentV2, agentsEnabled }) {
   }
   return null;
 }
+
+// src/agy-engine.ts
+import { setTimeout as delay4 } from "node:timers/promises";
 
 // src/acp-client.ts
 import { createInterface as createInterface2 } from "node:readline";
@@ -28828,13 +28954,14 @@ async function readAgyConversationRecord(record, judged, sent = null) {
   try {
     text = await readFile12(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, received: false, modelMessage: null };
+    return { steps: judged, cut: null, received: false, modelMessage: null, compacted: false };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
   let copies = 0;
   let modelMessage = null;
+  let compacted = false;
   for (const [index, line] of lines.entries()) {
     if (index < judged && sent === null) continue;
     let step;
@@ -28845,6 +28972,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
+    if (type === "CHECKPOINT" && index >= judged) compacted = true;
     if (typeof content !== "string") continue;
     if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
     if (index < judged) continue;
@@ -28853,7 +28981,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, compacted };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -29703,6 +29831,9 @@ var FOLLOW_UP_SETTLE_MS = 250;
 var STOPPED_TURN_RESTART_MS = 2e3;
 var FOLLOW_UP_SILENCE_MS = 15 * 6e4;
 var STRIP_LOAD_MS = 1e4;
+var COMPACT_COMMAND = "compact";
+var CHECKPOINT_MS = 1e3;
+var CHECKPOINT_POLL_MS = 20;
 var AGY_NOTICE = /^\n⚠ [\s\S]+\n$/;
 var BLANK_MESSAGE = " ";
 var SOLE_LEVEL_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max)$/;
@@ -29756,6 +29887,10 @@ var AgyWorker = class _AgyWorker {
   guard;
   /** What agy's server logs of the turns that fail. */
   log;
+  /** Whether the session offers `/compact`; null until agy lists its commands. */
+  offersCompaction = null;
+  /** How many tokens the session's context held, as agy last told; null while that is not known. */
+  contextTokens = null;
   #listener = null;
   #exitListener;
   #stop = null;
@@ -29868,7 +30003,12 @@ var AgyWorker = class _AgyWorker {
       throw refusal(`${AGY_ACP} could not start in ${settings.cwd}`, error);
     }
     const loaded = Promise.withResolvers();
+    let offersCompaction = null;
+    const noteCommands = (update) => {
+      if (update.kind === "available_commands_update") offersCompaction = listsCommand(update, COMPACT_COMMAND);
+    };
     let deliver = (update) => {
+      noteCommands(update);
       if (settings.customisation !== void 0 && listsCommand(update, settings.customisation.marker)) loaded.resolve(true);
     };
     try {
@@ -29878,7 +30018,12 @@ var AgyWorker = class _AgyWorker {
       const effort = await applySettings(session, settings);
       const recordOf = (conversation) => agyConversationRecordPath(env, settings.cwd, conversation);
       return new _AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
-        deliver = (update) => worker.#listener?.(update);
+        deliver = (update) => {
+          noteCommands(update);
+          worker.offersCompaction = offersCompaction;
+          worker.#listener?.(update);
+        };
+        worker.offersCompaction = offersCompaction;
       });
     } catch (error) {
       await client.close();
@@ -29945,6 +30090,15 @@ var AgyWorker = class _AgyWorker {
   sending(text) {
     this.guard?.sending(this.session.id);
     this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
+  }
+  /** Whether agy's record shows it compacted the conversation in the turn just judged, or in a step written since. */
+  async compacted(judged) {
+    const until = Date.now() + CHECKPOINT_MS;
+    for (let reading = judged; ; reading = await this.judgeTurn(null)) {
+      if (reading.compacted) return true;
+      if (Date.now() >= until) return false;
+      await delay4(CHECKPOINT_POLL_MS);
+    }
   }
   /** Notes a turn that ended without a reply to judge, and its message where the record is to show whether it arrived. */
   leaveUnjudged(message) {
@@ -30146,7 +30300,7 @@ var FollowUpWait = class {
     this.#outcome.resolve(exit);
   }
 };
-async function runTurn(worker, sent, timeoutMs, context) {
+async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
   const { message, taskFile } = sent;
   await worker.log.startTurn();
   const startedAt = Date.now();
@@ -30167,6 +30321,7 @@ async function runTurn(worker, sent, timeoutMs, context) {
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
+    compacted: false,
     taskFile
   };
   let stopping = null;
@@ -30246,6 +30401,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
     } else if (update.kind === "usage_update") {
       waiting?.disarm("settle");
       turn.notice = null;
+      const { used, size } = update.body;
+      if (isTokenCount(used) && used > 0) {
+        worker.contextTokens = used;
+        safely(() => context.onContext?.({ tokens: used, window: isTokenCount(size) && size > 0 ? size : null }));
+      }
     }
     if (waiting !== null && !waiting.over && stopping === null) {
       if (update.kind === "usage_update" && commands.size === 0 && turn.finalText.trim().length > 0) {
@@ -30333,15 +30493,21 @@ async function runTurn(worker, sent, timeoutMs, context) {
   const ending = turn.ending;
   const holds = repliesShowMessageHeld(turn);
   if (ending.kind === "replied") {
-    const { cut, received, modelMessage } = await worker.judgeTurn(message);
+    const judged = await worker.judgeTurn(message);
+    const { cut, received, modelMessage } = judged;
     turn.promptCut = cut;
     turn.reached = holds ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
     turn.unprovenStrip = await worker.unprovenStrip({
-      answered: ending.reply.stopReason === "end_turn" && turn.notice === null,
-      metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
+      // agy gathers no skills for a compaction and may run no hook for it, so it is held only to the responses beside it.
+      answered: !compacting && ending.reply.stopReason === "end_turn" && turn.notice === null,
+      metered: !compacting && turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
+    turn.compacted = compacting && turnCompleted(turn) ? await worker.compacted(judged) : judged.compacted;
+    if (turn.compacted && !compacting) {
+      safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore: null, tokensAfter: worker.contextTokens }));
+    }
   } else {
     turn.reached = holds ?? false;
     worker.leaveUnjudged(holds === null ? message : null);
@@ -30700,30 +30866,87 @@ var AgyWorkerSession = class {
         }
         if (ran.reached || ran.ending.kind !== "rejected") this.#mayHoldTurn = true;
         if (ran.promptCut !== null || ran.notice !== null) turnDelivered = false;
-        const unusable = worker.guard?.broken === true;
-        const gone = ran.ending.kind === "lost" || worker.closed || unusable;
-        if (gone) ran.stops.push(await worker.close());
-        const evidence = turnEvidence(worker, ran, context);
-        if (this.#closed) throw shutdownWithEvidence(ran, evidence);
-        if (unusable && onlyTurn) {
-          this.#worker = null;
-          this.#opened = false;
-          this.#mayHoldTurn = false;
+        return this.#settleRun(worker, ran, context, onlyTurn ? () => {
           turnDelivered = false;
-        } else if (unusable) {
-          this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
-        } else if (gone) {
-          const exit = await worker.client.exited;
-          this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit);
-          const lost = this.#lostResult();
-          if (lost.workerExit !== void 0) evidence.workerExit = lost.workerExit;
-          if (!harnessStopped(ran.ending)) {
-            return { ...evidence, attemptFailure: lost.attemptFailure };
-          }
-        }
-        return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
+        } : null);
       })
     };
+  }
+  /**
+   * Sends agy's own `/compact`, bare or with what the summary should keep.
+   * agy ends the bare one with no text at all, so whether it compacted is
+   * read from its record of the conversation. The first usage it reports is
+   * the compaction call's own, over the whole of the old context: only a
+   * later one, which a focus brings, measures the new (agy 1.6.4).
+   */
+  compact(focus) {
+    return {
+      runAttempt: (context) => untilDispatched(async (dispatched) => {
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("agy");
+        const worker = this.#worker;
+        if (worker !== null && (await worker.judgeUnjudged())?.reached === true) this.#opened = true;
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("agy");
+        if (worker === null || !this.#opened) return compactionNotMade("no message has reached the agy worker, so there is no conversation to compact");
+        if (worker.offersCompaction === false) return compactionNotMade(`this agy does not offer /${COMPACT_COMMAND} in its sessions`);
+        const message = focus === void 0 ? `/${COMPACT_COMMAND}` : `/${COMPACT_COMMAND} ${focus.trim()}`;
+        const unsent = unsentOversizedMessage(message);
+        if (unsent !== null) return unsent;
+        const tokensBefore = worker.contextTokens;
+        let reports = 0;
+        let after = null;
+        safely(() => context.onIdentity?.({ resolvedModel: worker.model, resolvedEffort: worker.effort }));
+        dispatched();
+        const ran = await runTurn(worker, { message, taskFile: null }, this.#options.options.timeoutMs, {
+          ...context,
+          onContext: (occupancy) => {
+            reports += 1;
+            if (reports > 1) after = occupancy;
+          }
+        }, true);
+        if (ran.compacted) {
+          const measured = after;
+          worker.contextTokens = measured?.tokens ?? null;
+          safely(() => context.onContext?.(measured));
+          safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore, tokensAfter: worker.contextTokens }));
+        } else {
+          worker.contextTokens = tokensBefore;
+        }
+        const result = await this.#settleRun(worker, ran, context, null);
+        if (ran.compacted || result.attemptFailure !== void 0) return result;
+        return { ...result, attemptFailure: compactionNotMade("agy ended the turn, and its record of the conversation shows no compaction").attemptFailure };
+      })
+    };
+  }
+  /**
+   * Settles a turn that ran, and what became of the worker in it. `restart`
+   * is given where the conversation holds that turn alone, so a worker its
+   * strip made unusable can be replaced; it is called where one is to be.
+   */
+  async #settleRun(worker, ran, context, restart) {
+    const unusable = worker.guard?.broken === true;
+    const gone = ran.ending.kind === "lost" || worker.closed || unusable;
+    if (gone) ran.stops.push(await worker.close());
+    const evidence = turnEvidence(worker, ran, context);
+    if (this.#closed) throw shutdownWithEvidence(ran, evidence);
+    if (unusable && restart !== null) {
+      this.#worker = null;
+      this.#opened = false;
+      this.#mayHoldTurn = false;
+      restart();
+    } else if (unusable) {
+      this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
+    } else if (gone) {
+      const exit = await worker.client.exited;
+      this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit);
+      const lost = this.#lostResult();
+      if (lost.workerExit !== void 0) evidence.workerExit = lost.workerExit;
+      if (!harnessStopped(ran.ending)) {
+        return { ...evidence, attemptFailure: lost.attemptFailure };
+      }
+    }
+    return settleTurn(evidence, ran, worker.session.id, this.#options.options.timeoutMs);
   }
   /**
    * A turn's message: the opening prompt for the session's first, which
@@ -30820,6 +31043,10 @@ var AgyEngineAdapter = class {
   leanStart = {
     route: "unsupported",
     detail: "no established route withholds agy's user instructions, skills and MCP servers from one session"
+  };
+  compactionGaps = {
+    atTokens: "agy has no setting for how full a session's context gets before it compacts it; watch contextTokens and call compact()",
+    prompt: "agy has no setting for the instructions its summaries are written to; give compact() a focus instead"
   };
   #cwd;
   #launch;
@@ -32097,6 +32324,8 @@ var OpenCodeEngineInvocation = class {
       }
       if (streamEvents.length > previousCount) {
         reportUsage(streamSessionId ?? syntheticSessionId, usageFromStream(streamEvents));
+        const occupancy = contextFromSteps(streamEvents.slice(previousCount));
+        if (occupancy !== null) context.onContext?.(occupancy);
       }
     };
     const continued = this.#turn?.sessionId ?? null;
@@ -32761,6 +32990,11 @@ function usageFromStream(events) {
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
 }
+function contextFromSteps(events) {
+  const step = events.findLast((event) => isRecord2(event) && event.type === "step_finish" && isWholeTokenAccount(object(event.part).tokens));
+  const usage2 = step === void 0 ? null : aggregateOpenCodeUsage([object(step.part).tokens]);
+  return usage2 === null || usage2.totalTokens === 0 ? null : { tokens: usage2.totalTokens, window: null };
+}
 function writtenText(exportData) {
   const text = joinMessageTexts(assistantMessages(exportData).map((message) => message.text));
   return text.trim().length === 0 ? "" : text;
@@ -33241,6 +33475,7 @@ function zcodeRunArguments(options) {
 }
 var ZCodeListing = class {
   #levels = /* @__PURE__ */ new Map();
+  #windows = /* @__PURE__ */ new Map();
   #failures;
   /**
    * `failures` gives, by provider, zcode's reason for each listing it could
@@ -33250,6 +33485,7 @@ var ZCodeListing = class {
   constructor(models, failures) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
+      if (entry.contextWindow !== void 0) this.#windows.set(`${entry.provider}/${entry.model}`, entry.contextWindow);
     }
     this.#failures = new Map(failures);
   }
@@ -33268,6 +33504,10 @@ var ZCodeListing = class {
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection) {
     return this.#levels.get(`${selection.provider}/${selection.model}`);
+  }
+  /** The size of the model's context window in tokens, or null where zcode lists none. */
+  contextWindow(selection) {
+    return this.#windows.get(`${selection.provider}/${selection.model}`) ?? null;
   }
   /**
    * Records levels zcode named for a model the listing lacked, as its
@@ -33291,7 +33531,8 @@ function parseZCodeListing(stdout) {
     (entry) => isRecord3(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
       provider: entry.provider,
       model: entry.model,
-      reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : []
+      reasoningLevels: Array.isArray(entry.reasoningLevels) ? entry.reasoningLevels.filter((level) => typeof level === "string") : [],
+      ...isTokenCount(entry.contextWindow) && entry.contextWindow > 0 ? { contextWindow: entry.contextWindow } : {}
     }] : []
   );
   const failures = (Array.isArray(parsed2.listings) ? parsed2.listings : []).flatMap((listing) => isRecord3(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string" ? [[listing.provider, listing.reason]] : []);
@@ -33700,7 +33941,7 @@ async function runZCodeTurn(settings, request, onCommandStop) {
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
   const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel, earlier) => {
-    const stream2 = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
+    const stream2 = new ZCodeStream(settings, context, listing.contextWindow(selection), () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run2 = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -33792,6 +34033,8 @@ var ZCodeStream = class {
   startedAt;
   #settings;
   #context;
+  /** The size of the dispatched model's context window, or null where zcode lists none. */
+  #contextWindow;
   #onPromptDelivered;
   /** Events of the attempt's earlier runs, which its transcript keeps before this run's. */
   #earlierEvents;
@@ -33821,9 +34064,10 @@ var ZCodeStream = class {
   /** Whether the last turn begun there has ended as a success. zcode then waits for background work before its `result`. */
   #turnSucceeded = false;
   /** `earlier` is the stream of a run the same attempt made before this one. */
-  constructor(settings, context, onPromptDelivered, earlier) {
+  constructor(settings, context, contextWindow, onPromptDelivered, earlier) {
     this.#settings = settings;
     this.#context = context;
+    this.#contextWindow = contextWindow;
     this.#onPromptDelivered = onPromptDelivered;
     this.startedAt = earlier?.startedAt ?? Date.now();
     this.#earlierEvents = earlier === void 0 ? [] : earlier.#allEvents();
@@ -33874,7 +34118,7 @@ var ZCodeStream = class {
     } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
       this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
-      this.#request(payload);
+      this.#request(payload, event.sessionId);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
       this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
@@ -33886,7 +34130,7 @@ var ZCodeStream = class {
    * the prompt: a run killed there leaves a session that never saw it, and one
    * a hook blocks still ends `finished` (zcode 0.17.1).
    */
-  #request(payload) {
+  #request(payload, sessionId) {
     this.#onPromptDelivered?.();
     this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId}/${payload.modelId}` : null;
@@ -33903,6 +34147,9 @@ var ZCodeStream = class {
     const usage2 = usageBreakdown(payload.usage);
     if (!tellsMoreUsage(usage2, this.#requests.get(requestId) ?? null)) return;
     this.#requests.set(requestId, usage2);
+    if (sessionId === this.#turnSession && (payload.querySource ?? "main_turn") === "main_turn" && usage2.unreadable === void 0 && usage2.totalTokens > 0) {
+      observe(() => this.#context.onContext?.({ tokens: usage2.totalTokens, window: this.#contextWindow }));
+    }
     this.#report();
   }
   /** Reports the run's spend so far, as the delta from what was reported before. */
@@ -34600,6 +34847,9 @@ var CodexEngineAdapter = class {
     route: "unsupported",
     detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers"
   };
+  compactionGaps = {
+    focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
+  };
   #transport;
   #scheduler;
   #sessions = /* @__PURE__ */ new Set();
@@ -34687,16 +34937,48 @@ var CodexWorkerSession = class {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("codex");
     const message = promptRecorded && context.previousFailure !== void 0 ? inSessionCorrection(context.previousFailure) : promptWithFailureFeedback(prompt, context.previousFailure);
+    return this.#onHeldThread(() => this.#transport.runTurn(threadId, message, {
+      onPromptRecorded,
+      ...schema !== void 0 ? { schema: normaliseForCodexOutputSchema(schema) } : {},
+      ...this.#options.model !== void 0 ? { model: this.#options.model } : {},
+      ...this.#turnOptions(context)
+    }));
+  }
+  compact() {
+    return {
+      runAttempt: async (context) => {
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("codex");
+        const threadId = this.#threadId;
+        if (threadId === null || this.#transport.compactThread === void 0) {
+          return compactionNotMade(threadId === null ? "the session's Codex thread was never opened, so there is no conversation to compact" : "the run's Codex transport cannot ask for a compaction");
+        }
+        let compacted = false;
+        const result = await this.#onHeldThread(() => this.#transport.compactThread(threadId, this.#turnOptions({
+          ...context,
+          onCompacted: (compaction) => {
+            compacted = true;
+            context.onCompacted?.(compaction);
+          }
+        })));
+        if (compacted || result.attemptFailure !== void 0) return result;
+        return { ...result, attemptFailure: compactionNotMade("Codex ended the compaction without reporting the context compacted").attemptFailure };
+      }
+    };
+  }
+  /** What every turn on the thread runs with, whatever began it. */
+  #turnOptions(context) {
+    return {
+      ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
+      ...codexProgressObservers(context),
+      ...context.onTranscriptEvent !== void 0 ? { onTranscriptEvent: context.onTranscriptEvent } : {},
+      ...context.onTranscriptPath !== void 0 ? { onTranscriptPath: context.onTranscriptPath } : {}
+    };
+  }
+  /** Runs a turn on the thread, and settles one the app-server's death ended as the session's loss. */
+  async #onHeldThread(run) {
     try {
-      return await this.#transport.runTurn(threadId, message, {
-        onPromptRecorded,
-        ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
-        ...schema !== void 0 ? { schema: normaliseForCodexOutputSchema(schema) } : {},
-        ...this.#options.model !== void 0 ? { model: this.#options.model } : {},
-        ...codexProgressObservers(context),
-        ...context.onTranscriptEvent !== void 0 ? { onTranscriptEvent: context.onTranscriptEvent } : {},
-        ...context.onTranscriptPath !== void 0 ? { onTranscriptPath: context.onTranscriptPath } : {}
-      });
+      return await run();
     } catch (error) {
       if (!this.#closed && error instanceof AppServerExitedError) {
         this.#transportFailure ??= error;
@@ -34742,7 +35024,18 @@ var CodexWorkerSession = class {
     }
     this.#opening ??= (async () => {
       try {
-        const threadId = await openCodexThread(this.#transport, this.#options, this.#options.cwd);
+        const threadId = await openCodexThread(
+          this.#transport,
+          this.#options,
+          this.#options.cwd,
+          this.#options.compaction?.prompt === void 0 ? void 0 : (provider) => {
+            if (provider !== OPENAI_PROVIDER) return;
+            try {
+              this.#observer?.onCompactionUnavailable?.("prompt", OPENAI_WRITES_ITS_OWN_SUMMARY);
+            } catch {
+            }
+          }
+        );
         this.#threadId = threadId;
         if (this.#transportFailure !== void 0) this.#noteLost(this.#transportFailure);
         return threadId;
@@ -34759,6 +35052,14 @@ var CodexWorkerSession = class {
     this.#onClose(this);
   }
 };
+var OPENAI_PROVIDER = "openai";
+var OPENAI_WRITES_ITS_OWN_SUMMARY = "on Codex's own OpenAI provider the service writes the summary, and Codex sends it no prompt; the prompt applies on any other model provider";
+function codexCompactionOverlay({ atTokens, prompt } = {}) {
+  return {
+    ...atTokens !== void 0 ? { model_auto_compact_token_limit: atTokens } : {},
+    ...prompt !== void 0 ? { compact_prompt: prompt } : {}
+  };
+}
 var CodexEngineInvocation = class {
   #prompt;
   #options;
@@ -34789,7 +35090,9 @@ function codexProgressObservers(context) {
     ...context.onLiveEvidence !== void 0 ? { onFirstOutput: context.onLiveEvidence } : {},
     ...context.onOutput !== void 0 ? { onOutput: context.onOutput } : {},
     ...context.onIdentity !== void 0 ? { onIdentity: context.onIdentity } : {},
-    ...context.onUsage !== void 0 ? { onUsage: context.onUsage } : {}
+    ...context.onUsage !== void 0 ? { onUsage: context.onUsage } : {},
+    ...context.onContext !== void 0 ? { onContext: context.onContext } : {},
+    ...context.onCompacted !== void 0 ? { onCompacted: context.onCompacted } : {}
   };
 }
 var CLAUDE_STRIP_ROUTE = "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
@@ -35067,18 +35370,19 @@ async function createDefaultEngineRegistry(options) {
     (engine, cwd) => engineResourceRequirements(engine, options.workerEnvironment?.[engine], engine === "codex" ? options.cwd : cwd)
   );
 }
-function openCodexThread(transport, options, cwd) {
-  return untilDispatched(() => startCodexThread(transport, options, cwd));
+function openCodexThread(transport, options, cwd, onModelProvider) {
+  return untilDispatched(() => startCodexThread(transport, options, cwd, onModelProvider));
 }
-async function startCodexThread(transport, options, cwd) {
+async function startCodexThread(transport, options, cwd, onModelProvider) {
   try {
-    const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
+    const threadConfig = { ...codexCompactionOverlay(options.compaction), ...await codexStripOverlay(options.strip, transport, cwd) };
     const threadId = await transport.openThread({
       standingInstructions: WORKER_STANDING_INSTRUCTIONS,
       ...cwd !== void 0 ? { cwd } : {},
       ...options.model !== void 0 ? { model: options.model } : {},
       ...options.effort !== void 0 ? { effort: options.effort } : {},
-      ...threadConfig !== void 0 ? { threadConfig } : {}
+      ...Object.keys(threadConfig).length > 0 ? { threadConfig } : {},
+      ...onModelProvider !== void 0 ? { onModelProvider } : {}
     });
     await requireAgentToolsWithheld(options.strip, transport, threadId, cwd);
     return threadId;
@@ -35193,11 +35497,13 @@ var WorkerSession = class {
   #state;
   #now;
   #sendTurn;
+  #compact;
   #close;
   constructor(options) {
     this.#state = options.state;
     this.#now = options.now;
     this.#sendTurn = options.sendTurn;
+    this.#compact = options.compact;
     this.#close = options.close;
   }
   /** Run-scoped session ordinal — the identity the archive's per-turn records carry. */
@@ -35207,7 +35513,7 @@ var WorkerSession = class {
   get engine() {
     return this.#state.options.engine;
   }
-  /** Completed turns so far (a settled send, whatever its outcome). */
+  /** Completed turns so far (a settled send or compaction, whatever its outcome). */
   get turns() {
     return this.#state.turnCount;
   }
@@ -35256,6 +35562,30 @@ var WorkerSession = class {
   }
   send(prompt, turn = {}) {
     return this.#sendTurn(prompt, turn);
+  }
+  /**
+   * How many tokens the worker's context held at its last model call, as the
+   * engine told it: what the next turn starts from. Never a sum over a turn's
+   * calls. Null until the engine first tells, and after a compaction whose
+   * result it does not size.
+   */
+  get contextTokens() {
+    return this.#state.context?.tokens ?? null;
+  }
+  /** The size of the worker's context window in tokens, or null where its engine does not tell it. */
+  get contextWindow() {
+    return this.#state.contextWindow;
+  }
+  /**
+   * Compacts the worker's conversation now, as a turn of the session: the
+   * engine replaces what the worker holds with a summary, written to keep
+   * what `focus` names. Resolves true once the engine shows it compacted, and
+   * false where it did not, where its engine cannot be asked to (said on
+   * stderr and in the run record), and before the session's first turn. The
+   * session carries on either way.
+   */
+  compact(focus) {
+    return this.#compact(focus);
   }
   /** Idempotent: stops the held worker and finalises the session's placement. */
   close() {
@@ -35926,27 +36256,33 @@ var EnsembleRuntime = class _EnsembleRuntime {
       effortResolution: null,
       pendingTurn: null,
       closed: false,
-      lost: null
+      lost: null,
+      compaction: null,
+      compactionRefusals: /* @__PURE__ */ new Set(),
+      context: null,
+      contextWindow: null
+    };
+    const settling = (pending) => {
+      state.pendingTurn = pending;
+      void pending.catch(() => void 0).finally(() => {
+        if (state.pendingTurn === pending) {
+          state.pendingTurn = null;
+        }
+      });
+      return pending;
     };
     const session = new WorkerSession({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => {
-        const pending = this.#runSessionTurn(state, prompt, turn);
-        state.pendingTurn = pending;
-        void pending.catch(() => void 0).finally(() => {
-          if (state.pendingTurn === pending) {
-            state.pendingTurn = null;
-          }
-        });
-        return pending;
-      },
+      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(this.#compactSession(state, focus)),
       close: () => this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
   }
-  async #runSessionTurn(state, prompt, turn) {
+  /** Refuses a call on a session that has ended, or has one of its turns running. */
+  #assertSessionFree(state) {
     if (this.#closed) {
       throw markRunEnding(new SessionClosedError());
     }
@@ -35956,16 +36292,56 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (state.inFlight) {
       throw new SessionBusyError();
     }
+  }
+  async #runSessionTurn(state, prompt, turn) {
+    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== void 0) {
       assertCompilableSchema(turn.schema);
     }
-    const options = state.options;
-    const engine = state.engine;
-    for (const target of [engine.name, ...state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : []]) {
+    for (const target of [state.engine.name, ...state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : []]) {
       assertPromptFits(target, prompt, turn.schema);
     }
+    const { output, record } = await this.#dispatchOnSession(state, {
+      prompt,
+      ...turn.schema !== void 0 ? { schema: turn.schema } : {},
+      run: (agentRecord, target, targetEngine, ledger, chainRemains) => this.#runSessionBody(state, prompt, turn, agentRecord.id, agentRecord, target, targetEngine, ledger, chainRemains)
+    });
+    return state.options.identity === true ? identifiedResult(state.options, output, record, (target) => this.modelFamilyOf(target)) : output;
+  }
+  /**
+   * A compaction the script asked for: a turn of the session in every way
+   * but its message, so it is admitted, budgeted, recorded and ended by the
+   * run as one. It is attempted once. A second try would summarise whatever
+   * the first left, and the script can ask again.
+   */
+  async #compactSession(state, focus) {
+    this.#assertSessionFree(state);
+    assertValidCompactionFocus(focus);
+    if (state.engineSession === null) return false;
+    const { engine } = state;
+    const gap = (control) => compactionGap(engine.name, engine.compactionGaps, control);
+    const refusal2 = gap("request");
+    if (refusal2 !== null) {
+      this.#noteCompactionUnavailable(state, "request", refusal2);
+      return false;
+    }
+    const unfocused = focus === void 0 ? null : gap("focus");
+    if (unfocused !== null) this.#noteCompactionUnavailable(state, "focus", unfocused);
+    const kept = unfocused === null ? focus : void 0;
+    const { record } = await this.#dispatchOnSession(state, {
+      prompt: focus ?? "",
+      compaction: { focus: focus ?? null },
+      maxAttempts: 1,
+      run: (agentRecord, target, _engine, ledger) => this.#runCompaction(state, kept, agentRecord, target, ledger)
+    });
+    return record.status === "complete";
+  }
+  async #dispatchOnSession(state, dispatch) {
+    const options = state.options;
+    const engine = state.engine;
+    const maxAttempts = dispatch.maxAttempts ?? options.maxAttempts;
     let phase = options.phase ?? this.progress.snapshot().currentPhase;
     state.inFlight = true;
     try {
@@ -35998,10 +36374,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
         ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
         ...options.isolation !== void 0 ? { isolation: options.isolation } : {},
         ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
-        ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
+        ...maxAttempts !== void 0 ? { maxAttempts } : {},
         ...options.label !== void 0 ? { label: options.label } : {},
         ...phase !== null ? { phase } : {},
-        ...turn.schema !== void 0 ? { schema: turn.schema } : {},
+        ...dispatch.schema !== void 0 ? { schema: dispatch.schema } : {},
         ...options.strip !== void 0 ? { strip: options.strip } : {},
         ...options.lean === true ? { lean: true } : {}
       };
@@ -36010,7 +36386,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       const agentRecord = this.#newAgentRecord(
         agentId,
         engine.name,
-        prompt,
+        dispatch.prompt,
         recordOptions,
         fallback,
         state.namedTarget,
@@ -36022,7 +36398,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
       agentRecord.effortResolution = state.effortResolution;
       agentRecord.resolvedModel = state.resolvedModel;
       agentRecord.resolvedEffort = state.resolvedEffort;
-      agentRecord.session = { id: state.id, turn: turnNumber };
+      agentRecord.session = {
+        id: state.id,
+        turn: turnNumber,
+        ...dispatch.compaction !== void 0 ? { compaction: dispatch.compaction } : {}
+      };
+      agentRecord.compaction = state.compaction;
       state.records.push(agentRecord);
       const unsettled = { record: agentRecord, stage: "dispatching" };
       this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -36035,19 +36416,16 @@ var EnsembleRuntime = class _EnsembleRuntime {
             engine,
             targets,
             { label: options.label ?? null, phase },
-            options.maxAttempts,
+            maxAttempts,
             state.worker,
             agentId,
             agentRecord,
             queuedAt,
-            (target, targetEngine, ledger, chainRemains) => this.#runSessionBody(state, prompt, turn, agentId, agentRecord, target, targetEngine, ledger, chainRemains)
+            (target, targetEngine, ledger, chainRemains) => dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains)
           );
           state.resolvedModel ??= agentRecord.resolvedModel;
           state.resolvedEffort ??= agentRecord.resolvedEffort;
-          if (options.identity === true) {
-            return identifiedResult(options, output, agentRecord, (target) => this.modelFamilyOf(target));
-          }
-          return output;
+          return { output, record: agentRecord };
         } catch (error) {
           state.resolvedModel ??= agentRecord.resolvedModel;
           state.resolvedEffort ??= agentRecord.resolvedEffort;
@@ -36103,6 +36481,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     if (state.engineSession === null) {
       const opened = { session: null };
+      const settings = options.compaction;
+      state.compaction = settings === void 0 ? null : { settings: { ...settings }, unavailable: {} };
+      state.compactionRefusals.clear();
+      agentRecord.compaction = state.compaction;
+      for (const control of ["atTokens", "prompt"]) {
+        const gap = settings?.[control] === void 0 ? null : compactionGap(targetEngine.name, targetEngine.compactionGaps, control);
+        if (gap !== null) this.#noteCompactionUnavailable(state, control, gap);
+      }
       opened.session = createSession.call(
         state.engine,
         {
@@ -36115,6 +36501,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
             if (opened.session !== null && state.engineSession === opened.session) {
               this.#noteSessionLost(state, loss);
             }
+          },
+          onCompactionUnavailable: (control, reason) => {
+            if (opened.session !== null && state.engineSession === opened.session) {
+              this.#noteCompactionUnavailable(state, control, reason);
+            }
           }
         }
       );
@@ -36125,7 +36516,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     });
     const invocation = {
       runAttempt: async (context) => {
-        const result = await turnInvocation.runAttempt(context);
+        const result = await turnInvocation.runAttempt(this.#observingSession(state, context));
         if (result.resolvedModel === void 0 && agentRecord.resolvedModel !== null && (agentRecord.attempts.at(-1)?.target.engine === target.engine || result.attemptFailure === void 0 && result.text.trim().length > 0)) {
           return { ...result, resolvedModel: agentRecord.resolvedModel };
         }
@@ -36156,6 +36547,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
     if (outcome.status === "refused") {
       const refused2 = state.engineSession;
       state.engineSession = null;
+      state.context = null;
+      state.contextWindow = null;
       await refused2.close().catch(() => void 0);
     } else if (outcome.status === "complete") {
       agentRecord.answeredBy = {
@@ -36165,6 +36558,112 @@ var EnsembleRuntime = class _EnsembleRuntime {
       };
     }
     return outcome;
+  }
+  /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
+  async #runCompaction(state, focus, agentRecord, target, ledger) {
+    const { engineSession, placement, options } = state;
+    if (state.closed || this.#closed) {
+      throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
+    }
+    if (engineSession?.compact === void 0 || placement === null) {
+      throw new Error(`the ${target.engine} engine declares that it compacts a held session on request, and its session has no way to`);
+    }
+    const agentId = agentRecord.id;
+    agentRecord.resolvedCwd = placement.cwd;
+    agentRecord.isolation = options.isolation ?? null;
+    this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
+    target.effortResolution = state.effortResolution;
+    const attempts = { target, ledger, chainRemains: false };
+    const invocation = engineSession.compact(focus);
+    const attempt = ++ledger.dispatched;
+    this.progress.noteAttempt(agentId, attempt);
+    const startedAt = Date.now();
+    try {
+      const result = await this.#runRecordedAttempt(target.engine, target, {
+        runAttempt: (context) => invocation.runAttempt(this.#observingSession(state, context, "requested"))
+      }, {
+        attempt,
+        onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
+        onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait)
+      }, agentId, startedAt, agentRecord.resolvedCwd);
+      ledger.worker.spawned = true;
+      recordTurnMetadata(agentRecord, result);
+      if (this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts) !== void 0) {
+        return { status: "failed", value: null };
+      }
+      ledger.answered += 1;
+      agentRecord.attempts.push(
+        attemptRecord(attempt, target, "complete", null, result.text === "" ? null : result.text, null, startedAt, result)
+      );
+      agentRecord.answeredBy = { entry: target.entry, engine: target.engine, model: result.resolvedModel ?? agentRecord.resolvedModel };
+      return { status: "complete", value: null };
+    } catch (error) {
+      if (this.#recordThrownFailure(agentRecord, attempt, error, startedAt, attempts).leaves) throw error;
+      return { status: "failed", value: null, cause: error };
+    } finally {
+      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
+    }
+  }
+  /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
+  #observingSession(state, context, trigger = "automatic") {
+    const session = state.engineSession;
+    const occupy = (occupancy) => {
+      state.context = occupancy;
+      state.contextWindow = occupancy?.window ?? state.contextWindow;
+      context.onContext?.(occupancy);
+    };
+    return {
+      ...context,
+      onContext: (occupancy) => {
+        if (state.engineSession === session) occupy(occupancy);
+      },
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter }) => {
+        if (state.engineSession !== session) return;
+        occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
+        void this.#recordSessionEventSafely({
+          ...this.#sessionEventOf(state),
+          event: "compacted",
+          nativeSession,
+          reason: trigger === "requested" ? "the script asked for it" : "the engine compacted the conversation by itself",
+          trigger,
+          tokensBefore,
+          tokensAfter
+        });
+      }
+    };
+  }
+  /**
+   * Something the script asked of compaction is not done for this session.
+   * Said once, on the run's notices and in its record; the session carries
+   * on without it.
+   */
+  #noteCompactionUnavailable(state, control, reason) {
+    if (state.compactionRefusals.has(control)) return;
+    state.compactionRefusals.add(control);
+    if (state.compaction !== null && (control === "atTokens" || control === "prompt")) state.compaction.unavailable[control] = reason;
+    const event = {
+      ...this.#sessionEventOf(state),
+      event: "compaction-unavailable",
+      nativeSession: null,
+      reason,
+      control
+    };
+    void this.#recordSessionEventSafely(event);
+    this.#emitEvent({
+      method: "session/compactionUnavailable",
+      params: { ...event, label: state.options.label ?? null },
+      receivedAt: event.observedAt
+    });
+  }
+  /** Where the session stood as something happened to it. */
+  #sessionEventOf(state) {
+    return {
+      sessionId: state.id,
+      engine: state.engine.name,
+      turnsSettled: state.turnCount,
+      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
+      observedAt: Date.now()
+    };
   }
   /**
    * A held worker's engine reported it lost. From here the session's handle
@@ -36180,12 +36679,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     state.lost = loss;
     const event = {
-      sessionId: state.id,
-      engine: state.engine.name,
+      ...this.#sessionEventOf(state),
       event: "lost",
       nativeSession: loss.nativeSession,
-      turnsSettled: state.turnCount,
-      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
       reason: loss.reason,
       observedAt: loss.observedAt
     };
@@ -36320,6 +36816,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
             }
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            agentRecord.context = null;
             if (agentRecord.worktrees.length > worktreesBefore) await this.#recordSettlementSafely(agentId, agentRecord);
           }
           throw new Error("fallback chain ended without a settlement");
@@ -36411,7 +36908,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       }
       agentRecord.rawOutput = lastRawOutput(agentRecord);
       agentRecord.validatedOutput = execution.value;
-      if (outcome === "done") {
+      if (outcome === "done" && agentRecord.session?.compaction === void 0) {
         this.#completed.push({
           id: agentId,
           engine: engineName,
@@ -36674,6 +37171,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       }));
     }
     this.progress.noteAgentTranscript(agentId, null);
+    if (record?.session === null) record.context = null;
     if (record?.session === null && engine !== "claude") {
       this.progress.noteAgentIdentity(agentId, { resolvedModel: null, resolvedEffort: null });
     }
@@ -36702,6 +37200,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
           observedUsage.push(event);
           attemptSpend += event.last.totalTokens;
           this.progress.noteAgentSpend(agentId, previousSpend + attemptSpend);
+        },
+        onContext: (occupancy) => {
+          if (active && record !== void 0) record.context = occupancy;
+          context.onContext?.(occupancy);
         },
         // The engine's row in LIVE_TRANSCRIPTS says which observer it is
         // handed; an engine with no row has no live transcript.
@@ -37861,6 +38363,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.effort !== void 0 ? { effort: options.effort } : {},
       ...options.strip !== void 0 && options.strip.length > 0 ? { strip: options.strip } : {},
       ...options.lean === true ? { lean: true } : {},
+      ...options.compaction !== void 0 ? { compaction: options.compaction } : {},
       cwd
     };
   }
@@ -37900,6 +38403,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       strip: stripRoutes === null || options.strip === void 0 ? null : { requested: [...options.strip], enforcement: stripRoutes },
       lean: leanRoute === null ? null : { requested: true, ...leanRoute },
       session: null,
+      compaction: null,
+      context: null,
       transcriptCapture: null,
       parseRoute: null,
       decodeFailure: null,
@@ -45215,6 +45720,12 @@ async function readWorkflowSource(scriptPath, signal) {
 
 // src/cli.ts
 var MAX_JSON_ARGS_DEPTH = 256;
+var UNAVAILABLE_COMPACTION = {
+  atTokens: "compaction.atTokens is not applied",
+  prompt: "compaction.prompt is not applied",
+  request: "compact() cannot compact it",
+  focus: "compact() goes ahead without the focus it was given"
+};
 var AGENT_INVOCATION_OPTIONS = {
   engine: { type: "string" },
   target: { type: "string" },
@@ -45600,6 +46111,17 @@ async function runEnsembleCli(argv, options = {}) {
         const when = typeof event.params.turnInFlight === "number" ? `during turn ${event.params.turnInFlight}` : `while idle after turn ${typeof event.params.turnsSettled === "number" ? event.params.turnsSettled : "?"}`;
         stderr.write(
           `[${engine}] session ${sessionId}${label} lost its worker ${when}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; its context is gone and each later send fails with session-lost
+`
+        );
+        return;
+      }
+      if (event.method === "session/compactionUnavailable") {
+        const engine = typeof event.params.engine === "string" ? event.params.engine : "session";
+        const sessionId = typeof event.params.sessionId === "number" ? event.params.sessionId : "?";
+        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
+        const asked = UNAVAILABLE_COMPACTION[event.params.control];
+        stderr.write(
+          `[${engine}] session ${sessionId}${label}: ${asked}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; the session carries on
 `
         );
         return;

@@ -236,6 +236,10 @@ test("a transcript's usage counts every figure once per API call and sums across
   assert.equal(usage.cacheCreationInputTokens, 3);
   assert.equal("reasoningOutputTokens" in usage, false);
   assert.equal(usage.totalTokens, 320 + 15 + 40);
+
+  // What the worker holds is the last call's own context and reply.
+  assert.equal(new TranscriptDigest(entries).contextTokens, 220 + 7 + 3 + 30);
+  assert.equal(new TranscriptDigest(parseTranscriptText(assistant([textBlock("unmetered")]))).contextTokens, null);
 });
 
 test("a transcript's usage leaves out a count that is no count of tokens and marks the usage partial", () => {

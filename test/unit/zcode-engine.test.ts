@@ -62,7 +62,7 @@ const UPSTREAM_HELP = [
 
 const LISTING = {
   models: [
-    { provider: "gateway", model: "gpt-6.2-sol", reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+    { provider: "gateway", model: "gpt-6.2-sol", contextWindow: 500_000, reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
     { provider: "gateway", model: "gpt-6-luna", reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
     { provider: "gateway", model: "claude-opus-5-5[1m]", reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
     { provider: "nanogpt", model: "z-ai/glm-5.3-flash", reasoningLevels: ["disabled", "enabled"] }
@@ -1190,6 +1190,25 @@ test("a held zcode worker resumes its session on every later turn, and a retry c
     assert.equal(runner.runs[1]!.prompt, laterTurnPrompt({ task: "second prompt", schema }));
     assert.match(runner.runs[2]!.prompt, /^Your last final message was not valid JSON for the required schema\./);
     await session.close();
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("a held zcode session tells how full its context is by its own turn's last request", async () => {
+  const request = (requestId: string, totalTokens: number, fields: object = {}, sessionId = "sess_held") => ({ type: "session.updated", sessionId,
+    payload: { requestId, providerId: "gateway", modelId: "gpt-6.2-sol", durationMs: 4, usage: { ...USAGE, inputTokens: totalTokens - 30, totalTokens }, ...fields } });
+  const runner = new FakeZCodeRunner([{ events: [
+    { type: "turn.started", sessionId: "sess_held", payload: { turnNumber: 0 } },
+    request("a", 20_000, { querySource: "main_turn" }), request("b", 31_000, { querySource: "main_turn" }),
+    request("c", 4_000, { querySource: "subagent" }, "sess_child"), request("d", 900, { querySource: "session_title" }),
+    { type: "result", sessionId: "sess_held", response: "ok", outcome: "finished", usage: USAGE }
+  ] }]);
+  const { runtime } = runtimeWith(runner);
+  try {
+    const session = runtime.createWorkerSession({ engine: "zcode", model: "gateway/gpt-6.2-sol" });
+    assert.equal(await session.send("go"), "ok");
+    assert.deepEqual([session.contextTokens, session.contextWindow], [31_000, 500_000]);
   } finally {
     await runtime.close();
   }

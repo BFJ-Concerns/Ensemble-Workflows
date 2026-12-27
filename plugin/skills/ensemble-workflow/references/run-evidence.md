@@ -148,7 +148,7 @@ In `manifest.json`, to answer questions about the run as a whole:
 | Where did dispatches go? | `dispatch_remap`, `dispatch_remap_unmatched`, `named_targets`, `machine_fallback`, `single_family` |
 | What limits applied? | `concurrency`, `budget_ceilings` and `run_timeout_ms`, each with the layer that set it; `effort`, the machine's bounds |
 | What was decided, and by whom? | `hold_events` |
-| Was a session lost? | `session_events` |
+| Was a session lost or compacted, or a compaction setting not applied? | `session_events` |
 | What did it cost? | `cost_rollup`: usage per engine and per served model, never summed across engines |
 
 A manifest still reading `in-progress` may belong to a dead run. Its

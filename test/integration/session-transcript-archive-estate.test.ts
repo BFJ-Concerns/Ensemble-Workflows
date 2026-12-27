@@ -77,6 +77,8 @@ function agentWithSuppressedTranscript(): RuntimeAgentRecord {
     schema: null,
     strip: null,
     session: { id: 1, turn: 2 },
+    compaction: null,
+    context: null,
     transcriptCapture: "lost",
     parseRoute: null,
     decodeFailure: null,

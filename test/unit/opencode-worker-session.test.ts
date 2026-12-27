@@ -86,7 +86,9 @@ class ScriptedOpenCode implements OpenCodeRunner {
     session.messages.push(this.#message("assistant", text, { finish: "stop", tokens: counted(tokens) }, tool));
     for (const key of ["input", "output", "read", "write"] as const) session.tokens[key] = (session.tokens[key] ?? 0) + (tokens[key] ?? 0);
     session.cost += cost;
-    return { ...ended, stdout: stdout + line("step_finish", { reason: "stop", tokens: counted(tokens), cost }) };
+    const whole = stdout + line("step_finish", { reason: "stop", tokens: counted(tokens), cost });
+    options.onData?.(whole);
+    return { ...ended, stdout: whole };
   }
 
   async exportSession(id: string) {
@@ -161,7 +163,9 @@ for (const release of [1, 2] as const) {
     const schema = { type: "object", required: ["n"] };
     await held(opencode, async ({ session, records, runtime }) => {
       assert.equal(await session.send("one"), "first");
+      assert.equal(session.contextTokens, 145, "the last step's own tokens, those written to the cache among them");
       assert.deepEqual(await session.send("two", { schema }), { n: 2 });
+      assert.equal(session.contextTokens, 156);
       assert.equal(await session.send("three"), "third");
       assert.deepEqual(opencode.runs.map(({ sessionId }) => sessionId), [undefined, "ses_1", "ses_1"]);
       assert.deepEqual(opencode.runs.map(({ prompt }) => prompt), [

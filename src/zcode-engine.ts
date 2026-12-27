@@ -22,7 +22,7 @@ import {
 import { isZCodeUnlistedRefusal } from "./failure-classification.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
+import { isTokenCount, subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -177,9 +177,10 @@ export function zcodeRunArguments(options: ZCodeRunOptions): string[] {
   ];
 }
 
-/** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them. */
+/** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them, and its context window. */
 export class ZCodeListing {
   #levels = new Map<string, readonly string[]>();
+  #windows = new Map<string, number>();
   #failures: Map<string, string>;
 
   /**
@@ -188,11 +189,12 @@ export class ZCodeListing {
    * out). Such a provider has no models here beyond those configured by name.
    */
   constructor(
-    models: readonly { provider: string; model: string; reasoningLevels: readonly string[] }[],
+    models: readonly { provider: string; model: string; reasoningLevels: readonly string[]; contextWindow?: number }[],
     failures: ReadonlyMap<string, string>
   ) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
+      if (entry.contextWindow !== undefined) this.#windows.set(`${entry.provider}/${entry.model}`, entry.contextWindow);
     }
     this.#failures = new Map(failures);
   }
@@ -214,6 +216,11 @@ export class ZCodeListing {
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection: ZCodeModelSelection): readonly string[] | undefined {
     return this.#levels.get(`${selection.provider}/${selection.model}`);
+  }
+
+  /** The size of the model's context window in tokens, or null where zcode lists none. */
+  contextWindow(selection: ZCodeModelSelection): number | null {
+    return this.#windows.get(`${selection.provider}/${selection.model}`) ?? null;
   }
 
   /**
@@ -249,7 +256,8 @@ export function parseZCodeListing(stdout: string): ZCodeListing | null {
           model: entry.model,
           reasoningLevels: Array.isArray(entry.reasoningLevels)
             ? entry.reasoningLevels.filter((level): level is string => typeof level === "string")
-            : []
+            : [],
+          ...(isTokenCount(entry.contextWindow) && entry.contextWindow > 0 ? { contextWindow: entry.contextWindow } : {})
         }]
       : []
   );
@@ -822,7 +830,7 @@ async function runZCodeTurn(
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
   const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel: string, earlier?: { stream: ZCodeStream; durationMs: number }) => {
-    const stream = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
+    const stream = new ZCodeStream(settings, context, listing.contextWindow(selection), () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -934,6 +942,8 @@ class ZCodeStream {
   readonly startedAt: number;
   #settings: ZCodeTurnSettings;
   #context: EngineAttemptContext;
+  /** The size of the dispatched model's context window, or null where zcode lists none. */
+  #contextWindow: number | null;
   #onPromptDelivered: (() => void) | undefined;
   /** Events of the attempt's earlier runs, which its transcript keeps before this run's. */
   #earlierEvents: readonly unknown[];
@@ -965,10 +975,12 @@ class ZCodeStream {
 
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(
-    settings: ZCodeTurnSettings, context: EngineAttemptContext, onPromptDelivered: (() => void) | undefined, earlier?: ZCodeStream
+    settings: ZCodeTurnSettings, context: EngineAttemptContext, contextWindow: number | null,
+    onPromptDelivered: (() => void) | undefined, earlier?: ZCodeStream
   ) {
     this.#settings = settings;
     this.#context = context;
+    this.#contextWindow = contextWindow;
     this.#onPromptDelivered = onPromptDelivered;
     this.startedAt = earlier?.startedAt ?? Date.now();
     this.#earlierEvents = earlier === undefined ? [] : earlier.#allEvents();
@@ -1024,7 +1036,7 @@ class ZCodeStream {
     } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
       this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
-      this.#request(payload);
+      this.#request(payload, event.sessionId);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
       this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
@@ -1037,7 +1049,7 @@ class ZCodeStream {
    * the prompt: a run killed there leaves a session that never saw it, and one
    * a hook blocks still ends `finished` (zcode 0.17.1).
    */
-  #request(payload: Record<string, unknown>): void {
+  #request(payload: Record<string, unknown>, sessionId: unknown): void {
     this.#onPromptDelivered?.();
     this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId as string}/${payload.modelId}` : null;
@@ -1058,6 +1070,10 @@ class ZCodeStream {
     const usage = usageBreakdown(payload.usage);
     if (!tellsMoreUsage(usage, this.#requests.get(requestId) ?? null)) return;
     this.#requests.set(requestId, usage);
+    // Only the worker's own turn measures its context: a subagent's request, a title's or a compaction's holds something else.
+    if (sessionId === this.#turnSession && (payload.querySource ?? "main_turn") === "main_turn" && usage.unreadable === undefined && usage.totalTokens > 0) {
+      observe(() => this.#context.onContext?.({ tokens: usage.totalTokens, window: this.#contextWindow }));
+    }
     this.#report();
   }
 

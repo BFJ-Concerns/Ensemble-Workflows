@@ -95,10 +95,13 @@ export interface ZCodeRunOptions {
   onCommandStop?: (stop: CommandStop) => void;
 }
 
+/** Default bound on `zcode --help` and `zcode models` inspections. */
+const INSPECT_TIMEOUT_MS = 60_000;
+
 export interface ZCodeRunner {
   run(options: ZCodeRunOptions): Promise<StreamedCommandResult>;
   /** One short command (`--help`, `models`) the adapter reads the installed zcode's abilities from. */
-  inspect(args: readonly string[], signal: AbortSignal): Promise<StreamedCommandResult>;
+  inspect(args: readonly string[], signal: AbortSignal, timeoutMs?: number): Promise<StreamedCommandResult>;
   /** How a refusal names the installed zcode. */
   readonly bin: string;
 }
@@ -140,7 +143,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
     });
   }
 
-  async inspect(args: readonly string[], signal: AbortSignal): Promise<StreamedCommandResult> {
+  async inspect(args: readonly string[], signal: AbortSignal, timeoutMs = INSPECT_TIMEOUT_MS): Promise<StreamedCommandResult> {
     return runStreamedCommand({
       label: `zcode ${args[0] ?? ""}`.trim(),
       file: this.bin,
@@ -148,7 +151,7 @@ export class ZCodeCliRunner implements ZCodeRunner {
       cwd: process.cwd(),
       env: this.#env,
       commands: this.#commands,
-      timeoutMs: 60_000,
+      timeoutMs,
       killGraceMs: this.#killGraceMs,
       signal
     });
@@ -177,7 +180,7 @@ export function zcodeRunArguments(options: ZCodeRunOptions): string[] {
 /** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them. */
 export class ZCodeListing {
   #levels = new Map<string, readonly string[]>();
-  #failures: ReadonlyMap<string, string>;
+  #failures: Map<string, string>;
 
   /**
    * `failures` gives, by provider, zcode's reason for each listing it could
@@ -191,12 +194,21 @@ export class ZCodeListing {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
     }
-    this.#failures = failures;
+    this.#failures = new Map(failures);
   }
 
   /** Why zcode could not read the provider's listing (`HTTP 401`), or undefined where it gives no such reason. */
   failure(provider: string): string | undefined {
     return this.#failures.get(provider);
+  }
+
+  /**
+   * Takes what a newer `zcode models` says of every provider's failures. The
+   * reasoning levels stay as the run first read them, so calls that name no
+   * effort are not sent different ones as the run goes on.
+   */
+  correctFailures(fresh: ZCodeListing): void {
+    this.#failures = new Map(fresh.#failures);
   }
 
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
@@ -451,11 +463,11 @@ async function readZCodeUsage(runner: ZCodeRunner, signal: AbortSignal): Promise
   return usage;
 }
 
-async function readZCodeListing(runner: ZCodeRunner, signal: AbortSignal): Promise<ZCodeListing> {
+async function readZCodeListing(runner: ZCodeRunner, signal: AbortSignal, timeoutMs?: number): Promise<ZCodeListing> {
   signal.throwIfAborted();
   let listed: StreamedCommandResult;
   try {
-    listed = await runner.inspect(["models"], signal);
+    listed = await runner.inspect(["models"], signal, timeoutMs);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof SubstrateRefusedError)) throw error;
@@ -540,6 +552,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
   #observer: EngineSessionObserver;
   #onClose: (session: ZCodeWorkerSession) => void;
   #sessionId: string | null = null;
+  /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
+  #level: string | undefined;
   #opened = false;
   #lost: EngineSessionLoss | null = null;
   #abort = new AbortController();
@@ -561,7 +575,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
           this.#opened = false;
           turnDelivered = false;
         }
-        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, () => {
+        return this.#runTurnAttempt(prompt, turn.schema, context, turnDelivered, (level) => {
+          this.#level ??= level;
           turnDelivered = true;
           this.#opened = true;
         });
@@ -571,7 +586,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
 
   async #runTurnAttempt(
     prompt: string, schema: JsonSchema | undefined, context: EngineAttemptContext,
-    turnDelivered: boolean, onPromptDelivered: () => void
+    turnDelivered: boolean, onPromptDelivered: (level: string) => void
   ): Promise<EngineAttemptResult> {
     if (this.#lost !== null) return this.#lostResult();
     if (this.#closed) throw new EngineShutdownError("zcode");
@@ -591,6 +606,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         prompt: sent.message,
         taskFile: sent.taskFile,
         resume,
+        level: this.#level,
         signal: this.#abort.signal,
         context,
         dispatched,
@@ -699,11 +715,14 @@ interface ZCodeAttemptRequest {
   /** The file the turn's task went to, where it was too long for the argument. */
   taskFile: TaskFile | null;
   resume: string | undefined;
+  /** The level a held session is already running at. */
+  level?: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
   /** Told as the attempt's first run starts. */
   dispatched: () => void;
-  onPromptDelivered?: () => void;
+  /** Told the run's reasoning level as a model first gets the prompt. */
+  onPromptDelivered?: (level: string) => void;
 }
 
 interface ZCodeAttemptOutcome {
@@ -737,16 +756,37 @@ export function supportedLevelsOfRefusal(message: string): string[] | null {
 
 /**
  * Why the provider of a run zcode refused as unlisted has no listing, or
- * null where zcode gives no reason. Read again and not from the run's kept
- * listing, since a key can go bad, or be put right, while the run goes on.
+ * null where zcode gives no reason. Read again rather than relying only on
+ * the run's kept listing, since a key or provider can go bad or be put right
+ * while the run goes on. Bounded by the attempt's remaining deadline when
+ * `remainingMs` is set, so a stalling provider cannot hold the slot past
+ * `timeoutMs`; if the fresh listing cannot finish in time or fails to run,
+ * any failure already recorded on the run's kept listing stands.
  * The refusal stands whether or not this can be read.
  */
-async function listingFailureBehind(refusal: { message: string } | null, settings: ZCodeTurnSettings, signal: AbortSignal): Promise<string | null> {
+async function listingFailureBehind(
+  refusal: { message: string } | null,
+  settings: ZCodeTurnSettings,
+  listing: ZCodeListing,
+  signal: AbortSignal,
+  remainingMs: number | undefined
+): Promise<string | null> {
   if (refusal === null || !isZCodeUnlistedRefusal(refusal.message) || signal.aborted) return null;
+  if (remainingMs !== undefined && remainingMs <= 0) return listing.failure(settings.selection.provider) ?? null;
+  const timeoutMs = remainingMs === undefined ? INSPECT_TIMEOUT_MS : Math.min(INSPECT_TIMEOUT_MS, remainingMs);
+  const bound = new AbortController();
+  const onAbort = (): void => bound.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = remainingMs === undefined ? undefined : setTimeout(() => bound.abort(), timeoutMs);
   try {
-    return (await readZCodeListing(settings.runner, signal)).failure(settings.selection.provider) ?? null;
+    const fresh = await readZCodeListing(settings.runner, bound.signal, timeoutMs);
+    listing.correctFailures(fresh);
+    return fresh.failure(settings.selection.provider) ?? null;
   } catch {
-    return null;
+    return signal.aborted ? null : (listing.failure(settings.selection.provider) ?? null);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -780,9 +820,9 @@ async function runZCodeTurn(
   // Refused before any worker exists: a zcode that cannot be driven.
   const listing = await settings.listing();
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
-  const requested = requestedReasoningLevel(options);
+  const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel: string, earlier?: { stream: ZCodeStream; durationMs: number }) => {
-    const stream = new ZCodeStream(settings, context, request.onPromptDelivered, earlier?.stream);
+    const stream = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -818,7 +858,10 @@ async function runZCodeTurn(
   const evidence = stream.evidence();
   const workerExit = { exitCode: run.exitCode, signal: run.signal };
   const failure = evidence.failure(run);
-  const listingFailure = await listingFailureBehind(failure, settings, request.signal);
+  const remainingMs = options.timeoutMs === undefined ? undefined : options.timeoutMs - (Date.now() - stream.startedAt);
+  const listingFailure = run.deadlineExpired === true || run.whitespaceLimitReached === true
+    ? null
+    : await listingFailureBehind(failure, settings, listing, request.signal, remainingMs);
   // An attempt that gives no answer keeps all the worker wrote.
   const text = evidence.streamedText || evidence.modelResponse;
   const base = {

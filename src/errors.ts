@@ -1036,11 +1036,16 @@ export class UnrecognisedAgentOptionError extends AgentOptionRejectedError {
 }
 
 export class InvalidAgentOptionValueError extends AgentOptionRejectedError {
-  constructor(option: string, value: unknown, expected: string) {
+  constructor(readonly option: string, value: unknown, expected: string) {
     super(
       `Invalid agent() option ${JSON.stringify(option)} value ${formatAgentOptionValue(value)}; expected ${expected}`
     );
   }
+}
+
+/** Whether a dispatch was refused, with no worker asked, because its target cannot run at the effort it carries. */
+export function isEffortRefusal(error: unknown): boolean {
+  return error instanceof EffortBoundsUnservedError || (error instanceof InvalidAgentOptionValueError && error.option === "effort");
 }
 
 /** One pre-spawn rejection for all option faults found on a single agent() call. */

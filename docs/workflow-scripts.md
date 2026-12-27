@@ -128,8 +128,8 @@ failure: the allowance is exhausted, the provider is overloaded, answering
 with server errors or out of reach past the engine's own retries, the engine refused the call for want of a valid sign-in,
 the engine's process died or never started, or the launch environment denied
 a resource the engine needs. Output failures (empty, unparseable, or off-schema
-answers) are retried on the same target. Only availability failures advance
-the chain. The run-record reference lists every
+answers) are retried on the same target. Once a target has been asked, only an
+availability failure advances the chain. The run-record reference lists every
 [failure classification rule](run-records.md#failure-classification-rules)
 and its class.
 
@@ -156,11 +156,26 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   a strip or lean start, that worker is not launched: the call throws, and an
   uncaught refusal fails the run, unless an earlier entry had a worker, when
   the refusal is a failed attempt (see [What a call returns](#what-a-call-returns)).
-- An entry with no `effort` inherits the call's effort. If the call uses a raw
-  opencode variant name, a Codex, Claude, agy or ZCode entry uses its
-  engine's default.
-  An opencode entry inherits that variant, and Ensemble refuses the chain
-  before any worker spawns if the entry's model does not declare it.
+- An entry with no `effort` takes the call's, held to the levels its own
+  model serves. Where the model has no level to take it at, the entry runs at
+  the model's default and stderr says so with an `[effort]` line: an opencode
+  model that declares no canonical level, a raw opencode variant on any entry
+  that does not declare it, or a model whose engine lists none.
+- An entry that cannot run at its effort never takes the call down with it.
+  That is an entry whose own `effort` its model does not serve, or one whose
+  effort the [machine's bounds](configuration.md#effort) rule out.
+  - In a chain the script wrote, on the call or in `defaults`, the entry is
+    refused with `FallbackTargetRejectedError`, naming it, before any worker
+    spawns.
+  - In a chain from the machine's configuration, a binding's or the fallback
+    map's, the entry is left out for that call, and the call goes on as if the
+    chain did not hold it. A `[fallback]` line on stderr names the entry once
+    a run, and the record lists it in `fallback_left_out`.
+  - Where only the entry's engine can tell what its model serves, as with an
+    agy or zcode model, the entry is found out when the chain reaches it. The
+    refusal is recorded as an attempt and the call moves to the entry after
+    it, spending none of its bound. The last entry's refusal is the call's own
+    failure.
 - `maxAttempts` counts, across the whole chain, every attempt that did not
   move the call on to its next entry. One that timed out, or whose worker
   was lost on the last target, counts as an answered one does. An
@@ -699,7 +714,8 @@ is an availability failure, so a remaining fallback entry runs instead.
   because its provider did not answer, the call is sent at `medium`; if the
   model does not serve that level, zcode refuses before any request, naming
   the levels it does, and the call runs at zcode's own choice among those
-  without spending an attempt.
+  without spending an attempt. A held worker given no `effort` keeps the level
+  its first model request ran at.
 - Each attempt is one headless run, `zcode --prompt=<text> --output-format
   stream-json`, in the worker's `cwd`. zcode takes a prompt only as that one
   command-line argument, which Linux bounds at 128 KiB. A message whose task
@@ -727,7 +743,14 @@ is an availability failure, so a remaining fallback entry runs instead.
   NanoGPT listing that timed out, say); that listing still serves, and serves
   the rest of the run: Ensemble reads the listing once per run, so a provider
   that did not answer costs that wait once. It is read again only to learn why
-  zcode called a run's provider or model unknown.
+  zcode called a run's provider or model unknown, which corrects what the run
+  knows of every provider's failures and leaves the levels as first read. That
+  read is bounded by the attempt's remaining `timeoutMs` when set; when it
+  cannot finish within the deadline, any failure already recorded in the run's
+  listing stands. A
+  provider listing failure from a server error (`HTTP 5xx` or `408`), rate
+  limit (`HTTP 429`), timeout, failed request, or `HTTP 401` is classified as
+  availability.
 - A `zcode` or `opencode` command that cannot be started (its executable
   gone or not executable, or the system refusing the spawn), or an `opencode`
   whose `--version` fails, is refused as its substrate
@@ -1458,7 +1481,11 @@ usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
 chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
 the credential itself is refused, identifies an authentication
-failure even when a retry-promise bound ends the turn. A dead or unstartable substrate retains its
+failure even when a retry-promise bound ends the turn. Where the engine gives
+no status, its own words decide: a missing or rejected key (`OpenAI API key is
+missing`), a failed authentication or a 401, wherever in a sentence they
+stand. The same words in quotation marks, or said of the prompt, do not count.
+A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
 listing lacks, record `model-not-found` with a hint to choose an available
@@ -1767,7 +1794,8 @@ engine's own diagnostic:
   includes missing or rejected
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).
-  Only this class advances a fallback chain.
+  Only this class advances a fallback chain, apart from an entry that
+  [cannot run at its effort](#fallback-chains).
 - **output** — the worker gave empty, unparseable or off-schema output, or
   streamed only whitespace past the bound.
 - **unclassified** — anything else, including a deadline, a Codex schema
@@ -1783,8 +1811,7 @@ engine's own diagnostic:
   rule recognised is recorded with `rule: null`.
 
 With a chain declared, a failure that matches no rule leaves the chain
-unconsulted (the chain advances on availability failures only), and stderr
-says so.
+unconsulted, and stderr says so.
 
 ### Claude dispatch
 
@@ -2005,29 +2032,31 @@ either. `SSH_AUTH_SOCK` is always passed on.
   without waiting for them or for a follow-up, and Ensemble cancels them.
   - A quota or prepaid balance used up (`agy-quota-reached`,
     `agy.quota-reached`) is availability, so the call moves to its next
-    chain entry. With none left it retries within the attempt bound and
-    resolves its failure value.
+    chain entry. A notice that only quotes such words, or whose error's name
+    puts the fault on the request (`INVALID_ARGUMENT`), is not one. With no
+    entry left it retries within the attempt bound and resolves its failure
+    value.
   - A rate limit that outlasted agy's own retries (`agy-rate-limited`,
-    `agy.rate-limit`) is availability too, where agy's log gives the
+    `agy.rate-limit`) is availability too, where agy's log or notice gives the
     provider's 429. agy 1.6.3 retried one for over two minutes, inside the
     turn.
   - An overloaded provider (`agy-overloaded`, `agy.overloaded`), one that
     answers with any other server error (`agy-provider-error`,
     `agy.provider-internal-error`) and one agy cannot reach
     (`agy-provider-unreachable`, `agy.provider-unreachable`) are
-    availability too. An overload is agy's own words for high traffic, or
-    a 503 under the name `UNAVAILABLE`, whether agy gives the two in its
-    notice or only in its log.
+    availability too. An overload is a 503 under the exact name
+    `UNAVAILABLE`, whether agy gives the two in its log or in its notice, or
+    agy's own words for high traffic where no provider error was parsed.
   - A credential the provider refuses (`authentication-failure`,
     `agy.authentication-failure`) is availability, and the message gives the
-    step that mends it. A 401 in agy's log shows one, as do a 400, 403, 407
-    or 422 whose words or name refuse the credential itself.
+    step that mends it. A 401 in agy's log or notice shows one, as do a 400,
+    403, 407, 422 or 5xx whose words or name refuse the credential itself.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
-    the runtime knows on every engine, such as a refused sign-in. Where
-    the log gives a status, words that only speak of a credential, such as
-    `Your API key is missing the required permissions for this model`, are
-    not one.
+    the runtime knows on every engine, such as a refused sign-in. Words that
+    only speak of a credential, such as
+    `Your API key is missing the required permissions for this model`, or
+    quote a refusal, are not one.
 
   A notice can leave out the provider's status and the name of its error, as
   it does for a model gateway's JSON error. Ensemble reads both from the log

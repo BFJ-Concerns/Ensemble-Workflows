@@ -343,6 +343,18 @@ export function requireRegisteredOpenCodeModel(
   return registered;
 }
 
+/** Refuses an effort an opencode model's registry entry does not declare, naming the ones it does. */
+export function assertDeclaredOpenCodeVariant(model: OpenCodeModelRegistryEntry, effort: string): void {
+  if (effort !== "ultra" && model.variants.includes(effort)) return;
+  throw new InvalidAgentOptionValueError(
+    "effort",
+    effort,
+    model.variants.length > 0
+      ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})`
+      : `absent — the registry entry for ${model.key} declares no served variants`
+  );
+}
+
 /** Validate policy fields whose compatibility depends on the selected engine. */
 export function validateEngineDefaults(
   engine: EngineName,
@@ -366,14 +378,8 @@ export function validateEngineDefaults(
     // The registry owns the variant domain; a declared effort is judged
     // here only when the declared model names the entry to judge against —
     // an effort defaulted without a model waits for the call that names one.
-    if (defaults.effort !== undefined && !isCanonicalEffort(defaults.effort) && !model.variants.includes(defaults.effort)) {
-      throw new InvalidAgentOptionValueError(
-        "effort",
-        defaults.effort,
-        model.variants.length > 0
-          ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})`
-          : `absent — the registry entry for ${model.key} declares no served variants`
-      );
+    if (defaults.effort !== undefined && !isCanonicalEffort(defaults.effort)) {
+      assertDeclaredOpenCodeVariant(model, defaults.effort);
     }
   }
 }

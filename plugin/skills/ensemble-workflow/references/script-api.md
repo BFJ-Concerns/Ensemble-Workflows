@@ -98,8 +98,9 @@ return agent(`Write a one-paragraph overview from these summaries:\n\n${usable.j
 | `label`, `phase` | Names shown in the log, the live status and the run record. An omitted `phase` takes the current `phase()` title |
 
 An unrecognised option, or an invalid value for any option but `model`,
-`label` and `phase`, throws before the worker spawns. So does an option the
-named engine cannot honour. Nothing is silently ignored.
+`label` and `phase`, throws before the worker spawns. The worker runs without
+an option its engine cannot honour, and stderr says so. Nothing is silently
+ignored.
 
 Give every call a `label`. Labels are what failure lines on stderr name,
 what a dispatch remap's `label:` keys match, and how a reader of the run

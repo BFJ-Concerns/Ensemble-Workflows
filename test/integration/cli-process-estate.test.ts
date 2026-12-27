@@ -1669,13 +1669,13 @@ test("ensemble agent gives a supervisor terminal evidence in foreground and redi
       // are the fail-closed diagnostic and the absent agent record below;
       // exit status and stdout only establish the supervisor-facing terminal
       // surfaces for that known rejection.
-      name: "pre-dispatch lean rejection",
+      name: "pre-dispatch effort rejection",
       response: "unused",
-      args: ["agent", "--engine=codex", "--lean", "must not dispatch"],
+      args: ["agent", "--engine=codex", "--effort=loud", "must not dispatch"],
       exitCode: 1,
       stdout: { reason: "failed" as const },
       outcome: "failed",
-      error: /The worker was not dispatched/,
+      error: /option "effort" value "loud"/,
       agentStatus: null
     },
     {

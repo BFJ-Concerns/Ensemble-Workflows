@@ -4,10 +4,10 @@ import test from "node:test";
 import {
   assertValidStripOption,
   effectiveStrip,
-  resolveStripEnforcement,
+  judgeStrip,
   STRIPPABLE_CAPABILITIES
 } from "../../src/capability-stripping.js";
-import { CapabilityStripUnsupportedError, InvalidAgentOptionValueError } from "../../src/errors.js";
+import { InvalidAgentOptionValueError } from "../../src/errors.js";
 
 import type { EngineCapabilityTable } from "../../src/capability-stripping.js";
 
@@ -27,16 +27,17 @@ test("the effective strip is the deduplicated union of run-wide and per-call lis
   assert.deepEqual(effectiveStrip(["agents"], ["skills", "agents"]), ["agents", "skills"]);
 });
 
-test("enforcement resolution returns routes for config and absent, and fails loud otherwise", () => {
+test("judging a strip separates the capabilities an engine has a route for from those it has none for", () => {
   const table: EngineCapabilityTable = {
     skills: { route: "config", detail: "settings deny rules" },
     agents: { route: "unsupported", detail: "no measured route" }
   };
-  assert.deepEqual(resolveStripEnforcement("claude", table, ["skills"]), {
-    skills: { route: "config", detail: "settings deny rules" }
+  assert.deepEqual(judgeStrip(table, ["skills", "agents"]), {
+    enforcement: { skills: { route: "config", detail: "settings deny rules" } },
+    unsupported: [{ capability: "agents", detail: "no measured route" }]
   });
-  assert.throws(() => resolveStripEnforcement("claude", table, ["skills", "agents"]), CapabilityStripUnsupportedError);
-  // No declared table fails closed: an adapter that never considered
-  // stripping must not dispatch an unrestricted worker under a restriction.
-  assert.throws(() => resolveStripEnforcement("opencode", undefined, ["skills"]), CapabilityStripUnsupportedError);
+  // An adapter that declares no table never claims a strip is in force.
+  const undeclared = judgeStrip(undefined, ["skills"]);
+  assert.deepEqual(undeclared.enforcement, {});
+  assert.deepEqual(undeclared.unsupported.map(({ capability }) => capability), ["skills"]);
 });

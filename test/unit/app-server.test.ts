@@ -27,7 +27,6 @@ import {
   AppServerStartupTimeoutError,
   AppServerSystemError,
   AppServerTurnEndedError,
-  CapabilityStripUnsupportedError,
   CodexSchemaSubsetUnsupportedError,
   TurnTimeoutError,
   WhitespaceStreamError,
@@ -2285,7 +2284,7 @@ for (const [cause, enabled, configuration, message] of [
     origins: { "agents.enabled": { name: { type: "layerOfALaterCodex" }, version: "1" } }
   }, /\(layerOfALaterCodex\)/]
 ] as const) {
-  test(`a Codex worker stripped of agents is given no prompt where ${cause}`, async (t) => {
+  test(`a Codex worker stripped of agents is given its prompt on a thread without the strip where ${cause}`, async (t) => {
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-codex-agent-strip-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const capturePath = path.join(directory, "requests.jsonl");
@@ -2294,11 +2293,15 @@ for (const [cause, enabled, configuration, message] of [
     });
     const runtime = await createRuntime({ cwd: directory, codexBin, defaultMaxAttempts: 3 });
     t.after(() => runtime.close());
-    await assert.rejects(runtime.agent("never given", { engine: "codex", strip: ["agents"] }), (error: unknown) =>
-      error instanceof CapabilityStripUnsupportedError && message.test(error.message));
-    const methods = (await readFile(capturePath, "utf8")).trim().split("\n").map((line) => (JSON.parse(line) as { method: string }).method);
-    assert.ok(methods.includes("thread/start"));
-    assert.ok(!methods.includes("turn/start"));
+    assert.notEqual(await runtime.agent("given once", { engine: "codex", strip: ["agents"] }), null);
+    const record = runtime.lastAgentRecord();
+    assert.equal(record?.attempts.length, 1);
+    assert.deepEqual(record.strip, { requested: ["agents"], enforcement: {} });
+    assert.match(record.unhonouredOptions?.[0]?.reason ?? "", message);
+    const requests = (await readFile(capturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { method: string; params?: { config?: unknown } });
+    const started = requests.filter(({ method }) => method === "thread/start").map(({ params }) => JSON.stringify(params?.config ?? {}).includes("multi_agent_v2"));
+    assert.deepEqual(started, [true, false], "the strip's thread is left for one that never claimed it");
+    assert.equal(requests.filter(({ method }) => method === "turn/start").length, 1);
   });
 }
 

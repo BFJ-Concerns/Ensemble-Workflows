@@ -214,7 +214,7 @@ function verifyStrips(agents: ResolvedAgent[], strip: readonly StrippableCapabil
     for (const tool of OPENCODE_2_STRIP_TOOLS[capability]) {
       const agent = agents.find(({ permissions }) => ruling(permissions, tool) !== "denied");
       if (agent === undefined) continue;
-      throw new CapabilityStripUnsupportedError("opencode", capability,
+      throw new CapabilityStripUnsupportedError("opencode", [capability],
         `opencode's resolved agent ${JSON.stringify(agent.id)} is not denied every use of ${tool}`);
     }
   }

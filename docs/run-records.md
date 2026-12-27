@@ -880,7 +880,9 @@ The fields present throughout a record's lifetime are:
   `effort` fields Claude Code writes on each assistant transcript entry —
   and `null` when the engine reported none, never an echo of the request.
   A provider effort rejection clears `resolved_effort` on the agent and
-  attempt, records `effort-rejected`, and settles without retrying. This
+  attempt and records `effort-rejected`. The next attempt runs at the model's
+  default, except where the machine's bounds apply or on a held session's later
+  turn: there the rejection settles the call. This
   diagnosis requires a provider request-refusal envelope; a worker's words
   about effort, an output-validation failure or a lost session are not
   evidence of a provider refusal.
@@ -932,9 +934,9 @@ The fields present throughout a record's lifetime are:
   record within schema version 4, so a version-4 agent record from an older
   Ensemble checkout can lack it; read a missing `fallback_source` as
   unrecorded, never as `none`.
-- `fallback_left_out`: present where a chain from the machine's configuration
-  held entries this call went without, because they could not run at the
-  effort they would take: `[{ entry, engine, model, reason }]`, `entry` being
+- `fallback_left_out`: present where the chain
+  held entries this call went without, because the machine's effort bounds rule
+  out the effort they would run at: `[{ entry, engine, model, reason }]`, `entry` being
   the index in `fallback`.
 - `answered_by`: which target answered — `{ entry, engine, model }`, where
   `entry` is `-1` for the call's own target and the chain index after that,
@@ -1004,8 +1006,7 @@ The fields present throughout a record's lifetime are:
 - `strip`: requested capability names and how each was enforced. For an
   engine that prepares a live strip, `enforcement` is empty until preparation
   succeeds; a refused preparation claims no enforcement or live inventory.
-  `enforcement` is also empty where the engine refused the strip as the
-  worker started or while it ran.
+  A capability in the request and not in `enforcement` was not stripped.
   Claude's `skills` enforcement detail states that follow-up slash-command
   expansion is not covered: a leading `/skill` line can still load a skill.
   agy's `agents` detail names the built-in tools the worker kept, and its
@@ -1014,7 +1015,17 @@ The fields present throughout a record's lifetime are:
   hold while the worker runs, `enforcement` is empty.
 - `lean`: `{ requested: true, route, detail }` for a lean worker, recording
   the dispatching engine's route, or `null` when no lean start was requested.
-  A missing `lean` field means the context mode is unrecorded.
+  A `route` of `unsupported` means the worker did not start lean, and `detail`
+  says why. A missing `lean` field means the context mode is unrecorded.
+- `unhonoured_options`: present where a target the call was dispatched to ran
+  without an option it was asked for (see
+  [Unsupported options](workflow-scripts.md#unsupported-options)):
+  `[{ option, requested, entry, engine, model, reason }]`. `option` is `strip`,
+  `lean` or `effort`. `requested` is what went unhonoured: the capabilities the
+  worker kept, `true` for a lean start, or the effort asked for. `entry` is
+  `-1` for the call's own target and the chain index after that. A held
+  session's later turns carry the list for the worker that serves them. The
+  `strip`, `effort` and `lean.requested` fields keep what the call asked for.
 - `session`: the held session's run-scoped id and this record's turn number,
   or `null` for a one-shot call.
 - `transcript_capture`: what the engine's capture path observed for this turn —
@@ -1351,7 +1362,7 @@ on the same target.
 | Rule | Class | Meaning |
 |---|---|---|
 | `output` | `output` | Empty output, unparseable JSON, an answer that fails its schema, or a stream that exceeded the [whitespace bound](workflow-scripts.md#whitespace-streams). `ClaudeHeldWhitespaceStreamError` *settles* because the worker had to stop |
-| `effort.rejected` | `unclassified` | The provider refused the requested reasoning level; *settles* |
+| `effort.rejected` | `unclassified` | The provider refused the requested reasoning level. The next attempt runs at the model's default; *settles* where the machine's bounds apply or on a held session's later turn |
 | `<engine>.authentication-failure` | `availability` | Credentials were missing or rejected |
 | `<engine>.model-not-found` | `unclassified` | The engine does not know the model |
 | `substrate.refused` | `availability` | The launch environment denied a resource the engine needs, before its substrate started, or a `zcode` or `opencode` command could not be started |

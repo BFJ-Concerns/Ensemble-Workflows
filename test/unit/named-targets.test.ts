@@ -208,13 +208,12 @@ test("call, defaults and binding policy take precedence over the machine fallbac
 
 test("dispatch lookup checks machine chain entries unless fallback is switched off", async (t) => {
   const { runtime, codex, claude } = recordingRuntime(null, {}, {
-    "codex:primary": [{ engine: "claude", model: "backup" }]
+    "codex:primary": [{ engine: "opencode", model: "backup" }]
   });
   t.after(() => runtime.close());
-  Object.assign(codex, { capabilities: { skills: { route: "absent", detail: "test engine has no skills" } } });
   const hooks = hooksFor(runtime, { codex: { model: "primary" } });
-  assert.throws(() => hooks.lookupDispatch({ engine: "codex", strip: ["skills"] }), /claude.*skills|skills.*claude/);
-  assert.equal(hooks.lookupDispatch({ engine: "codex", strip: ["skills"], fallback: false }).model, "primary");
+  assert.throws(() => hooks.lookupDispatch({ engine: "codex" }), /opencode/, "this run has no opencode");
+  assert.equal(hooks.lookupDispatch({ engine: "codex", fallback: false }).model, "primary");
   assert.equal(codex.dispatches.length + claude.dispatches.length, 0);
 });
 

@@ -17,7 +17,7 @@ export interface ClaudeStripRequest {
 }
 
 export interface ClaudeStripPreparerOptions {
-  /** The control plane's probe; omitted, every preparation refuses, as no surface can be read. */
+  /** The control plane's probe; omitted, no strip can be prepared, as no surface can be read. */
   probe: ClaudeToolSurfaceProbe | undefined;
   /** Bound on one whole preparation, both probes included. */
   timeoutMs?: number;
@@ -51,7 +51,7 @@ interface Entry {
  *   mode and strip set, memoised as a promise, so concurrent dispatches share one in
  *   flight. No shared table is mutated.
  * - Failure: no probe, an unreadable capture or a failed confirmation
- *   refuses the worker before it spawns (`CapabilityStripUnsupportedError`).
+ *   reports the strip as not holding (`CapabilityStripUnsupportedError`).
  *   A substrate refusal or an expired preparation deadline is availability
  *   failure (`SubstrateRefusedError`), eligible for the call's fallback
  *   chain. Failed preparations are forgotten so later calls probe again.
@@ -107,9 +107,8 @@ export class ClaudeStripPreparer {
 
   async #prepare(request: ClaudeStripRequest): Promise<PreparedClaudeStrip> {
     const probe = this.#probe;
-    const capability = request.strip.join(", ");
     if (probe === undefined) {
-      throw new CapabilityStripUnsupportedError("claude", capability, "this Claude control plane cannot probe the live tool surface");
+      throw new CapabilityStripUnsupportedError("claude", request.strip, "this Claude control plane cannot probe the live tool surface");
     }
     // The timer and the run's shutdown abort the same probe, so a probe
     // still in flight is torn down whichever ends first.
@@ -129,7 +128,7 @@ export class ClaudeStripPreparer {
       if (signal.aborted) {
         throw new SubstrateRefusedError(`Claude tool-surface probe did not answer within ${this.#timeoutMs}ms`, { cause: error });
       }
-      throw new CapabilityStripUnsupportedError("claude", capability,
+      throw new CapabilityStripUnsupportedError("claude", request.strip,
         `the live tool surface could not be established: ${error instanceof Error ? error.message : String(error)}`);
     }
   }

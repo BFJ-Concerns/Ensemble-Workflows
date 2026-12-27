@@ -5,7 +5,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
-import { AgentCwdRejectedError, CapabilityStripUnsupportedError, InvalidAgentSchemaError, LeanStartUnsupportedError, MissingEngineError, NamedTargetRejectedError, OpenCodeModelRequiredError } from "../../src/errors.js";
+import { AgentCwdRejectedError, InvalidAgentSchemaError, MissingEngineError, NamedTargetRejectedError, OpenCodeModelRequiredError } from "../../src/errors.js";
 import { createWorkflowHooks } from "../../src/hooks.js";
 import { groupModelName, modelFamilyOf, singleFamilyOf } from "../../src/model-family.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
@@ -360,41 +360,16 @@ test("lookup refuses malformed schemas and unusable cwd with the call's error an
   }
 });
 
-test("lookup refuses strip and lean on the first target and every effective fallback", async () => {
-  const restrictions: Array<Pick<Partial<AgentOptions>, "strip" | "lean">> = [{ strip: ["skills"] }, { lean: true }];
-  for (const restriction of restrictions) {
-    const { runtime, codex, claude } = scriptedRuntime({
-      first: { engine: "claude" },
-      chained: { engine: "codex", fallback: [{ target: "first" }] }
-    });
-    Object.assign(codex, {
-      capabilities: { skills: { route: "absent", detail: "test engine has no skills" } },
-      leanStart: { route: "config", detail: "test engine starts empty" }
-    });
+test("lookup answers a call whose engines lack its strip or lean start, as the call itself runs", async () => {
+  for (const restriction of [{ strip: ["skills"] }, { lean: true }] satisfies Array<Pick<Partial<AgentOptions>, "strip" | "lean">>) {
+    const { runtime, codex, claude } = scriptedRuntime({ first: { engine: "claude" }, chained: { engine: "codex", fallback: [{ target: "first" }] } });
     try {
-      const errorType = "strip" in restriction ? CapabilityStripUnsupportedError : LeanStartUnsupportedError;
       const hooks = hooksFor(runtime);
-      const cases: Array<Partial<AgentOptions>> = [
-        { target: "first", ...restriction },
-        { engine: "codex", fallback: [{ engine: "claude", model: "claude-opus-5-5" }], ...restriction },
-        { target: "chained", ...restriction }
-      ];
-      for (const options of cases) {
-        let refusal: unknown;
-        assert.throws(() => hooks.lookupDispatch(options), (error) => {
-          refusal = error;
-          return error instanceof errorType;
-        });
-        await assert.rejects(hooks.agent("go", options), (error) => {
-          assert.ok(error instanceof errorType);
-          assert.equal(error.message, (refusal as Error).message);
-          return true;
-        });
+      for (const [target, engine] of [["first", "claude"], ["chained", "codex"]] as const) {
+        assert.equal(hooks.lookupDispatch({ target, ...restriction }).engine, engine);
+        assert.equal(codex.dispatches.length + claude.dispatches.length, engine === "claude" ? 0 : 1);
+        assert.equal(await hooks.agent("go", { target, ...restriction }), `${engine} 1`);
       }
-      assert.throws(() => hooksFor(runtime, { codex: { fallback: [{ engine: "claude", model: "claude-opus-5-5" }] } })
-        .lookupDispatch({ engine: "codex", ...restriction }), errorType);
-      assert.equal(codex.dispatches.length, 0);
-      assert.equal(claude.dispatches.length, 0);
     } finally {
       await runtime.close();
     }

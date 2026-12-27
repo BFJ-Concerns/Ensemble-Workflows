@@ -76,16 +76,14 @@ test("a refused opencode strip says how the command it needed ended, and what of
   for (const [version, command, shown] of [["1.19.6", "debug config", "debug config"], ["v2.6.7", "debug agents", "--standalone debug agents"]] as const) {
     for (const [behaviour, expected] of [
       [`echo 'bad value ${key}' >&2; exit 4`, `\`opencode ${shown}\` failed with exit code 4. What it wrote on standard error is withheld`],
-      ["echo \"ENOTDIR: not a directory, mkdir '/data'\" >&2; exit 1", `\`opencode ${shown}\` failed with exit code 1: ENOTDIR: not a directory, mkdir '/data'.`],
-      ["kill -KILL $$", `\`opencode ${shown}\` was ended by signal SIGKILL.`],
+      ["echo \"ENOTDIR: not a directory, mkdir '/data'\" >&2; exit 1", `\`opencode ${shown}\` failed with exit code 1: ENOTDIR: not a directory, mkdir '/data'`],
+      ["kill -KILL $$", `\`opencode ${shown}\` was ended by signal SIGKILL`],
       [`echo ${key}`, "but what it printed is not a JSON"]
     ] as const) {
       await withOpenCode(version, `"${command}") ${behaviour};;`, async (runner, directory) => {
         const message = await refusal(runner, directory, { strip: ["skills"] });
         assert.ok(message.includes(expected), message);
         assert.equal(message.includes(`run the command in ${directory} to read it`), message.includes("withheld"));
-        // A command that failed fails an ordinary worker too; one whose answer could not be used says nothing of that.
-        assert.equal(message.includes("Remove the strip request"), expected.startsWith("but"), message);
       });
     }
   }
@@ -110,7 +108,6 @@ test("a lean opencode refusal tells a model that is not listed from a listing th
       await withOpenCode(version, `${cases}\nown-models) ${behaviour};;`, async (runner, directory) => {
         const message = await refusal(runner, directory, { lean: true });
         assert.match(message, expected);
-        assert.doesNotMatch(message, /Remove the lean request/);
         // By hand the command would read another configuration.
         assert.doesNotMatch(message, /run the command in/);
       });
@@ -144,7 +141,7 @@ own-models) echo gateway/other;;`, async (runner, cwd) => {
         const message = await refusal(runner, cwd, { lean: true, strip });
         assert.match(message, /opencode does not list it there\. Either only the project's/);
         assert.ok(message.endsWith("or is defined in a configuration file opencode could not read. " +
-          `${unknownPassedOver(cwd, ending, withheld)}. The worker was not dispatched. Removing the lean request helps only in the first case.`), message);
+          unknownPassedOver(cwd, ending, withheld)), message);
       });
     }
   }
@@ -155,8 +152,8 @@ test("a lean opencode 1 refusal says how the server it asked failed", async () =
     const server = createServer((request, response) => response.writeHead(500).end("${key}"));
     server.listen(0, "127.0.0.1", () => console.log("listening on http://127.0.0.1:" + server.address().port));'`;
   for (const [behaviour, expected] of [
-    ["exit 6", /`opencode serve [^`]+` failed with exit code 6\./],
-    [refusing, /`opencode serve` answered \/config with HTTP 500\./]
+    ["exit 6", /`opencode serve [^`]+` failed with exit code 6$/],
+    [refusing, /`opencode serve` answered \/config with HTTP 500$/]
   ] as const) {
     await withOpenCode("1.19.6", `"debug config") echo '{}';;\nserve*) ${behaviour};;`, async (runner, directory) => {
       assert.match(await refusal(runner, directory, { lean: true }), expected);

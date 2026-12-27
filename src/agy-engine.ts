@@ -34,6 +34,7 @@ import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } fr
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
 import { isServerErrorStatus } from "./failure-classification.js";
+import { ENGINE_SUPPORT } from "./engine-capabilities.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AcpExitedError,
@@ -80,8 +81,7 @@ import {
   taskFilePointer
 } from "./worker-instructions.js";
 
-import type { LeanStartSupport } from "./lean-start.js";
-import type { EngineCapabilityTable, PreparedStrip, StrippableCapability } from "./capability-stripping.js";
+import type { PreparedStrip, StrippableCapability } from "./capability-stripping.js";
 import type {
   EngineAdapter,
   EngineAttemptContext,
@@ -437,7 +437,7 @@ class AgyWorker {
     };
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
-      if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
+      if (settings.customisation !== undefined) await confirmLoaded(client, loaded, settings.customisation.strip, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
@@ -573,7 +573,9 @@ function listsCommand(update: AcpSessionUpdate, name: string): boolean {
 }
 
 /** Waits for the session to list its strip's marker, and rejects where it does not within the bound. */
-async function confirmLoaded(client: AcpClient, loaded: PromiseWithResolvers<boolean>, timeoutMs: number): Promise<void> {
+async function confirmLoaded(
+  client: AcpClient, loaded: PromiseWithResolvers<boolean>, strip: readonly StrippableCapability[], timeoutMs: number
+): Promise<void> {
   const bound = setTimeout(() => loaded.resolve(false), timeoutMs);
   const ended = client.exited.then((exit) => { throw new AcpExitedError(describeExit(exit)); });
   try {
@@ -582,7 +584,7 @@ async function confirmLoaded(client: AcpClient, loaded: PromiseWithResolvers<boo
     clearTimeout(bound);
     ended.catch(() => undefined);
   }
-  throw new CapabilityStripUnsupportedError("agy", "requested",
+  throw new CapabilityStripUnsupportedError("agy", strip,
     `the worker's session did not show the strip loaded within ${timeoutMs}ms, and was stopped before its prompt`);
 }
 
@@ -652,7 +654,7 @@ async function applySettings(session: AcpSession, settings: AgyWorkerSettings): 
     const sole = soleLevelOf(model);
     if (settings.effort !== undefined && settings.effort !== sole) {
       throw new InvalidAgentOptionValueError("effort", settings.effort,
-        sole === null ? `absent — agy offers no thought level for ${model}` : `${sole}, the one level agy offers for ${model}`);
+        sole === null ? `no effort: agy offers no thought level for ${model}` : `${sole}, the one level agy offers for ${model}`);
     }
     return sole;
   }
@@ -1463,7 +1465,7 @@ async function workerSettings(cwd: string, options: EngineTurnOptions, signal: A
 async function strippedBy({ strip = [], preparedStrip }: EngineTurnOptions): Promise<Pick<AgyWorkerSettings, "customisation" | "guard">> {
   if (strip.length === 0) return {};
   if (!isPreparedAgyStrip(preparedStrip) || !strip.every((capability) => preparedStrip.requested.includes(capability))) {
-    throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
+    throw new CapabilityStripUnsupportedError("agy", strip, "no strip preparation reached this dispatch");
   }
   const guard = await preparedStrip.guard();
   return { customisation: preparedStrip.customisation, ...(guard !== null ? { guard } : {}) };
@@ -1702,16 +1704,8 @@ export interface AgyEngineAdapterOptions {
 export class AgyEngineAdapter implements EngineAdapter {
   readonly name = "agy" as const;
   readonly concurrency: number;
-  /** Both routes are prepared and confirmed per working directory (`prepareStrip`). */
-  readonly capabilities: EngineCapabilityTable = {
-    skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
-    agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
-  };
-
-  readonly leanStart: LeanStartSupport = {
-    route: "unsupported",
-    detail: "no established route withholds agy's user instructions, skills and MCP servers from one session"
-  };
+  readonly capabilities = ENGINE_SUPPORT.agy.strip;
+  readonly leanStart = ENGINE_SUPPORT.agy.lean;
 
   #cwd: string;
   #launch: AgyLaunch;

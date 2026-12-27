@@ -320,7 +320,7 @@ export function isPreparedClaudeStrip(prepared: PreparedStrip | undefined): prep
  */
 export function confirmClaudeStrip(derived: DerivedClaudeStrip, confirmation: ClaudeToolSurface): PreparedClaudeStrip {
   const refuse = (detail: string): never => {
-    throw new CapabilityStripUnsupportedError("claude", derived.strip.join(", "), detail);
+    throw new CapabilityStripUnsupportedError("claude", derived.strip, detail);
   };
   if (confirmation.cliVersion !== derived.inventory.cliVersion) {
     refuse(`the served Claude Code changed between probes (${derived.inventory.cliVersion}, then ${confirmation.cliVersion})`);

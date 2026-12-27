@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
-import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, SubstrateRefusedError } from "../../src/errors.js";
+import { ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, SubstrateRefusedError } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { ChainEngine } from "./chain-engine-fakes.js";
 
@@ -25,9 +25,13 @@ for (const held of [false, true]) {
   for (const schema of [false, true]) {
     for (const mode of ["dispatch", "registration", "prompt-editor", "deadline", "unreadable", "unenforced", "missing"] as const) {
       test(`${held ? "held" : "one-shot"} ${schema ? "schema" : "text"} preparation ${mode} preserves the capability/availability boundary`, async () => {
-        let requestedWorkers = 0;
+        // What each requested worker was denied. Its own launch is refused, which hands the call to the next entry.
+        const requestedWorkers: unknown[] = [];
         const plane: ClaudeControlPlane = {
-          dispatch: async () => { requestedWorkers++; throw new Error("requested worker must not dispatch"); },
+          dispatch: async ({ permissionDenyRules }) => {
+            requestedWorkers.push(permissionDenyRules);
+            throw new ClaudeDispatchError("requested worker refused");
+          },
           poll: async () => { throw new Error("not dispatched"); },
           transcriptPath: async () => null,
           steer: async () => ({ submitted: false, reason: "not dispatched" }),
@@ -69,17 +73,21 @@ for (const held of [false, true]) {
             assert.ok(records.filter(r => r.concurrencyGroup === "claude").every(r => Object.keys(r.strip!.enforcement).length === 0));
             assert.equal(record.strip?.enforcement.agents?.route, "absent");
             assert.equal(fallback.dispatches.length, 1, "availability refusal must not spend the one-answer bound");
+            assert.equal(record.unhonouredOptions, undefined, "a probe that could not run says nothing of the strip");
+            assert.deepEqual(requestedWorkers, []);
             if (session) {
               assert.deepEqual(await session.send("next", shape), schema ? { answer: "fallback" } : "fallback");
               assert.equal(runtime.lastAgentRecord()?.strip?.enforcement.agents?.route, "absent");
             }
           } else {
-            await assert.rejects(pending, CapabilityStripUnsupportedError);
-            assert.deepEqual(runtime.lastAgentRecord()?.strip, { requested: ["agents"], enforcement: {} });
-            assert.equal(runtime.lastAgentRecord()?.attempts.length, 0);
-            assert.equal(fallback.dispatches.length, 0, "a capability refusal must not advance the chain");
+            assert.deepEqual(await pending, schema ? { answer: "fallback" } : "fallback");
+            assert.deepEqual(requestedWorkers, [undefined], "the call's own target is asked, without the strip, before its chain is");
+            const record = runtime.lastAgentRecord()!;
+            assert.deepEqual(record.unhonouredOptions?.map(({ option, requested, entry, engine }) => ({ option, requested, entry, engine })),
+              [{ option: "strip", requested: ["agents"], entry: -1, engine: "claude" }]);
+            assert.equal(record.strip?.enforcement.agents?.route, "absent", "the entry that answered still enforces it");
+            assert.ok(records.filter(r => r.concurrencyGroup === "claude").every(r => Object.keys(r.strip!.enforcement).length === 0));
           }
-          assert.equal(requestedWorkers, 0);
         } finally { await session?.close(); await runtime.close(); }
       });
     }

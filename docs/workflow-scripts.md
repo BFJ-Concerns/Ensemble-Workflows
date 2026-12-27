@@ -148,34 +148,22 @@ in an engine's `defaults` block to stop the search and disable fallback. A
 call's own chain still takes precedence over `fallback: false` in defaults.
 
 - Each step re-dispatches the same prompt, schema, placement, strip and
-  lean settings on the next target. Ensemble checks that each target
-  offers the requested strip or lean route before the first dispatch.
-  When a chain reaches an opencode entry, Ensemble verifies its resolved
-  configuration. When it reaches a ZCode entry with a strip, Ensemble checks
-  the installed CLI's help for `--disallowed-tools`. If verification refuses
-  a strip or lean start, that worker is not launched: the call throws, and an
-  uncaught refusal fails the run, unless an earlier entry had a worker, when
-  the refusal is a failed attempt (see [What a call returns](#what-a-call-returns)).
+  lean settings on the next target. Each target is judged for itself, as the
+  chain reaches it: an entry whose engine cannot honour the strip, the lean
+  start or the effort runs [without it](#unsupported-options), and the targets
+  before and after it keep it where they can.
 - An entry with no `effort` takes the call's, held to the levels its own
-  model serves. Where the model has no level to take it at, the entry runs at
-  the model's default and stderr says so with an `[effort]` line: an opencode
-  model that declares no canonical level, a raw opencode variant on any entry
-  that does not declare it, or a model whose engine lists none.
-- An entry that cannot run at its effort never takes the call down with it.
-  That is an entry whose own `effort` its model does not serve, or one whose
-  effort the [machine's bounds](configuration.md#effort) rule out.
-  - In a chain the script wrote, on the call or in `defaults`, the entry is
-    refused with `FallbackTargetRejectedError`, naming it, before any worker
-    spawns.
-  - In a chain from the machine's configuration, a binding's or the fallback
-    map's, the entry is left out for that call, and the call goes on as if the
-    chain did not hold it. A `[fallback]` line on stderr names the entry once
-    a run, and the record lists it in `fallback_left_out`.
-  - Where only the entry's engine can tell what its model serves, as with an
-    agy or zcode model, the entry is found out when the chain reaches it. The
-    refusal is recorded as an attempt and the call moves to the entry after
-    it, spending none of its bound. The last entry's refusal is the call's own
-    failure.
+  model serves.
+- An entry whose effort the [machine's bounds](configuration.md#effort) rule
+  out never takes the call down with it. The entry is left out, and the call
+  goes on as if the chain did not hold it. A `[fallback]` line on stderr names
+  the entry, once a run for a chain from the script's `defaults` or the
+  machine's configuration, and the record lists it in `fallback_left_out`.
+  Where only the entry's engine can tell what its model serves, as with an
+  agy or zcode model, the entry is found out when the chain reaches it. The
+  refusal is recorded as an attempt and the call moves to the entry after
+  it, spending none of its bound. The last entry's refusal is the call's own
+  failure.
 - `maxAttempts` counts, across the whole chain, every attempt that did not
   move the call on to its next entry. One that timed out, or whose worker
   was lost on the last target, counts as an answered one does. An
@@ -270,9 +258,9 @@ script has none (opencode and zcode require a model and refuse the call before
 it spawns when neither the rule nor `defaults` gives one). The
 requested canonical effort carries over and is resolved under the
 destination's effort policy. If an opencode call requests a raw variant as
-its effort and a rule moves the call to another engine, Ensemble rejects the
-call before worker admission because the destination requires a canonical
-effort level. A named target keeps its place in the fallback search order.
+its effort and a rule moves the call to another engine, which takes only
+canonical levels, the worker runs at its model's default
+(see [Unsupported options](#unsupported-options)). A named target keeps its place in the fallback search order.
 
 Ensemble applies the rules to the first dispatch and to each reached
 fallback entry. A session uses its label and phase at `session()` creation.
@@ -314,8 +302,8 @@ For a literal call, `lookupDispatch({ engine: "claude" })` reports the
 model a Claude request would dispatch to. A lookup for an unbound `target`
 answers `bound: false`. Any other option the call would refuse before spawning — a
 `target` beside an `engine` or `model`, a missing or unknown engine, an
-opencode or zcode call with no model, a fallback entry naming an unbound target, a
-`strip` or `lean` a target cannot honour, a schema that cannot compile, or
+opencode or zcode call with no model, a fallback entry naming an unbound target,
+a schema that cannot compile, or
 a `cwd` that is not an existing directory — throws the same error from the
 lookup, judged on the whole fallback chain in force as well as the first
 target. Omitting the options is the same as passing `{}`: it throws the
@@ -600,7 +588,9 @@ engine, throws before any worker spawns.
 An unrecognised option, or an invalid value for `target`, `effort`, `isolation`,
 `timeoutMs`, `maxAttempts`, `identity`, `strip`, or `lean`, throws before the
 worker spawns. `model`, `label`, and `phase` pass through unchecked. A `timeoutMs`
-above the maximum is rejected rather than silently shortened.
+above the maximum is rejected rather than silently shortened. A valid option
+that the call's engine does not support stops nothing: see
+[Unsupported options](#unsupported-options).
 
 Schemas are JSON Schema draft-07 (the default when `$schema` is omitted) or
 draft 2020-12 (declare `"$schema": "https://json-schema.org/draft/2020-12/schema"`).
@@ -619,7 +609,7 @@ lists the accepted type names, and invalid `properties` asks for a JSON object.
 | `schema` | Enforced by the Codex backend and checked again by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble | Sent in the prompt and checked by Ensemble |
 | `timeoutMs` | Ends the turn | Ends the wait for the session | Kills the subprocess | Cancels the turn, including any background follow-up. Ensemble stops the worker unless agy confirms within ten seconds with a prompt reply or, after the original reply, a failed update for the last outstanding background command | Kills the subprocess |
 | `strip` | Enforced through Codex's per-thread configuration | Enforced through permission deny rules | Enforced through permission deny rules | Enforced through a custom agent and agy's skill exclusions, confirmed before the worker spawns | Enforced by withholding zcode's tools for the run |
-| `lean` | Not supported: throws before the worker spawns | Custom context disabled with safe mode at dispatch | Isolated configuration with provider settings and permissions | Not supported: throws before the worker spawns | Not supported: throws before the worker spawns |
+| `lean` | [Not supported](#unsupported-options) | Custom context disabled with safe mode at dispatch | Isolated configuration with provider settings and permissions | [Not supported](#unsupported-options) | [Not supported](#unsupported-options) |
 | `fallback` entry | Yes | Yes | Yes | Yes | Yes |
 | `session()` | Yes | Yes | Yes | Yes | Yes |
 
@@ -632,9 +622,10 @@ Machine ceilings and floors apply before selection of the nearest served
 level inside those bounds; equal-distance ties choose the lower level. No
 served level inside the bounds means a pre-spawn refusal naming the model,
 bound keys and machine file. [Machine effort policy](configuration.md#effort)
-describes the settings and source precedence. A provider's explicit refusal
-of a reasoning level settles the call after that attempt, with no retry or
-fallback advance and no claim that the rejected level was served.
+describes the settings and source precedence. A level or variant the model
+does not take is [dropped](#unsupported-options), and so is one its provider
+explicitly refuses: that attempt is recorded as `effort-rejected`, with no
+claim that the rejected level was served, and spends none of the bound.
 
 The run record shows what each engine actually served: `resolved_model` and
 `resolved_effort` come from the engine's own report — Codex's answer when the
@@ -685,6 +676,60 @@ reply, any balanced `{…}` or `[…]` region in it, or a line holding nothing b
 one JSON scalar (`null`, `false`, `0`, `""`, fenced or not); a scalar
 mentioned mid-sentence is prose. When a reply offers more than one candidate,
 the last one that validates is the answer.
+
+### Unsupported options
+
+Not every engine supports every option:
+
+| | Codex | Claude | opencode | agy | zcode |
+|---|---|---|---|---|---|
+| `strip skills` | Yes | Yes | Yes | Yes | Yes |
+| `strip agents` | Yes | Yes | Yes | Yes | Yes |
+| `lean` | No | Yes | Yes | No | No |
+| `effort variants` | No | No | Yes | No | No |
+
+Effort variants are a model's own effort names, beside Ensemble's canonical
+levels.
+
+Asking for something the engine does not support never stops the run. The
+worker runs without it, and Ensemble says so in two places, so that you or the
+agent that launched the run can decide whether to let it finish:
+
+- a line on stderr as the worker is dispatched, such as
+  `[unsupported] agent 3 (scan) on codex runs without the lean start it asked
+  for: <reason>`;
+- the agent record's
+  [`unhonoured_options`](run-records.md#agent-records), which names the
+  option, the target it was asked of and the reason.
+
+The same holds where support turns out to be missing only at dispatch:
+
+- a `strip` or `lean` the engine normally honours, but that Ensemble finds
+  does not hold on this machine, because of an operator's own configuration
+  for instance. Of two strips, only the one that does not hold is dropped;
+- an `effort` the target's model does not take: a canonical level on a model
+  that names none, a variant the model does not declare, a variant on an
+  engine that takes only canonical levels, or a level the engine or the
+  provider refuses. The worker runs at its model's default.
+
+These are found before a worker is given the task, except a provider's refusal
+of a level and an agy `skills` strip that stops holding as the worker runs.
+Each of those fails the attempt, and the next one, on a fresh worker, asks
+without the option; the failed attempt spends none of `maxAttempts`.
+A [held session](#multi-turn-sessions) whose worker has already answered a
+turn cannot be given a fresh one. A strip that stops holding there fails the
+turn, except on opencode, where the turn goes on without it.
+
+These are still refused before a worker spawns:
+
+- a value that is wrong on every engine: an unknown option, an `effort`
+  that is no canonical level where the call's own engine takes no variants,
+  `ultra`, a `strip` of an unknown capability, a `lean` that is not a boolean;
+- a missing or unknown engine, a model the engine requires and was not given
+  or does not have declared, and a fallback chain that is malformed or names
+  an engine the run lacks;
+- an effort the [machine's bounds](configuration.md#effort) rule out on the
+  call's own target, since the bounds are the operator's limits.
 
 ### zcode
 
@@ -831,7 +876,8 @@ lift a run-wide one.
   Every other tool stays. An administrator's managed Codex configuration
   (`requirements.toml` or `managed_config.toml`) can outrank the overlay, so
   before the thread is given the task Ensemble reads back from Codex whether
-  either setting still leaves it the agent tools, and refuses the call where
+  either setting still leaves it the agent tools, and gives the task to a
+  worker without the strip where
   one does. For `skills`, Ensemble first discovers the installed skills,
   sampling up to ten times one second apart until the set stops changing, and
   then disables bundled skills and denies each discovered skill by name. The
@@ -861,8 +907,8 @@ lift a run-wide one.
   `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, over any value the machine declares
   for workers. A second probe under the derived settings must show none of
   the denied tools, no unclassified tool, and every unrelated one. If either
-  surface cannot be read or the confirmation fails, the call refuses before
-  the worker spawns. A probe substrate that cannot start or answer within
+  surface cannot be read or the confirmation fails, the worker runs
+  [without the strip](#unsupported-options). A probe substrate that cannot start or answer within
   the 90-second preparation deadline is recorded as an availability failure:
   a remaining fallback target is tried, otherwise the refusal propagates.
   Opening delivery and polling share that deadline. Each cleanup phase has
@@ -870,7 +916,7 @@ lift a run-wide one.
   command's cancellation grace. Unconfirmed probe-session cleanup is
   [reported with the session name](configuration.md#worker_environment).
   A provider-side tool that remains available under its removal settings
-  also refuses the call. The result is reused for the rest of the run, for
+  also means the worker runs without the strip. The result is reused for the rest of the run, for
   each working directory,
   model and strip, until a worker reports serving a different Claude Code
   version. Unstripped workers are never probed.
@@ -890,9 +936,9 @@ lift a run-wide one.
   `automation_create`, `automation_update` and `automation_resume` tools that
   schedule prompts.
   At the opencode target's dispatch, Ensemble checks every agent's resolved
-  permission rules before launching the worker, and refuses the strip if a
+  permission rules before launching the worker, and drops the strip if a
   rule overrides a deny. opencode 1 resolves them before its external plugins
-  load, so there an active external plugin also refuses the strip.
+  load, so there an active external plugin also has the strip dropped.
 - **agy** loads a stripped worker's restrictions from a private directory
   in the system's temporary directory, passed with `--add-dir` and removed
   when the run ends.
@@ -908,17 +954,18 @@ lift a run-wide one.
     to read, so a stripped worker is told of none, and could still read a
     `SKILL.md` it came upon. agy's exclusions do not reach skills in
     `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills` or a plugin. If
-    agy still lists one, the call is refused, naming it.
+    agy still lists one, the worker runs without the strip, and the warning
+    names the skill.
 
   Before the first such worker in a directory starts, Ensemble opens up to
   three short agy sessions whose model provider is a stand-in on this
   machine, reads the tools and skills agy would have sent a model, and
-  refuses the strip if one it should have removed is there. No model is
+  drops the strip if one it should have removed is there. No model is
   called. Later calls in that directory with the same strips share the
   restrictions. If agy cannot start or is signed out, that is an
   availability failure and a remaining fallback entry is tried. Every
   stripped worker is checked as it opens, and is stopped before its prompt
-  if agy did not load the restrictions.
+  if agy did not load the restrictions; a worker without them takes the task.
 
   agy reads its skills afresh at the start of every turn, so a `skills`
   strip is confirmed again in the same way each time: for a message, for
@@ -928,7 +975,7 @@ lift a run-wide one.
   about a second to a turn. If a skill has been added, Ensemble excludes it
   and agy starts the turn again without it. Where agy does not start it
   again by itself, Ensemble sends a blank message, which the transcript
-  shows; the task is not sent twice. A strip is refused where agy does not
+  shows; the task is not sent twice. A strip is dropped where agy does not
   run the hook or does not heed it, which is tried before the first worker
   starts. agy lets a turn go ahead when its hook does not run, so Ensemble
   also checks before it takes an answer: agy's own record of the
@@ -936,7 +983,8 @@ lift a run-wide one.
   started, must show no model call the hook did not ask about.
 
   A strip that cannot be arranged before the worker is sent its prompt
-  throws. One found not to hold after that fails the attempt, which is
+  is dropped. One found not to hold after that fails the attempt. Except where
+  the kinds below say otherwise, the attempt is
   retried within the attempt bound like any other, and the call resolves
   `null` when the attempts are spent. The worker's text is kept on the
   attempt's record and is never the answer:
@@ -944,7 +992,9 @@ lift a run-wide one.
   - `agy-strip-refused` (`agy.strip-refused`, unclassified): as a turn
     started, agy still offered what the strip removes, such as a skill added
     while the worker ran that agy cannot hide. The turn was stopped, and the
-    message names what was offered.
+    message names what was offered. The next attempt goes to a fresh worker
+    without the `skills` strip, and this one spends none of the bound. A held
+    session's later turn is retried with the strip still in force.
   - `agy-strip-unread` (`agy.strip-unread`, availability): the check could
     not be completed as a turn started, because agy's skills could not be
     read, agy did not load the restrictions or a skill could not be written
@@ -969,11 +1019,12 @@ lift a run-wide one.
   subagent tool and the `CreateWorkflow` dynamic-workflow tool. A withheld
   tool is not offered to the model; on zcode 0.17.1 a run's offered tool
   count fell from 47 to 45 with `Skill` and `Agent` withheld. A stripped
-  worker's shell can still run `zcode` itself. The dispatch refuses a strip
-  before launching the worker if the installed ZCode does not advertise
+  worker's shell can still run `zcode` itself. The worker runs without the
+  strip if the installed ZCode does not advertise
   `--disallowed-tools` in its help.
 
-Each agent record lists the requested strips and how each was enforced.
+Each agent record lists the requested strips and how each was enforced. One
+that was not is in `unhonoured_options`, with the reason.
 
 ### Lean workers
 
@@ -994,14 +1045,17 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   your own provider settings, the original data home and built-in tools.
   Providers and models defined in the project's own opencode configuration are
   left out, so a checkout cannot send your credentials to an address it chose;
-  a model whose provider only the project defines is refused. The project's
+  a worker whose model's provider only the project defines starts as an
+  ordinary one, project configuration included. The project's
   permissions, and its limits on which providers may be used, still apply.
   It loads none of your external plugins and skips discovery of project
   configuration and instructions. At the opencode target's dispatch, Ensemble checks
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
-  A refusal says which of these it was. One that says the isolated
+  Where any of these fails, the worker starts as an ordinary one
+  ([Unsupported options](#unsupported-options)), and the warning says which it
+  was. One that says the isolated
   configuration cannot reach the registered model means that opencode listed
   its models there and yours was not among them: only the project's
   configuration or an external plugin supplies its provider, definition or
@@ -1011,26 +1065,25 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   opencode 1 stops at a configuration file it cannot parse. opencode 2 carries
   on without it, and without any provider in it, and says so only in its log.
   Ensemble reads that log where opencode 2 lacks a worker's model, so on both
-  releases the refusal of a lean start, or the failed attempt of any other
+  releases the warning over a lean start, or the failed attempt of any other
   worker, names the file. Correct the file. It is named whether or not it is the
   one that defines the model, so where only the project's configuration supplies
-  the model, a lean start is still refused once the file is mended. A failed
+  the model, a lean start still cannot be arranged once the file is mended. A failed
   attempt moves the call to its next fallback entry
   (`opencode.configuration-error`).
-  Where the command that shows opencode 2's log fails, the refusal or failed
+  Where the command that shows opencode 2's log fails, the warning or failed
   attempt instead says that whether opencode passed over a file is not known,
   and names the command and how it ended.
   Where one of the opencode commands Ensemble asks failed, for a strip as for
-  a lean start, the refusal names the command and its exit code, signal or
-  deadline, and does not advise dropping `lean` or the strip, since an ordinary
-  worker can meet the same fault. The one exception is that log: the refusal is
-  then over the model opencode does not list, and says that dropping `lean` helps
-  only where the lean start left the model out.
+  a lean start, the warning names the command and its exit code, signal or
+  deadline. The ordinary worker that then runs can meet the same fault. The one
+  exception is that log: the warning is
+  then over the model opencode does not list.
   Where the command's standard error begins with an opening known to
   hold nothing from your configuration, such as the file that is not valid
-  JSON, the refusal shows that opening and does not mention any text after it.
+  JSON, the warning shows that opening and does not mention any text after it.
   Any other text there is withheld whole, since opencode can print a
-  configuration, keys included. The refusal then says so, and names the
+  configuration, keys included. The warning then says so, and names the
   directory to run the command in where that would meet the same configuration.
   The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
   worker's would, so `git`, `gh` and the like find your settings and sign-ins.
@@ -1050,21 +1103,24 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   opencode 1.19 masks keys in the configuration it prints, so Ensemble reads
   yours from an `opencode serve` it starts for the purpose on 127.0.0.1,
   behind a password made for that one read, and ends straight after. A lean
-  start is refused if that read fails, or if a key in it is still masked.
+  start cannot be arranged if that read fails, or if a key in it is still
+  masked.
   On both releases the provider settings, keys included, reach the worker's
   private profile through a file that has no name on disk: only your user can
   read it, while Ensemble has it open, and it is gone once Ensemble ends,
-  even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start is
-  refused where your opencode configuration has provider settings (on
+  even by SIGKILL. That needs Linux's `/proc`. Without it, a lean start
+  cannot be arranged where your opencode configuration has provider settings (on
   opencode 2, `identities` too), and works where it has none.
   Ensemble removes the private profile when the worker ends. A later opencode
   dispatch also removes profiles in the same temporary directory whose
   recorded launcher can be proved gone.
-- **Codex**, **agy** and **zcode** refuse lean requests before the first dispatch,
-  whether it is the initial target or a fallback entry.
+- **Codex**, **agy** and **zcode** cannot start a worker lean. One asked to
+  starts as usual, as the initial target and as a fallback entry alike, and
+  Ensemble [says so](#unsupported-options).
 
 Each agent record carries `lean` naming the route the dispatching engine
-used, or `null` when no lean start was requested.
+used, `unsupported` where the worker did not start lean, or `null` when no
+lean start was requested.
 
 ### Worktree isolation
 
@@ -1156,8 +1212,7 @@ cannot pass silently:
   be made), an engine refusing the dispatch itself
   (`ClaudeDispatchError`, `CodexSubstrateRefusedError`,
    `AgySubstrateRefusedError`, `AgyProviderUnreachableError`,
-   `ZCodeSubstrateRefusedError`), a strip that cannot
-  be enforced, or a budget refusal (`BudgetExceededError`). A budget refusal
+   `ZCodeSubstrateRefusedError`), or a budget refusal (`BudgetExceededError`). A budget refusal
   propagates through `parallel()` and `pipeline()` too, including a refused
   session turn; if uncaught, the run fails and the manifest and completion
   sentinel record it as the run's error. Before an engine's first attempt in a
@@ -1202,11 +1257,11 @@ cannot pass silently:
 
 A refusal throws only while the call has had no worker. Once any attempt of a
 call, on any chain entry, or any turn of a held session has had one, a later
-attempt that an engine, a resource check, a placement or a `strip` refuses is
+attempt that an engine, a resource check or a placement refuses is
 a failed attempt: it is recorded with its account, and the call moves along
 its chain or resolves `null`. An engine or resource refusal is retried within
-`maxAttempts`. A refusal of what the call asked for, such as a strip that
-turns out not to be enforceable, settles the call, since a retry would ask
+`maxAttempts`. A refusal of what the call asked for, such as a task too long
+to send, settles the call, since a retry would ask
 the same again. The agent record keeps each refusal. A call that resolves
 `null` after one also has its line on stderr and its place in the sentinel's
 count of failed workers. A budget refusal always throws, and so does
@@ -1415,7 +1470,9 @@ and ending with the path of the record that holds it
 These failures settle the call immediately:
 
 - Codex rejects the output schema.
-- The provider rejects the reasoning level (`effort-rejected`).
+- The provider rejects the reasoning level (`effort-rejected`) on a held
+  session's later turn, or where the machine's bounds apply to it. Elsewhere
+  the call [goes on without it](#unsupported-options).
 - A held session loses its worker (`session-lost`).
 - The whitespace bound stops a held Claude worker (`ClaudeHeldWhitespaceStreamError`).
 - A Claude task opens with a command that runs no skill (`claude-command-not-skill`).
@@ -1795,7 +1852,7 @@ engine's own diagnostic:
   credentials (`<engine>.authentication-failure`) and a directory the engine
   needs that the launching process cannot use (`preflight.resource-denied`).
   Only this class advances a fallback chain, apart from an entry that
-  [cannot run at its effort](#fallback-chains).
+  [the machine's effort bounds rule out](#fallback-chains).
 - **output** — the worker gave empty, unparseable or off-schema output, or
   streamed only whitespace past the bound.
 - **unclassified** — anything else, including a deadline, a Codex schema
@@ -1969,8 +2026,8 @@ either. `SSH_AUTH_SOCK` is always passed on.
   reads the listing from an agy session it never prompts. Before sending
   the prompt, Ensemble validates the resolved level against the worker's
   session. If the model offers no level, or the session cannot use the resolved
-  level, that is an `InvalidAgentOptionValueError` too, met as an unlisted
-  model is. A model with
+  level, the worker runs at the
+  [model's default](#unsupported-options). A model with
   one level encoded in its name can clamp to that level.
 - **The answer** is the last message with any text in it that the worker
   writes after the turn's last tool call. A line it wrote before that message,

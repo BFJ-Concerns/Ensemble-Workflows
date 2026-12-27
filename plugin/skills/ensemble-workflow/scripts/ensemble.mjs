@@ -14751,21 +14751,21 @@ var EffortBoundsUnservedError = class extends AgentOptionRejectedError {
   }
 };
 var LeanStartUnsupportedError = class extends AgentOptionRejectedError {
-  /** `advice` is the refusal's last sentence; empty where nothing the author could change in the call would help. */
-  constructor(engine, detail, advice = "Remove the lean request, or use an engine that can withhold the operator's context.") {
-    super(`the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
+  constructor(engine, detail) {
+    super(`the ${engine} engine cannot arrange a lean start: ${detail}`);
+    this.detail = detail;
   }
+  detail;
 };
 var CapabilityStripUnsupportedError = class extends AgentOptionRejectedError {
-  /** `advice` is as for `LeanStartUnsupportedError`. */
-  constructor(engine, capability, detail, advice = "Remove the strip request, or use an engine that can enforce it.") {
-    super(`the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
+  constructor(engine, capabilities, detail) {
+    super(`the ${engine} engine cannot strip ${capabilities.map((capability) => JSON.stringify(capability)).join(" or ")}: ${detail}`);
     this.engine = engine;
-    this.capability = capability;
+    this.capabilities = capabilities;
     this.detail = detail;
   }
   engine;
-  capability;
+  capabilities;
   detail;
 };
 var RemovedAgentOptionError = class extends AgentOptionRejectedError {
@@ -14788,8 +14788,10 @@ var InvalidAgentOptionValueError = class extends AgentOptionRejectedError {
       `Invalid agent() option ${JSON.stringify(option)} value ${formatAgentOptionValue(value)}; expected ${expected}`
     );
     this.option = option;
+    this.expected = expected;
   }
   option;
+  expected;
 };
 function isEffortRefusal(error) {
   return error instanceof EffortBoundsUnservedError || error instanceof InvalidAgentOptionValueError && error.option === "effort";
@@ -14966,7 +14968,7 @@ function settleEffort(target, report) {
   const upper = bounds.ceiling === null ? CANONICAL_EFFORT_DOMAIN.length - 1 : effortRank(bounds.ceiling.level);
   const bounded2 = Math.min(upper, Math.max(lower, effortRank(target.requested)));
   const known = servedLevels(target, report);
-  if (known === null && report !== null && target.inherited && bounds.floor === null && bounds.ceiling === null) return null;
+  if (known === null && report !== null && bounds.floor === null && bounds.ceiling === null) return null;
   const levels2 = known?.levels;
   const candidates = CANONICAL_EFFORT_DOMAIN.filter((level) => {
     const rank2 = effortRank(level);
@@ -15033,20 +15035,79 @@ function assertValidStripOption(value) {
 function effectiveStrip(runWide, perCall) {
   return [.../* @__PURE__ */ new Set([...runWide ?? [], ...perCall ?? []])];
 }
-function resolveStripEnforcement(engine, table, strip) {
-  const routes = {};
+function judgeStrip(table, strip) {
+  const judged = { enforcement: {}, unsupported: [] };
   for (const capability of strip) {
-    const enforcement = table?.[capability];
-    if (enforcement === void 0 || enforcement.route === "unsupported") {
-      throw new CapabilityStripUnsupportedError(
-        engine,
-        capability,
-        enforcement?.detail ?? "the engine declares no capability-stripping surface"
-      );
+    const declared = table?.[capability];
+    if (declared === void 0 || declared.route === "unsupported") {
+      judged.unsupported.push({ capability, detail: declared?.detail ?? "the engine declares no capability-stripping surface" });
+    } else {
+      judged.enforcement[capability] = { route: declared.route, detail: declared.detail };
     }
-    routes[capability] = { route: enforcement.route, detail: enforcement.detail };
   }
-  return routes;
+  return judged;
+}
+
+// src/engine-capabilities.ts
+var CLAUDE_STRIP_ROUTE = "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
+var ENGINE_SUPPORT = {
+  codex: {
+    strip: {
+      skills: {
+        route: "config",
+        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
+      },
+      agents: {
+        route: "config",
+        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which shows the strip does not hold where a layer that outranks the thread's own settings turns it on"
+      }
+    },
+    lean: { route: "unsupported", detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers" },
+    effortVariants: false
+  },
+  claude: {
+    // The route only: `prepareStrip` settles which tools each dispatch denies.
+    strip: {
+      skills: { route: "config", detail: CLAUDE_STRIP_ROUTE },
+      agents: { route: "config", detail: CLAUDE_STRIP_ROUTE }
+    },
+    lean: {
+      route: "config",
+      detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
+    },
+    effortVariants: false
+  },
+  opencode: {
+    strip: {
+      skills: { route: "config", detail: "opencode's skill permission is denied" },
+      agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
+    },
+    lean: { route: "config", detail: "isolated opencode configuration with provider settings and permissions" },
+    effortVariants: true
+  },
+  agy: {
+    // Both routes are prepared and confirmed per working directory (`prepareStrip`).
+    strip: {
+      skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
+      agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
+    },
+    lean: { route: "unsupported", detail: "no established route withholds agy's user instructions, skills and MCP servers from one session" },
+    effortVariants: false
+  },
+  zcode: {
+    strip: {
+      skills: { route: "config", detail: "zcode --disallowed-tools Skill withholds the skill tool from the model for the run" },
+      agents: {
+        route: "config",
+        detail: "zcode --disallowed-tools Agent CreateWorkflow withholds the subagent and dynamic-workflow tools from the model for the run"
+      }
+    },
+    lean: { route: "unsupported", detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers" },
+    effortVariants: false
+  }
+};
+function takesEffortVariants(engine) {
+  return typeof engine === "string" && Object.hasOwn(ENGINE_SUPPORT, engine) && ENGINE_SUPPORT[engine].effortVariants;
 }
 
 // src/opencode-model-registry.ts
@@ -15092,8 +15153,11 @@ function parseZCodeModel(spelling) {
 
 // src/engine-option-validation.ts
 var MAX_TIMER_DELAY_MS = 2147483647;
-function assertCanonicalEffortSupported(effort) {
-  if (effort !== void 0 && !isCanonicalEffort(effort)) {
+function isEffortValue(effort, variants) {
+  return isCanonicalEffort(effort) || variants && typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra";
+}
+function assertEffortValue(effort, variants) {
+  if (effort !== void 0 && !isEffortValue(effort, variants)) {
     throw new InvalidAgentOptionValueError(
       "effort",
       effort,
@@ -15184,8 +15248,8 @@ function assertValidAgentOptions(options) {
   }
   const engine = read("engine", "an engine name");
   const effort = read("effort", `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`);
-  if (effort !== unreadable2 && (effort === "ultra" || engine !== unreadable2 && engine !== "opencode" && target === void 0)) {
-    collect(() => assertCanonicalEffortSupported(effort));
+  if (effort !== unreadable2) {
+    collect(() => assertEffortValue(effort, engine === unreadable2 || target !== void 0 || takesEffortVariants(engine)));
   }
   for (const key of ["timeoutMs", "maxAttempts"]) {
     const value = read(key, "a positive integer");
@@ -15252,14 +15316,11 @@ function assertValidWorkerSessionOptions(options) {
     }
   }
   const values = options;
-  if (values.effort === "ultra") assertCanonicalEffortSupported(values.effort);
   if (values.isolation !== void 0 && values.isolation !== "worktree") {
     throw new InvalidAgentOptionValueError("isolation", values.isolation, 'exactly "worktree"');
   }
   assertValidTargetName(values.target);
-  if (values.engine !== "opencode" && values.target === void 0) {
-    assertCanonicalEffortSupported(values.effort);
-  }
+  assertEffortValue(values.effort, values.target !== void 0 || takesEffortVariants(values.engine));
   assertPositiveIntegerOption(values, "timeoutMs", MAX_TIMER_DELAY_MS);
   assertPositiveIntegerOption(values, "maxAttempts");
   if (values.stalenessMark !== void 0 && typeof values.stalenessMark !== "boolean") {
@@ -15331,8 +15392,7 @@ function assertValidFallbackChain(chain) {
   });
 }
 function assertValidFallbackEffort(effort, engine, index) {
-  if (effort === void 0 || isCanonicalEffort(effort)) return;
-  if ((engine === void 0 || engine === "opencode") && typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra") return;
+  if (effort === void 0 || isEffortValue(effort, engine === void 0 || takesEffortVariants(engine))) return;
   throw new FallbackTargetRejectedError(
     `entry ${index} effort must be one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, got ${JSON.stringify(effort)}`
   );
@@ -15349,23 +15409,17 @@ function assertDeclaredOpenCodeVariant(model, effort) {
   throw new InvalidAgentOptionValueError(
     "effort",
     effort,
-    model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `absent \u2014 the registry entry for ${model.key} declares no served variants`
+    model.variants.length > 0 ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})` : `no effort: the registry entry for ${model.key} declares no served variants`
   );
 }
 function validateEngineDefaults(engine, defaults, openCodeModelRegistry = defaultOpenCodeModelRegistry) {
   assertValidFallbackOption(defaults.fallback);
-  if (defaults.effort === "ultra") assertCanonicalEffortSupported(defaults.effort);
-  if (engine !== "opencode") {
-    assertCanonicalEffortSupported(defaults.effort);
-  }
+  assertEffortValue(defaults.effort, takesEffortVariants(engine));
   if (engine === "zcode" && defaults.model !== void 0) {
     parseZCodeModel(defaults.model);
   }
   if (engine === "opencode" && defaults.model !== void 0) {
-    const model = requireRegisteredOpenCodeModel(defaults.model, openCodeModelRegistry);
-    if (defaults.effort !== void 0 && !isCanonicalEffort(defaults.effort)) {
-      assertDeclaredOpenCodeVariant(model, defaults.effort);
-    }
+    requireRegisteredOpenCodeModel(defaults.model, openCodeModelRegistry);
   }
 }
 function assertPositiveIntegerOption(options, option, maximum) {
@@ -18016,6 +18070,7 @@ var RunRecordWriter = class _RunRecordWriter {
       schema: record.schema,
       strip: record.strip,
       lean: record.lean,
+      ...record.unhonouredOptions === void 0 ? {} : { unhonoured_options: record.unhonouredOptions },
       session: record.session,
       transcript_capture: record.transcriptCapture,
       parse_route: record.parseRoute,
@@ -20687,11 +20742,8 @@ function isJsonObject(value) {
 function effectiveLean(runWide, perCall) {
   return runWide === true || perCall === true;
 }
-function resolveLeanStart(engine, support) {
-  if (support === void 0 || support.route === "unsupported") {
-    throw new LeanStartUnsupportedError(engine, support?.detail ?? "the engine declares no lean-start route");
-  }
-  return { route: support.route, detail: support.detail };
+function resolveLeanStart(support) {
+  return support ?? { route: "unsupported", detail: "the engine declares no lean-start route" };
 }
 
 // src/attempt-tally.ts
@@ -21366,7 +21418,7 @@ var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
-  // agy still offered what the strip removes, such as a skill it cannot hide. Found before a worker starts, that refuses the call outright, so no chain is consulted.
+  // agy still offered what the strip removes, such as a skill it cannot hide. The runtime then asks a fresh worker without that part of the strip.
   ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
   // The check of what agy offers could not be completed, so the turn was stopped before its model was called.
   ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],
@@ -23304,7 +23356,7 @@ function isPreparedClaudeStrip(prepared) {
 }
 function confirmClaudeStrip(derived, confirmation) {
   const refuse = (detail) => {
-    throw new CapabilityStripUnsupportedError("claude", derived.strip.join(", "), detail);
+    throw new CapabilityStripUnsupportedError("claude", derived.strip, detail);
   };
   if (confirmation.cliVersion !== derived.inventory.cliVersion) {
     refuse(`the served Claude Code changed between probes (${derived.inventory.cliVersion}, then ${confirmation.cliVersion})`);
@@ -25128,7 +25180,7 @@ function stripSettingsFor(options) {
   const prepared = options.preparedStrip;
   const covered = isPreparedClaudeStrip(prepared) && strip.every((capability) => prepared.requested.includes(capability));
   if (!covered) {
-    throw new CapabilityStripUnsupportedError("claude", strip.join(", "), "no live tool-surface preparation reached this dispatch");
+    throw new CapabilityStripUnsupportedError("claude", strip, "no live tool-surface preparation reached this dispatch");
   }
   return {
     permissionDenyRules: prepared.permissionDenyRules,
@@ -28244,9 +28296,8 @@ var ClaudeStripPreparer = class {
   }
   async #prepare(request) {
     const probe = this.#probe;
-    const capability = request.strip.join(", ");
     if (probe === void 0) {
-      throw new CapabilityStripUnsupportedError("claude", capability, "this Claude control plane cannot probe the live tool surface");
+      throw new CapabilityStripUnsupportedError("claude", request.strip, "this Claude control plane cannot probe the live tool surface");
     }
     const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(this.#timeoutMs)]);
     const base = { cwd: request.cwd, ...request.lean === true ? { lean: true } : {}, ...request.model !== void 0 ? { model: request.model } : {}, signal };
@@ -28266,7 +28317,7 @@ var ClaudeStripPreparer = class {
       }
       throw new CapabilityStripUnsupportedError(
         "claude",
-        capability,
+        request.strip,
         `the live tool surface could not be established: ${error instanceof Error ? error.message : String(error)}`
       );
     }
@@ -28296,7 +28347,7 @@ async function installedSkillNames(transport, cwd) {
   if (transport.listSkills === void 0) {
     throw new CapabilityStripUnsupportedError(
       "codex",
-      "skills",
+      ["skills"],
       "the transport cannot retrieve the app-server's stabilised skill discovery result"
     );
   }
@@ -28317,7 +28368,7 @@ async function requireAgentToolsWithheld(strip, transport, threadId, cwd) {
   }
   const retained = transport.readThreadAgentSettings === void 0 ? "the transport cannot read back a started thread's agent settings" : agentToolsRetainedBy(await transport.readThreadAgentSettings(threadId, cwd));
   if (retained !== null) {
-    throw new CapabilityStripUnsupportedError("codex", "agents", retained);
+    throw new CapabilityStripUnsupportedError("codex", ["agents"], retained);
   }
 }
 function agentToolsRetainedBy({ multiAgentV2, agentsEnabled }) {
@@ -29276,7 +29327,7 @@ var AgyStripPreparer = class {
     const strip = {
       requested,
       cwd,
-      customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
+      customisation: await this.#write(requested),
       excludedSkills: requested.includes("skills") ? /* @__PURE__ */ new Set() : null
     };
     await Promise.all([this.#confirm(strip).then(throwRefusal), ...strip.excludedSkills === null ? [] : [this.#proveStop(strip)]]);
@@ -29354,7 +29405,9 @@ var AgyStripPreparer = class {
     renameSync(`${manifest}.next`, manifest);
     for (const name of found) excluded.add(name);
   }
-  async #write(withoutAgents, withoutSkills) {
+  async #write(strip) {
+    const withoutAgents = strip.includes("agents");
+    const withoutSkills = strip.includes("skills");
     const directory = await mkdtemp4(path24.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID9().slice(0, 8)}`;
@@ -29385,7 +29438,7 @@ var AgyStripPreparer = class {
     }
     await seal(directory);
     if (withoutSkills) await chmod(root, 448);
-    return { directory, agent: withoutAgents ? name : null, marker };
+    return { directory, strip, agent: withoutAgents ? name : null, marker };
   }
 };
 function enforcementOf(customisation, excluded) {
@@ -29419,12 +29472,12 @@ function refusalOfWhatIsLeft(strip, surface) {
   return null;
 }
 function unsupported(strip, detail) {
-  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
+  return new CapabilityStripUnsupportedError("agy", strip, detail);
 }
-function stillOffered({ capability, detail }) {
+function stillOffered({ capabilities, detail }) {
   return {
     kind: "agy-strip-refused",
-    message: `the ${JSON.stringify(capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
+    message: `the ${capabilities.map((capability) => JSON.stringify(capability)).join(" and ")} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
   };
 }
 function uncompletedCheck(error) {
@@ -29873,7 +29926,7 @@ var AgyWorker = class _AgyWorker {
     };
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
-      if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
+      if (settings.customisation !== void 0) await confirmLoaded(client, loaded, settings.customisation.strip, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation) => agyConversationRecordPath(env, settings.cwd, conversation);
@@ -29988,7 +30041,7 @@ function listsCommand(update, name) {
   const commands = update.kind === "available_commands_update" ? update.body.availableCommands : void 0;
   return Array.isArray(commands) && commands.some((command) => command?.name === name);
 }
-async function confirmLoaded(client, loaded, timeoutMs) {
+async function confirmLoaded(client, loaded, strip, timeoutMs) {
   const bound = setTimeout(() => loaded.resolve(false), timeoutMs);
   const ended = client.exited.then((exit) => {
     throw new AcpExitedError(describeExit(exit));
@@ -30001,7 +30054,7 @@ async function confirmLoaded(client, loaded, timeoutMs) {
   }
   throw new CapabilityStripUnsupportedError(
     "agy",
-    "requested",
+    strip,
     `the worker's session did not show the strip loaded within ${timeoutMs}ms, and was stopped before its prompt`
   );
 }
@@ -30055,7 +30108,7 @@ async function applySettings(session, settings) {
       throw new InvalidAgentOptionValueError(
         "effort",
         settings.effort,
-        sole === null ? `absent \u2014 agy offers no thought level for ${model}` : `${sole}, the one level agy offers for ${model}`
+        sole === null ? `no effort: agy offers no thought level for ${model}` : `${sole}, the one level agy offers for ${model}`
       );
     }
     return sole;
@@ -30641,7 +30694,7 @@ async function workerSettings(cwd, options, signal) {
 async function strippedBy({ strip = [], preparedStrip }) {
   if (strip.length === 0) return {};
   if (!isPreparedAgyStrip(preparedStrip) || !strip.every((capability) => preparedStrip.requested.includes(capability))) {
-    throw new CapabilityStripUnsupportedError("agy", strip.join(", "), "no strip preparation reached this dispatch");
+    throw new CapabilityStripUnsupportedError("agy", strip, "no strip preparation reached this dispatch");
   }
   const guard = await preparedStrip.guard();
   return { customisation: preparedStrip.customisation, ...guard !== null ? { guard } : {} };
@@ -30812,15 +30865,8 @@ function describeExit(exit) {
 var AgyEngineAdapter = class {
   name = "agy";
   concurrency;
-  /** Both routes are prepared and confirmed per working directory (`prepareStrip`). */
-  capabilities = {
-    skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
-    agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
-  };
-  leanStart = {
-    route: "unsupported",
-    detail: "no established route withholds agy's user instructions, skills and MCP servers from one session"
-  };
+  capabilities = ENGINE_SUPPORT.agy.strip;
+  leanStart = ENGINE_SUPPORT.agy.lean;
   #cwd;
   #launch;
   #ownsCommands;
@@ -31311,29 +31357,24 @@ function passedOverAccount(reading) {
 import { mkdir as mkdir8, writeFile as writeFile10 } from "node:fs/promises";
 import path27 from "node:path";
 var OPENCODE_STRIP_TOOLS = { skills: "skill", agents: "task" };
-function refuseOpenCodeLaunch({ lean, strip }, detail, advice) {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0], detail, advice);
+function refuseOpenCodeLaunch({ lean, strip }, detail) {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
+  throw new CapabilityStripUnsupportedError("opencode", strip, detail);
 }
-var NO_CALL_CHANGE_HELPS = "";
 function openCodeAnswerText(request, answer) {
-  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
 }
 async function requireListedModel(request, listing, readPassedOver2 = async () => ({ files: [] })) {
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
-    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
+    refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, because opencode's model listing failed: ${listing.failure}`);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
   const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
   const passedOver = await readPassedOver2();
   const account = passedOverAccount(passedOver);
-  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account, NO_CALL_CHANGE_HELPS);
-  refuseOpenCodeLaunch(
-    request,
-    unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`),
-    "Removing the lean request helps only in the first case."
-  );
+  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account);
+  refuseOpenCodeLaunch(request, unreached + "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`));
 }
 function permissionPatternCovers(pattern, tool) {
   const wildcard = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
@@ -31477,7 +31518,7 @@ function verifyStrips(config, strip) {
       if (patterns.length === 1 && patterns[0]?.[0] === "*" && patterns[0]?.[1] === "deny") continue;
       throw new CapabilityStripUnsupportedError(
         "opencode",
-        capability,
+        [capability],
         `opencode's resolved configuration does not grant a blanket deny of ${tool}`
       );
     }
@@ -31640,7 +31681,7 @@ function verifyStrips2(agents, strip) {
       if (agent === void 0) continue;
       throw new CapabilityStripUnsupportedError(
         "opencode",
-        capability,
+        [capability],
         `opencode's resolved agent ${JSON.stringify(agent.id)} is not denied every use of ${tool}`
       );
     }
@@ -33052,6 +33093,9 @@ var OpenCodeWorkerSession = class {
     const turn = new HeldTurn(this.#state, prompt, schema, (loss) => this.#noteLost(loss));
     return { runAttempt: (context) => this.#runAttempt(turn, context) };
   }
+  relax({ strip, lean }) {
+    this.#settings = { ...this.#settings, options: { ...this.#settings.options, strip: strip ?? [], lean: lean ?? false } };
+  }
   async #runAttempt(turn, context) {
     if (this.#state.lost !== null) {
       return {
@@ -33312,17 +33356,8 @@ function disallowedToolsFor(strip) {
 var ZCodeEngineAdapter = class {
   name = "zcode";
   concurrency;
-  capabilities = {
-    skills: { route: "config", detail: "zcode --disallowed-tools Skill withholds the skill tool from the model for the run" },
-    agents: {
-      route: "config",
-      detail: "zcode --disallowed-tools Agent CreateWorkflow withholds the subagent and dynamic-workflow tools from the model for the run"
-    }
-  };
-  leanStart = {
-    route: "unsupported",
-    detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers"
-  };
+  capabilities = ENGINE_SUPPORT.zcode.strip;
+  leanStart = ENGINE_SUPPORT.zcode.lean;
   #scheduler;
   #cwd;
   #runner;
@@ -33366,12 +33401,11 @@ var ZCodeEngineAdapter = class {
   }
   async prepareStrip(strip) {
     await this.#checkStrip(strip);
-    return { engine: this.name, requested: strip, enforcement: resolveStripEnforcement(this.name, this.capabilities, strip) };
+    return { engine: this.name, requested: strip, enforcement: judgeStrip(this.capabilities, strip).enforcement };
   }
   async #checkStrip(strip) {
-    const capability = strip?.[0];
-    if (capability !== void 0 && !/(?:^|[\s,])--disallowed-tools(?=[\s=,]|$)/.test(await this.#readUsage())) {
-      throw new CapabilityStripUnsupportedError(this.name, capability, `zcode at ${this.#runner.bin} does not offer --disallowed-tools`);
+    if (strip !== void 0 && strip.length > 0 && !/(?:^|[\s,])--disallowed-tools(?=[\s=,]|$)/.test(await this.#readUsage())) {
+      throw new CapabilityStripUnsupportedError(this.name, strip, `zcode at ${this.#runner.bin} does not offer --disallowed-tools`);
     }
   }
   createInvocation(prompt, options) {
@@ -34586,20 +34620,8 @@ var CodexEngineAdapter = class {
    * heuristic can under-strip a future multi-stage discovery; the boundary
    * test must keep running on Codex upgrades.
    */
-  capabilities = {
-    skills: {
-      route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
-    },
-    agents: {
-      route: "config",
-      detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which refuses the strip where a layer that outranks the thread's own settings turns it on"
-    }
-  };
-  leanStart = {
-    route: "unsupported",
-    detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers"
-  };
+  capabilities = ENGINE_SUPPORT.codex.strip;
+  leanStart = ENGINE_SUPPORT.codex.lean;
   #transport;
   #scheduler;
   #sessions = /* @__PURE__ */ new Set();
@@ -34792,24 +34814,11 @@ function codexProgressObservers(context) {
     ...context.onUsage !== void 0 ? { onUsage: context.onUsage } : {}
   };
 }
-var CLAUDE_STRIP_ROUTE = "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
 var ClaudeEngineAdapter = class {
   name = "claude";
   concurrency;
-  /**
-   * The route only. Which tools a strip denies is settled per dispatch by
-   * `prepareStrip` from the served Claude Code's live tool surface, and the
-   * record's detail is replaced by that preparation's.
-   */
-  capabilities = {
-    skills: { route: "config", detail: CLAUDE_STRIP_ROUTE },
-    agents: { route: "config", detail: CLAUDE_STRIP_ROUTE }
-  };
-  /** Safe mode preserves native tools, authentication and permissions while disabling custom context. */
-  leanStart = {
-    route: "config",
-    detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
-  };
+  capabilities = ENGINE_SUPPORT.claude.strip;
+  leanStart = ENGINE_SUPPORT.claude.lean;
   #scheduler;
   #cwd;
   #controlPlane;
@@ -34892,14 +34901,8 @@ var ClaudeEngineAdapter = class {
 var OpenCodeEngineAdapter = class {
   name = "opencode";
   concurrency;
-  capabilities = {
-    skills: { route: "config", detail: "opencode's skill permission is denied" },
-    agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
-  };
-  leanStart = {
-    route: "config",
-    detail: "isolated opencode configuration with provider settings and permissions"
-  };
+  capabilities = ENGINE_SUPPORT.opencode.strip;
+  leanStart = ENGINE_SUPPORT.opencode.lean;
   #scheduler;
   #cwd;
   #runner;
@@ -35118,27 +35121,33 @@ var ChainAdvance = class {
   engine;
 };
 function chainTargets(engine, options, chain, namedTarget, remap) {
+  const asked = { strip: options.strip ?? [], lean: options.lean === true };
   return [
-    { entry: -1, engine, model: options.model, effort: options.effort, inheritsEffort: false, namedTarget, ...remap === void 0 ? {} : { remap } },
+    { ...asked, entry: -1, engine, model: options.model, effort: options.effort, namedTarget, ...remap === void 0 ? {} : { remap } },
     ...chain.map((target) => ({
+      ...asked,
       entry: target.index,
       engine: target.engine,
       model: target.model,
       effort: target.effort,
-      inheritsEffort: target.inheritsEffort,
-      effortNotCarried: target.effortNotCarried,
       namedTarget: target.namedTarget,
       ...target.remap === void 0 ? {} : { remap: target.remap }
     }))
   ];
 }
 function optionsForTarget(options, target) {
-  if (target.entry === -1) {
-    return options;
-  }
   return new Proxy(options, {
     get(source, property, receiver) {
-      return property === "engine" || property === "model" || property === "effort" ? target[property] : Reflect.get(source, property, receiver);
+      switch (property) {
+        case "engine":
+        case "model":
+        case "effort":
+        case "strip":
+        case "lean":
+          return target[property];
+        default:
+          return Reflect.get(source, property, receiver);
+      }
     }
   });
 }
@@ -35606,22 +35615,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
       await this.#placement.assertUsableCwd(options);
     }
     const { effective, chain, leftOut, fallback, remap, phase: remapPhase } = this.#settleDispatch(passedOptions, options);
-    if (remap !== void 0) assertValidAgentOptions(effective);
     options = effective;
     const engine = this.#engineFor(options.engine);
     const strip = effectiveStrip(this.#strip, options.strip);
-    const stripRoutes = strip.length > 0 ? this.#stripRoutesFor(engine, strip) : null;
     const lean = effectiveLean(this.#lean, options.lean);
-    const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
-    for (const target of chain) {
-      const targetEngine = this.#chainEngineFor(target);
-      if (strip.length > 0) {
-        resolveStripEnforcement(targetEngine.name, targetEngine.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(targetEngine.name, targetEngine.leanStart);
-      }
-    }
+    for (const target of chain) this.#chainEngineFor(target);
     this.#warnSharedSubstrateFallback(engine.name, chain, options.label);
     this.#validateModelTarget(engine, options);
     for (const target of [engine.name, ...chain.map((entry) => entry.engine)]) {
@@ -35660,8 +35658,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       { ...dispatchOptions, ...phase !== null ? { phase } : {} },
       fallback,
       namedTarget,
-      stripRoutes,
-      leanRoute,
+      declaredRoutes(engine, strip, strip, lean),
       remap,
       leftOut
     );
@@ -35765,8 +35762,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * option the call itself would refuse before spawning — a target beside a
    * literal engine or model, a missing or unknown engine, an opencode call
    * with no registered model, a fallback chain entry that cannot resolve, a
-   * strip or lean start a target cannot honour, a schema that cannot
-   * compile, or an unusable cwd — is refused here with the same error.
+   * schema that cannot compile, or an unusable cwd — is refused here with
+   * the same error.
    */
   lookupDispatch(options = {}, applyDefaults = (resolved) => withTargetChain(resolved, resolved)) {
     options = snapshotAgentCwd(options);
@@ -35779,8 +35776,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const passed = applyDefaults(this.resolveNamedTarget(options));
     const snapshot = snapshotAgentCwd(passed);
     assertValidAgentOptions(snapshot);
-    const { effective: resolved, chain, remap } = this.#settleDispatch(passed, snapshot);
-    if (remap !== void 0) assertValidAgentOptions(resolved);
+    const { effective: resolved, chain } = this.#settleDispatch(passed, snapshot);
     if (resolved.schema !== void 0) {
       assertCompilableSchema(resolved.schema);
     }
@@ -35788,17 +35784,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       this.#placement.assertUsableCwdSync(resolved);
     }
     const engine = this.#engineFor(resolved.engine);
-    const strip = effectiveStrip(this.#strip, resolved.strip);
-    const lean = effectiveLean(this.#lean, resolved.lean);
-    const targets = [engine, ...chain.map((entry) => this.#chainEngineFor(entry))];
-    for (const target of targets) {
-      if (strip.length > 0) {
-        resolveStripEnforcement(target.name, target.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(target.name, target.leanStart);
-      }
-    }
+    for (const entry of chain) this.#chainEngineFor(entry);
     this.#validateModelTarget(engine, resolved);
     const model = resolved.model ?? null;
     return { target: name, bound: true, engine: engine.name, model, family: this.modelFamilyOf({ engine: engine.name, requested: model, served: null }) };
@@ -35851,14 +35837,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
   settleFallbackChain(chain) {
     const targets = settleChain(this.#namedTargets, chain, chain);
     if (this.#dispatchRemap !== void 0) return;
-    for (const [index, target] of targets.entries()) {
+    for (const target of targets) {
       this.#validateModelTarget(this.#engines.get(target.engine), { model: target.model });
-      if (target.effort === void 0) continue;
-      try {
-        this.#settleEntryEffort(target, void 0);
-      } catch (error) {
-        throw isEffortRefusal(error) ? entryEffortRefusal(index, target, error) : error;
-      }
     }
   }
   createWorkerSession(declared) {
@@ -35874,26 +35854,17 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     const namedTarget = namedTargetResolutionOf(options);
     const { effective, chain, leftOut, fallback, remap } = this.#settleDispatch(options, options);
-    if (remap !== void 0) assertValidWorkerSessionOptions(effective);
     options = effective;
     const engine = this.#engineFor(options.engine);
     if (engine.createSession === void 0) {
       throw new MultiTurnUnsupportedError(engine.name);
     }
     const strip = effectiveStrip(this.#strip, options.strip);
-    const stripRoutes = strip.length > 0 ? this.#stripRoutesFor(engine, strip) : null;
     const lean = effectiveLean(this.#lean, options.lean);
-    const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
     for (const target of chain) {
       const targetEngine = this.#chainEngineFor(target);
       if (targetEngine.createSession === void 0) {
         throw new MultiTurnUnsupportedError(targetEngine.name);
-      }
-      if (strip.length > 0) {
-        resolveStripEnforcement(targetEngine.name, targetEngine.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(targetEngine.name, targetEngine.leanStart);
       }
     }
     this.#warnSharedSubstrateFallback(engine.name, chain, options.label);
@@ -35906,8 +35877,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine,
       resolvedModel: null,
       resolvedEffort: null,
-      stripRoutes,
-      leanRoute,
+      asked: { strip, lean },
+      honoured: declaredRoutes(engine, strip, strip, lean),
       fallback,
       namedTarget,
       chain,
@@ -35963,6 +35934,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     const options = state.options;
     const engine = state.engine;
+    const effort = options.effort ?? state.honoured.unhonouredOptions?.find(({ option }) => option === "effort")?.requested;
     for (const target of [engine.name, ...state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : []]) {
       assertPromptFits(target, prompt, turn.schema);
     }
@@ -35980,7 +35952,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         label: options.label ?? null,
         phase: options.phase ?? null,
         requestedModel: options.model ?? null,
-        requestedEffort: options.effort ?? null
+        requestedEffort: effort ?? null
       });
       phase = this.progress.queuedAgentPhase(agentId);
       if (engine.name === "claude" && options.model === void 0 && state.turnCount === 0) {
@@ -35994,16 +35966,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
       const recordOptions = {
         engine: engine.name,
         ...options.model !== void 0 ? { model: options.model } : {},
-        ...options.effort !== void 0 ? { effort: options.effort } : {},
+        ...effort !== void 0 ? { effort } : {},
         ...options.cwd !== void 0 ? { cwd: options.cwd } : {},
         ...options.isolation !== void 0 ? { isolation: options.isolation } : {},
         ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
         ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
         ...options.label !== void 0 ? { label: options.label } : {},
         ...phase !== null ? { phase } : {},
-        ...turn.schema !== void 0 ? { schema: turn.schema } : {},
-        ...options.strip !== void 0 ? { strip: options.strip } : {},
-        ...options.lean === true ? { lean: true } : {}
+        ...turn.schema !== void 0 ? { schema: turn.schema } : {}
       };
       const fallback = state.turnCount === 0 ? state.fallback : { chain: void 0, source: { kind: "later-turn" } };
       const remap = state.turnCount === 0 ? state.remap : void 0;
@@ -36014,8 +35984,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         recordOptions,
         fallback,
         state.namedTarget,
-        state.stripRoutes,
-        state.leanRoute,
+        state.honoured,
         remap,
         state.turnCount === 0 ? state.leftOut : []
       );
@@ -36070,10 +36039,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;
-    if (state.engineSession === null) {
-      state.stripRoutes = this.#recordStripRoutesFor(agentRecord, targetEngine, options.strip);
-      state.leanRoute = this.#recordLeanRouteFor(agentRecord, targetEngine, options.lean);
-    }
+    if (state.engineSession === null) await this.#judgeOptions(agentRecord, targetEngine, target, state.asked);
     state.placement ??= await this.#openPlacement(options, agentRecord, target);
     if (state.closed || this.#closed) {
       await this.#closeSessionPlacement(state);
@@ -36082,50 +36048,50 @@ var EnsembleRuntime = class _EnsembleRuntime {
     agentRecord.resolvedCwd = state.placement.cwd;
     this.progress.noteAgentWorktree(agentId, state.placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    const attempts = { target, ledger, chainRemains };
     const { cwd } = state.placement;
-    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
-      if (state.engineSession === null) {
-        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, target);
+    const opening = state.engineSession === null;
+    const retire = async () => {
+      const retired = state.engineSession;
+      state.engineSession = null;
+      await retired?.close().catch(() => void 0);
+    };
+    let stale = false;
+    const attempts = { target, ledger, chainRemains, ...opening ? { redispatch: () => {
+      stale = true;
+    } } : {} };
+    const open4 = async () => {
+      if (stale) await retire();
+      stale = false;
+      if (state.engineSession !== null) {
+        target.effortResolution = state.effortResolution;
+        return state.engineSession;
       }
-      target.effortResolution = state.effortResolution;
-      return state.engineSession === null ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd) : void 0;
-    });
+      return this.#dispatchHonoured(agentRecord, targetEngine, target, async () => {
+        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, target);
+        const preparedStrip = await this.#prepareStripFor(agentRecord, targetEngine, options, cwd);
+        if (state.closed || this.#closed) {
+          throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
+        }
+        return this.#openEngineSession(state, targetEngine, options, cwd, preparedStrip);
+      });
+    };
+    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, open4);
     if ("outcome" in preparation) return preparation.outcome;
-    const preparedStrip = preparation.prepared;
-    if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
-    const createSession = state.engine.createSession;
-    if (createSession === void 0) {
-      throw new MultiTurnUnsupportedError(state.engine.name);
-    }
-    if (state.engineSession === null) {
-      const opened = { session: null };
-      opened.session = createSession.call(
-        state.engine,
-        {
-          ...this.#engineTurnOptions(options, state.placement.cwd),
-          ...state.effortResolution === null ? {} : { effort: state.effortResolution.dispatched, effortResolution: state.effortResolution },
-          ...preparedStrip !== void 0 ? { preparedStrip } : {}
-        },
-        {
-          onLost: (loss) => {
-            if (opened.session !== null && state.engineSession === opened.session) {
-              this.#noteSessionLost(state, loss);
-            }
-          }
-        }
-      );
-      state.engineSession = opened.session;
-    }
-    const turnInvocation = state.engineSession.beginTurn(prompt, {
-      ...turn.schema !== void 0 ? { schema: turn.schema } : {}
-    });
+    let served = null;
     const invocation = {
       runAttempt: async (context) => {
-        const result = await turnInvocation.runAttempt(context);
+        const result = await this.#dispatchHonoured(agentRecord, targetEngine, target, async () => {
+          const session = await open4();
+          if (served?.session !== session) {
+            served = { session, turn: session.beginTurn(prompt, turn.schema !== void 0 ? { schema: turn.schema } : {}) };
+          }
+          return served.turn.runAttempt(context);
+        }, opening ? retire : state.engineSession?.relax === void 0 ? null : async () => {
+          state.engineSession?.relax?.({ strip: [...target.strip], lean: target.lean });
+        });
         if (result.resolvedModel === void 0 && agentRecord.resolvedModel !== null && (agentRecord.attempts.at(-1)?.target.engine === target.engine || result.attemptFailure === void 0 && result.text.trim().length > 0)) {
           return { ...result, resolvedModel: agentRecord.resolvedModel };
         }
@@ -36140,7 +36106,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     try {
       if (turn.schema !== void 0) {
         outcome = await this.#runSchemaAgent(
-          state.engine.name,
+          targetEngine.name,
           invocation,
           { ...sharedOptions, schema: turn.schema },
           agentId,
@@ -36148,15 +36114,18 @@ var EnsembleRuntime = class _EnsembleRuntime {
           attempts
         );
       } else {
-        outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+        outcome = await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
       }
     } finally {
-      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
+      const unhonoured = agentRecord.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
+      state.honoured = {
+        strip: agentRecord.strip,
+        lean: agentRecord.lean,
+        ...unhonoured === void 0 || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured }
+      };
     }
     if (outcome.status === "refused") {
-      const refused2 = state.engineSession;
-      state.engineSession = null;
-      await refused2.close().catch(() => void 0);
+      await retire();
     } else if (outcome.status === "complete") {
       agentRecord.answeredBy = {
         entry: target.entry,
@@ -36165,6 +36134,26 @@ var EnsembleRuntime = class _EnsembleRuntime {
       };
     }
     return outcome;
+  }
+  #openEngineSession(state, engine, options, cwd, preparedStrip) {
+    if (engine.createSession === void 0) throw new MultiTurnUnsupportedError(engine.name);
+    const opened = { session: null };
+    opened.session = engine.createSession(
+      {
+        ...this.#engineTurnOptions(options, cwd),
+        ...state.effortResolution === null ? {} : { effort: state.effortResolution.dispatched, effortResolution: state.effortResolution },
+        ...preparedStrip !== void 0 ? { preparedStrip } : {}
+      },
+      {
+        onLost: (loss) => {
+          if (opened.session !== null && state.engineSession === opened.session) {
+            this.#noteSessionLost(state, loss);
+          }
+        }
+      }
+    );
+    state.engineSession = opened.session;
+    return opened.session;
   }
   /**
    * A held worker's engine reported it lost. From here the session's handle
@@ -37002,21 +36991,27 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * moves on, the refused target's placement already closed here).
    */
   async #runAgent(engine, prompt, options, agentId, agentRecord, target, ledger, chainRemains) {
-    const attempts = { target, ledger, chainRemains };
+    let stale = false;
+    const attempts = { target, ledger, chainRemains, redispatch: () => {
+      stale = true;
+    } };
     const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentRecord, target));
     if ("outcome" in placed) return placed.outcome;
     const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    this.#recordStripRoutesFor(agentRecord, engine, options.strip);
-    this.#recordLeanRouteFor(agentRecord, engine, options.lean);
-    let invocation;
-    let completion;
-    try {
-      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
+    let worker = null;
+    const retire = async () => {
+      const retired = worker;
+      worker = null;
+      await retired?.close?.();
+    };
+    const dispatch = async () => {
+      if (stale) await retire();
+      stale = false;
+      worker ??= await this.#dispatchHonoured(agentRecord, engine, target, async () => {
         const effortResolution = await this.#resolveEffortFor(agentRecord, engine, target);
-        target.effortResolution = effortResolution;
         const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
         if (this.#closed) throw new EngineShutdownError(engine.name);
         return engine.createInvocation(prompt, {
@@ -37025,10 +37020,27 @@ var EnsembleRuntime = class _EnsembleRuntime {
           ...preparedStrip !== void 0 ? { preparedStrip } : {}
         });
       });
+      return worker;
+    };
+    const invocation = {
+      runAttempt: (context) => this.#dispatchHonoured(
+        agentRecord,
+        engine,
+        target,
+        async () => (await dispatch()).runAttempt(context),
+        retire
+      )
+    };
+    let completion;
+    try {
+      await this.#judgeOptions(agentRecord, engine, target, {
+        strip: agentRecord.strip?.requested ?? [],
+        lean: agentRecord.lean !== null
+      });
+      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, dispatch);
       if ("outcome" in preparation) {
         completion = { ok: true, execution: preparation.outcome };
       } else if (options.schema !== void 0) {
-        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runSchemaAgent(
@@ -37041,7 +37053,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
           )
         };
       } else {
-        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runTextAgent(engine.name, invocation, options, agentId, agentRecord, attempts)
@@ -37052,7 +37063,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } finally {
       try {
         try {
-          await invocation?.close?.();
+          await retire();
         } catch (error) {
           completion = { ok: false, error };
         }
@@ -37395,7 +37406,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * availability class with a chain entry remaining reports `refused` and
    * consumes no attempt — the worker never answered. A failure that stays on
    * its target and that no retry can change reports `settles`
-   * (`settlesWithoutRetry`): its attempt is spent, and the loop runs no other.
+   * (`settlesWithoutRetry`): its attempt is spent, and the loop runs no
+   * other. One over an option the target can be asked without spends none,
+   * and the next attempt runs without it (`#withdrawFailed`).
    */
   #recordOperationalFailure(record, attempt, startedAt, result, attempts) {
     if (result.attemptFailure === void 0) {
@@ -37406,7 +37419,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null,
+      lean: record.lean?.route === "config",
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
@@ -37415,10 +37428,11 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
     const refused2 = classification.class === "availability" && attempts.chainRemains;
-    if (!refused2) {
+    const relaxed = !refused2 && this.#withdrawFailed(record, attempts, failure);
+    if (!refused2 && !relaxed) {
       attempts.ledger.answered += 1;
     }
-    const settles = !refused2 && settlesWithoutRetry(failure);
+    const settles = !refused2 && !relaxed && settlesWithoutRetry(failure);
     this.#pushFailedAttempt(
       record,
       attemptRecord(
@@ -37455,7 +37469,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null,
+      lean: record.lean?.route === "config",
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
@@ -37476,7 +37490,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const refused2 = settlement === null && (classification.class === "availability" && attempts.chainRemains || this.#passesOver(error, attempts));
     if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
     const leaves = !refused2 && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
-    if (!refused2 && !(leaves && error instanceof SubstrateRefusedError)) {
+    const relaxed = !refused2 && !leaves && this.#withdrawFailed(record, attempts, observed2);
+    if (!refused2 && !relaxed && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
     }
     const partialTranscript = partialTranscriptOf(error);
@@ -37485,7 +37500,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...partialTranscript !== null ? { transcripts: [partialTranscript] } : {},
       ...firstDeltaMs !== null ? { firstDeltaMs } : {}
     } : null);
-    const settles = settlesWithoutRetry(failure) || error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError);
+    const settles = !relaxed && settlesWithoutRetry(failure) || error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError);
     const retries = !refused2 && !leaves && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
@@ -37509,18 +37524,18 @@ var EnsembleRuntime = class _EnsembleRuntime {
     return { refused: refused2, leaves, failure: carriedToRetry(attempts.target.engine, observed2, timeLimit), settles };
   }
   /**
-   * Whether the chain steps past an entry that cannot run at the effort it
-   * carries, as only its engine could say. No worker was asked, so nothing
+   * Whether the chain steps past an entry that the machine's effort bounds
+   * rule out, as only its engine could say. No worker was asked, so nothing
    * about the call's prompt or answer is in question, and an entry nobody
    * could have run must not keep the call from the ones after it. The call's
-   * own target is never passed over: that effort is the author's to correct.
+   * own target is never passed over: that conflict is for a person to settle.
    */
   #passesOver(error, attempts) {
     return attempts.target.entry >= 0 && attempts.chainRemains && isEffortRefusal(error);
   }
   /**
    * What a target needs before its attempts can run: a placement, a resolved
-   * effort, a verified strip. A refusal here is an attempt of its own on two
+   * effort, a prepared strip. A refusal here is an attempt of its own on two
    * accounts. A substrate's is recorded with its class, so the chain can
    * take the call. And once the call has had a worker, any refusal is
    * recorded and settled or retried as a failed attempt is, since the call
@@ -37535,7 +37550,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       try {
         return { prepared: await prepare() };
       } catch (error) {
-        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || !(ledger.worker.spawned || error instanceof SubstrateRefusedError || this.#passesOver(error, attempts))) throw error;
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || error instanceof SessionClosedError || !(ledger.worker.spawned || error instanceof SubstrateRefusedError || this.#passesOver(error, attempts))) throw error;
         const attempt = ++ledger.dispatched;
         this.progress.noteAttempt(agentId, attempt);
         const thrown = this.#recordThrownFailure(record, attempt, error, startedAt, attempts);
@@ -37584,59 +37599,60 @@ var EnsembleRuntime = class _EnsembleRuntime {
       policy: this.#effortPolicy
     };
   }
+  /** The `effort` section key that bounds `model`, or undefined where nothing does. */
+  #effortBoundKey(engine, model) {
+    const section = this.#effortPolicy?.section ?? {};
+    return effortPolicyKeys(engine, model).find((key) => section[key]?.ceiling !== void 0 || section[key]?.floor !== void 0);
+  }
   /** Refuses an omitted or raw effort where the machine bounds `model`: neither can be compared with a bound. */
   #assertUnboundedEffort(engine, model, effort) {
-    const section = this.#effortPolicy?.section;
-    if (section === void 0) return;
-    const key = effortPolicyKeys(engine, model).find((key2) => section[key2]?.ceiling !== void 0 || section[key2]?.floor !== void 0);
+    const key = this.#effortBoundKey(engine, model);
     if (key !== void 0) throw new InvalidAgentOptionValueError(
       "effort",
       effort,
       `an explicit canonical level for ${engine}:${model ?? "default"} under effort key ${JSON.stringify(key)} in ${this.#effortPolicy?.source}; an unspecified or raw effort cannot be compared with machine bounds`
     );
   }
-  /**
-   * The effort one chain entry runs at, as far as it can be told with no
-   * engine started: its own, else the call's. An entry that takes the
-   * call's and whose model has no level for it runs at the model's default,
-   * since the call chose that effort for another model. Throws where the
-   * entry cannot run: at an effort of its own that its model does not
-   * serve, or under machine bounds its effort cannot meet. An entry whose
-   * engine or model the run does not have is left for `#chainEngineFor` to
-   * refuse by name.
-   */
-  #settleEntryEffort(entry, callEffort) {
-    const inheritsEffort = entry.effort === void 0;
-    const effort = entry.effort ?? callEffort;
-    const engine = this.#engines.get(entry.engine);
-    const registered = engine instanceof OpenCodeEngineAdapter && entry.model !== void 0 ? engine.modelRegistry.get(entry.model) : void 0;
-    if (engine === void 0 || engine.name === "opencode" && registered === void 0) return { effort, inheritsEffort };
-    const subject = this.#effortSubject(engine, entry.model);
-    const atDefault = { effort: void 0, inheritsEffort, ...effort === void 0 ? {} : { effortNotCarried: effort } };
-    if (!isCanonicalEffort(effort)) {
-      const declared = effort !== void 0 && registered?.variants.includes(effort) === true;
-      if (effort !== void 0 && !declared && !inheritsEffort) {
-        if (registered === void 0) assertCanonicalEffortSupported(effort);
-        else assertDeclaredOpenCodeVariant(registered, effort);
-      }
-      this.#assertUnboundedEffort(engine.name, subject.model, declared ? effort : void 0);
-      return declared ? { effort, inheritsEffort } : atDefault;
-    }
-    const resolution = resolveEffortAhead(
-      { ...subject, requested: effort, inherited: inheritsEffort },
-      entry.model === void 0 ? null : engine.effortReportAhead?.(entry.model) ?? null
-    );
-    if (resolution === null) return atDefault;
-    if (registered !== void 0 && resolution?.served === null) assertDeclaredOpenCodeVariant(registered, resolution.dispatched);
-    return { effort, inheritsEffort };
+  /** Why `effort` is no name `model` takes, or null where it is one: a canonical level, which the model's served levels judge, or a variant it declares. */
+  #undeclaredVariant(engine, model, effort) {
+    if (isCanonicalEffort(effort)) return null;
+    if (!takesEffortVariants(engine.name)) return `${engine.name} takes no effort but Ensemble's own levels`;
+    if (!(engine instanceof OpenCodeEngineAdapter)) return null;
+    const variants = (model === void 0 ? void 0 : engine.modelRegistry.get(model))?.variants ?? [];
+    if (variants.includes(effort)) return null;
+    return variants.length === 0 ? "the model declares no effort variants" : `the model declares only ${variants.join(" | ")}`;
   }
   /**
-   * One target's effort as its engine is dispatched with it. An entry that
-   * took the call's effort and turns out, once its engine is asked, to have
-   * no level for it loses it here, on the target itself.
+   * Refuses a chain entry that the machine's effort bounds rule out, as far
+   * as that can be told with no engine started. Any other effort its model
+   * does not serve is found as the chain reaches the entry, which then runs
+   * without it. An entry whose engine or model the run does not have is left
+   * for `#chainEngineFor` to refuse by name.
+   */
+  #assertEntryWithinEffortBounds(entry, effort) {
+    const engine = this.#engines.get(entry.engine);
+    const registered = engine instanceof OpenCodeEngineAdapter && entry.model !== void 0 ? engine.modelRegistry.get(entry.model) : void 0;
+    if (engine === void 0 || engine.name === "opencode" && registered === void 0) return;
+    const subject = this.#effortSubject(engine, entry.model);
+    if (this.#effortBoundKey(engine.name, subject.model) === void 0) return;
+    if (!isCanonicalEffort(effort)) {
+      this.#assertUnboundedEffort(engine.name, subject.model, effort);
+      return;
+    }
+    const resolution = resolveEffortAhead(
+      { ...subject, requested: effort },
+      entry.model === void 0 ? null : engine.effortReportAhead?.(entry.model) ?? null
+    );
+    if (registered !== void 0 && resolution?.served === null) assertDeclaredOpenCodeVariant(registered, resolution.dispatched);
+  }
+  /**
+   * One target's effort as its engine is dispatched with it, on the record
+   * and the target alike. An effort its model has no level for is withdrawn,
+   * and the worker runs at its model's default.
    */
   async #resolveEffortFor(record, engine, target) {
     record.effortResolution = null;
+    target.effortResolution = null;
     const subject = this.#effortSubject(engine, target.model);
     const reportEffort = async () => {
       if (engine.effortReport === void 0) return null;
@@ -37645,28 +37661,130 @@ var EnsembleRuntime = class _EnsembleRuntime {
     };
     let resolution = null;
     if (isCanonicalEffort(target.effort)) {
-      resolution = await resolveEffort({ ...subject, requested: target.effort, inherited: target.inheritsEffort, engineReport: reportEffort });
-      if (resolution === null) {
-        target.effortNotCarried = target.effort;
-        target.effort = void 0;
-      }
+      resolution = await resolveEffort({ ...subject, requested: target.effort, engineReport: reportEffort });
+      if (resolution === null) this.#withdraw(record, target, "effort", "its engine names no effort level for the model");
     } else {
       let model = subject.model;
       if (model === void 0 && Object.values(this.#effortPolicy?.section ?? {}).some((entry) => entry.floor !== void 0 || entry.ceiling !== void 0)) {
         model = (await reportEffort())?.identity ?? void 0;
       }
       this.#assertUnboundedEffort(engine.name, model, target.effort);
-    }
-    if (target.effortNotCarried !== void 0) {
-      this.#emitEvent({
-        method: "dispatch/effortNotCarried",
-        params: { agentId: record.id, label: record.label, entry: target.entry, engine: engine.name, model: target.model ?? null, effort: target.effortNotCarried },
-        receivedAt: Date.now()
-      });
-      target.effortNotCarried = void 0;
+      const undeclared = target.effort === void 0 ? null : this.#undeclaredVariant(engine, target.model, target.effort);
+      if (undeclared !== null) this.#withdraw(record, target, "effort", undeclared);
     }
     record.effortResolution = resolution;
+    target.effortResolution = resolution;
     return resolution;
+  }
+  /**
+   * Settles what a target's engine declares it cannot do, as the target is
+   * dispatched to: the record takes the engine's own routes, so a Claude
+   * worker is never archived under Codex's, and what has no route is
+   * withdrawn from the target.
+   */
+  async #judgeOptions(record, engine, target, asked) {
+    Object.assign(record, declaredRoutes(engine, asked.strip, target.strip, asked.lean));
+    for (const { capability, detail } of judgeStrip(engine.capabilities, target.strip).unsupported) {
+      this.#withdraw(record, target, "strip", detail, [capability]);
+    }
+    const lean = resolveLeanStart(engine.leanStart);
+    if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    await this.#recordUnhonoured(record);
+  }
+  /**
+   * Runs `dispatch`, and runs it again without whatever the engine refused:
+   * a strip or lean start it could not arrange, or an effort its model does
+   * not take. An engine refuses those before the worker is given its prompt,
+   * so nothing was asked twice and no attempt is spent. `renew` readies the
+   * worker for the next try, or is null where it cannot be asked for less;
+   * the refusal then stands. So does every other failure.
+   */
+  async #dispatchHonoured(record, engine, target, dispatch, renew = async () => {
+  }) {
+    for (; ; ) {
+      try {
+        return await dispatch();
+      } catch (error) {
+        if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
+        await this.#recordUnhonoured(record);
+        await renew();
+      }
+    }
+  }
+  /** Withdraws the option `error` refuses, and says whether there was one to withdraw. */
+  #withdrawRefused(record, engine, target, error) {
+    if (error instanceof CapabilityStripUnsupportedError && target.strip.length > 0) {
+      const named = target.strip.filter((capability) => error.capabilities.includes(capability));
+      this.#withdraw(record, target, "strip", error.detail, named.length > 0 ? named : target.strip);
+      return true;
+    }
+    if (error instanceof LeanStartUnsupportedError && target.lean) {
+      this.#withdraw(record, target, "lean", error.detail);
+      return true;
+    }
+    if (error instanceof InvalidAgentOptionValueError && error.option === "effort" && this.#effortCanGo(engine, target)) {
+      this.#withdraw(record, target, "effort", `expected ${error.expected}`);
+      return true;
+    }
+    return false;
+  }
+  /**
+   * As `#withdrawRefused`, for an attempt that failed over an option once a
+   * worker had been asked. The attempt stays on the record, and the next one
+   * goes to a fresh worker without the option.
+   */
+  #withdrawFailed(record, { target, redispatch }, failure) {
+    if (redispatch === void 0 || this.#closed) return false;
+    const engine = this.#engineFor(target.engine);
+    if (failure.kind === "effort-rejected" && this.#effortCanGo(engine, target)) {
+      this.#withdraw(record, target, "effort", failure.message);
+    } else if (failure.kind === "agy-strip-refused" && target.strip.includes("skills")) {
+      this.#withdraw(record, target, "strip", failure.message, ["skills"]);
+    } else {
+      return false;
+    }
+    redispatch();
+    return true;
+  }
+  /** Whether the target can run at its model's default instead: the machine's bounds admit only a level they can be compared with. */
+  #effortCanGo(engine, target) {
+    return target.effort !== void 0 && this.#effortBoundKey(engine.name, this.#effortSubject(engine, target.model).model) === void 0;
+  }
+  /** Takes an option out of what a target is asked for, with a warning and its place on the record. */
+  #withdraw(record, target, option, reason, capabilities = []) {
+    const requested = option === "strip" ? [...capabilities] : option === "lean" ? true : target.effort;
+    if (option === "strip") {
+      target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
+      if (record.strip !== null) {
+        const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability));
+        record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+      }
+    } else if (option === "lean") {
+      target.lean = false;
+      record.lean = { requested: true, route: "unsupported", detail: reason };
+    } else {
+      target.effort = void 0;
+      target.effortResolution = null;
+      record.effortResolution = null;
+    }
+    const unhonoured = {
+      option,
+      requested,
+      entry: target.entry,
+      engine: target.engine,
+      model: target.model ?? null,
+      reason
+    };
+    record.unhonouredOptions = [...record.unhonouredOptions ?? [], unhonoured];
+    this.#emitEvent({
+      method: "dispatch/optionUnhonoured",
+      params: { agentId: record.id, label: record.label, ...unhonoured },
+      receivedAt: Date.now()
+    });
+  }
+  /** Archives a record that has just gained an unhonoured option, so a reader of the live run sees it as stderr does. */
+  async #recordUnhonoured(record) {
+    if (record.unhonouredOptions !== void 0) await this.#recordSettlementSafely(record.id, record);
   }
   async #prepareStripFor(record, engine, options, cwd) {
     if (options.strip === void 0 || options.strip.length === 0 || engine.prepareStrip === void 0) return void 0;
@@ -37675,41 +37793,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.model !== void 0 ? { model: options.model } : {},
       ...options.lean === true ? { lean: true } : {}
     });
-    record.strip = { requested: [...options.strip], enforcement: prepared.enforcement };
+    record.strip = { requested: record.strip?.requested ?? [...options.strip], enforcement: prepared.enforcement };
     return prepared;
-  }
-  /**
-   * The strip enforcement routes the archive records are the *dispatching*
-   * engine's: a chain step onto another engine re-resolves them against
-   * that engine's table (every chain engine was judged enforceable
-   * pre-spawn, so this cannot newly throw) and rewrites the record, so a
-   * Claude worker is never archived under Codex's routes.
-   */
-  #recordStripRoutesFor(record, engine, strip) {
-    if (strip === void 0 || strip.length === 0) {
-      return null;
-    }
-    const enforcement = this.#stripRoutesFor(engine, strip);
-    record.strip = { requested: [...strip], enforcement };
-    return enforcement;
-  }
-  /** A declared live route is not evidence that preparation has discharged it. */
-  #stripRoutesFor(engine, strip) {
-    const declared = resolveStripEnforcement(engine.name, engine.capabilities, strip);
-    return engine.prepareStrip === void 0 ? declared : {};
-  }
-  /**
-   * The lean route the archive records is the *dispatching* engine's, as
-   * the strip routes are: a chain step onto another engine re-resolves it
-   * (judged enforceable pre-spawn, so this cannot newly throw).
-   */
-  #recordLeanRouteFor(record, engine, lean) {
-    if (lean !== true) {
-      return null;
-    }
-    const route = resolveLeanStart(engine.name, engine.leanStart);
-    record.lean = { requested: true, ...route };
-    return route;
   }
   /** One classification call for every failed attempt, so the archive's class always came from the same table. */
   #classify(engine, failure, appServerDiagnostic, diagnostics) {
@@ -37730,13 +37815,15 @@ var EnsembleRuntime = class _EnsembleRuntime {
       seenCodex = true;
     }
   }
-  /** The operator's own chain, so each entry and reason is said once a run and not for every call it touches. */
-  #announceLeftOut(source, leftOut) {
+  /** Each entry and reason is said once a run and not for every call it touches, save a call's own chain, which is that call's alone. */
+  #announceLeftOut(record, leftOut) {
+    const source = record.fallbackSource;
+    const owner = source.kind === "call" ? { agentId: record.id, label: record.label } : {};
     for (const entry of leftOut) {
-      const key = JSON.stringify([source, entry]);
+      const key = JSON.stringify([source, owner, entry]);
       if (this.#announcedLeftOut.has(key)) continue;
       this.#announcedLeftOut.add(key);
-      this.#emitEvent({ method: "fallback/entryLeftOut", params: { source, ...entry }, receivedAt: Date.now() });
+      this.#emitEvent({ method: "fallback/entryLeftOut", params: { source, ...owner, ...entry }, receivedAt: Date.now() });
     }
   }
   #emitEvent(event) {
@@ -37797,17 +37884,17 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine: effective.engine,
       model: effective.model
     }, this.#machineFallback?.chains);
-    const authored = fallback.source.kind === "call" || fallback.source.kind === "defaults";
     const chain = [];
     const leftOut = [];
     for (const [index, declared] of settleChain(this.#namedTargets, fallback.chain, passed).entries()) {
       const move = resolve(declared);
       const entry = move === void 0 ? declared : { ...declared, engine: move.target.engine, model: move.target.model, remap: move };
       try {
-        chain.push({ ...entry, index, ...this.#settleEntryEffort(entry, effective.effort) });
+        const effort = entry.effort ?? effective.effort;
+        this.#assertEntryWithinEffortBounds(entry, effort);
+        chain.push({ ...entry, index, effort });
       } catch (error) {
         if (!isEffortRefusal(error)) throw error;
-        if (authored) throw entryEffortRefusal(index, entry, error);
         leftOut.push({ entry: index, engine: entry.engine, model: entry.model ?? null, reason: error.message });
       }
     }
@@ -37847,10 +37934,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     if (!(engine instanceof OpenCodeEngineAdapter)) return;
     if (options.model === void 0) throw new OpenCodeModelRequiredError(engine.modelRegistry);
-    validateEngineDefaults(engine.name, {
-      model: options.model,
-      ...options.effort === void 0 ? {} : { effort: options.effort }
-    }, engine.modelRegistry);
+    requireRegisteredOpenCodeModel(options.model, engine.modelRegistry);
   }
   #engineTurnOptions(options, cwd) {
     const resolvedTimeoutMs = options.timeoutMs ?? this.#defaultTurnTimeoutMs;
@@ -37864,8 +37948,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       cwd
     };
   }
-  #newAgentRecord(id, engine, prompt, options, fallback, namedTarget, stripRoutes = null, leanRoute = null, remap, leftOut = []) {
-    this.#announceLeftOut(fallback.source, leftOut);
+  #newAgentRecord(id, engine, prompt, options, fallback, namedTarget, honoured, remap, leftOut = []) {
     const record = {
       id,
       engine,
@@ -37897,8 +37980,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       creationOrder: id,
       concurrencyGroup: engine,
       schema: options.schema ?? null,
-      strip: stripRoutes === null || options.strip === void 0 ? null : { requested: [...options.strip], enforcement: stripRoutes },
-      lean: leanRoute === null ? null : { requested: true, ...leanRoute },
+      ...honoured,
       session: null,
       transcriptCapture: null,
       parseRoute: null,
@@ -37910,6 +37992,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       attempts: []
     };
     this.#openedAgentRecords.push(record);
+    this.#announceLeftOut(record, leftOut);
     return record;
   }
 };
@@ -37934,10 +38017,14 @@ function carriedToRetry(engine, failure, turnLimitMs) {
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;
 }
-function entryEffortRefusal(index, entry, refusal2) {
-  return new FallbackTargetRejectedError(
-    `entry ${index} (${entry.engine}${entry.model === void 0 ? "" : ` ${JSON.stringify(entry.model)}`}) cannot run at the effort it would take: ${refusal2.message}`
-  );
+function declaredRoutes(engine, asked, inForce, lean) {
+  return {
+    strip: asked.length === 0 ? null : {
+      requested: [...asked],
+      enforcement: engine.prepareStrip === void 0 ? judgeStrip(engine.capabilities, inForce).enforcement : {}
+    },
+    lean: lean ? { requested: true, ...resolveLeanStart(engine.leanStart) } : null
+  };
 }
 function chainDecisionAfter(attempts, classification, retries) {
   if (attempts.target.entry === -1 && !attempts.chainRemains) {
@@ -45684,19 +45771,20 @@ async function runEnsembleCli(argv, options = {}) {
         );
         return;
       }
-      if (event.method === "dispatch/effortNotCarried") {
-        const { agentId, label, entry, effort } = event.params;
+      if (event.method === "dispatch/optionUnhonoured") {
+        const { agentId, label, entry, reason } = event.params;
         const role = typeof label === "string" ? ` (${label})` : "";
+        const target = entry === -1 ? ` on ${targetName(event.params)}` : ` fallback entry ${String(entry)} (${targetName(event.params)})`;
         stderr.write(
-          `[effort] agent ${String(agentId)}${role} fallback entry ${String(entry)} (${targetName(event.params)}) runs at its model's default: the model has no level for the call's effort ${JSON.stringify(effort)}
+          `[unsupported] agent ${String(agentId)}${role}${target} runs ${unhonouredAccount(event.params)}: ${boundedEvidence(String(reason))}
 `
         );
         return;
       }
       if (event.method === "fallback/entryLeftOut") {
-        const { source: source2, entry, reason } = event.params;
+        const { entry, reason } = event.params;
         stderr.write(
-          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of the machine's chain ${machineChainName(source2)} is left out where a call's effort rules it out: ${boundedEvidence(String(reason))}
+          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of ${chainName(event.params)} is left out where the machine's effort bounds rule it out: ${boundedEvidence(String(reason))}
 `
         );
         return;
@@ -46004,9 +46092,28 @@ function completedDirectAgentWithNull(runtime) {
   const completed = runtime.completedOutputs?.() ?? [];
   return completed.some((agent) => agent.output === null);
 }
-function machineChainName(source) {
-  const { kind, target, key } = source ?? {};
-  return kind === "target" ? `targets.${String(target)}.fallback` : `fallback.${String(key)}`;
+function chainName({ source, agentId, label }) {
+  const { kind, target, key, engine } = source ?? {};
+  switch (kind) {
+    case "call":
+      return `agent ${String(agentId)}${typeof label === "string" ? ` (${label})` : ""}'s fallback chain`;
+    case "defaults":
+      return `the script's defaults.${String(engine)}.fallback chain`;
+    case "target":
+      return `the machine's chain targets.${String(target)}.fallback`;
+    default:
+      return `the machine's chain fallback.${String(key)}`;
+  }
+}
+function unhonouredAccount({ option, requested }) {
+  switch (option) {
+    case "lean":
+      return "without the lean start it asked for";
+    case "strip":
+      return `with its ${requested.join(" and ")}, which it asked to strip`;
+    default:
+      return `at its model's default effort, not ${JSON.stringify(requested)}`;
+  }
 }
 function targetName(target) {
   const { engine, model } = target ?? {};

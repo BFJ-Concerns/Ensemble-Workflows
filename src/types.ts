@@ -74,7 +74,9 @@ export interface AgentOptions {
    * validated pre-spawn as a harness-owned domain and converted to the
    * engine's native form, clamping to the nearest level the engine
    * offers; the resolved native value lands in the run record. opencode
-   * also accepts a raw variant the registry entry declares.
+   * also accepts a raw variant the registry entry declares. Where the
+   * model names no level or lacks the variant, the worker runs at the
+   * model's default, warned of and recorded as unhonoured.
    */
   effort?: string;
   /**
@@ -102,9 +104,10 @@ export interface AgentOptions {
   /**
    * Named tool-surface capabilities to strip from this worker, enforced
    * through the engine's own configuration surface. United with the
-   * run-wide strip list; an engine that cannot enforce a requested strip
-   * fails loud before the worker spawns. Opt-in: an unstripped worker
-   * keeps its engine's default tool surface.
+   * run-wide strip list. What an engine cannot strip the worker keeps, with
+   * a warning on stderr and an entry in the record's `unhonoured_options`
+   * (`ENGINE_SUPPORT` says what each engine supports). Opt-in: an unstripped
+   * worker keeps its engine's default tool surface.
    */
   strip?: StrippableCapability[];
   /**
@@ -112,8 +115,9 @@ export interface AgentOptions {
    * interactive context — user-level rules and instructions, the skill
    * listing, the MCP tool set an interactive session would load — keeping
    * its reach and its engine's built-in tool surface. Combined with the
-   * run-wide `lean`; an engine that cannot arrange it fails loud before the
-   * worker spawns. A worker nobody asked to be lean is unchanged.
+   * run-wide `lean`; on an engine that cannot arrange it the worker starts
+   * as usual, warned of and recorded as an unenforced strip is. A worker
+   * nobody asked to be lean is unchanged.
    */
   lean?: boolean;
 }
@@ -670,7 +674,8 @@ export interface RuntimeTransport {
   /**
    * What the app-server reports of the settings that decide whether a
    * started thread has agent tools. Asked of each thread stripped of agents
-   * before its first turn; a transport without it refuses that strip.
+   * before its first turn; without it that strip cannot be
+   * enforced.
    */
   readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;

@@ -90,7 +90,7 @@ a script argument spelled like a run option, put `--` before the script path:
 | `--worker-scope worker\|run` | Systemd scope grouping for workers. Overrides environment and configuration (see [Configuration](configuration.md)) |
 | `--hold-scope <scope>` | Scope for decision holds raised during the run. Overrides `ENSEMBLE_HOLD_SCOPE` |
 | `--remap key=engine[:model]` | Repeatable [dispatch remap](workflow-scripts.md#dispatch-remap) rule. The flag list overrides `ENSEMBLE_DISPATCH_REMAP` |
-| `--lean` | Start every worker in the run without the operator's interactive context; an engine that cannot arrange it refuses the dispatch before the worker spawns (see [Lean workers](workflow-scripts.md#lean-workers)) |
+| `--lean` | Start every worker in the run without the operator's interactive context (see [Lean workers](workflow-scripts.md#lean-workers)). On an engine that [cannot arrange it](workflow-scripts.md#unsupported-options) the worker starts as usual, with a warning |
 
 `--budget`, `--concurrency`, `--strip` and `--remap` may be repeated.
 Every other option may appear once. `--worker-scope`, `--concurrency` and `--agent-ceiling` sit on top of the
@@ -286,13 +286,20 @@ Logs and diagnostics go to stderr. These lines are written there:
   an unclassified failure (including a recognised client refusal), or a final
   output failure, left declared entries untried. The line names the failure's
   class and matching rule, if any. Neither kind of failure advances the chain.
-- `[effort] agent <id> (<label>) fallback entry <n> (<engine>/<model>) runs at its model's default: …`
-  — the entry took the call's effort and its model has no level for it (see
-  [Fallback chains](workflow-scripts.md#fallback-chains)).
-- `[fallback] entry <n> (<engine>/<model>) of the machine's chain <key> is left out where a call's effort rules it out: <reason>`
-  — an entry in the machine configuration cannot run at the effort it would
-  take, so calls go without it. `<key>` is where the file declares the chain.
-  Each entry and reason is said once a run.
+- `[unsupported] agent <id> (<label>) on <engine>/<model> runs …: <reason>` —
+  the worker runs without an option it was asked for, because its engine or
+  model does not support it. The line reads `runs without the lean start it
+  asked for`, `runs with its skills, which it asked to strip`, or `runs at its
+  model's default effort, not "<effort>"`. For a fallback entry, `fallback entry
+  <n> (<engine>/<model>)` replaces `on <engine>/<model>`. The run goes on: stop
+  it if the option mattered (see
+  [Unsupported options](workflow-scripts.md#unsupported-options)).
+- `[fallback] entry <n> (<engine>/<model>) of <chain> is left out where the machine's effort bounds rule it out: <reason>`
+  — an entry cannot run at the effort it would
+  take, so the call goes without it. `<chain>` names the call, the script's
+  `defaults` or the place in the machine's file that declares the chain.
+  Each entry and reason is said once a run, or once a call for a call's own
+  chain.
 - `[codex] app-server (pid <pid>) scope placement refused: <reason>` — the
   app-server could not be moved into its scope. Placement is best-effort: a
   live app-server can still dispatch threads, but the process may have exited

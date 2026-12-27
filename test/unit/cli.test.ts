@@ -1184,11 +1184,10 @@ test("ensemble agent honours --max-attempts and rejects invalid values before an
 });
 
 test("ensemble agent threads --strip to the worker and rejects unknown capabilities cleanly", async () => {
-  // The honoured value is observed at the engine: the fixed codex stub
-  // declares no capability table, so the runtime's own fail-loud enforcement
-  // rejects the dispatch — zero attempts — proving the flag reached agent()
-  // rather than being swallowed by the parser.
-  const engine = new FixedResponseEngine("codex", "never dispatched");
+  // The fixed codex stub declares no capability table, so the runtime's
+  // warning is the proof that the flag reached agent() rather than being
+  // swallowed by the parser.
+  const engine = new FixedResponseEngine("codex", "ran as usual");
   const stdout = new CaptureStream();
   const stderr = new CaptureStream();
   const exitCode = await runEnsembleCli(["agent", "--engine=codex", "--strip=skills", "prompt"], {
@@ -1197,9 +1196,9 @@ test("ensemble agent threads --strip to the worker and rejects unknown capabilit
     createRuntime: async (options) => fixedEngineRuntime(engine, 3, options)
   });
 
-  assert.equal(exitCode, 1);
-  assert.equal(engine.attempts, 0);
-  assert.match(stderr.text(), /cannot strip the "skills" capability/);
+  assert.equal(exitCode, 0);
+  assert.equal(stdout.text(), '"ran as usual"\n');
+  assert.match(stderr.text(), /^\[unsupported\] agent 1 on codex runs with its skills, which it asked to strip: /m);
 
   // The parser's own rejection: an unknown capability is a usage error
   // before worker creation — exit 2, one clean line, nothing dispatched.
@@ -1238,11 +1237,11 @@ test("the workflow --strip tuning flag reaches the runtime as the run-wide strip
         return fixedEngineRuntime(engine, 3, options);
       }
     });
-    assert.equal(exitCode, 1);
+    assert.equal(exitCode, 0);
     assert.deepEqual(captured, [["agents"]]);
-    // The fixed engine declares no capability table, so the run-wide strip
-    // fails the dispatch loud — proof it reached agent() itself.
-    assert.match(stderr.text(), /cannot strip the "agents" capability/);
+    // The fixed engine declares no capability table, so the warning is proof
+    // that the run-wide strip reached agent() itself.
+    assert.match(stderr.text(), /^\[unsupported\] agent 1 on codex runs with its agents, /m);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -4228,7 +4227,7 @@ test("an answer from a fallback entry is announced naming the refused declared t
   );
 });
 
-test("a fallback entry's effort is accounted for on stderr: one not carried over, and a machine entry left out", async () => {
+test("a fallback entry's effort is accounted for on stderr: one its model does not take, and an entry the machine's bounds leave out", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-fallback-effort-"));
   try {
     const script = path.join(directory, "workflow.js");
@@ -4254,9 +4253,9 @@ test("a fallback entry's effort is accounted for on stderr: one not carried over
     });
     assert.equal(exitCode, 0, stderr.text());
     assert.equal(stdout.text(), '["first","second"]\n');
-    assert.deepEqual(stderr.text().split("\n").filter((line) => line.startsWith("[effort]")), [
-      `[effort] agent 1 (scout) fallback entry 1 (codex/plain) runs at its model's default: the model has no level for the call's effort "low"`,
-      `[effort] agent 2 fallback entry 1 (codex/plain) runs at its model's default: the model has no level for the call's effort "low"`
+    assert.deepEqual(stderr.text().split("\n").filter((line) => line.startsWith("[unsupported]")).map((line) => line.slice(0, line.indexOf(", not"))), [
+      "[unsupported] agent 1 (scout) fallback entry 1 (codex/plain) runs at its model's default effort",
+      "[unsupported] agent 2 fallback entry 1 (codex/plain) runs at its model's default effort"
     ]);
     const left = stderr.text().split("\n").filter((line) => line.startsWith("[fallback]"));
     assert.equal(left.length, 1, stderr.text());
@@ -5289,12 +5288,11 @@ test("--lean reaches the runtime as the run-wide lean start on both invocation f
         return new EnsembleRuntime({ engines: new EngineRegistry([engine]), defaultMaxAttempts: 1, ...(options.lean !== undefined ? { lean: options.lean } : {}) });
       }
     });
-    // The fixed engine declares no lean route, so the run-wide lean fails
-    // the dispatch loud — proof it reached agent() itself.
-    assert.equal(exitCode, 1);
+    // The fixed engine declares no lean route, so the warning is proof that
+    // the run-wide lean reached agent() itself.
+    assert.equal(exitCode, 0);
     assert.deepEqual(captured, [true]);
-    assert.equal(engine.attempts, 0);
-    assert.match(stderr.text(), /cannot arrange a lean start/);
+    assert.match(stderr.text(), /^\[unsupported\] agent 1 on codex runs without the lean start it asked for: /m);
 
     const agentStderr = new CaptureStream();
     const agentExit = await runEnsembleCli(["agent", "--engine=codex", "--lean", "go"], {
@@ -5306,15 +5304,21 @@ test("--lean reaches the runtime as the run-wide lean start on both invocation f
         return new EnsembleRuntime({ engines: new EngineRegistry([engine]), defaultMaxAttempts: 1, ...(options.lean !== undefined ? { lean: options.lean } : {}) });
       }
     });
-    assert.equal(agentExit, 1);
+    assert.equal(agentExit, 0);
     assert.deepEqual(captured, [true, true]);
-    assert.match(agentStderr.text(), /cannot arrange a lean start/);
+    assert.match(agentStderr.text(), /^\[unsupported\] agent 1 on codex runs without the lean start/m);
     for (const output of [stderr, agentStderr]) {
       const archive = announcedRunRecord(output.text());
       const manifest = JSON.parse(await readFile(path.join(archive.archive_path, "manifest.json"), "utf8")) as {
         cli_flags: { lean?: boolean }
       };
       assert.equal(manifest.cli_flags.lean, true);
+      const record = JSON.parse(await readFile(path.join(archive.archive_path, "agents/000001/agent.json"), "utf8")) as {
+        status: string; unhonoured_options: Array<{ reason: string }>;
+      };
+      assert.equal(record.status, "complete");
+      assert.deepEqual(record.unhonoured_options.map(({ reason, ...rest }) => [rest, reason.length > 0]),
+        [[{ option: "lean", requested: true, entry: -1, engine: "codex", model: null }, true]]);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

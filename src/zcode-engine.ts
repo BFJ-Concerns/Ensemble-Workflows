@@ -44,7 +44,8 @@ import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
 import { parseZCodeModel, type ZCodeModelSelection } from "./zcode-model.js";
 import { defaultZCodeConcurrency } from "./concurrency-defaults.js";
 
-import { resolveStripEnforcement, type EngineCapabilityTable, type PreparedStrip, type StrippableCapability } from "./capability-stripping.js";
+import { judgeStrip, type PreparedStrip, type StrippableCapability } from "./capability-stripping.js";
+import { ENGINE_SUPPORT } from "./engine-capabilities.js";
 import type { EngineEffortReport } from "./effort-resolution.js";
 import type {
   EngineAdapter,
@@ -58,7 +59,6 @@ import type {
   EngineWorkerSession,
   PreviousAttemptFailure
 } from "./engines.js";
-import type { LeanStartSupport } from "./lean-start.js";
 import { MessageTexts } from "./message-texts.js";
 import { replyCutShort } from "./reply-ending.js";
 import type { WhitespaceStream } from "./whitespace-stream.js";
@@ -302,18 +302,8 @@ export interface ZCodeEngineAdapterOptions {
 export class ZCodeEngineAdapter implements EngineAdapter {
   readonly name = "zcode" satisfies EngineName;
   readonly concurrency: number;
-  readonly capabilities: EngineCapabilityTable = {
-    skills: { route: "config", detail: "zcode --disallowed-tools Skill withholds the skill tool from the model for the run" },
-    agents: {
-      route: "config",
-      detail: "zcode --disallowed-tools Agent CreateWorkflow withholds the subagent and dynamic-workflow tools from the model for the run"
-    }
-  };
-
-  readonly leanStart: LeanStartSupport = {
-    route: "unsupported",
-    detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers"
-  };
+  readonly capabilities = ENGINE_SUPPORT.zcode.strip;
+  readonly leanStart = ENGINE_SUPPORT.zcode.lean;
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -365,13 +355,12 @@ export class ZCodeEngineAdapter implements EngineAdapter {
 
   async prepareStrip(strip: readonly StrippableCapability[]): Promise<PreparedStrip> {
     await this.#checkStrip(strip);
-    return { engine: this.name, requested: strip, enforcement: resolveStripEnforcement(this.name, this.capabilities, strip) };
+    return { engine: this.name, requested: strip, enforcement: judgeStrip(this.capabilities, strip).enforcement };
   }
 
   async #checkStrip(strip: readonly StrippableCapability[] | undefined): Promise<void> {
-    const capability = strip?.[0];
-    if (capability !== undefined && !/(?:^|[\s,])--disallowed-tools(?=[\s=,]|$)/.test(await this.#readUsage())) {
-      throw new CapabilityStripUnsupportedError(this.name, capability, `zcode at ${this.#runner.bin} does not offer --disallowed-tools`);
+    if (strip !== undefined && strip.length > 0 && !/(?:^|[\s,])--disallowed-tools(?=[\s=,]|$)/.test(await this.#readUsage())) {
+      throw new CapabilityStripUnsupportedError(this.name, strip, `zcode at ${this.#runner.bin} does not offer --disallowed-tools`);
     }
   }
 

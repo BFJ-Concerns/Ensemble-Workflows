@@ -47,7 +47,7 @@ interface HeldState {
  * it closes: a subagent's turn may still be open.
  */
 export class OpenCodeWorkerSession implements EngineWorkerSession {
-  readonly #settings: OpenCodeWorkerSessionOptions;
+  #settings: OpenCodeWorkerSessionOptions;
   readonly #state: HeldState = {
     sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 }
   };
@@ -61,6 +61,10 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
   beginTurn(prompt: string, { schema }: EngineSessionTurn): EngineInvocation {
     const turn = new HeldTurn(this.#state, prompt, schema, (loss) => this.#noteLost(loss));
     return { runAttempt: (context) => this.#runAttempt(turn, context) };
+  }
+
+  relax({ strip, lean }: Pick<EngineTurnOptions, "strip" | "lean">): void {
+    this.#settings = { ...this.#settings, options: { ...this.#settings.options, strip: strip ?? [], lean: lean ?? false } };
   }
 
   async #runAttempt(turn: HeldTurn, context: EngineAttemptContext): Promise<EngineAttemptResult> {

@@ -202,7 +202,9 @@ export type {
 } from "./engines.js";
 export { STRIPPABLE_CAPABILITIES } from "./capability-stripping.js";
 export { effectiveLean, resolveLeanStart } from "./lean-start.js";
-export type { DischargedLeanStart, LeanStartSupport } from "./lean-start.js";
+export type { LeanStartSupport } from "./lean-start.js";
+export { ENGINE_SUPPORT } from "./engine-capabilities.js";
+export type { EngineSupport, UnhonouredOption } from "./engine-capabilities.js";
 export type { CapabilityEnforcement, EngineCapabilityTable, StrippableCapability } from "./capability-stripping.js";
 export { classifyAttemptFailure } from "./failure-classification.js";
 export type { AttemptFailureEvidence, FailureClass, FailureClassification } from "./failure-classification.js";

@@ -626,20 +626,20 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
-      if (event.method === "dispatch/effortNotCarried") {
-        const { agentId, label, entry, effort } = event.params;
+      if (event.method === "dispatch/optionUnhonoured") {
+        const { agentId, label, entry, reason } = event.params;
         const role = typeof label === "string" ? ` (${label})` : "";
+        const target = entry === -1 ? ` on ${targetName(event.params)}` : ` fallback entry ${String(entry)} (${targetName(event.params)})`;
         stderr.write(
-          `[effort] agent ${String(agentId)}${role} fallback entry ${String(entry)} (${targetName(event.params)}) runs at its model's default: ` +
-            `the model has no level for the call's effort ${JSON.stringify(effort)}\n`
+          `[unsupported] agent ${String(agentId)}${role}${target} runs ${unhonouredAccount(event.params)}: ${boundedEvidence(String(reason))}\n`
         );
         return;
       }
       if (event.method === "fallback/entryLeftOut") {
-        const { source, entry, reason } = event.params;
+        const { entry, reason } = event.params;
         stderr.write(
-          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of the machine's chain ${machineChainName(source)} is left out ` +
-            `where a call's effort rules it out: ${boundedEvidence(String(reason))}\n`
+          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of ${chainName(event.params)} is left out ` +
+            `where the machine's effort bounds rule it out: ${boundedEvidence(String(reason))}\n`
         );
         return;
       }
@@ -1091,10 +1091,24 @@ function completedDirectAgentWithNull(runtime: EnsembleRuntime): boolean {
   return completed.some((agent) => agent.output === null);
 }
 
-/** Where a chain from the machine's configuration is declared, as its file spells it. */
-function machineChainName(source: unknown): string {
-  const { kind, target, key } = (source ?? {}) as { kind?: unknown; target?: unknown; key?: unknown };
-  return kind === "target" ? `targets.${String(target)}.fallback` : `fallback.${String(key)}`;
+/** Where a chain is declared: the call that carries it, the script's `defaults`, or its place in the machine's file. */
+function chainName({ source, agentId, label }: Record<string, unknown>): string {
+  const { kind, target, key, engine } = (source ?? {}) as { kind?: unknown; target?: unknown; key?: unknown; engine?: unknown };
+  switch (kind) {
+    case "call": return `agent ${String(agentId)}${typeof label === "string" ? ` (${label})` : ""}'s fallback chain`;
+    case "defaults": return `the script's defaults.${String(engine)}.fallback chain`;
+    case "target": return `the machine's chain targets.${String(target)}.fallback`;
+    default: return `the machine's chain fallback.${String(key)}`;
+  }
+}
+
+/** What a worker runs without, or at instead, as the rest of "agent 3 runs …". */
+function unhonouredAccount({ option, requested }: Record<string, unknown>): string {
+  switch (option) {
+    case "lean": return "without the lean start it asked for";
+    case "strip": return `with its ${(requested as string[]).join(" and ")}, which it asked to strip`;
+    default: return `at its model's default effort, not ${JSON.stringify(requested)}`;
+  }
 }
 
 /** A chain target as a notice names it: `engine/model`, or the engine alone when the target left its model unpinned. */

@@ -1,3 +1,4 @@
+import type { StrippableCapability } from "./capability-stripping.js";
 import type { EffortBounds } from "./effort-resolution.js";
 import type { EngineAttemptResult } from "./engines.js";
 import type { OpenCodeModelRegistry } from "./opencode-model-registry.js";
@@ -923,10 +924,8 @@ export class TurnTimeoutError extends EnsembleError {
 
 /**
  * Thrown before any worker spawns when a fallback chain is malformed
- * or names a target the harness will not dispatch to. A chain that cannot
- * be honoured must fail at declaration, not on the day it first advances:
- * a fallback nobody exercises is exactly the silent no-op the options
- * invariant forbids.
+ * or names a target the harness will not dispatch to. Such a chain fails at
+ * declaration, not on the day it first advances.
  */
 export class FallbackTargetRejectedError extends AgentOptionRejectedError {
   constructor(detail: string) {
@@ -982,33 +981,27 @@ export class EffortBoundsUnservedError extends AgentOptionRejectedError {
 }
 
 /**
- * A lean start asked for on an engine that cannot arrange one. Pre-spawn
- * by construction: the judgement is made before any worker exists, so no
- * worker ever dispatches carrying the operator's context the author
- * believes withheld.
+ * How an engine adapter says that it cannot arrange the lean start it was
+ * asked for, before a worker is given its prompt. The runtime answers by
+ * dispatching again without the request, with a warning and an entry on the
+ * agent record, so it reaches only a caller driving an adapter directly.
  */
 export class LeanStartUnsupportedError extends AgentOptionRejectedError {
-  /** `advice` is the refusal's last sentence; empty where nothing the author could change in the call would help. */
-  constructor(engine: string, detail: string, advice = "Remove the lean request, or use an engine that can withhold the operator's context.") {
-    super(`the ${engine} engine cannot arrange a lean start: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
+  constructor(engine: string, readonly detail: string) {
+    super(`the ${engine} engine cannot arrange a lean start: ${detail}`);
   }
 }
 
 /**
- * Thrown when a requested capability strip cannot be enforced through the
- * target engine's own configuration surface, before a worker is given its
- * prompt. A restriction the author asked for and did not get is exactly the
- * silent no-op the options invariant exists to prevent. A strip found not to
- * hold on a worker already at work is that attempt's failure instead
- * (`EngineAttemptFailure`).
+ * How an engine adapter says that a strip does not hold there, before a
+ * worker is given its prompt: `capabilities` are the ones it could not
+ * remove, or could not show removed. Answered as `LeanStartUnsupportedError`
+ * is. A strip found not to hold on a worker already at work is that
+ * attempt's failure instead (`EngineAttemptFailure`).
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {
-  /** `advice` is as for `LeanStartUnsupportedError`. */
-  constructor(
-    readonly engine: string, readonly capability: string, readonly detail: string,
-    advice = "Remove the strip request, or use an engine that can enforce it."
-  ) {
-    super(`the ${engine} engine cannot strip the ${JSON.stringify(capability)} capability: ${detail}. The worker was not dispatched. ${advice}`.trimEnd());
+  constructor(readonly engine: string, readonly capabilities: readonly StrippableCapability[], readonly detail: string) {
+    super(`the ${engine} engine cannot strip ${capabilities.map((capability) => JSON.stringify(capability)).join(" or ")}: ${detail}`);
   }
 }
 
@@ -1036,14 +1029,14 @@ export class UnrecognisedAgentOptionError extends AgentOptionRejectedError {
 }
 
 export class InvalidAgentOptionValueError extends AgentOptionRejectedError {
-  constructor(readonly option: string, value: unknown, expected: string) {
+  constructor(readonly option: string, value: unknown, readonly expected: string) {
     super(
       `Invalid agent() option ${JSON.stringify(option)} value ${formatAgentOptionValue(value)}; expected ${expected}`
     );
   }
 }
 
-/** Whether a dispatch was refused, with no worker asked, because its target cannot run at the effort it carries. */
+/** Whether a dispatch was refused, with no worker asked, over the effort it carries. */
 export function isEffortRefusal(error: unknown): boolean {
   return error instanceof EffortBoundsUnservedError || (error instanceof InvalidAgentOptionValueError && error.option === "effort");
 }

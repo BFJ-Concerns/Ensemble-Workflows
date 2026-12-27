@@ -40,6 +40,8 @@ import { withoutRunScopedVariables, type Resolved } from "./ambient-settings.js"
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { OwnerGoneReason, ProcessOwnerRecord } from "./process-owner-evidence.js";
 import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
+import type { UnhonouredOption } from "./engine-capabilities.js";
+import type { LeanStartSupport } from "./lean-start.js";
 import type { AppServerDiagnostic } from "./errors.js";
 import type { FailureClassification } from "./failure-classification.js";
 import type { DispatchRemapEvidence } from "./dispatch-remap.js";
@@ -408,7 +410,7 @@ export interface RuntimeAgentRecord {
    * why none did; see {@link FallbackSource}. Written on every record.
    */
   fallbackSource: FallbackSource;
-  /** Entries of a chain from the machine's configuration that this call's effort ruled out; absent where there were none. */
+  /** Entries of the chain that the machine's effort bounds ruled out for this call; absent where there were none. */
   fallbackLeftOut?: FallbackEntryLeftOut[];
   /**
    * The named target the call asked for, beside what it resolved to: the
@@ -470,9 +472,9 @@ export interface RuntimeAgentRecord {
    * The call's effective capability strip: the requested names and the
    * per-capability route each resolved to on the dispatching engine's table
    * (`config` = stripped through engine configuration, `absent` = the
-   * capability does not exist on that engine's tool surface). Null when
-   * nothing was stripped — the archive then shows the worker kept its
-   * engine's default tool surface.
+   * capability does not exist on that engine's tool surface). A capability
+   * with no route is one the worker kept: `unhonouredOptions` says why. Null
+   * when no strip was requested.
    */
   strip: {
     requested: StrippableCapability[];
@@ -480,10 +482,17 @@ export interface RuntimeAgentRecord {
   } | null;
   /**
    * The call's lean start, where one was requested: the route the
-   * dispatching engine used and its configuration mechanism. Null when no
-   * lean start was requested.
+   * dispatching engine used and its configuration mechanism, or
+   * `unsupported` and why where the worker was not lean. Null when no lean
+   * start was requested.
    */
-  lean: { requested: true; route: "config"; detail: string } | null;
+  lean: ({ requested: true } & LeanStartSupport) | null;
+  /**
+   * The options a target of this call ran without, in the order they were
+   * found; absent where every one was honoured. A held session's later
+   * turns repeat what the target serving the session runs without.
+   */
+  unhonouredOptions?: UnhonouredOption[];
   /**
    * The multi-turn worker session this record is one turn of: the
    * run-scoped session ordinal and this record's 1-based turn number within
@@ -1485,6 +1494,7 @@ export class RunRecordWriter {
       schema: record.schema,
       strip: record.strip,
       lean: record.lean,
+      ...(record.unhonouredOptions === undefined ? {} : { unhonoured_options: record.unhonouredOptions }),
       session: record.session,
       transcript_capture: record.transcriptCapture,
       parse_route: record.parseRoute,

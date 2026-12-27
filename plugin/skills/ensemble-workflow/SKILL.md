@@ -286,8 +286,9 @@ neither throws before any worker spawns.
 
 All five honour the same contract: the answer text, or with a `schema` a
 value that validates against it, or `null` when the worker failed. An option
-an engine cannot honour, a "No" in the table, throws before that worker
-spawns; it is never silently ignored.
+an engine cannot honour, a "No" in the table, does not stop the call: the
+worker runs without it, a line on stderr starting `[unsupported]` says so,
+and the agent record lists it in `unhonoured_options`.
 
 Read [references/engines.md](references/engines.md) when a dispatch is
 refused or a worker behaves unexpectedly on one engine, when deciding which

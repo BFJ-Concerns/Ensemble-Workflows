@@ -92,7 +92,7 @@ export function stripSettingsFor(
   const prepared = options.preparedStrip;
   const covered = isPreparedClaudeStrip(prepared) && strip.every((capability) => prepared.requested.includes(capability));
   if (!covered) {
-    throw new CapabilityStripUnsupportedError("claude", strip.join(", "), "no live tool-surface preparation reached this dispatch");
+    throw new CapabilityStripUnsupportedError("claude", strip, "no live tool-surface preparation reached this dispatch");
   }
   return {
     permissionDenyRules: prepared.permissionDenyRules,

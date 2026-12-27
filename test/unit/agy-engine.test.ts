@@ -344,12 +344,13 @@ test("closing agy, or one call on it, ends a wait for a missing model at once", 
   }
 });
 
-test("a level asked of a model that offers none is refused before any prompt", async (t) => {
-  const { runtime } = await scriptedRuntime(t, {});
-  await assert.rejects(
-    runtime.agent("go", { engine: "agy", model: "single-level-model", effort: "low" }),
-    (error: unknown) => error instanceof InvalidAgentOptionValueError && /offers no thought level for single-level-model/.test(error.message)
-  );
+test("a level asked of a model that offers none is recorded as unhonoured, and the model runs as it is", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[say("done")]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", model: "single-level-model", effort: "low" }), "done");
+  const record = runtime.lastAgentRecord();
+  assert.equal(record?.resolvedEffort, null);
+  assert.equal(record?.attempts.length, 1, "no worker was prompted at the level");
+  assert.deepEqual(keptOptions(record), [["effort", "low"]]);
 });
 
 test("a model with no level setting runs, and reports no level", async (t) => {
@@ -982,13 +983,18 @@ test("a held agy turn that met a notice is sent again whole", async (t) => {
   assert.ok(String(await session.send("the task")).includes("the task"));
 });
 
-test("agy refuses a lean start before any worker spawns", async (t) => {
-  const agent = inProcessAgent(t);
-  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new AgyEngineAdapter({ commands: agent.commands })]) });
-  t.after(() => runtime.close());
-  await assert.rejects(runtime.agent("go", { engine: "agy", lean: true }), /agy/);
-  assert.equal(agent.started(), 0);
+test("a lean start asked of agy leaves the worker to start as usual, and the record says so", async (t) => {
+  const { runtime } = await scriptedRuntime(t, { turns: [[say("done")]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", lean: true }), "done");
+  const record = runtime.lastAgentRecord();
+  assert.equal(record?.lean?.route, "unsupported");
+  assert.deepEqual(keptOptions(record), [["lean", true]]);
 });
+
+/** The options a call's workers ran without, as its record names them. */
+function keptOptions(record: RuntimeAgentRecord | null): unknown[] {
+  return (record?.unhonouredOptions ?? []).map(({ option, requested }) => [option, requested]);
+}
 
 /** A runtime on a scripted agy, with an account of every `agy` it started. */
 async function launchedRuntime(t: TestContext, script: AgentScript): Promise<{
@@ -1382,7 +1388,6 @@ test("a skill agy cannot hide, added while a stripped worker runs, ends the turn
   const first = await session.beginTurn("first", {}).runAttempt({ attempt: 1 });
   assert.equal(first.attemptFailure?.kind, "agy-strip-refused");
   assert.match(first.attemptFailure.message, /still lists .*pinned/);
-  assert.doesNotMatch(first.attemptFailure.message, /not dispatched/);
   assert.equal(first.text, "so far");
   assert.equal(first.transcripts?.length, 1);
   assert.deepEqual(first.stripEnforcement, {});
@@ -1465,17 +1470,21 @@ test("a held agy worker's correction stopped before its model saw it does not ha
   assert.equal(text, inSessionCorrection(attemptFailure));
 });
 
-test("a skill agy cannot hide, added while a stripped worker runs, is retried on agy and moves no chain on, whatever the skill is called", async (t) => {
+test("a skill agy cannot hide, added while a stripped worker runs, has a fresh agy worker answer without the strip and moves no chain on, whatever the skill is called", async (t) => {
   const unhideableFrom = await skillsDirectory(t);
   const { adapter, dir } = await scriptedAdapter(t, {
     unhideableFrom, turns: [[say("so far"), tool("t1"), { add: path.join(unhideableFrom, "invalid-api-key") }, { turn: true }, say("listed it")]]
   });
   const runtime = new EnsembleRuntime({ defaultMaxAttempts: 2, cwd: dir, engines: new EngineRegistry([adapter, codexAnswering("from codex")]) });
   t.after(() => runtime.close());
-  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"], fallback: [{ engine: "codex", model: "m" }] }), null);
-  const { attempts } = runtime.lastAgentRecord()!;
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"], fallback: [{ engine: "codex", model: "m" }], maxAttempts: 1 }), "listed it");
+  const record = runtime.lastAgentRecord()!;
+  const { attempts } = record;
   assert.deepEqual(attempts.map(({ failure, classification }) => [failure?.kind, classification?.class, classification?.rule]),
-    [1, 2].map(() => ["agy-strip-refused", "unclassified", "agy.strip-refused"]));
+    [["agy-strip-refused", "unclassified", "agy.strip-refused"], [undefined, undefined, undefined]], "the bound of one attempt is not spent on it");
+  assert.deepEqual(keptOptions(record), [["strip", ["skills"]]]);
+  assert.match(record.unhonouredOptions?.[0]?.reason ?? "", /invalid-api-key/);
+  assert.deepEqual(record.strip, { requested: ["skills"], enforcement: {} });
   assert.equal(attempts[0]?.rawOutput, "so far", "what came before a tool call is kept");
 });
 
@@ -1487,19 +1496,21 @@ test("an unchecked worker's words are all kept where its turn failed for another
   assert.equal(attempt.rawOutput, "Looking.\nStopped.");
 });
 
-test("an agy that does not stop a turn at the hook a skills strip needs is refused, before a worker starts where it can be seen then", async (t) => {
-  const go = async (hooks: "never" | "unheeded" | "signed-out"): Promise<{ workers: number; settled: unknown; failures: string[] }> => {
+test("an agy that does not stop a turn at the hook a skills strip needs runs without the strip where that can be seen before a worker starts, and fails the turn where it cannot", async (t) => {
+  const go = async (hooks: "never" | "unheeded" | "signed-out"): Promise<{ workers: number; settled: unknown; failures: string[]; record: RuntimeAgentRecord }> => {
     const { runtime, launches } = await launchedRuntime(t, { turns: [[say("unguarded")]], hooks });
     const settled = await runtime.agent("go", { engine: "agy", strip: ["skills"] }).catch((error: unknown) => error);
-    const failures = runtime.lastAgentRecord()!.attempts.map(({ failure }) => `${failure?.kind}: ${failure?.message}`);
-    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, settled, failures };
+    const record = runtime.lastAgentRecord()!;
+    const failures = record.attempts.map(({ failure }) => `${failure?.kind}: ${failure?.message}`);
+    return { workers: (await launches()).filter(({ gateway }) => !gateway).length, settled, failures, record };
   };
   const [never, unheeded, signedOut] = await Promise.all([go("never"), go("unheeded"), go("signed-out")]);
-  for (const [{ workers, settled }, reason] of [[never, /did not run the hook/], [unheeded, /did not heed the hook/]] as const) {
-    assert.equal(workers, 0);
-    assert.ok(settled instanceof CapabilityStripUnsupportedError);
-    assert.match(settled.message, reason);
-    assert.match(settled.message, /not dispatched/);
+  for (const [{ workers, settled, record }, reason] of [[never, /did not run the hook/], [unheeded, /did not heed the hook/]] as const) {
+    assert.equal(workers, 1);
+    assert.equal(settled, "unguarded");
+    assert.deepEqual(keptOptions(record), [["strip", ["skills"]]]);
+    assert.match(record.unhonouredOptions?.[0]?.reason ?? "", reason);
+    assert.deepEqual(record.strip, { requested: ["skills"], enforcement: {} });
   }
   assert.equal(signedOut.settled, null, "a worker that ran is a failed call");
   assert.equal(signedOut.workers, 2, "each attempt has a worker of its own");
@@ -1703,7 +1714,7 @@ test("a held agy worker is stripped when it opens", async (t) => {
   assert.deepEqual(started.map(({ args }) => args.slice(0, 2)), [["acp", "--agent"], ["acp", "--agent"]]);
 });
 
-test("agy starts no worker for a strip it does not deliver", async (t) => {
+test("agy runs a worker unstripped where its preparation shows it would not deliver the strip", async (t) => {
   const cases: [AgentScript, "skills" | "agents", RegExp][] = [
     [{ unhideable: ["/home/.gemini/antigravity-cli/skills/pinned"] }, "skills", /still lists \/home\/\.gemini\/antigravity-cli\/skills\/pinned/],
     [{ agentsFail: true }, "agents", /did not show the strip loaded/],
@@ -1711,29 +1722,41 @@ test("agy starts no worker for a strip it does not deliver", async (t) => {
     [{ stillOffers: ["browser_subagent"] }, "agents", /still offers browser_subagent/]
   ];
   await Promise.all(cases.map(async ([script, capability, reason]) => {
-    const { runtime, launches } = await launchedRuntime(t, script);
-    await assert.rejects(runtime.agent("go", { engine: "agy", strip: [capability] }), reason);
-    assert.ok((await launches()).every(({ gateway }) => gateway), "only the preparation's sessions started");
+    const { runtime, launches } = await launchedRuntime(t, { ...script, turns: [[say("done")]] });
+    assert.equal(await runtime.agent("go", { engine: "agy", strip: [capability] }), "done");
+    assert.deepEqual(keptOptions(runtime.lastAgentRecord()), [["strip", [capability]]]);
+    assert.match(runtime.lastAgentRecord()?.unhonouredOptions?.[0]?.reason ?? "", reason);
+    assert.equal((await launches()).filter(({ gateway }) => !gateway).length, 1, "no worker started under the strip");
   }));
 });
 
-test("a later worker in a directory where agy has gained a skill it cannot hide is refused before it starts", async (t) => {
+test("a later worker in a directory where agy has gained a skill it cannot hide runs without the strip, one-shot or held", async (t) => {
   const unhideableFrom = await skillsDirectory(t);
-  const { runtime, launches } = await launchedRuntime(t, { unhideableFrom, turns: [[say("one")], [say("unstripped")]] });
+  const { runtime, launches } = await launchedRuntime(t, { unhideableFrom, turns: [[say("one")], [say("unstripped")], [say("held")], [say("held again")]] });
   const workers = async (): Promise<number> => (await launches()).filter(({ gateway }) => !gateway).length;
   assert.equal(await runtime.agent("go", { engine: "agy", strip: ["skills"] }), "one");
   await mkdir(path.join(unhideableFrom, "pinned"));
-  const refused = (error: unknown): boolean => error instanceof CapabilityStripUnsupportedError && /still lists .*pinned/.test(error.message);
-  await assert.rejects(runtime.agent("again", { engine: "agy", strip: ["skills"] }), refused);
+  const ranWithout = (): void => {
+    assert.deepEqual(keptOptions(runtime.lastAgentRecord()), [["strip", ["skills"]]]);
+    assert.match(runtime.lastAgentRecord()?.unhonouredOptions?.[0]?.reason ?? "", /still lists .*pinned/);
+  };
+  assert.equal(await runtime.agent("again", { engine: "agy", strip: ["skills"] }), "unstripped");
+  ranWithout();
   const session = runtime.createWorkerSession({ engine: "agy", strip: ["skills"] });
   t.after(() => session.close());
-  await assert.rejects(session.send("held"), refused);
-  assert.equal(await workers(), 1, "only the first worker started");
+  assert.equal(await session.send("held"), "held");
+  ranWithout();
+  assert.equal(await session.send("more"), "held again");
+  ranWithout();
+  assert.equal(await workers(), 3, "each call had the one worker");
 });
 
-test("an agy worker that does not load its prepared strip is stopped before its prompt", async (t) => {
-  const { runtime } = await launchedRuntime(t, { agentsFail: "signed-in", turns: [[say("unstripped")]] });
-  await assert.rejects(runtime.agent("go", { engine: "agy", strip: ["agents"] }), CapabilityStripUnsupportedError);
+test("an agy worker that does not load its prepared strip is stopped before its prompt, and one without the strip answers", async (t) => {
+  const { runtime, launches } = await launchedRuntime(t, { agentsFail: "signed-in", turns: [[say("unstripped")]] });
+  assert.equal(await runtime.agent("go", { engine: "agy", strip: ["agents"] }), "unstripped");
+  assert.equal(runtime.lastAgentRecord()?.attempts.length, 1);
+  assert.deepEqual(keptOptions(runtime.lastAgentRecord()), [["strip", ["agents"]]]);
+  assert.deepEqual((await launches()).filter(({ gateway }) => !gateway).map(({ args }) => args.includes("--agent")), [true, false]);
 });
 
 test("an agy dispatch carrying a strip nobody prepared refuses", async (t) => {

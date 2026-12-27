@@ -1111,15 +1111,19 @@ test("native transcript versions invalidate the Claude surface cache for later d
   });
 });
 
-test("an unreadable or unenforced Claude surface refuses before the requested worker is dispatched", async () => {
-  await withControlPlane([{ assistant: { text: "should not run" } }], async (controlPlane) => {
+test("a Claude strip whose rules leave a tool on offer is not claimed, and the worker is dispatched without it", async () => {
+  await withControlPlane([{ assistant: { text: "ran as usual" } }], async (controlPlane) => {
     controlPlane.probeToolSurface = async () => ({
       cliVersion: "2.1.322", source: "fake provider", tools: [{ name: "advisor", exposure: "loaded" }]
     });
     const runtime = makeRuntime(controlPlane);
     try {
-      await assert.rejects(runtime.agent("restricted", { engine: "claude", strip: ["agents"] }), /still offered.*advisor/);
-      assert.equal(controlPlane.dispatchCount, 0);
+      assert.equal(await runtime.agent("restricted", { engine: "claude", strip: ["agents"] }), "ran as usual");
+      assert.equal(controlPlane.dispatchCount, 1);
+      assert.equal(controlPlane.dispatched[0]?.permissionDenyRules, undefined);
+      const record = runtime.lastAgentRecord();
+      assert.deepEqual(record?.strip, { requested: ["agents"], enforcement: {} });
+      assert.match(record?.unhonouredOptions?.[0]?.reason ?? "", /still offered.*advisor/);
     } finally { await runtime.close(); }
   });
 });

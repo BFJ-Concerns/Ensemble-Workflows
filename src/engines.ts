@@ -11,7 +11,7 @@ import { createWorkerScopes, RUN_SCOPE_GROUP, type WorkerScopeGrouping, type Wor
 import { ClaudeEngineInvocation, claudeNativeEffort } from "./claude-engine.js";
 import { ClaudeStripPreparer } from "./claude-strip-preparation.js";
 import { codexStripOverlay, requireAgentToolsWithheld } from "./codex-strip.js";
-import { requireRegisteredOpenCodeModel } from "./engine-option-validation.js";
+import { assertDeclaredOpenCodeVariant, requireRegisteredOpenCodeModel } from "./engine-option-validation.js";
 import { engineResourceRequirements } from "./engine-resources.js";
 import {
   AppServerExitedError,
@@ -19,7 +19,6 @@ import {
   attachWorkerExitStatus,
   CodexSubstrateRefusedError,
   EngineShutdownError,
-  InvalidAgentOptionValueError,
   OpenCodeModelRequiredError,
   firstDeltaMsOf,
   partialTranscriptOf,
@@ -336,6 +335,12 @@ export interface EngineAdapter {
    * and the built-in table.
    */
   effortReport?(model: string | undefined): Promise<EngineEffortReport | null>;
+  /**
+   * The same account for an engine that can give it with nothing started,
+   * so a fallback entry on it is judged before the call's first worker.
+   * Optional: absent, an entry's levels are learnt when the chain reaches it.
+   */
+  effortReportAhead?(model: string): EngineEffortReport | null;
   schedule<T>(task: () => Promise<T>): Promise<T>;
   createInvocation(prompt: string, options: EngineTurnOptions): EngineInvocation;
   /**
@@ -850,6 +855,10 @@ export class ClaudeEngineAdapter implements EngineAdapter {
   }
 
   async effortReport(model: string | undefined): Promise<EngineEffortReport> {
+    return this.effortReportAhead(model);
+  }
+
+  effortReportAhead(model: string | undefined): EngineEffortReport {
     return { identity: model ?? null, levels: Object.fromEntries(CLAUDE_NATIVE_EFFORT_LEVELS.map((level) => [level, level])) };
   }
 
@@ -980,7 +989,10 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
   }
 
   async effortReport(model: string | undefined): Promise<EngineEffortReport | null> {
-    if (model === undefined) return null;
+    return model === undefined ? null : this.effortReportAhead(model);
+  }
+
+  effortReportAhead(model: string): EngineEffortReport | null {
     const entry = this.#modelRegistry.get(model);
     if (entry === undefined) return null;
     const levels = Object.fromEntries(entry.variants.filter(isCanonicalEffort).map((level) => [level, level]));
@@ -1025,15 +1037,8 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
     const resolution = options.effortResolution;
     const modelBackedEffort = resolution !== undefined && resolution.served !== null &&
       resolution.dispatched === options.effort;
-    if (options.effort !== undefined && (options.effort === "ultra" ||
-      (!modelBackedEffort && !model.variants.includes(options.effort)))) {
-      throw new InvalidAgentOptionValueError(
-        "effort",
-        options.effort,
-        model.variants.length > 0
-          ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})`
-          : `absent — the registry entry for ${model.key} declares no served variants`
-      );
+    if (options.effort !== undefined && (options.effort === "ultra" || !modelBackedEffort)) {
+      assertDeclaredOpenCodeVariant(model, options.effort);
     }
     return {
       cwd: options.cwd ?? this.#cwd,

@@ -209,7 +209,8 @@ export const defaults = {
 An entry is `{ engine, model, effort? }` or `{ target, effort? }`, on any
 engine, in any order, at any length. An entry that names an engine has to
 name its model too. An entry with no `effort` takes the call's canonical
-level; a raw opencode variant name passes only to another opencode entry.
+level, or runs at its model's default where the model has none; a raw opencode
+variant name passes only to an opencode entry that declares it.
 An entry that names a target takes the binding's engine and model, never
 the binding's own chain: chains do not nest.
 
@@ -229,8 +230,9 @@ chain. So a call that declares nothing may still have a chain, from the
 binding or from the machine's map. Where a doer and its checker have to
 stay on different families, both say `fallback: false`.
 
-**When the chain advances.** Only on an availability failure: the engine
-refused or lost the worker before it answered. Each step dispatches the same
+**When the chain advances.** Only on an availability failure, where the engine
+refused or lost the worker before it answered, or past an entry whose engine
+finds that its model cannot run at the entry's effort. Each step dispatches the same
 prompt, schema, placement, `strip` and `lean` afresh on the next entry, and
 spends none of the call's attempts. A bad answer is retried on the same
 target and never moves the chain.

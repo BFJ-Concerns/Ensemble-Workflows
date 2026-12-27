@@ -4228,6 +4228,49 @@ test("an answer from a fallback entry is announced naming the refused declared t
   );
 });
 
+test("a fallback entry's effort is accounted for on stderr: one not carried over, and a machine entry left out", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "ensemble-cli-fallback-effort-"));
+  try {
+    const script = path.join(directory, "workflow.js");
+    await writeFile(script, `
+      export const meta = { name: "fallback-effort" };
+      return [await agent("one", { engine: "claude", model: "haiku", effort: "low", label: "scout" }),
+        await agent("two", { engine: "claude", model: "haiku", effort: "low" })];
+    `);
+    const plain = new ChainEngine("codex", [async () => turn("first"), async () => turn("second")]);
+    const engines = [
+      new ChainEngine("claude", [claudeRefusal(429, null), claudeRefusal(429, null)]),
+      Object.assign(plain, { effortReport: async () => ({ identity: "plain", levels: null }) })
+    ];
+    const stdout = new CaptureStream();
+    const stderr = new CaptureStream();
+    const exitCode = await runEnsembleCli([script], {
+      cwd: directory, stdout, stderr, runRecordDir: path.join(directory, "records"), statusDir: null,
+      createRuntime: async () => new EnsembleRuntime({
+        engines: new EngineRegistry(engines), defaultMaxAttempts: 1,
+        effortPolicy: { source: "machine.json", section: { "codex:gpt-6.1-sol": { ceiling: "minimal" } } },
+        machineFallback: { source: "machine.json", chains: { claude: [{ engine: "codex", model: "gpt-6.1-sol" }, { engine: "codex", model: "plain" }] } }
+      })
+    });
+    assert.equal(exitCode, 0, stderr.text());
+    assert.equal(stdout.text(), '["first","second"]\n');
+    assert.deepEqual(stderr.text().split("\n").filter((line) => line.startsWith("[effort]")), [
+      `[effort] agent 1 (scout) fallback entry 1 (codex/plain) runs at its model's default: the model has no level for the call's effort "low"`,
+      `[effort] agent 2 fallback entry 1 (codex/plain) runs at its model's default: the model has no level for the call's effort "low"`
+    ]);
+    const left = stderr.text().split("\n").filter((line) => line.startsWith("[fallback]"));
+    assert.equal(left.length, 1, stderr.text());
+    assert.match(left[0]!, /^\[fallback\] entry 0 \(codex\/gpt-6\.1-sol\) of the machine's chain fallback\.claude is left out .*effort "low" cannot be served on codex/);
+    const [{ archive_path: archive }] = [JSON.parse(/^\[run-record-archive\] (.*)$/m.exec(stderr.text())![1]!) as { archive_path: string }];
+    const record = JSON.parse(await readFile(path.join(archive, "agents/000001/agent.json"), "utf8")) as {
+      fallback: unknown[]; fallback_left_out: Array<{ entry: number; model: string }>; answered_by: { entry: number };
+    };
+    assert.equal(record.fallback.length, 2, "the chain is recorded as declared");
+    assert.deepEqual(record.fallback_left_out.map(({ entry, model }) => ({ entry, model })), [{ entry: 0, model: "gpt-6.1-sol" }]);
+    assert.equal(record.answered_by.entry, 1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a declared chain left unconsulted by an unrecognised failure says so once, naming the attempt and its failure", async () => {
   const threadFailed = async (): Promise<EngineAttemptResult> => {
     throw new AppServerSystemError("turn notification", { code: "threadFailed", message: "the thread\nfailed" });

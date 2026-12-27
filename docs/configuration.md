@@ -486,6 +486,10 @@ A model-specific chain takes precedence over the engine's chain. The call,
 script defaults and named-target binding all take precedence over the map.
 Use `fallback: false` in a call or in script defaults to stop inheritance.
 
+An entry here, or in a binding's chain, that cannot run at the effort a call
+brings or the entry names is
+[left out for that call](workflow-scripts.md#fallback-chains) and never fails it.
+
 ### `model_families`
 
 Assigns models to families by name. Each key is a model name as a call, a

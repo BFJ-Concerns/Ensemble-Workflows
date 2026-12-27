@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y just
-          npm install --global @openai/codex@0.160.0
+          npm install --global @openai/codex@0.180.0
 
       # Lingering starts the runner user's systemd manager; the exported
       # variables let `systemd-run --user` reach it from later steps.

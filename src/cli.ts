@@ -626,6 +626,23 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
+      if (event.method === "dispatch/effortNotCarried") {
+        const { agentId, label, entry, effort } = event.params;
+        const role = typeof label === "string" ? ` (${label})` : "";
+        stderr.write(
+          `[effort] agent ${String(agentId)}${role} fallback entry ${String(entry)} (${targetName(event.params)}) runs at its model's default: ` +
+            `the model has no level for the call's effort ${JSON.stringify(effort)}\n`
+        );
+        return;
+      }
+      if (event.method === "fallback/entryLeftOut") {
+        const { source, entry, reason } = event.params;
+        stderr.write(
+          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of the machine's chain ${machineChainName(source)} is left out ` +
+            `where a call's effort rules it out: ${boundedEvidence(String(reason))}\n`
+        );
+        return;
+      }
       if (event.method === "runRecord/writeFailed") {
         const message = typeof event.params.message === "string" ? event.params.message : "unknown error";
         stderr.write(`[run-record] failed to archive an agent record: ${message}\n`);
@@ -1072,6 +1089,12 @@ function completedDirectAgentWithNull(runtime: EnsembleRuntime): boolean {
   const completed =
     (runtime as { completedOutputs?: () => readonly CompletedAgentOutput[] }).completedOutputs?.() ?? [];
   return completed.some((agent) => agent.output === null);
+}
+
+/** Where a chain from the machine's configuration is declared, as its file spells it. */
+function machineChainName(source: unknown): string {
+  const { kind, target, key } = (source ?? {}) as { kind?: unknown; target?: unknown; key?: unknown };
+  return kind === "target" ? `targets.${String(target)}.fallback` : `fallback.${String(key)}`;
 }
 
 /** A chain target as a notice names it: `engine/model`, or the engine alone when the target left its model unpinned. */

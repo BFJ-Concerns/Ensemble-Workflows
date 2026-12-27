@@ -23348,8 +23348,8 @@ function isPreparedClaudeStrip(prepared) {
   return candidate?.engine === "claude" && Array.isArray(candidate.permissionDenyRules) && typeof candidate.settingsEnv === "object" && candidate.settingsEnv !== null;
 }
 function confirmClaudeStrip(derived, confirmation) {
-  const refuse = (detail) => {
-    throw new CapabilityStripUnsupportedError("claude", derived.strip, detail);
+  const refuse = (detail, capabilities = derived.strip) => {
+    throw new CapabilityStripUnsupportedError("claude", capabilities, detail);
   };
   if (confirmation.cliVersion !== derived.inventory.cliVersion) {
     refuse(`the served Claude Code changed between probes (${derived.inventory.cliVersion}, then ${confirmation.cliVersion})`);
@@ -23357,13 +23357,17 @@ function confirmClaudeStrip(derived, confirmation) {
   const remaining = new Set(confirmation.tools.map((tool) => tool.name));
   const leaked = derived.permissionDenyRules.filter((name) => remaining.has(name));
   if (leaked.length > 0) {
-    refuse(`Claude Code ${confirmation.cliVersion} still offered ${JSON.stringify(leaked)} under ${settingsDescription(derived)}`);
+    const classes = new Set(leaked.map((name) => classifyClaudeTool(name, derived.classification)));
+    refuse(
+      `Claude Code ${confirmation.cliVersion} still offered ${JSON.stringify(leaked)} under ${settingsDescription(derived)}`,
+      classes.has("unclassified") ? derived.strip : derived.strip.filter((capability) => classes.has(capability))
+    );
   }
   const unjudged = confirmation.tools.map((tool) => tool.name).filter((name) => classifyClaudeTool(name, derived.classification) === "unclassified");
   if (unjudged.length > 0) {
     refuse(`the confirming probe offered unclassified tools the inventory did not show: ${JSON.stringify(unjudged)}`);
   }
-  const lost = derived.classes.unrelated.filter((name) => !remaining.has(name));
+  const lost = unrelatedToolsLost(derived, confirmation);
   if (lost.length > 0) {
     refuse(`the deny rules also removed ${JSON.stringify(lost)}, which no requested strip covers`);
   }
@@ -23379,6 +23383,10 @@ function confirmClaudeStrip(derived, confirmation) {
     settingsEnv: { ...derived.settingsEnv },
     enforcement
   };
+}
+function unrelatedToolsLost(derived, confirmation) {
+  const remaining = new Set(confirmation.tools.map((tool) => tool.name));
+  return derived.classes.unrelated.filter((name) => !remaining.has(name));
 }
 function settingsDescription(derived) {
   const deny = `permissions.deny ${JSON.stringify(derived.permissionDenyRules)}`;
@@ -28296,9 +28304,24 @@ var ClaudeStripPreparer = class {
     const base = { cwd: request.cwd, ...request.lean === true ? { lean: true } : {}, ...request.model !== void 0 ? { model: request.model } : {}, signal };
     try {
       const inventory = await probe({ ...base, permissionDenyRules: [], settingsEnv: {} });
-      const derived = deriveClaudeStrip(inventory, request.strip, this.#classification);
-      const confirmation = await probe({ ...base, permissionDenyRules: derived.permissionDenyRules, settingsEnv: derived.settingsEnv });
-      return confirmClaudeStrip(derived, confirmation);
+      const tryStrip = async (strip) => {
+        const derived2 = deriveClaudeStrip(inventory, strip, this.#classification);
+        const confirmation2 = await probe({ ...base, permissionDenyRules: derived2.permissionDenyRules, settingsEnv: derived2.settingsEnv });
+        return { derived: derived2, confirmation: confirmation2 };
+      };
+      const { derived, confirmation } = await tryStrip(request.strip);
+      try {
+        return confirmClaudeStrip(derived, confirmation);
+      } catch (error) {
+        if (!(error instanceof CapabilityStripUnsupportedError) || error.capabilities.length < 2) throw error;
+        if (unrelatedToolsLost(derived, confirmation).length === 0) throw error;
+        const alone = await Promise.all(error.capabilities.map(async (capability) => {
+          const tried = await tryStrip([capability]);
+          return holds(tried.derived, tried.confirmation) ? [] : [capability];
+        }));
+        const atFault = alone.flat();
+        throw atFault.length === 0 ? error : new CapabilityStripUnsupportedError("claude", atFault, error.detail);
+      }
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("claude");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof SubstrateRefusedError) throw error;
@@ -28316,6 +28339,15 @@ var ClaudeStripPreparer = class {
     }
   }
 };
+function holds(derived, confirmation) {
+  try {
+    confirmClaudeStrip(derived, confirmation);
+    return true;
+  } catch (error) {
+    if (error instanceof CapabilityStripUnsupportedError) return false;
+    throw error;
+  }
+}
 
 // src/codex-strip.ts
 async function codexStripOverlay(strip, transport, cwd) {
@@ -30377,11 +30409,11 @@ async function runTurn(worker, sent, timeoutMs, context) {
     turn.endedAt = Date.now();
   }
   const ending = turn.ending;
-  const holds = repliesShowMessageHeld(turn);
+  const holds2 = repliesShowMessageHeld(turn);
   if (ending.kind === "replied") {
     const { cut, received, modelMessage } = await worker.judgeTurn(message);
     turn.promptCut = cut;
-    turn.reached = holds ?? received;
+    turn.reached = holds2 ?? received;
     if (turn.notice !== null && modelMessage?.trim() === turn.notice) turn.notice = null;
     if (turn.notice !== null) worker.session.cancel();
     turn.unprovenStrip = await worker.unprovenStrip({
@@ -30389,8 +30421,8 @@ async function runTurn(worker, sent, timeoutMs, context) {
       metered: turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
   } else {
-    turn.reached = holds ?? false;
-    worker.leaveUnjudged(holds === null ? message : null);
+    turn.reached = holds2 ?? false;
+    worker.leaveUnjudged(holds2 === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();

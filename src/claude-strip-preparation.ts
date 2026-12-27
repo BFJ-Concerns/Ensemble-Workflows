@@ -1,9 +1,9 @@
-import { confirmClaudeStrip, deriveClaudeStrip, CLAUDE_TOOL_CLASSIFICATION } from "./claude-tool-surface.js";
+import { confirmClaudeStrip, deriveClaudeStrip, unrelatedToolsLost, CLAUDE_TOOL_CLASSIFICATION } from "./claude-tool-surface.js";
 import { CapabilityStripUnsupportedError, ClaudeDispatchError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, SubstrateRefusedError } from "./errors.js";
 
 import type { StrippableCapability } from "./capability-stripping.js";
 import type { ClaudeToolSurfaceProbe } from "./claude-control-plane.js";
-import type { ClaudeToolClassification, PreparedClaudeStrip } from "./claude-tool-surface.js";
+import type { ClaudeToolClassification, ClaudeToolSurface, DerivedClaudeStrip, PreparedClaudeStrip } from "./claude-tool-surface.js";
 
 /** What one stripped Claude dispatch needs prepared: the inputs that can change the tool surface its worker sees. */
 export interface ClaudeStripRequest {
@@ -19,16 +19,16 @@ export interface ClaudeStripRequest {
 export interface ClaudeStripPreparerOptions {
   /** The control plane's probe; omitted, no strip can be prepared, as no surface can be read. */
   probe: ClaudeToolSurfaceProbe | undefined;
-  /** Bound on one whole preparation, both probes included. */
+  /** Bound on one whole preparation, every probe included. */
   timeoutMs?: number;
   /** Injectable so a witness can stand a known tool in for one nobody has classified. */
   classification?: ClaudeToolClassification;
 }
 
 /**
- * Decided: 90 seconds for both probes. Each probe is one session launch, a
- * few seconds normally, and the dispatch's own registration window is 30
- * seconds.
+ * Decided: 90 seconds for all of a preparation's probes. Each probe is one
+ * session launch, a few seconds normally, and the dispatch's own
+ * registration window is 30 seconds.
  */
 const DEFAULT_TIMEOUT_MS = 90_000;
 
@@ -116,9 +116,26 @@ export class ClaudeStripPreparer {
     const base = { cwd: request.cwd, ...(request.lean === true ? { lean: true } : {}), ...(request.model !== undefined ? { model: request.model } : {}), signal };
     try {
       const inventory = await probe({ ...base, permissionDenyRules: [], settingsEnv: {} });
-      const derived = deriveClaudeStrip(inventory, request.strip, this.#classification);
-      const confirmation = await probe({ ...base, permissionDenyRules: derived.permissionDenyRules, settingsEnv: derived.settingsEnv });
-      return confirmClaudeStrip(derived, confirmation);
+      const tryStrip = async (strip: readonly StrippableCapability[]) => {
+        const derived = deriveClaudeStrip(inventory, strip, this.#classification);
+        const confirmation = await probe({ ...base, permissionDenyRules: derived.permissionDenyRules, settingsEnv: derived.settingsEnv });
+        return { derived, confirmation };
+      };
+      const { derived, confirmation } = await tryStrip(request.strip);
+      try {
+        return confirmClaudeStrip(derived, confirmation);
+      } catch (error) {
+        if (!(error instanceof CapabilityStripUnsupportedError) || error.capabilities.length < 2) throw error;
+        if (unrelatedToolsLost(derived, confirmation).length === 0) throw error;
+        // Which capability's rules took an unrelated tool away shows only
+        // when each is tried alone, so that the other can still be kept.
+        const alone = await Promise.all(error.capabilities.map(async (capability) => {
+          const tried = await tryStrip([capability]);
+          return holds(tried.derived, tried.confirmation) ? [] : [capability];
+        }));
+        const atFault = alone.flat();
+        throw atFault.length === 0 ? error : new CapabilityStripUnsupportedError("claude", atFault, error.detail);
+      }
     } catch (error) {
       if (this.#abort.signal.aborted) throw new EngineShutdownError("claude");
       if (error instanceof CapabilityStripUnsupportedError || error instanceof SubstrateRefusedError) throw error;
@@ -131,5 +148,15 @@ export class ClaudeStripPreparer {
       throw new CapabilityStripUnsupportedError("claude", request.strip,
         `the live tool surface could not be established: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+}
+
+function holds(derived: DerivedClaudeStrip, confirmation: ClaudeToolSurface): boolean {
+  try {
+    confirmClaudeStrip(derived, confirmation);
+    return true;
+  } catch (error) {
+    if (error instanceof CapabilityStripUnsupportedError) return false;
+    throw error;
   }
 }

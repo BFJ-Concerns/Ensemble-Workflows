@@ -24,7 +24,9 @@ import type { CapturedProviderRequest } from "./provider-capture.js";
  * inventory. The deny rules are derived from it (`deriveClaudeStrip`),
  * with the settings `env` variables that remove a tool the rules do not
  * reach (`CLAUDE_TOOL_REMOVAL_ENV`). A second probe then runs under exactly
- * those settings and confirms what remains (`confirmClaudeStrip`). The
+ * those settings and confirms what remains (`confirmClaudeStrip`). Where
+ * two capabilities' rules together took away a tool in neither, each is then
+ * tried alone, to learn which of them did. The
  * agent record's enforcement detail states the version, the source, and what was checked and denied.
  * `ClaudeStripPreparer` runs the sequence once for each working directory,
  * model and strip in a run.
@@ -237,8 +239,8 @@ export const CLAUDE_TOOL_CLASSIFICATION: ClaudeToolClassification = {
  * whose advisor availability check returns false while it is set; Claude
  * Code does not document it. It is trusted only as far as each preparation's
  * confirming probe shows the tool gone: a release that ignores or renames
- * it makes the strip refuse before the worker spawns, and never dispatches
- * a worker that still has the tool.
+ * it makes the strip one that does not hold, which the worker's record then
+ * says, and never one claimed for a worker that still has the tool.
  *
  * An entry is how a newly found tool of this kind is removed: add its
  * variables here, and its classification above.
@@ -315,12 +317,16 @@ export function isPreparedClaudeStrip(prepared: PreparedStrip | undefined): prep
  * inventory did not show was never denied, so it would reach the worker
  * unjudged. Every `unrelated` tool the inventory showed must remain, since a
  * strip removes nothing it was not asked to. Operator tools are not
- * compared: an MCP server's connection timing varies between sessions. A
- * failed check refuses the worker before it spawns.
+ * compared: an MCP server's connection timing varies between sessions.
+ *
+ * A failed check throws `CapabilityStripUnsupportedError`, naming the
+ * capabilities that do not hold: those a leaked tool belongs to, or the
+ * whole strip where the fault lies with no one of them. An unclassified tool
+ * is denied under every strip, so one left on offer counts against each.
  */
 export function confirmClaudeStrip(derived: DerivedClaudeStrip, confirmation: ClaudeToolSurface): PreparedClaudeStrip {
-  const refuse = (detail: string): never => {
-    throw new CapabilityStripUnsupportedError("claude", derived.strip, detail);
+  const refuse = (detail: string, capabilities = derived.strip): never => {
+    throw new CapabilityStripUnsupportedError("claude", capabilities, detail);
   };
   if (confirmation.cliVersion !== derived.inventory.cliVersion) {
     refuse(`the served Claude Code changed between probes (${derived.inventory.cliVersion}, then ${confirmation.cliVersion})`);
@@ -328,7 +334,9 @@ export function confirmClaudeStrip(derived: DerivedClaudeStrip, confirmation: Cl
   const remaining = new Set(confirmation.tools.map((tool) => tool.name));
   const leaked = derived.permissionDenyRules.filter((name) => remaining.has(name));
   if (leaked.length > 0) {
-    refuse(`Claude Code ${confirmation.cliVersion} still offered ${JSON.stringify(leaked)} under ${settingsDescription(derived)}`);
+    const classes = new Set(leaked.map((name) => classifyClaudeTool(name, derived.classification)));
+    refuse(`Claude Code ${confirmation.cliVersion} still offered ${JSON.stringify(leaked)} under ${settingsDescription(derived)}`,
+      classes.has("unclassified") ? derived.strip : derived.strip.filter((capability) => classes.has(capability)));
   }
   const unjudged = confirmation.tools
     .map((tool) => tool.name)
@@ -336,7 +344,7 @@ export function confirmClaudeStrip(derived: DerivedClaudeStrip, confirmation: Cl
   if (unjudged.length > 0) {
     refuse(`the confirming probe offered unclassified tools the inventory did not show: ${JSON.stringify(unjudged)}`);
   }
-  const lost = derived.classes.unrelated.filter((name) => !remaining.has(name));
+  const lost = unrelatedToolsLost(derived, confirmation);
   if (lost.length > 0) {
     refuse(`the deny rules also removed ${JSON.stringify(lost)}, which no requested strip covers`);
   }
@@ -352,6 +360,12 @@ export function confirmClaudeStrip(derived: DerivedClaudeStrip, confirmation: Cl
     settingsEnv: { ...derived.settingsEnv },
     enforcement
   };
+}
+
+/** The tools in neither capability that a strip's own settings took away with those it denies. */
+export function unrelatedToolsLost(derived: DerivedClaudeStrip, confirmation: ClaudeToolSurface): readonly string[] {
+  const remaining = new Set(confirmation.tools.map((tool) => tool.name));
+  return derived.classes.unrelated.filter((name) => !remaining.has(name));
 }
 
 /** The settings a strip's rules travel in, as the record and a refusal name them. */

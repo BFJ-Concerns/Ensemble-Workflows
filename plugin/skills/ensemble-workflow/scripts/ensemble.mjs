@@ -3279,8 +3279,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path33) {
-      let input = path33;
+    function removeDotSegments(path34) {
+      let input = path34;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3354,11 +3354,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path33) {
-      if (path33 === "" || path33[0] === "/") {
-        return removeDotSegments(path33);
+    function removeDotSegmentsRelative(path34) {
+      if (path34 === "" || path34[0] === "/") {
+        return removeDotSegments(path34);
       }
-      const segments = path33.split("/");
+      const segments = path34.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3721,8 +3721,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path33 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path33 && path33 !== "/" ? path33 : void 0;
+        const path34 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path34 && path34 !== "/" ? path34 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -14178,13 +14178,13 @@ var require_acorn_globals = __commonJS({
 
 // src/cli/ensemble.ts
 import { realpathSync } from "node:fs";
-import path32 from "node:path";
+import path33 from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/cli.ts
-import { readFile as readFile16, stat as stat10 } from "node:fs/promises";
+import { readFile as readFile17, stat as stat11 } from "node:fs/promises";
 import { homedir as homedir7, hostname as hostname5 } from "node:os";
-import path31 from "node:path";
+import path32 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/built-in-effort-levels.ts
@@ -16115,6 +16115,9 @@ var CONFIG_SCHEMA_VERSION = 1;
 var AGENT_CEILING_ENV = "ENSEMBLE_AGENT_CEILING";
 var RUN_RECORD_ENV = "ENSEMBLE_RUN_RECORD";
 var RUN_RECORD_DIR_ENV = "ENSEMBLE_RUN_RECORD_DIR";
+var RUN_RECORD_RETENTION_ENV = "ENSEMBLE_RUN_RECORD_RETENTION_DAYS";
+var DEFAULT_RUN_RECORD_RETENTION_DAYS = 30;
+var RETENTION_OFF = "off";
 var DISPATCH_REMAP_ENV = "ENSEMBLE_DISPATCH_REMAP";
 var CALLER_IDENTITY_ENV = "ENSEMBLE_CALLER_IDENTITY";
 var RUN_SCOPED_ENVIRONMENT_VARIABLES = /* @__PURE__ */ new Set([
@@ -16122,6 +16125,7 @@ var RUN_SCOPED_ENVIRONMENT_VARIABLES = /* @__PURE__ */ new Set([
   AGENT_CEILING_ENV,
   RUN_RECORD_ENV,
   RUN_RECORD_DIR_ENV,
+  RUN_RECORD_RETENTION_ENV,
   CALLER_IDENTITY_ENV,
   DISPATCH_REMAP_ENV,
   "ENSEMBLE_STATUS",
@@ -16189,6 +16193,7 @@ function resolveAmbientSettings(input) {
     ),
     runRecordDir: resolveRunRecord(config, input.env),
     runRecordStoreDir: resolveRunRecordStoreDir(config, input.env),
+    runRecordRetentionDays: resolveRunRecordRetention(config, input.env),
     statusDir: resolveStatus(config, input.env, input.cwd, configFile),
     workerEnvironment: config?.worker_environment ?? {},
     openCodeModels: openCodeModelEntries(config?.opencode_models),
@@ -16241,7 +16246,7 @@ function readMachineConfig(configFile) {
   }
   validateOptionalPositiveInteger(parsed2, "agent_ceiling", configFile);
   validateSection(parsed2, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
-  validateSection(parsed2, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
+  validateSection(parsed2, "run_record", ["enabled", "dir", "retention_days"], configFile, validateRunSetting);
   validateSection(parsed2, "status", ["enabled", "dir"], configFile, validateRunSetting);
   validateWorkerEnvironment(parsed2, configFile);
   validateOpenCodeModels(parsed2, configFile);
@@ -16283,6 +16288,9 @@ function validateRunSetting(section, key, configFile, prefix = "") {
   }
   if (key === "dir" && (typeof value !== "string" || value.trim().length === 0)) {
     throw fileValueError(configFile, qualified, "must be a non-empty string");
+  }
+  if (key === "retention_days" && value !== RETENTION_OFF && !(Number.isSafeInteger(value) && value >= 1)) {
+    throw fileValueError(configFile, qualified, `must be a whole number of days of at least 1, or "${RETENTION_OFF}" to keep every record`);
   }
 }
 function validateWorkerEnvironment(root, configFile) {
@@ -16573,6 +16581,26 @@ function resolveRunRecordStoreDir(config, env) {
     config?.run_record?.dir,
     path5.join(dataHome(env), "ensemble")
   );
+}
+function resolveRunRecordRetention(config, env) {
+  const written = env[RUN_RECORD_RETENTION_ENV];
+  if (written !== void 0) {
+    if (written.trim().toLowerCase() === RETENTION_OFF) {
+      return { value: null, layer: "env" };
+    }
+    const days = /^\d+$/.test(written.trim()) ? Number(written) : 0;
+    if (!Number.isSafeInteger(days) || days < 1) {
+      throw new AmbientConfigError(
+        `Invalid value for ${RUN_RECORD_RETENTION_ENV}: expected a whole number of days of at least 1, or ${RETENTION_OFF} to keep every record; got ${JSON.stringify(written)}`
+      );
+    }
+    return { value: days, layer: "env" };
+  }
+  const declared = config?.run_record?.retention_days;
+  if (declared !== void 0) {
+    return { value: declared === RETENTION_OFF ? null : declared, layer: "config-file" };
+  }
+  return { value: DEFAULT_RUN_RECORD_RETENTION_DAYS, layer: "default" };
 }
 function resolveStatus(config, env, cwd, configFile) {
   const enabled = resolveEnabled(env.ENSEMBLE_STATUS, "ENSEMBLE_STATUS", config?.status?.enabled);
@@ -20155,9 +20183,9 @@ var CheckoutProcesses = class {
   }
   async #read(name) {
     const pid = Number(name);
-    const stat11 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
-    if (pid === process.pid || stat11 === null) return null;
-    const fields = stat11.slice(stat11.lastIndexOf(")") + 2).split(" ");
+    const stat12 = await readFile8(`/proc/${name}/stat`, "utf8").catch(() => null);
+    if (pid === process.pid || stat12 === null) return null;
+    const fields = stat12.slice(stat12.lastIndexOf(")") + 2).split(" ");
     if (fields[0] === "Z" || fields[0] === "X") return null;
     const [environment, cwd, holdsSocket] = await Promise.all([
       readFile8(`/proc/${name}/environ`, "utf8").catch(() => ""),
@@ -21628,8 +21656,8 @@ var RunProgress = class {
     this.#counters(engine).cap = cap;
     this.#touch();
   }
-  setArchiveDir(path33) {
-    this.#archiveDir = path33;
+  setArchiveDir(path34) {
+    this.#archiveDir = path34;
     this.#touch();
   }
   /** Publishes only observed identity; served values must not echo the request. */
@@ -21639,16 +21667,16 @@ var RunProgress = class {
     Object.assign(record, identity);
     this.#touch();
   }
-  noteAgentTranscript(id, path33) {
+  noteAgentTranscript(id, path34) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.transcript = path33;
+    record.transcript = path34;
     this.#touch();
   }
-  noteAgentWorktree(id, path33) {
+  noteAgentWorktree(id, path34) {
     const record = this.#live.get(id);
     if (record === void 0) return;
-    record.worktree = path33;
+    record.worktree = path34;
     this.#touch();
   }
   /** Cumulative worker tokens across attempts and targets; null means unobserved. */
@@ -22314,15 +22342,15 @@ function parseTranscriptText(text) {
   }
   return entries;
 }
-async function readTranscript(path33) {
+async function readTranscript(path34) {
   try {
-    return parseTranscriptText(await readFile9(path33, "utf8"));
+    return parseTranscriptText(await readFile9(path34, "utf8"));
   } catch (error) {
-    throw unreadableTranscript(path33, error);
+    throw unreadableTranscript(path34, error);
   }
 }
-function unreadableTranscript(path33, cause) {
-  return new ClaudeTranscriptError(`could not read Claude transcript at ${path33}`, { cause });
+function unreadableTranscript(path34, cause) {
+  return new ClaudeTranscriptError(`could not read Claude transcript at ${path34}`, { cause });
 }
 function finalAssistantText(entries, fromIndex = 0) {
   for (let index = entries.length - 1; index >= Math.max(0, fromIndex); index -= 1) {
@@ -22881,20 +22909,20 @@ var ClaudeTranscriptFollower = class {
   /** The last line was whole without its newline, and is an entry already. */
   #takenUnended = false;
   /** Read what the file has gained. A missing or unreadable file rejects with `ClaudeTranscriptError`. */
-  async look(path33) {
+  async look(path34) {
     try {
-      const handle = await open(path33, "r");
+      const handle = await open(path34, "r");
       try {
         const file = await handle.stat({ bigint: true });
-        if (path33 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
-        this.#path = path33;
+        if (path34 !== this.#path || !await this.#hasOnlyGrown(handle, file)) this.#restart();
+        this.#path = path34;
         this.#file = file;
-        while (!await this.#readTo(handle, path33, Number(file.size))) this.#restart();
+        while (!await this.#readTo(handle, path34, Number(file.size))) this.#restart();
       } finally {
         await handle.close();
       }
     } catch (error) {
-      throw unreadableTranscript(path33, error);
+      throw unreadableTranscript(path34, error);
     }
     return this.#transcript;
   }
@@ -22919,7 +22947,7 @@ var ClaudeTranscriptFollower = class {
     this.#takenUnended = false;
   }
   /** Read on to `size`. False where the file shows that a line taken as whole was not, so that it has to be read again. */
-  async #readTo(handle, path33, size) {
+  async #readTo(handle, path34, size) {
     if (this.#offset >= size) return true;
     const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, size - this.#offset));
     while (this.#offset < size) {
@@ -22927,7 +22955,7 @@ var ClaudeTranscriptFollower = class {
       if (bytesRead === 0) break;
       const read = chunk.subarray(0, bytesRead);
       this.#offset += bytesRead;
-      this.#transcript.content = { path: path33, bytes: this.#offset };
+      this.#transcript.content = { path: path34, bytes: this.#offset };
       this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
       if (!this.#take(read)) return false;
     }
@@ -25994,13 +26022,13 @@ var ClaudeEngineInvocation = class {
     };
   }
   async #readTranscript(handle, observers) {
-    const path33 = await this.#controlPlane.transcriptPath(handle);
-    if (path33 === null) {
+    const path34 = await this.#controlPlane.transcriptPath(handle);
+    if (path34 === null) {
       throw new ClaudeTranscriptError(`no transcript found for session ${handle.sessionId}`);
     }
-    const transcript = await this.#follower.look(path33);
+    const transcript = await this.#follower.look(path34);
     try {
-      observers?.onTranscriptPath?.(path33);
+      observers?.onTranscriptPath?.(path34);
     } catch {
     }
     return transcript;
@@ -34020,14 +34048,14 @@ function describeSchemaErrors(errors) {
 }
 function findLocalReferenceCycle(schema) {
   const seenObjects = /* @__PURE__ */ new Set();
-  const visit = (value, path33) => {
+  const visit = (value, path34) => {
     if (typeof value !== "object" || value === null || seenObjects.has(value)) return null;
     seenObjects.add(value);
     const object2 = value;
     if (typeof object2.$ref === "string") {
-      const seenRefs = /* @__PURE__ */ new Set([path33]);
+      const seenRefs = /* @__PURE__ */ new Set([path34]);
       let current2 = object2;
-      let currentPath = path33;
+      let currentPath = path34;
       while (typeof current2.$ref === "string") {
         const targetPath = current2.$ref;
         const target = localPointerTarget(schema, targetPath);
@@ -34039,7 +34067,7 @@ function findLocalReferenceCycle(schema) {
       }
     }
     for (const [key, child] of Object.entries(object2)) {
-      const cycle = visit(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      const cycle = visit(child, `${path34}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
       if (cycle !== null) return cycle;
     }
     return null;
@@ -34064,14 +34092,14 @@ function normaliseForCodexOutputSchema(schema) {
 function assertAcyclicSchemaObject(schema) {
   const active = /* @__PURE__ */ new Map();
   const visited = /* @__PURE__ */ new Set();
-  const walk = (value, path33) => {
+  const walk = (value, path34) => {
     if (typeof value !== "object" || value === null) return;
     const firstSeenAt = active.get(value);
-    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path33, firstSeenAt);
+    if (firstSeenAt !== void 0) throw new CyclicAgentSchemaError(path34, firstSeenAt);
     if (visited.has(value)) return;
-    active.set(value, path33);
+    active.set(value, path34);
     for (const [key, child] of Object.entries(value)) {
-      walk(child, `${path33}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      walk(child, `${path34}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`);
     }
     active.delete(value);
     visited.add(value);
@@ -36535,21 +36563,21 @@ var EnsembleRuntime = class _EnsembleRuntime {
         // handed; an engine with no row has no live transcript.
         ...liveTranscript?.held === "archive" && recorder !== null ? {
           onTranscriptEvent: (event) => enqueue(async () => {
-            const path33 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
-            if (path33 != null) this.progress.noteAgentTranscript(agentId, path33);
+            const path34 = await recorder.appendLiveTranscript(agentId, context.attempt, event);
+            if (path34 != null) this.progress.noteAgentTranscript(agentId, path34);
           })
         } : liveTranscript?.held === "engine" ? {
-          onTranscriptPath: (path33) => {
-            if (path33 === transcriptPath || !active) return;
-            transcriptPath = path33;
+          onTranscriptPath: (path34) => {
+            if (path34 === transcriptPath || !active) return;
+            transcriptPath = path34;
             if (recorder === null) {
-              this.progress.noteAgentTranscript(agentId, path33);
+              this.progress.noteAgentTranscript(agentId, path34);
               return;
             }
             enqueue(async () => {
               try {
-                await recorder.referenceEngineTranscript(agentId, context.attempt, path33);
-                this.progress.noteAgentTranscript(agentId, path33);
+                await recorder.referenceEngineTranscript(agentId, context.attempt, path34);
+                this.progress.noteAgentTranscript(agentId, path34);
               } catch (error) {
                 transcriptPath = void 0;
                 throw error;
@@ -36941,14 +36969,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch (error) {
       if (error instanceof WorktreeCreationError && error.left !== null) {
         agentRecord.resolvedCwd = error.left.path;
-        const { path: path33, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
+        const { path: path34, branch, madeBy, answeredBy } = this.#publishWorktree(agentRecord, {
           ...unknownWorktreeRecord(error.left),
           madeBy: worktreeMaker(openedFor),
           answeredBy: null
         });
         this.#emitEvent({
           method: "worktree/leftBehind",
-          params: { agentId: agentRecord.id, path: path33, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
+          params: { agentId: agentRecord.id, path: path34, branch, remains: error.remains, unseen: error.unseen, madeBy, answeredBy },
           receivedAt: Date.now()
         });
       }
@@ -43855,14 +43883,14 @@ function assertJsonSerialisable(value, label, pathRoot) {
     throw new WorkflowScriptError(`${label} must be a JSON value: JSON.stringify rejected it (${message})`);
   }
 }
-function findUnserialisable(value, path33, ancestors, honourToJson) {
+function findUnserialisable(value, path34, ancestors, honourToJson) {
   switch (typeof value) {
     case "function":
-      return `${path33} is a function`;
+      return `${path34} is a function`;
     case "symbol":
-      return `${path33} is a symbol`;
+      return `${path34} is a symbol`;
     case "bigint":
-      return `${path33} is a BigInt`;
+      return `${path34} is a BigInt`;
     case "object":
       break;
     default:
@@ -43873,16 +43901,16 @@ function findUnserialisable(value, path33, ancestors, honourToJson) {
   }
   const toJson = value.toJSON;
   if (honourToJson && typeof toJson === "function") {
-    return findUnserialisable(toJson.call(value), path33, ancestors, false);
+    return findUnserialisable(toJson.call(value), path34, ancestors, false);
   }
   if (ancestors.has(value)) {
-    return `${path33} closes a cycle`;
+    return `${path34} closes a cycle`;
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       for (let index = 0; index < value.length; index += 1) {
-        const offence = findUnserialisable(value[index], `${path33}[${index}]`, ancestors, true);
+        const offence = findUnserialisable(value[index], `${path34}[${index}]`, ancestors, true);
         if (offence !== null) {
           return offence;
         }
@@ -43890,7 +43918,7 @@ function findUnserialisable(value, path33, ancestors, honourToJson) {
       return null;
     }
     for (const [key, entry] of Object.entries(value)) {
-      const offence = findUnserialisable(entry, `${path33}.${key}`, ancestors, true);
+      const offence = findUnserialisable(entry, `${path34}.${key}`, ancestors, true);
       if (offence !== null) {
         return offence;
       }
@@ -44944,6 +44972,78 @@ async function readWorkflowSource(scriptPath, signal) {
   });
 }
 
+// src/run-record-expiry.ts
+import { mkdir as mkdir9, readdir as readdir13, readFile as readFile16, rename as rename5, rm as rm11, rmdir as rmdir3, stat as stat10 } from "node:fs/promises";
+import os2 from "node:os";
+import path31 from "node:path";
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var NAMESPACE_DIRECTORY = /^[0-9a-f]{24}$/;
+var EXPIRED_DIRECTORY = ".expired";
+async function expireRunRecords(options) {
+  const result = { removed: 0, failure: null };
+  const cutoff = Date.now() - options.retentionDays * DAY_MS;
+  const runsDir = path31.join(options.storeDir, "runs");
+  const recordsDir = path31.join(runsDir, "cwd");
+  const expiredDir = path31.join(runsDir, EXPIRED_DIRECTORY);
+  const stopped = () => options.signal?.aborted === true;
+  const attempt = async (target, action) => {
+    try {
+      return await action();
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        result.failure ??= { path: target, error };
+      }
+      return null;
+    }
+  };
+  const directoriesIn = async (directory) => (await attempt(directory, () => readdir13(directory, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  const remove = async (directory) => await attempt(directory, async () => {
+    await rm11(directory, { recursive: true, force: true });
+    return true;
+  }) ?? false;
+  for (const leftover of await directoriesIn(expiredDir)) {
+    if (stopped()) return result;
+    await remove(path31.join(expiredDir, leftover));
+  }
+  for (const namespace of await directoriesIn(recordsDir)) {
+    if (!NAMESPACE_DIRECTORY.test(namespace)) continue;
+    const namespaceDir = path31.join(recordsDir, namespace);
+    let removedHere = 0;
+    for (const run of await directoriesIn(namespaceDir)) {
+      if (stopped()) return result;
+      const runDir = path31.join(namespaceDir, run);
+      const lastWritten = await attempt(runDir, async () => (await stat10(runDir)).mtimeMs);
+      if (lastWritten === null || lastWritten >= cutoff || !await runHasEnded(runDir, options)) continue;
+      const condemned = path31.join(expiredDir, `${namespace}-${run}`);
+      const moved = await attempt(runDir, async () => {
+        await mkdir9(expiredDir, { recursive: true });
+        await rename5(runDir, condemned);
+        return true;
+      });
+      if (moved === null) continue;
+      removedHere += 1;
+      if (await remove(condemned)) result.removed += 1;
+    }
+    if (removedHere > 0) {
+      await rmdir3(namespaceDir).catch(() => void 0);
+    }
+  }
+  return result;
+}
+async function runHasEnded(runDir, options) {
+  try {
+    if ((await stat10(path31.join(runDir, SENTINEL_FILENAME))).isFile()) return true;
+  } catch {
+  }
+  try {
+    const manifest = JSON.parse(await readFile16(path31.join(runDir, "manifest.json"), "utf8"));
+    if (typeof manifest.status !== "string") return false;
+    return manifest.status !== "in-progress" || await judgeOwnerGone(manifest.owner, options.procDir ?? "/proc", options.host ?? os2.hostname()) !== null;
+  } catch {
+    return false;
+  }
+}
+
 // src/cli.ts
 var MAX_JSON_ARGS_DEPTH = 256;
 var AGENT_INVOCATION_OPTIONS = {
@@ -45161,9 +45261,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredStatus = ambientSettings.statusDir;
-  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path31.isAbsolute(configuredStatus.value)) {
+  if (configuredStatus.value !== null && configuredStatus.layer !== "default" && !path32.isAbsolute(configuredStatus.value)) {
     const setting = configuredStatus.layer === "env" ? "ENSEMBLE_STATUS_DIR" : `status.dir in ${JSON.stringify(ambientSettings.configFile)}`;
-    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path31.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
+    stderr.write(`[status] ${setting}: path ${JSON.stringify(configuredStatus.value)} resolves to ${JSON.stringify(path32.resolve(cwd, configuredStatus.value))} against cwd ${JSON.stringify(cwd)}; use an absolute path to choose a directory independently of cwd
 `);
   }
   if (invocation.kind === "workflow" && invocation.scriptArg === void 0) {
@@ -45171,9 +45271,9 @@ async function runEnsembleCli(argv, options = {}) {
     return 2;
   }
   const configuredRecordDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordDir.value;
-  const runRecordDir = configuredRecordDir ? path31.resolve(configuredRecordDir) : configuredRecordDir;
+  const runRecordDir = configuredRecordDir ? path32.resolve(configuredRecordDir) : configuredRecordDir;
   const configuredSentinelDir = options.runRecordDir !== void 0 ? options.runRecordDir : ambientSettings.runRecordStoreDir.value;
-  const sentinelStoreDir = configuredSentinelDir ? path31.resolve(configuredSentinelDir) : configuredSentinelDir;
+  const sentinelStoreDir = configuredSentinelDir ? path32.resolve(configuredSentinelDir) : configuredSentinelDir;
   let prepared;
   try {
     prepared = await prepareRun(invocation, cwd, program);
@@ -45195,6 +45295,7 @@ async function runEnsembleCli(argv, options = {}) {
   let statusWriter = null;
   let runRecordWriter = null;
   let recordingEnabled = false;
+  let stopExpiry = null;
   let finalRecord = null;
   let terminalError = null;
   const sentinel = new CompletionSentinel();
@@ -45260,7 +45361,7 @@ async function runEnsembleCli(argv, options = {}) {
     if (progress !== void 0 && statusDir !== null && statusDir.length > 0) {
       statusWriter = new StatusFileWriter({
         progress,
-        dir: path31.resolve(cwd, statusDir),
+        dir: path32.resolve(cwd, statusDir),
         createDirectory: options.statusDir === void 0 && ambientSettings.statusDir.layer === "default",
         onError: (error) => {
           stderr.write(`[status] failed to write progress snapshot: ${formatError2(error)}
@@ -45301,6 +45402,10 @@ async function runEnsembleCli(argv, options = {}) {
       });
       runtime.setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
+    }
+    const retentionDays = ambientSettings.runRecordRetentionDays.value;
+    if (sentinelStoreDir && retentionDays !== null) {
+      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, stderr);
     }
     const recordFileOf = (event) => typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
     runtime.onEvent((event) => {
@@ -45690,6 +45795,7 @@ async function runEnsembleCli(argv, options = {}) {
           }
         } finally {
           ending.dispose();
+          await stopExpiry?.();
         }
       }
     }
@@ -45733,10 +45839,10 @@ function workflowName(meta) {
 async function prepareRun(invocation, cwd, program) {
   if (invocation.kind === "agent") {
     if (invocation.agentOptions.cwd !== void 0) {
-      const requestedCwd = path31.resolve(cwd, invocation.agentOptions.cwd);
+      const requestedCwd = path32.resolve(cwd, invocation.agentOptions.cwd);
       let isDirectory2 = false;
       try {
-        isDirectory2 = (await stat10(requestedCwd)).isDirectory();
+        isDirectory2 = (await stat11(requestedCwd)).isDirectory();
       } catch {
         isDirectory2 = false;
       }
@@ -45745,7 +45851,7 @@ async function prepareRun(invocation, cwd, program) {
       }
     }
     return {
-      workflowPath: path31.join(cwd, "<ensemble-agent>"),
+      workflowPath: path32.join(cwd, "<ensemble-agent>"),
       source: singleAgentWorkflowSource(invocation),
       runnerArgs: [],
       recordArgs: {
@@ -45757,7 +45863,7 @@ async function prepareRun(invocation, cwd, program) {
   if (invocation.scriptArg === void 0) {
     throw new Error("workflow invocation has no script path");
   }
-  const workflowPath = path31.resolve(cwd, invocation.scriptArg);
+  const workflowPath = path32.resolve(cwd, invocation.scriptArg);
   await checkWorkflowScriptPath(workflowPath);
   return {
     workflowPath,
@@ -45773,7 +45879,7 @@ function launcherResourceRequirements(recordDir, injectedRecordDir, settings, en
   const setting = injectedRecordDir ? "the runRecordDir option" : layer === "config-file" ? `run_record.dir in ${settings.configFile}` : RUN_RECORD_DIR_ENV;
   const directory = !injectedRecordDir && layer === "default" ? defaultDirectory(
     { rule: "$XDG_DATA_HOME/ensemble (else ~/.local/share/ensemble)", movedBy: RUN_RECORD_DIR_ENV },
-    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path31.join(homedir7(), ".local", "share"),
+    env.XDG_DATA_HOME ? readSetting("XDG_DATA_HOME", env.XDG_DATA_HOME, process.cwd()) : path32.join(homedir7(), ".local", "share"),
     "ensemble"
   ) : declaredDirectory(readSetting(setting, recordDir, process.cwd()));
   return [{ owner: "launcher", role, access: "create-entries", ...directory }];
@@ -46047,7 +46153,7 @@ var WORKFLOW_TUNING_OPTIONS = {
 async function parseWorkflowInvocation(argv, cwd, program) {
   if (argv[0] === "run") {
     try {
-      await stat10(path31.resolve(cwd, "run"));
+      await stat11(path32.resolve(cwd, "run"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       throw new CliUsageError(`${program}: "run" was taken as the script path; there is no run subcommand. Use: ${program} [run options] <script.js> [args...]`);
@@ -46142,7 +46248,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path31.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed2.values.schema.startsWith("@") ? path32.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
@@ -46431,10 +46537,10 @@ async function parseJsonValue(value, cwd, flagName) {
     if (filename.length === 0) {
       throw new CliUsageError(`${flagName} @file requires a file path`);
     }
-    const filePath = path31.resolve(cwd, filename);
+    const filePath = path32.resolve(cwd, filename);
     sourceDescription = filePath;
     try {
-      source = await readFile16(filePath, "utf8");
+      source = await readFile17(filePath, "utf8");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
@@ -46599,6 +46705,26 @@ function announceRunRecord(writer, stderr) {
   } catch {
   }
 }
+function startRunRecordExpiry(storeDir, retentionDays, stderr) {
+  const stop = new AbortController();
+  const swept = expireRunRecords({ storeDir, retentionDays, signal: stop.signal }).then(({ removed, failure }) => {
+    const period = `${retentionDays} ${retentionDays === 1 ? "day" : "days"}`;
+    if (removed > 0) {
+      stderr.write(
+        `[run-record-expiry] removed ${removed} ${removed === 1 ? "record" : "records"} of finished runs, older than ${period}, from ${storeDir}; set ${RUN_RECORD_RETENTION_ENV} or run_record.retention_days to keep records longer, or to off to keep them all
+`
+      );
+    }
+    if (failure !== null) {
+      stderr.write(`[run-record-expiry] could not clear ${failure.path} while removing records older than ${period}: ${describeError(failure.error).message}
+`);
+    }
+  }).catch(() => void 0);
+  return async () => {
+    stop.abort();
+    await swept;
+  };
+}
 function holdAnswerCommands(program, holdId, verdicts) {
   return verdicts.map(
     (verdict) => `${program} holds answer '${holdId.replaceAll("'", `'"'"'`)}' --verdict='${verdict.replaceAll("'", `'"'"'`)}'`
@@ -46693,7 +46819,7 @@ function programNameFor(scriptPath) {
   if (scriptPath === void 0 || scriptPath.length === 0) {
     return DEFAULT_PROGRAM_NAME;
   }
-  const absolutePath = path31.resolve(scriptPath);
+  const absolutePath = path32.resolve(scriptPath);
   const quotedPath = /^[a-zA-Z0-9_./:@%+=,-]+$/.test(absolutePath) ? absolutePath : quoteShellArgument(absolutePath);
   return /\.(?:mjs|cjs|js)$/.test(absolutePath) ? `node ${quotedPath}` : quotedPath;
 }
@@ -46849,7 +46975,7 @@ function readerIsGone(stream, error) {
 }
 
 // src/cli/ensemble.ts
-var isMain = process.argv[1] !== void 0 && realpathSync(path32.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
+var isMain = process.argv[1] !== void 0 && realpathSync(path33.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
     stream.write("", () => resolve());

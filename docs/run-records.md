@@ -5,8 +5,8 @@ A run can leave three kinds of file behind or alongside it:
 | Artefact | Lifetime | Purpose |
 |---|---|---|
 | Live status file (`ensemble.<run-uuid>.local.json`) | From the run's start until its completion sentinel is written; removed after that write | Watch what a run is doing right now |
-| Completion sentinel (`completion-sentinel.json`) | Permanent | Learn that a run has ended, and how |
-| Durable run record (the archive) | Permanent; on by default | Audit or evaluate a run after the fact |
+| Completion sentinel (`completion-sentinel.json`) | Kept for 30 days after the run by default | Learn that a run has ended, and how |
+| Durable run record (the archive) | Kept for 30 days after the run by default; on by default | Audit or evaluate a run after the fact |
 
 The live status file defaults to an automatically created status directory
 in the Ensemble data home. The CLI announces the exact file path on stderr
@@ -440,10 +440,10 @@ that had already failed keeps what ended it in `error`.
 
 ## Durable run record
 
-By default every run writes a permanent archive of what happened. It is
+By default every run writes an archive of what happened. It is
 separate from the live status file: the status file is removed when the run
 ends, while the archive is kept for audit and for tools that evaluate runs
-afterwards.
+afterwards, until it [expires](#how-records-expire).
 
 Archives are stored under:
 
@@ -498,6 +498,33 @@ gone missing, or whose size no longer matches, is listed in
 have sealed `complete` seals `incomplete` instead. The run's own outcome is
 unaffected: `result.json` still says how the run ended, because how the run
 ended and whether its archive survived are separate questions.
+
+### How records expire
+
+A finished run's directory, with its archive and its completion sentinel, is
+removed once nothing has been written to it for the retention period: 30 days
+unless [configured otherwise](configuration.md#run-record-retention). The
+clock is the modification time of the run's directory, which its last write
+sets: the sentinel for a run that ended, or the `abandoned` rewrite for a
+[run that died](#runs-that-die). A tool that must keep a record should copy it
+out of the store within that time.
+
+A run counts as finished when any of these holds:
+
+- its directory has a completion sentinel;
+- its manifest has a terminal `status`;
+- its manifest is `in-progress` and its `owner` shows a dead run by the rule
+  under [Runs that die](#runs-that-die), or it has no `owner` block, as only
+  versions that recorded none leave it.
+
+Every other directory is kept whatever its age: a run that is still going or
+waiting on a hold, one recorded on another host, and one with nothing in it
+that shows it ended.
+
+A directory is moved to `$STORE/runs/.expired/` before it is deleted, so a
+reader finds a record whole or not at all. Whatever an interrupted removal
+leaves there is deleted by a later run. A namespace directory goes with its
+last record.
 
 ### Integrity
 

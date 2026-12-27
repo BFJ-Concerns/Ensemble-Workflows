@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+
+import { hermeticEstateEnvironment, runNode } from "./estate-process.js";
+
+const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+test("a run clears expired records of finished runs and leaves open ones alone", { timeout: 60_000 }, async (t) => {
+  const estate = await openEstate(t);
+  const finished = await estate.finishedRun();
+  const unrecorded = await estate.finishedRun({ ENSEMBLE_RUN_RECORD: "off" });
+  const recent = await estate.finishedRun();
+  const open = await estate.openRun();
+  const openUnrecorded = await estate.openRun({ ENSEMBLE_RUN_RECORD: "off" });
+  // Killed in a project nothing runs in again, so no later run there marks
+  // it abandoned.
+  const killed = await estate.openRun({}, await estate.project("deserted"));
+  await killed.kill();
+
+  await age(recent, 29);
+  for (const directory of [finished, unrecorded, open.directory, openUnrecorded.directory, killed.directory]) {
+    await age(directory, 31);
+  }
+
+  const sweep = await estate.runUntilGone([finished, unrecorded, killed.directory]);
+  assert.equal(sweep.code, 0, sweep.stderr);
+  assert.equal(JSON.parse(sweep.stdout), "gone", sweep.stderr);
+  assert.match(sweep.stderr, /^\[run-record-expiry\] removed 3 records .*30 days.*ENSEMBLE_RUN_RECORD_RETENTION_DAYS/m);
+  assert.equal((JSON.parse(await readFile(path.join(recent, "manifest.json"), "utf8")) as { status: string }).status, "complete");
+
+  // The open runs still have their directories, and end as any run does.
+  await access(path.join(open.directory, "manifest.json"));
+  await access(openUnrecorded.directory);
+  for (const run of [open, openUnrecorded]) {
+    await run.release();
+    const sentinel = JSON.parse(await readFile(path.join(run.directory, "completion-sentinel.json"), "utf8")) as { outcome: string };
+    assert.equal(sentinel.outcome, "complete");
+  }
+  assert.deepEqual(await readdir(path.join(estate.store, "runs", ".expired")), []);
+});
+
+test("the retention setting keeps records for longer, or for good", { timeout: 60_000 }, async (t) => {
+  const estate = await openEstate(t);
+  const older = await estate.finishedRun();
+  const old = await estate.finishedRun();
+  await age(older, 91);
+  await age(old, 31);
+
+  const kept = await estate.runUntilGone([older], { ENSEMBLE_RUN_RECORD_RETENTION_DAYS: "off" }, 1_000);
+  assert.equal(JSON.parse(kept.stdout), "still there", kept.stderr);
+  assert.doesNotMatch(kept.stderr, /run-record-expiry/);
+
+  const longer = await estate.runUntilGone([older], { ENSEMBLE_RUN_RECORD_RETENTION_DAYS: "90" });
+  assert.equal(JSON.parse(longer.stdout), "gone", longer.stderr);
+  await access(path.join(old, "manifest.json"));
+
+  // The same record goes under the default, so it was the setting that kept it.
+  const byDefault = await estate.runUntilGone([old]);
+  assert.equal(JSON.parse(byDefault.stdout), "gone", byDefault.stderr);
+});
+
+/** Dates a run's directory as it would stand had its last write been that long ago. */
+async function age(directory: string, days: number): Promise<void> {
+  const then = new Date(Date.now() - days * DAY_MS);
+  await utimes(directory, then, then);
+}
+
+function announcedDirectory(stderr: string): string {
+  const announced = /^\[sentinel\] will write (.+)\/completion-sentinel\.json when the run ends$/m.exec(stderr);
+  assert.ok(announced?.[1], stderr);
+  return announced[1];
+}
+
+async function openEstate(t: { after(cleanup: () => Promise<void>): void }) {
+  const root = await mkdtemp(path.join(tmpdir(), "ensemble-record-expiry-"));
+  const children = new Set<ReturnType<typeof spawn>>();
+  t.after(async () => {
+    for (const child of children) child.kill("SIGKILL");
+    await rm(root, { recursive: true, force: true });
+  });
+  const store = path.join(root, "records");
+  const project = async (name: string): Promise<string> => {
+    const directory = path.join(root, name);
+    await mkdir(directory, { recursive: true });
+    return directory;
+  };
+  const environment = (overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv => hermeticEstateEnvironment({
+    ENSEMBLE_RUN_RECORD_DIR: store,
+    ENSEMBLE_STATUS: "0",
+    XDG_DATA_HOME: path.join(root, "data"),
+    ...overrides
+  });
+  const script = async (name: string, body: string): Promise<string> => {
+    const file = path.join(root, name);
+    await writeFile(file, `export const meta = { name: "record-expiry" };\n${body}\n`);
+    return file;
+  };
+  const finishes = await script("finishes.mjs", `return "finished";`);
+  const waitsForGone = await script("waits-for-gone.mjs", `
+    const { existsSync } = await import("node:fs");
+    const deadline = Date.now() + args.withinMs;
+    while (args.paths.some((path) => existsSync(path))) {
+      if (Date.now() > deadline) return "still there";
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return "gone";`);
+  let opened = 0;
+
+  return {
+    store,
+    project,
+    async finishedRun(overrides: NodeJS.ProcessEnv = {}): Promise<string> {
+      const run = await runNode([bundledCliPath, finishes], environment(overrides), 30_000);
+      assert.equal(run.code, 0, run.stderr);
+      return announcedDirectory(run.stderr);
+    },
+    runUntilGone(paths: string[], overrides: NodeJS.ProcessEnv = {}, withinMs = 20_000) {
+      return runNode([bundledCliPath, "--json-args", JSON.stringify({ paths, withinMs }), waitsForGone], environment(overrides), 30_000);
+    },
+    /** A run whose script has started and ends only once released. */
+    async openRun(overrides: NodeJS.ProcessEnv = {}, cwd = process.cwd()) {
+      const name = `open-${opened += 1}`;
+      const file = await script(`${name}.mjs`, `
+        const { existsSync } = await import("node:fs");
+        console.error("script started");
+        while (!existsSync(${JSON.stringify(path.join(root, name))})) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return "released";`);
+      const child = spawn(process.execPath, [bundledCliPath, file], { cwd, env: environment(overrides), stdio: ["ignore", "ignore", "pipe"] });
+      children.add(child);
+      const closed = new Promise<void>((resolve) => child.once("close", () => {
+        children.delete(child);
+        resolve();
+      }));
+      let stderr = "";
+      await new Promise<void>((resolve, reject) => {
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+          stderr += chunk;
+          if (stderr.includes("script started")) resolve();
+        });
+        void closed.then(() => reject(new Error(`the run ended before its script started:\n${stderr}`)));
+      });
+      return {
+        directory: announcedDirectory(stderr),
+        async release(): Promise<void> {
+          await writeFile(path.join(root, name), "");
+          await closed;
+        },
+        async kill(): Promise<void> {
+          child.kill("SIGKILL");
+          await closed;
+        }
+      };
+    }
+  };
+}

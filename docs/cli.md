@@ -265,6 +265,11 @@ Logs and diagnostics go to stderr. These lines are written there:
   overrides and disablement. The file is removed at shutdown.
 - `[run-record-archive] {"run_id":…,"archive_path":…}` — the run's archive,
   when recording is enabled.
+- `[run-record-expiry] removed <n> records of finished runs, older than <period>, from <store>; …`
+  — this run removed records past their
+  [retention period](configuration.md#run-record-retention). `could not clear
+  <path> …` names the first thing it could not remove or read. Neither affects
+  the run's outcome.
 - `[<engine>] agent <id> (<label>) failed after N attempts — <cause>` — a
   workflow worker that failed, with its cause. A single `ensemble agent` run
   reports its failure in its own final diagnostic instead, and has this line

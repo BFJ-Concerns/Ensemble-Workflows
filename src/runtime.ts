@@ -1,4 +1,4 @@
-import { resolveEffort, resolveEffortAhead, isCanonicalEffort, assertEffortSection, effortPolicyKeys } from "./effort-resolution.js";
+import { CANONICAL_EFFORT_DOMAIN, resolveEffort, resolveEffortAhead, isCanonicalEffort, assertEffortSection, effortPolicyKeys } from "./effort-resolution.js";
 import type { EffortPolicy, EffortResolution, EffortTarget } from "./effort-resolution.js";
 import { randomUUID } from "node:crypto";
 
@@ -23,7 +23,7 @@ import type { FamilyJudgedTarget, ModelFamilyAssignments, SingleFamilyJudgement 
 import type { NamedTargetResolution, NamedTargets, SettledChainEntry } from "./named-targets.js";
 
 import type { PreparedStrip } from "./capability-stripping.js";
-import { takesEffortVariants } from "./engine-capabilities.js";
+import { ENGINE_SUPPORT } from "./engine-capabilities.js";
 import type { UnhonouredOption } from "./engine-capabilities.js";
 import type { FallbackEntryLeftOut, MachineFallback, SelectedFallback } from "./fallback-source.js";
 import { harnessVersion } from "./harness-version.js";
@@ -3566,7 +3566,7 @@ export class EnsembleRuntime {
   /** Why `effort` is no name `model` takes, or null where it is one: a canonical level, which the model's served levels judge, or a variant it declares. */
   #undeclaredVariant(engine: EngineAdapter, model: string | undefined, effort: string): string | null {
     if (isCanonicalEffort(effort)) return null;
-    if (!takesEffortVariants(engine.name)) return `${engine.name} takes no effort but Ensemble's own levels`;
+    if (!ENGINE_SUPPORT[engine.name].effortVariants) return `${engine.name} takes only ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`;
     if (!(engine instanceof OpenCodeEngineAdapter)) return null;
     const variants = (model === undefined ? undefined : engine.modelRegistry.get(model))?.variants ?? [];
     if (variants.includes(effort)) return null;

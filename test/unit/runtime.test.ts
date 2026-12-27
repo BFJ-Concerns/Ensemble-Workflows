@@ -658,21 +658,20 @@ test("a non-boolean identity value is rejected before any worker spawns", async 
   assert.equal(transport.turns.length, 0);
 });
 
-test("an effort outside the canonical vocabulary is rejected before any worker spawns", async () => {
-  // Harness-owned domain: the judgement runs at
-  // agent(), spending nothing — the engine-judged alternative was measured
-  // rejecting only after a live thread was paid for.
+test("an effort that is wrong on every engine is rejected before any worker spawns", async () => {
   const transport = new FakeTransport([]);
   const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 1 });
 
-  await assert.rejects(
-    () => runtime.agent("go", { engine: "codex", effort: "sol-high" }),
-    (error: unknown) => {
-      assert.ok(error instanceof InvalidAgentOptionValueError);
-      assert.match(error.message, /minimal \| low \| medium \| high \| xhigh/);
-      return true;
-    }
-  );
+  for (const effort of ["ultra", "", "  ", 3 as unknown as string]) {
+    await assert.rejects(
+      () => runtime.agent("go", { engine: "codex", effort }),
+      (error: unknown) => {
+        assert.ok(error instanceof InvalidAgentOptionValueError);
+        assert.match(error.message, /minimal \| low \| medium \| high \| xhigh/);
+        return true;
+      }
+    );
+  }
   assert.equal(transport.openedThreads.length, 0);
   assert.equal(transport.turns.length, 0);
 });

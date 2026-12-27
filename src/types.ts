@@ -71,12 +71,12 @@ export interface AgentOptions {
   model?: string;
   /**
    * Canonical effort level — `none | minimal | low | medium | high | xhigh | max` —
-   * validated pre-spawn as a harness-owned domain and converted to the
-   * engine's native form, clamping to the nearest level the engine
-   * offers; the resolved native value lands in the run record. opencode
-   * also accepts a raw variant the registry entry declares. Where the
-   * model names no level or lacks the variant, the worker runs at the
-   * model's default, warned of and recorded as unhonoured.
+   * converted to the engine's native form, clamping to the nearest level
+   * the engine offers; the resolved native value lands in the run record.
+   * opencode also takes a raw variant the registry entry declares. Where
+   * the engine or model takes no such effort, the worker runs at the
+   * model's default, warned of and recorded as unhonoured. `ultra`, a
+   * blank string and a non-string are refused before any worker spawns.
    */
   effort?: string;
   /**

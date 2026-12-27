@@ -5325,6 +5325,27 @@ test("--lean reaches the runtime as the run-wide lean start on both invocation f
   }
 });
 
+test("an --effort the engine takes none of runs, with a warning and a record of it", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-cli-effort-"));
+  try {
+    const stdout = new CaptureStream();
+    const stderr = new CaptureStream();
+    const exitCode = await runEnsembleCli(["agent", "--engine=codex", "--effort=thinking", "go"], {
+      cwd: dir, runRecordDir: path.join(dir, "records"), statusDir: null, stdout, stderr,
+      createRuntime: async () => new EnsembleRuntime({ engines: new EngineRegistry([new FixedResponseEngine("codex", "done")]), defaultMaxAttempts: 1 })
+    });
+    assert.equal(exitCode, 0, stderr.text());
+    assert.equal(stdout.text(), '"done"\n');
+    assert.match(stderr.text(), /^\[unsupported\] agent 1 on codex runs at its model's default effort, not "thinking"/m);
+    const archive = announcedRunRecord(stderr.text());
+    const record = JSON.parse(await readFile(path.join(archive.archive_path, "agents/000001/agent.json"), "utf8")) as {
+      unhonoured_options: Array<{ option: string; requested: string }>;
+    };
+    assert.deepEqual(record.unhonoured_options.map(({ option, requested }) => [option, requested]), [["effort", "thinking"]]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("workflow lean flags obey placement, reject inline values and pass through only after --", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-lean-placement-"));

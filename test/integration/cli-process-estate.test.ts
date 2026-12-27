@@ -1671,11 +1671,11 @@ test("ensemble agent gives a supervisor terminal evidence in foreground and redi
       // surfaces for that known rejection.
       name: "pre-dispatch effort rejection",
       response: "unused",
-      args: ["agent", "--engine=codex", "--effort=loud", "must not dispatch"],
+      args: ["agent", "--engine=codex", "--effort=ultra", "must not dispatch"],
       exitCode: 1,
       stdout: { reason: "failed" as const },
       outcome: "failed",
-      error: /option "effort" value "loud"/,
+      error: /option "effort" value "ultra"/,
       agentStatus: null
     },
     {

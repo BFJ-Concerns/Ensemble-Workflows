@@ -864,8 +864,8 @@ The fields present throughout a record's lifetime are:
   top-level `model` uses the target that answered the first turn, even when
   that was a fallback.
 - `effort_resolution`: the last dispatched target's harness resolution, or
-  `null` for an omitted effort, a raw opencode variant, or a fallback entry
-  whose model had no level for the call's effort. It carries `requested`,
+  `null` for an omitted effort, a raw opencode variant, or an effort the
+  target did not take and ran without. It carries `requested`,
   `bounds` (each of `floor` and `ceiling` is `{ level, key }` or `null`),
   `served` (`{ source, level }` or `null` for pass-through), and `dispatched`
   (the native name). Sources are `machine-map`, `built-in-table` and

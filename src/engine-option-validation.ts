@@ -10,7 +10,6 @@ import {
 } from "./errors.js";
 import { assertValidStripOption } from "./capability-stripping.js";
 import { CANONICAL_EFFORT_DOMAIN, isCanonicalEffort } from "./effort-resolution.js";
-import { takesEffortVariants } from "./engine-capabilities.js";
 import { defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { parseZCodeModel } from "./zcode-model.js";
 
@@ -20,24 +19,22 @@ import type { AgentOptions, EngineName, FallbackTarget, LiteralWorkerSessionOpti
 /** Node's 32-bit setTimeout ceiling: above it the platform's timer silently misbehaves. */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-/** Whether an effort is a value some model could be asked for: a canonical level or, where `variants` are taken, a model's own name for one. */
-function isEffortValue(effort: unknown, variants: boolean): boolean {
-  return isCanonicalEffort(effort) || (variants && typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra");
+/** What an `effort` may be, as a refusal says it. */
+const EFFORT_VALUES = `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, or a model's own name for an effort`;
+
+/** Whether an effort is a value some model could be asked for: a canonical level, or any other name but `ultra`, which Ensemble never dispatches. */
+function isEffortValue(effort: unknown): boolean {
+  return isCanonicalEffort(effort) || (typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra");
 }
 
 /**
- * Refuses, before any worker spawns, an `effort` that names no level. An
- * engine that takes a model's own names (`ENGINE_SUPPORT`) is given any but
- * `ultra`, which Ensemble never dispatches. Whether the model serves it is
- * learnt at dispatch, where one it does not is an option left unhonoured.
+ * Refuses, before any worker spawns, an `effort` that is wrong on every
+ * engine. Whether the target's engine and model take the one named is learnt
+ * at dispatch, where one they do not is an option left unhonoured.
  */
-function assertEffortValue(effort: unknown, variants: boolean): void {
-  if (effort !== undefined && !isEffortValue(effort, variants)) {
-    throw new InvalidAgentOptionValueError(
-      "effort",
-      effort,
-      `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")} (the canonical effort vocabulary)`
-    );
+function assertEffortValue(effort: unknown): void {
+  if (effort !== undefined && !isEffortValue(effort)) {
+    throw new InvalidAgentOptionValueError("effort", effort, EFFORT_VALUES);
   }
 }
 
@@ -146,12 +143,10 @@ export function assertValidAgentOptions(options: object): void {
   if (target !== unreadable) {
     collect(() => assertValidTargetName(target));
   }
-  // Harness-owned domain, judged before any worker spawns. A call naming a
-  // target has no engine until the name resolves, and is judged again then.
-  const engine = read("engine", "an engine name");
-  const effort = read("effort", `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`);
+  read("engine", "an engine name");
+  const effort = read("effort", EFFORT_VALUES);
   if (effort !== unreadable) {
-    collect(() => assertEffortValue(effort, engine === unreadable || target !== undefined || takesEffortVariants(engine)));
+    collect(() => assertEffortValue(effort));
   }
   for (const key of ["timeoutMs", "maxAttempts"] as const) {
     const value = read(key, "a positive integer");
@@ -229,10 +224,8 @@ export function assertValidWorkerSessionOptions(options: object): void {
   if (values.isolation !== undefined && values.isolation !== "worktree") {
     throw new InvalidAgentOptionValueError("isolation", values.isolation, 'exactly "worktree"');
   }
-  // Same effort judgement as agent(). A session naming a target is judged
-  // again once the name resolves.
   assertValidTargetName(values.target);
-  assertEffortValue(values.effort, values.target !== undefined || takesEffortVariants(values.engine));
+  assertEffortValue(values.effort);
   assertPositiveIntegerOption(values, "timeoutMs", MAX_TIMER_DELAY_MS);
   assertPositiveIntegerOption(values, "maxAttempts");
   if (values.stalenessMark !== undefined && typeof values.stalenessMark !== "boolean") {
@@ -284,7 +277,7 @@ export function assertValidFallbackOption(value: unknown): asserts value is Fall
  * call site, a session, an engine's `defaults` block, or a named target's
  * binding: an array of targets, each either a full literal target naming an
  * engine and a model, or a named target, whose binding is judged where the
- * bindings are known. Effort may be canonical or a raw opencode variant.
+ * bindings are known.
  */
 export function assertValidFallbackChain(chain: unknown): asserts chain is FallbackTarget[] | undefined {
   if (chain === undefined) {
@@ -308,7 +301,9 @@ export function assertValidFallbackChain(chain: unknown): asserts chain is Fallb
         );
       }
     }
-    assertValidFallbackEffort(target.effort, target.target === undefined ? target.engine : undefined, index);
+    if (target.effort !== undefined && !isEffortValue(target.effort)) {
+      throw new FallbackTargetRejectedError(`entry ${index} effort must be ${EFFORT_VALUES}, got ${JSON.stringify(target.effort)}`);
+    }
     if (target.target !== undefined) {
       // A target beside a literal engine or model is refused where the
       // file whose binding would supply them can be named (`settleChain`).
@@ -324,13 +319,6 @@ export function assertValidFallbackChain(chain: unknown): asserts chain is Fallb
       throw new FallbackTargetRejectedError(`entry ${index} must name its model: a fallback that inherits an ambient default is a substitution nobody chose`);
     }
   });
-}
-
-export function assertValidFallbackEffort(effort: unknown, engine: unknown, index: number): void {
-  if (effort === undefined || isEffortValue(effort, engine === undefined || takesEffortVariants(engine))) return;
-  throw new FallbackTargetRejectedError(
-    `entry ${index} effort must be one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, got ${JSON.stringify(effort)}`
-  );
 }
 
 export function requireRegisteredOpenCodeModel(
@@ -365,7 +353,7 @@ export function validateEngineDefaults(
   assertValidFallbackOption(defaults.fallback);
   // A bad static declaration fails before the body runs, not at the first
   // paid dispatch.
-  assertEffortValue(defaults.effort, takesEffortVariants(engine));
+  assertEffortValue(defaults.effort);
   if (engine === "zcode" && defaults.model !== undefined) {
     // zcode, not Ensemble, judges whether it lists the model; the spelling
     // that names its provider is Ensemble's to read.

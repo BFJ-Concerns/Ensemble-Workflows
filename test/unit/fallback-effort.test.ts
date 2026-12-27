@@ -77,6 +77,23 @@ function scene(options: Scene) {
     ...(options.map === undefined ? {} : { machineFallback: { chains: options.map, source: "machine.json" } }),
     ...(options.bindings === undefined ? {} : { namedTargets: { bindings: options.bindings, source: "machine.json" } })
   });
+  return { runtime, claude, codex, agy, variants, ...observed(runtime) };
+}
+
+/** One engine that answers, behind an opencode with no allowance left. */
+function answering(engine: "claude" | "codex" | "agy" | "zcode", { bindings, map }: Pick<Scene, "bindings" | "map">) {
+  const answers = new ListingEngine(engine, [answer("done")]);
+  const spent = new ListingEngine("opencode", [notStarted]);
+  const runtime = new EnsembleRuntime({
+    engines: new EngineRegistry([answers, spent]), defaultMaxAttempts: 1,
+    ...(map === undefined ? {} : { machineFallback: { chains: map, source: "machine.json" } }),
+    ...(bindings === undefined ? {} : { namedTargets: { bindings, source: "machine.json" } })
+  });
+  return { runtime, dispatched: () => answers.dispatches.map(({ effort }) => effort), ...observed(runtime) };
+}
+
+/** What a run says of itself: its agent records as they are written, and its events. */
+function observed(runtime: EnsembleRuntime) {
   const records: RuntimeAgentRecord[] = [];
   runtime.setRunRecorder({
     recordAttemptStart: async () => {}, recordAttemptEnd: async () => {},
@@ -84,8 +101,7 @@ function scene(options: Scene) {
   } as unknown as RunRecordWriter);
   const events: RuntimeEvent[] = [];
   runtime.onEvent((event) => { events.push(event); });
-  const paramsOf = (method: string) => events.filter((event) => event.method === method).map(({ params }) => params);
-  return { runtime, claude, codex, agy, variants, records, paramsOf };
+  return { records, paramsOf: (method: string) => events.filter((event) => event.method === method).map(({ params }) => params) };
 }
 
 const opencode = (model: string, effort?: string): FallbackTarget => ({ engine: "opencode", model, ...(effort === undefined ? {} : { effort }) });
@@ -125,6 +141,46 @@ test("an entry that names an effort its model does not take answers at the model
       assert.deepEqual(unhonoured(records.at(-1)), [{ option: "effort", requested: effort, entry: 0, engine: "opencode", model }]);
     } finally { await runtime.close(); }
   }
+});
+
+test("an effort name an engine has no use for is dropped wherever it was given, and the worker answers at the model's default", async () => {
+  const models = { claude: "opus", codex: "gpt-6-luna", agy: "plain", zcode: "z/glm" };
+  for (const [engine, model] of Object.entries(models) as Array<[keyof typeof models, string]>) {
+    const target = { engine, model, effort: "thinking" };
+    const own = { option: "effort", requested: "thinking", entry: -1, engine, model };
+    const chained = { ...own, entry: 0 };
+    const doer: Record<string, NamedTargetBinding> = { doer: { engine, model } };
+    const runs: Array<{ via: string; bindings?: Record<string, NamedTargetBinding>; map?: FallbackMap; expected: typeof own; ask: (runtime: EnsembleRuntime) => Promise<unknown> }> = [
+      { via: "a call", expected: own, ask: (runtime) => runtime.agent("go", target) },
+      { via: "a session", expected: own, ask: (runtime) => runtime.createWorkerSession(target).send("go") },
+      { via: "defaults", expected: own, ask: async (runtime) => (await runWorkflowScript({ filename: "w.js", runtime, log: () => {},
+        source: `export const meta = { name: "w" };\nexport const defaults = ${JSON.stringify({ [engine]: { model, effort: "thinking" } })};\nreturn await agent("go", { engine: "${engine}" });` })) },
+      { via: "a named target", bindings: doer, expected: own, ask: async (runtime) => (await runWorkflowScript({ filename: "w.js", runtime, log: () => {},
+        source: 'export const meta = { name: "w" };\nreturn await agent("go", { target: "doer", effort: "thinking" });' })) },
+      { via: "a chain entry", expected: chained, ask: (runtime) => runtime.agent("go", { engine: "opencode", model: "raw", fallback: [target] }) },
+      { via: "an entry naming a target", bindings: doer, expected: chained,
+        ask: (runtime) => runtime.agent("go", { engine: "opencode", model: "raw", fallback: [{ target: "doer", effort: "thinking" }] }) },
+      { via: "the machine's chain", map: { opencode: [target] }, expected: chained, ask: (runtime) => runtime.agent("go", { engine: "opencode", model: "raw" }) }
+    ];
+    for (const { via, expected, ask, ...machine } of runs) {
+      const { runtime, records, paramsOf, dispatched } = answering(engine, machine);
+      try {
+        await ask(runtime);
+        assert.deepEqual(dispatched(), [undefined], `${engine}, ${via}`);
+        assert.equal(records.at(-1)?.status, "complete", `${engine}, ${via}`);
+        assert.deepEqual(unhonoured(records.at(-1)), [expected], `${engine}, ${via}`);
+        assert.equal(paramsOf("dispatch/optionUnhonoured").length, 1, `${engine}, ${via}`);
+      } finally { await runtime.close(); }
+    }
+  }
+});
+
+test("an effort name that cannot be compared with the machine's bound is refused on the engine the bound names", async () => {
+  const { runtime, codex } = scene({ codex: [answer("unwanted")], effortPolicy: { source: "machine.json", section: { codex: { ceiling: "high" } } } });
+  try {
+    await assert.rejects(runtime.agent("go", { engine: "codex", model: "gpt-6-luna", effort: "thinking" }), InvalidAgentOptionValueError);
+    assert.equal(codex.dispatches.length, 0);
+  } finally { await runtime.close(); }
 });
 
 test("a session's creating turn moves to an entry whose model has no level for its effort", async () => {

@@ -15048,79 +15048,6 @@ function judgeStrip(table, strip) {
   return judged;
 }
 
-// src/engine-capabilities.ts
-var CLAUDE_STRIP_ROUTE = "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
-var ENGINE_SUPPORT = {
-  codex: {
-    strip: {
-      skills: {
-        route: "config",
-        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
-      },
-      agents: {
-        route: "config",
-        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which shows the strip does not hold where a layer that outranks the thread's own settings turns it on"
-      }
-    },
-    lean: { route: "unsupported", detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers" },
-    effortVariants: false
-  },
-  claude: {
-    // The route only: `prepareStrip` settles which tools each dispatch denies.
-    strip: {
-      skills: { route: "config", detail: CLAUDE_STRIP_ROUTE },
-      agents: { route: "config", detail: CLAUDE_STRIP_ROUTE }
-    },
-    lean: {
-      route: "config",
-      detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
-    },
-    effortVariants: false
-  },
-  opencode: {
-    strip: {
-      skills: { route: "config", detail: "opencode's skill permission is denied" },
-      agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
-    },
-    lean: { route: "config", detail: "isolated opencode configuration with provider settings and permissions" },
-    effortVariants: true
-  },
-  agy: {
-    // Both routes are prepared and confirmed per working directory (`prepareStrip`).
-    strip: {
-      skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
-      agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
-    },
-    lean: { route: "unsupported", detail: "no established route withholds agy's user instructions, skills and MCP servers from one session" },
-    effortVariants: false
-  },
-  zcode: {
-    strip: {
-      skills: { route: "config", detail: "zcode --disallowed-tools Skill withholds the skill tool from the model for the run" },
-      agents: {
-        route: "config",
-        detail: "zcode --disallowed-tools Agent CreateWorkflow withholds the subagent and dynamic-workflow tools from the model for the run"
-      }
-    },
-    lean: { route: "unsupported", detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers" },
-    effortVariants: false
-  }
-};
-function takesEffortVariants(engine) {
-  return typeof engine === "string" && Object.hasOwn(ENGINE_SUPPORT, engine) && ENGINE_SUPPORT[engine].effortVariants;
-}
-function engineSupportRows() {
-  const row = (option, has) => ({
-    option,
-    supported: Object.fromEntries(Object.entries(ENGINE_SUPPORT).map(([engine, support]) => [engine, has(support)]))
-  });
-  return [
-    ...STRIPPABLE_CAPABILITIES.map((capability) => row(`strip ${capability}`, ({ strip }) => strip[capability].route !== "unsupported")),
-    row("lean", ({ lean }) => lean.route !== "unsupported"),
-    row("effort variants", ({ effortVariants }) => effortVariants)
-  ];
-}
-
 // src/opencode-model-registry.ts
 var StaticOpenCodeModelRegistry = class {
   #models = /* @__PURE__ */ new Map();
@@ -15164,16 +15091,13 @@ function parseZCodeModel(spelling) {
 
 // src/engine-option-validation.ts
 var MAX_TIMER_DELAY_MS = 2147483647;
-function isEffortValue(effort, variants) {
-  return isCanonicalEffort(effort) || variants && typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra";
+var EFFORT_VALUES = `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, or a model's own name for an effort`;
+function isEffortValue(effort) {
+  return isCanonicalEffort(effort) || typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra";
 }
-function assertEffortValue(effort, variants) {
-  if (effort !== void 0 && !isEffortValue(effort, variants)) {
-    throw new InvalidAgentOptionValueError(
-      "effort",
-      effort,
-      `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")} (the canonical effort vocabulary)`
-    );
+function assertEffortValue(effort) {
+  if (effort !== void 0 && !isEffortValue(effort)) {
+    throw new InvalidAgentOptionValueError("effort", effort, EFFORT_VALUES);
   }
 }
 var AGENT_OPTION_KEYS = Object.keys({
@@ -15257,10 +15181,10 @@ function assertValidAgentOptions(options) {
   if (target !== unreadable2) {
     collect(() => assertValidTargetName(target));
   }
-  const engine = read("engine", "an engine name");
-  const effort = read("effort", `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`);
+  read("engine", "an engine name");
+  const effort = read("effort", EFFORT_VALUES);
   if (effort !== unreadable2) {
-    collect(() => assertEffortValue(effort, engine === unreadable2 || target !== void 0 || takesEffortVariants(engine)));
+    collect(() => assertEffortValue(effort));
   }
   for (const key of ["timeoutMs", "maxAttempts"]) {
     const value = read(key, "a positive integer");
@@ -15331,7 +15255,7 @@ function assertValidWorkerSessionOptions(options) {
     throw new InvalidAgentOptionValueError("isolation", values.isolation, 'exactly "worktree"');
   }
   assertValidTargetName(values.target);
-  assertEffortValue(values.effort, values.target !== void 0 || takesEffortVariants(values.engine));
+  assertEffortValue(values.effort);
   assertPositiveIntegerOption(values, "timeoutMs", MAX_TIMER_DELAY_MS);
   assertPositiveIntegerOption(values, "maxAttempts");
   if (values.stalenessMark !== void 0 && typeof values.stalenessMark !== "boolean") {
@@ -15387,7 +15311,9 @@ function assertValidFallbackChain(chain) {
         );
       }
     }
-    assertValidFallbackEffort(target.effort, target.target === void 0 ? target.engine : void 0, index);
+    if (target.effort !== void 0 && !isEffortValue(target.effort)) {
+      throw new FallbackTargetRejectedError(`entry ${index} effort must be ${EFFORT_VALUES}, got ${JSON.stringify(target.effort)}`);
+    }
     if (target.target !== void 0) {
       if (typeof target.target !== "string" || target.target.trim().length === 0) {
         throw new FallbackTargetRejectedError(`entry ${index} target must be a non-empty string naming a target the machine configuration binds`);
@@ -15401,12 +15327,6 @@ function assertValidFallbackChain(chain) {
       throw new FallbackTargetRejectedError(`entry ${index} must name its model: a fallback that inherits an ambient default is a substitution nobody chose`);
     }
   });
-}
-function assertValidFallbackEffort(effort, engine, index) {
-  if (effort === void 0 || isEffortValue(effort, engine === void 0 || takesEffortVariants(engine))) return;
-  throw new FallbackTargetRejectedError(
-    `entry ${index} effort must be one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, got ${JSON.stringify(effort)}`
-  );
 }
 function requireRegisteredOpenCodeModel(model, registry = defaultOpenCodeModelRegistry) {
   const registered = registry.get(model);
@@ -15425,7 +15345,7 @@ function assertDeclaredOpenCodeVariant(model, effort) {
 }
 function validateEngineDefaults(engine, defaults, openCodeModelRegistry = defaultOpenCodeModelRegistry) {
   assertValidFallbackOption(defaults.fallback);
-  assertEffortValue(defaults.effort, takesEffortVariants(engine));
+  assertEffortValue(defaults.effort);
   if (engine === "zcode" && defaults.model !== void 0) {
     parseZCodeModel(defaults.model);
   }
@@ -16553,15 +16473,8 @@ function validateConfiguredChain(chain, targets, configFile, key) {
         `entry ${index} names target ${JSON.stringify(entry.target)} beside a literal engine or model; an entry names one or the other`
       );
     }
-    const named = isObject(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : void 0;
-    if (named === void 0) {
+    if (!isObject(targets) || !Object.hasOwn(targets, entry.target)) {
       throw fileValueError(configFile, key, `entry ${index} names target ${JSON.stringify(entry.target)}, which this file does not bind`);
-    }
-    try {
-      if (isObject(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
-    } catch (error) {
-      if (error instanceof AgentOptionRejectedError) throw fileValueError(configFile, key, error.message);
-      throw error;
     }
   }
 }
@@ -18969,6 +18882,76 @@ function withRemapFallback(options, select) {
 }
 function remapFallbackFor(options, engine) {
   return fallbackDefaults.get(options)?.(engine);
+}
+
+// src/engine-capabilities.ts
+var CLAUDE_STRIP_ROUTE = "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
+var ENGINE_SUPPORT = {
+  codex: {
+    strip: {
+      skills: {
+        route: "config",
+        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
+      },
+      agents: {
+        route: "config",
+        detail: "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which shows the strip does not hold where a layer that outranks the thread's own settings turns it on"
+      }
+    },
+    lean: { route: "unsupported", detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers" },
+    effortVariants: false
+  },
+  claude: {
+    // The route only: `prepareStrip` settles which tools each dispatch denies.
+    strip: {
+      skills: { route: "config", detail: CLAUDE_STRIP_ROUTE },
+      agents: { route: "config", detail: CLAUDE_STRIP_ROUTE }
+    },
+    lean: {
+      route: "config",
+      detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
+    },
+    effortVariants: false
+  },
+  opencode: {
+    strip: {
+      skills: { route: "config", detail: "opencode's skill permission is denied" },
+      agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
+    },
+    lean: { route: "config", detail: "isolated opencode configuration with provider settings and permissions" },
+    effortVariants: true
+  },
+  agy: {
+    // Both routes are prepared and confirmed per working directory (`prepareStrip`).
+    strip: {
+      skills: { route: "config", detail: "agy skills.json excluding every skill agy lists" },
+      agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
+    },
+    lean: { route: "unsupported", detail: "no established route withholds agy's user instructions, skills and MCP servers from one session" },
+    effortVariants: false
+  },
+  zcode: {
+    strip: {
+      skills: { route: "config", detail: "zcode --disallowed-tools Skill withholds the skill tool from the model for the run" },
+      agents: {
+        route: "config",
+        detail: "zcode --disallowed-tools Agent CreateWorkflow withholds the subagent and dynamic-workflow tools from the model for the run"
+      }
+    },
+    lean: { route: "unsupported", detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers" },
+    effortVariants: false
+  }
+};
+function engineSupportRows() {
+  const row = (option, has) => ({
+    option,
+    supported: Object.fromEntries(Object.entries(ENGINE_SUPPORT).map(([engine, support]) => [engine, has(support)]))
+  });
+  return [
+    ...STRIPPABLE_CAPABILITIES.map((capability) => row(`strip ${capability}`, ({ strip }) => strip[capability].route !== "unsupported")),
+    row("lean", ({ lean }) => lean.route !== "unsupported"),
+    row("effort variants", ({ effortVariants }) => effortVariants)
+  ];
 }
 
 // src/ignored-hangup.ts
@@ -21754,7 +21737,6 @@ function settleChain(targets, chain, passed) {
       );
     }
     const binding = bindingFor(targets, entry.target, `fallback entry ${index}: `);
-    assertValidFallbackEffort(entry.effort, binding.engine, index);
     return {
       engine: binding.engine,
       model: binding.model ?? declaredModelFor(passed, binding.engine),
@@ -37627,7 +37609,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** Why `effort` is no name `model` takes, or null where it is one: a canonical level, which the model's served levels judge, or a variant it declares. */
   #undeclaredVariant(engine, model, effort) {
     if (isCanonicalEffort(effort)) return null;
-    if (!takesEffortVariants(engine.name)) return `${engine.name} takes no effort but Ensemble's own levels`;
+    if (!ENGINE_SUPPORT[engine.name].effortVariants) return `${engine.name} takes only ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`;
     if (!(engine instanceof OpenCodeEngineAdapter)) return null;
     const variants = (model === void 0 ? void 0 : engine.modelRegistry.get(model))?.variants ?? [];
     if (variants.includes(effort)) return null;

@@ -442,13 +442,14 @@ test("a task led by a skill invocation opens the dispatch message, its contract 
   );
 });
 
-test("a statically declared out-of-domain effort fails before the body runs", () => {
-  // The defaults validator judges the canonical vocabulary — a bad
-  // static declaration must not first fail at the first paid dispatch,
-  // potentially after phases on other engines. Claude and Codex share the
-  // one canonical set; the whole set is valid on both, clamping aside.
-  assert.throws(() => validateEngineDefaults("claude", { effort: "extreme" }), InvalidAgentOptionValueError);
-  assert.throws(() => validateEngineDefaults("codex", { effort: "extreme" }), InvalidAgentOptionValueError);
+test("a statically declared effort that is wrong on every engine fails before the body runs", () => {
+  // A bad static declaration must not first fail at the first paid
+  // dispatch, potentially after phases on other engines.
+  for (const engine of ["claude", "codex", "opencode", "agy", "zcode"] as const) {
+    for (const effort of ["ultra", " ", 3 as unknown as string]) {
+      assert.throws(() => validateEngineDefaults(engine, { effort }), InvalidAgentOptionValueError, `${engine} ${effort}`);
+    }
+  }
   assert.doesNotThrow(() => validateEngineDefaults("claude", { effort: "medium" }));
   assert.doesNotThrow(() => validateEngineDefaults("claude", { effort: "xhigh" }));
   assert.doesNotThrow(() => validateEngineDefaults("codex", { effort: "xhigh" }));

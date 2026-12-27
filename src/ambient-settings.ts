@@ -12,7 +12,7 @@ import {
   defaultZCodeConcurrency
 } from "./concurrency-defaults.js";
 
-import { assertValidFallbackChain, assertValidFallbackEffort } from "./engine-option-validation.js";
+import { assertValidFallbackChain } from "./engine-option-validation.js";
 import { AgentOptionRejectedError } from "./errors.js";
 import { HOLD_SCOPE_ENV } from "./holds.js";
 import { createOpenCodeModelRegistry } from "./opencode-model-registry.js";
@@ -618,15 +618,8 @@ function validateConfiguredChain(chain: unknown, targets: unknown, configFile: s
       throw fileValueError(configFile, key,
         `entry ${index} names target ${JSON.stringify(entry.target)} beside a literal engine or model; an entry names one or the other`);
     }
-    const named = isObject(targets) && Object.hasOwn(targets, entry.target) ? targets[entry.target] : undefined;
-    if (named === undefined) {
+    if (!isObject(targets) || !Object.hasOwn(targets, entry.target)) {
       throw fileValueError(configFile, key, `entry ${index} names target ${JSON.stringify(entry.target)}, which this file does not bind`);
-    }
-    try {
-      if (isObject(named)) assertValidFallbackEffort(entry.effort, named.engine, index);
-    } catch (error) {
-      if (error instanceof AgentOptionRejectedError) throw fileValueError(configFile, key, error.message);
-      throw error;
     }
   }
 }

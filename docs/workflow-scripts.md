@@ -573,7 +573,7 @@ engine, throws before any worker spawns.
 | `engine` | Engine to run on |
 | `target` | A named target the machine configuration binds, in place of `engine` and `model` (see [Named targets](#named-targets)) |
 | `model` | Model to run (see per-engine notes below) |
-| `effort` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `effort` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`, or on opencode a variant the model declares. One the engine or model does not take is [dropped](#unsupported-options) |
 | `schema` | JSON Schema the answer must satisfy |
 | `fallback` | Ordered chain of `{ engine, model, effort? }` or `{ target, effort? }` targets, or `false` to disable fallback (see [Fallback chains](#fallback-chains)) |
 | `cwd` | Worker working directory; must exist. Defaults to the run's working directory |
@@ -723,9 +723,9 @@ turn, except on opencode, where the turn goes on without it.
 
 These are still refused before a worker spawns:
 
-- a value that is wrong on every engine: an unknown option, an `effort`
-  that is no canonical level where the call's own engine takes no variants,
-  `ultra`, a `strip` of an unknown capability, a `lean` that is not a boolean;
+- a value that is wrong on every engine: an unknown option, an `effort` of
+  `ultra`, a blank one or one that is not a string, a `strip` of an unknown
+  capability, a `lean` that is not a boolean;
 - a missing or unknown engine, a model the engine requires and was not given
   or does not have declared, and a fallback chain that is malformed or names
   an engine the run lacks;
@@ -1510,9 +1510,11 @@ running, and that the new turn has the same limit, which the message gives.
 Ensemble ends a Codex, agy or zcode turn at the limit. On Claude it only stops
 waiting, so the message can reach the worker while it is still at work.
 
-An opencode model absent from the machine registry, a missing model, or an
-unsupported registry variant is refused before worker admission: the call
-throws, leaves no agent record, and adds nothing to the worker tally.
+An opencode model absent from the machine registry, or a missing model, is
+refused before worker admission: the call throws, leaves no agent record, and
+adds nothing to the worker tally. An effort the registry does not declare for
+the model stops nothing: the worker runs at the model's default (see
+[Unsupported options](#unsupported-options)).
 
 Missing or rejected credentials advance the chain if an entry remains. If
 agy refuses to open a session because it is signed out and the chain is

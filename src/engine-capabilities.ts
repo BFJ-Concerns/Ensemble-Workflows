@@ -10,9 +10,8 @@ export interface EngineSupport {
   lean: LeanStartSupport;
   /**
    * Whether the engine takes a model's own effort names beside the canonical
-   * levels. On an engine that does not, such a name is an invalid value where
-   * the call gives it that engine, and an effort the engine cannot honour
-   * where a remap or a fallback step brought it there.
+   * levels. A worker on an engine that does not runs at its model's default
+   * when it is asked for one.
    */
   effortVariants: boolean;
 }
@@ -89,11 +88,6 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
     effortVariants: false
   }
 };
-
-/** Whether `engine` is given a model's own effort names; false for a name that is no shipped engine's. */
-export function takesEffortVariants(engine: unknown): boolean {
-  return typeof engine === "string" && Object.hasOwn(ENGINE_SUPPORT, engine) && ENGINE_SUPPORT[engine as EngineName].effortVariants;
-}
 
 /**
  * One option a call asked for that a target it was dispatched to ran

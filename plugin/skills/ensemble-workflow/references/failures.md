@@ -34,13 +34,8 @@ code 0, however many workers failed. Report the count in the return value.
 the script was written or in the machine it runs on, and they throw so that
 neither can pass unnoticed:
 
-- an unrecognised option, an invalid option value, or an option the named
-  engine cannot honour (`lean` on `codex`);
-- a `strip` or `lean` the engine could not arrange on this machine
-  (`CapabilityStripUnsupportedError`, `LeanStartUnsupportedError`). The
-  refusal says what stood in the way. For `opencode`, where the cause can
-  be opencode's own commands failing, read its `strip` and `lean` entries
-  in [engines.md](engines.md) before acting on the refusal's advice;
+- an unrecognised option or an invalid option value. An option the engine
+  cannot honour (`lean` on `codex`) throws nothing: the worker runs without it;
 - no `engine` and no `target`, an unknown engine, a `target` the machine
   does not bind, or a `target` beside an `engine` or `model`;
 - an `opencode` or `zcode` call with no model, or an `opencode` model the
@@ -81,8 +76,8 @@ Every failed attempt is classified from the engine's own diagnostic.
 | output | An empty, unparseable or off-schema answer, or a turn that streamed only whitespace for two minutes | Retries on the same target, telling the worker what was wrong |
 | unclassified | Everything else: a deadline, a schema Codex rejected, a request the provider rejected, a bad model name, a diagnostic no rule recognised | Retries on the same target, and leaves any fallback chain unconsulted |
 
-Only an availability failure, or an entry that cannot run at its effort, moves
-a call down its fallback chain. A bad
+Only an availability failure, or an entry whose effort the machine's bounds
+rule out, moves a call down its fallback chain. A bad
 answer is evidence about the prompt as much as about the model, so it is
 never passed down the chain.
 
@@ -95,7 +90,10 @@ unclassified instead, except under a 503 or 529 on `claude`.
 These settle a call at once, with no retry:
 
 - Codex rejected the output schema.
-- The provider rejected the reasoning level (`effort-rejected`).
+- The provider rejected the reasoning level (`effort-rejected`) on a
+  session's later turn, or where the machine bounds the model's effort.
+  Anywhere else the call goes on at the model's default, at no cost in
+  attempts.
 - A session's worker is gone (`session-lost`).
 - A Claude prompt opened with a `/name` command that runs no skill
   (`claude-command-not-skill`).

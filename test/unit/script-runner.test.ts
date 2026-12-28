@@ -39,12 +39,12 @@ test("pre-spawn validation errors pass through combinators and real agent() call
   const validationRuntime = new EnsembleRuntime({ transport: {} as never, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 1 });
   const fixture = (body: string) => runWorkflowScript({ filename: "validation.js", runtime: validationRuntime, log: () => {}, source: `export const meta = { name: "validation" };\n${body}` });
   await assert.rejects(
-    fixture('return await parallel([() => agent("go", { engine: "codex", mystery: true, identity: "yes", effort: "extreme" })]);'),
+    fixture('return await parallel([() => agent("go", { engine: "codex", mystery: true, identity: "yes", effort: "ultra" })]);'),
     (error: unknown) => {
       assert.ok(error instanceof InvalidAgentOptionsError);
       assert.match(error.message, /Unrecognised agent\(\) option "mystery"/);
       assert.match(error.message, /Invalid agent\(\) option "identity" value "yes"/);
-      assert.match(error.message, /Invalid agent\(\) option "effort" value "extreme"/);
+      assert.match(error.message, /Invalid agent\(\) option "effort" value "ultra"/);
       return true;
     }
   );

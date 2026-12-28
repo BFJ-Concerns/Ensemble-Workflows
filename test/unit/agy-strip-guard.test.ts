@@ -64,7 +64,7 @@ test("a check that outlasts its turn tells the next turn nothing", async () => {
     guard.watch(second);
     guard.sending(OWN);
     cancelled.abort();
-    if (fails) look.reject(new CapabilityStripUnsupportedError("agy", "skills", "pinned")); else look.resolve(null);
+    if (fails) look.reject(new CapabilityStripUnsupportedError("agy", ["skills"], "pinned")); else look.resolve(null);
     assert.equal(await late, false);
     assert.deepEqual([first.news, second.news], [["start"], []]);
     assert.equal(guard.leftStopped, false);
@@ -81,7 +81,7 @@ test("a look that fails after its turn has ended, before the hook is seen to go,
   const late = call(OWN, 1);
   guard.watch(second);
   guard.sending(OWN);
-  look.reject(new CapabilityStripUnsupportedError("agy", "skills", "pinned"));
+  look.reject(new CapabilityStripUnsupportedError("agy", ["skills"], "pinned"));
   assert.equal(await late, false);
   assert.deepEqual([first.news, second.news], [["start"], []]);
 });

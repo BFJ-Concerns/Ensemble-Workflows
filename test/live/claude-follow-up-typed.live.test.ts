@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { parseTranscriptText } from "../../src/claude-transcript.js";
+import { readClaudeCallTranscript, type ClaudeTranscriptReference } from "./claude-transcript-path.js";
 import { findOnlyFile } from "../integration/estate-process.js";
 import {
   TYPED_FOLLOW_UP_OPENING_PROMPT,
@@ -23,7 +24,7 @@ const bundle = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mj
 interface AgentRecord {
   status: string;
   session: { id: number; turn: number };
-  transcripts: Array<{ path: string; source: string; session_id: string }>;
+  transcripts: Array<ClaudeTranscriptReference & { source: string; session_id: string }>;
 }
 
 // The public session journey uses the shared daemon, touches only its own
@@ -72,6 +73,7 @@ test("built Claude follow-ups arrive typed, exact and expanded through the promp
     assert.equal(new Set(records.map((record) => record.session.id)).size, 1);
     assert.equal(new Set(records.flatMap((record) => record.transcripts.map((ref) => ref.session_id))).size, 1);
 
+    const parts = await Promise.all(records.map(record => readClaudeCallTranscript(archive, record.transcripts)));
     for (const [index, marker, prompt, kind] of [
       [1, commandMarker, command, "command"],
       [2, plainMarker, plain, "plain"],
@@ -80,7 +82,7 @@ test("built Claude follow-ups arrive typed, exact and expanded through the promp
       const reference = records[index]?.transcripts[0];
       assert.ok(reference, "turn has no native transcript");
       assert.equal(reference.source, "claude-session-jsonl");
-      const entries = parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8"));
+      const entries = parseTranscriptText(Buffer.concat(parts.slice(0, index + 1)).toString("utf8"));
       // Claude writes typed input as string-content user rows and skill
       // expansion as text blocks. Count every input, including fragments
       // without our marker, rather than trusting the runtime's turn count.

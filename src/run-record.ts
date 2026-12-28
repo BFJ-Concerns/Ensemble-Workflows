@@ -7,7 +7,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
-import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
+import type { CompactionSettings, CompactionTrigger } from "./compaction.js";
 import type {
   BackgroundTaskWait,
   ContextOccupancy,
@@ -42,6 +42,8 @@ import { withoutRunScopedVariables, type Resolved } from "./ambient-settings.js"
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { OwnerGoneReason, ProcessOwnerRecord } from "./process-owner-evidence.js";
 import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
+import type { UnhonouredOption } from "./engine-capabilities.js";
+import type { LeanStartSupport } from "./lean-start.js";
 import type { AppServerDiagnostic } from "./errors.js";
 import type { FailureClassification } from "./failure-classification.js";
 import type { DispatchRemapEvidence } from "./dispatch-remap.js";
@@ -51,14 +53,14 @@ import type { NamedTargetResolution, NamedTargets } from "./named-targets.js";
 import type { UsageSummary } from "./usage-summary.js";
 import type { RunWorktree, WorktreeAttempt, WorktreeState } from "./worktree-isolation.js";
 
-/**
- * Run-record documents share a versioned vocabulary. An agent record's
- * `worktree.branch` names the branch checked out when the worktree was
- * finalised, `null` where HEAD was detached. Readers must check this
- * version before interpreting the documents; abandonment reconciles only
- * this version.
- */
-const SCHEMA_VERSION = 7;
+/** A Claude transcript now holds the bytes added since the previous capture. */
+const SCHEMA_VERSION = 8;
+
+/** Version 7 has the same live evidence and accounting, but copies the whole file. */
+function canReconcile(version: unknown): boolean {
+  return version === 7 || version === SCHEMA_VERSION;
+}
+
 const MANIFEST_PATH = "manifest.json";
 
 /**
@@ -307,6 +309,8 @@ export interface LiveAttemptRecord {
    * the engine holds (`LIVE_TRANSCRIPTS`).
    */
   transcript: string | null;
+  /** Already archived from this live file. A sweep verifies this prefix before skipping it. */
+  transcript_prefix?: { bytes: number; sha256: string; session_id: string | null };
   target: { engine: EngineName; model: string | null };
   named_target: string | null;
   remap?: DispatchRemapEvidence;
@@ -410,7 +414,7 @@ export interface RuntimeAgentRecord {
    * why none did; see {@link FallbackSource}. Written on every record.
    */
   fallbackSource: FallbackSource;
-  /** Entries of a chain from the machine's configuration that this call's effort ruled out; absent where there were none. */
+  /** Entries of the chain that the machine's effort bounds ruled out for this call; absent where there were none. */
   fallbackLeftOut?: FallbackEntryLeftOut[];
   /**
    * The named target the call asked for, beside what it resolved to: the
@@ -472,9 +476,9 @@ export interface RuntimeAgentRecord {
    * The call's effective capability strip: the requested names and the
    * per-capability route each resolved to on the dispatching engine's table
    * (`config` = stripped through engine configuration, `absent` = the
-   * capability does not exist on that engine's tool surface). Null when
-   * nothing was stripped — the archive then shows the worker kept its
-   * engine's default tool surface.
+   * capability does not exist on that engine's tool surface). A capability
+   * with no route is one the worker kept: `unhonouredOptions` says why. Null
+   * when no strip was requested.
    */
   strip: {
     requested: StrippableCapability[];
@@ -482,10 +486,17 @@ export interface RuntimeAgentRecord {
   } | null;
   /**
    * The call's lean start, where one was requested: the route the
-   * dispatching engine used and its configuration mechanism. Null when no
-   * lean start was requested.
+   * dispatching engine used and its configuration mechanism, or
+   * `unsupported` and why where the worker was not lean. Null when no lean
+   * start was requested.
    */
-  lean: { requested: true; route: "config"; detail: string } | null;
+  lean: ({ requested: true } & LeanStartSupport) | null;
+  /**
+   * The options a target of this call ran without, in the order they were
+   * found; absent where every one was honoured. A held session's later
+   * turns repeat what the target serving the session runs without.
+   */
+  unhonouredOptions?: UnhonouredOption[];
   /**
    * The multi-turn worker session this record is one turn of: the
    * run-scoped session ordinal and this record's 1-based turn number within
@@ -505,11 +516,11 @@ export interface RuntimeAgentRecord {
     compaction?: { focus: string | null };
   } | null;
   /**
-   * The session's compaction settings as the script gave them, beside those
-   * the engine is not applying and why. Null where the session set none, and
-   * for a one-shot call.
+   * The session's compaction settings as the script gave them; one its
+   * engine is not applying is in `unhonouredOptions`. Null where the session
+   * set none, and for a one-shot call.
    */
-  compaction: SessionCompaction | null;
+  compaction: CompactionSettings | null;
   /**
    * How full the worker's context was when its engine last told, during this
    * call or turn: `window` is null where the engine does not tell its size,
@@ -651,7 +662,7 @@ interface AbandonmentRecord {
 }
 
 interface Manifest {
-  schema_version: 7;
+  schema_version: typeof SCHEMA_VERSION;
   kind: "run_manifest";
   run_id: string;
   run_uuid: string;
@@ -800,10 +811,8 @@ interface HoldEventEntry {
  * (`EngineSessionObserver.onLost`). A session the script closed, or the
  * run's ending closed, records nothing. `compacted`: the engine replaced
  * the held conversation with a summary, by itself or as the script asked.
- * `compaction-unavailable`: something the script asked of compaction is not
- * done for the session, which carries on without it.
  */
-type SessionEventKind = "lost" | "compacted" | "compaction-unavailable";
+type SessionEventKind = "lost" | "compacted";
 
 interface SessionEventEntry {
   /** The run-scoped session ordinal: `session.id` on each of its turns' agent records. */
@@ -827,20 +836,13 @@ interface SessionEventEntry {
   /** On `compacted`: how full the context was before it and after, each null where the engine did not tell. */
   tokens_before?: number | null;
   tokens_after?: number | null;
-  /** On `compaction-unavailable`: what is not done. */
-  setting?: string;
   at: string;
 }
-
-
-/** The parts of compaction a script can ask for, as the record names them. */
-const COMPACTION_CONTROL_NAMES: Record<CompactionControl, string> = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };
 
 /** One session lifecycle event, as the runtime hands it to `recordSessionEvent`. */
 export type SessionEventRecord = SessionEventFields & (
   | { event: "lost" }
   | { event: "compacted"; trigger: CompactionTrigger; tokensBefore: number | null; tokensAfter: number | null }
-  | { event: "compaction-unavailable"; control: CompactionControl }
 );
 
 interface SessionEventFields {
@@ -894,6 +896,8 @@ export interface WorkflowInvocationRecord {
 /** One entry of an agent record's `transcripts`. */
 interface TranscriptReference {
   attempt: number;
+  /** Byte position in the native file at which this copy begins. */
+  start_byte?: number;
   path: string;
   format: "jsonl" | "text";
   source: string;
@@ -928,6 +932,8 @@ export class RunRecordWriter {
   #liveTranscripts = new Map<string, { path: string; source: string }>();
   /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
   #transcriptRefs = new Map<string, TranscriptReference[]>();
+  /** Last successful copy per held session. Keep the running digest, never the conversation. */
+  #sessionTranscripts = new Map<number, { path: string; sessionId: string | null; bytes: number; hash: Hash }>();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = new Map<string, { hash: Hash; size: number }>();
 
@@ -1211,7 +1217,6 @@ export class RunRecordWriter {
       turn_in_flight: event.turnInFlight,
       reason: event.reason,
       ...(event.event === "compacted" ? { trigger: event.trigger, tokens_before: event.tokensBefore, tokens_after: event.tokensAfter } : {}),
-      ...(event.event === "compaction-unavailable" ? { setting: COMPACTION_CONTROL_NAMES[event.control] } : {}),
       at: new Date(event.observedAt).toISOString()
     };
     await this.#serialise(async () => {
@@ -1312,6 +1317,13 @@ export class RunRecordWriter {
       if (current?.attempt !== attempt) return;
       await stat(transcriptPath);
       current.transcript = transcriptPath;
+      const session = this.#agents.get(id)?.session;
+      const prior = session && this.#sessionTranscripts.get(session.id);
+      if (prior?.path === transcriptPath) {
+        current.transcript_prefix = { bytes: prior.bytes, sha256: prior.hash.copy().digest("hex"), session_id: prior.sessionId };
+      } else {
+        delete current.transcript_prefix;
+      }
       await this.#publishCurrentAttempt(id);
     });
   }
@@ -1530,11 +1542,11 @@ export class RunRecordWriter {
       schema: record.schema,
       strip: record.strip,
       lean: record.lean,
+      ...(record.unhonouredOptions === undefined ? {} : { unhonoured_options: record.unhonouredOptions }),
       session: record.session,
       compaction: record.compaction === null ? null : {
-        at_tokens: record.compaction.settings.atTokens ?? null,
-        prompt: record.compaction.settings.prompt ?? null,
-        unavailable: Object.entries(record.compaction.unavailable).map(([control, reason]) => ({ setting: COMPACTION_CONTROL_NAMES[control as CompactionControl], reason }))
+        at_tokens: record.compaction.atTokens ?? null,
+        prompt: record.compaction.prompt ?? null
       },
       context: record.context,
       transcript_capture: record.transcriptCapture,
@@ -1620,13 +1632,15 @@ export class RunRecordWriter {
       if (content === "") continue;
       index += 1;
       const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
-      if (content === null) {
-        const earlier = archived.find((ref) => ref.path === relativePath);
+      const earlier = archived.find((ref) => ref.path === relativePath);
+      // A retry of the publication can still carry content for a copy already made.
+      if (content === null || earlier?.start_byte !== undefined) {
         if (earlier !== undefined) refs.push(earlier);
         continue;
       }
+      let start: number | undefined;
       if (typeof content !== "string") {
-        await this.#copyIn(relativePath, content);
+        start = await this.#copyIn(id, relativePath, content, sessionId ?? null);
       } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
         await this.#trackFile(relativePath);
       } else {
@@ -1639,7 +1653,8 @@ export class RunRecordWriter {
         source,
         partial: partial === true,
         thread_id: threadId ?? null,
-        session_id: sessionId ?? null
+        session_id: sessionId ?? null,
+        ...(start === undefined ? {} : { start_byte: start })
       });
     }
     // The attempt ended with no artefact where its live transcript grew:
@@ -1669,10 +1684,16 @@ export class RunRecordWriter {
       (await stat(path.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
   }
 
-  /** Copy a stretch of a file from outside the archive into it. */
-  async #copyIn(relativePath: string, { path: source, bytes }: TranscriptExtent): Promise<void> {
-    const copy = await copyFileStart(source, path.join(this.archiveDir, relativePath), bytes);
-    this.#files.set(relativePath, { path: relativePath, ...copy });
+  /** Advance only after the copy lands. A rewrite starts another sequence at byte zero. */
+  async #copyIn(id: number, relativePath: string, extent: TranscriptExtent, sessionId: string | null): Promise<number> {
+    const session = this.#agents.get(id)?.session;
+    const prior = session && this.#sessionTranscripts.get(session.id);
+    const prefix = prior?.sessionId === sessionId && prior.bytes <= extent.bytes ? prior : undefined;
+    const destination = path.join(this.archiveDir, relativePath);
+    const { start, hash, file } = await copyTranscript(extent, destination, prefix);
+    this.#files.set(relativePath, { path: relativePath, ...file });
+    if (session) this.#sessionTranscripts.set(session.id, { path: extent.path, sessionId, bytes: extent.bytes, hash });
+    return start;
   }
 
   async finish(options: RunRecordFinishOptions): Promise<void> {
@@ -1952,7 +1973,7 @@ export interface ReapAbandonedRunsOptions {
  * still-`in-progress` agent records to `abandoned` with the same
  * abandonment provenance, because a dispatch-time agent record frozen at
  * `in-progress` would otherwise read to a consumer as a run still going.
- * For records of this writer's schema version it also reconciles each one
+ * For records since version 7 it also reconciles each one
  * from the evidence its writer persisted (`reconcileAbandonedAgentRecord`)
  * and recomputes the manifest's `cost_rollup` from the reconciled records
  * (`rollupViewOfArchivedRecord`), so the attempt that demonstrably ran is
@@ -1982,80 +2003,97 @@ export async function reapAbandonedRuns(options: ReapAbandonedRunsOptions): Prom
       continue;
     }
     try {
-      const manifestPath = path.join(options.namespaceDir, entry.name, MANIFEST_PATH);
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        status?: unknown;
-        owner?: unknown;
-      };
-      if (manifest.status !== "in-progress") {
-        continue;
+      const runDir = path.join(options.namespaceDir, entry.name);
+      if (await abandonDeadRun(runDir, { procDir, host, observer: options.observer })) {
+        reaped.push(entry.name);
       }
-      const reason = await judgeOwnerGone(manifest.owner, procDir, host);
-      if (reason === null) {
-        continue;
-      }
-      // Judge first, then rewrite a FRESH read — never the snapshot the
-      // judgement was made from, which may predate the owner's own final
-      // flush. For an owner-bearing manifest this ordering closes the race
-      // outright: the owner was observed dead before this read, so every
-      // write that process ever made is visible here, and a finish() that
-      // landed shows terminal below and is skipped. For a no-owner
-      // manifest no such ordering exists — a residual window between this
-      // read and the rename remains, confined to a pre-owner-recording
-      // writer still running mid-upgrade, accepted as transition-era cost.
-      const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        schema_version?: unknown;
-        status?: unknown;
-        abandonment?: AbandonmentRecord;
-        cost_rollup?: CostRollup;
-        files?: FileEntry[];
-        integrity?: { manifest_sha256?: string | null } | null;
-      };
-      if (fresh.status !== "in-progress") {
-        continue;
-      }
-      const abandonment: AbandonmentRecord = {
-        observed_at: new Date().toISOString(),
-        reason,
-        observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
-      };
-      // Agent records first, manifest last: the manifest's files table
-      // carries each agent.json's size and digest from the dead writer's
-      // own tracking, so the one manifest write below must also carry the
-      // rewritten records' refreshed entries or a reaped archive stops
-      // verifying. A reaper dying between the two writes leaves the
-      // manifest `in-progress` and the next sweep re-runs both —
-      // resolution is idempotent (already-abandoned attempts are not added twice).
-      const rewritten = await resolveAbandonedAgentRecords(path.join(options.namespaceDir, entry.name), abandonment);
-      if (Array.isArray(fresh.files)) {
-        const files = new Map(fresh.files.map((file) => [file.path, file]));
-        for (const [relativePath, update] of rewritten) {
-          files.set(relativePath, { path: relativePath, ...update });
-        }
-        fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
-      }
-      if (fresh.schema_version === SCHEMA_VERSION) {
-        const rollup = await abandonedCostRollup(path.join(options.namespaceDir, entry.name));
-        if (rollup !== null) fresh.cost_rollup = rollup;
-      }
-      fresh.status = "abandoned";
-      fresh.abandonment = abandonment;
-      // The reaper changes an attested manifest itself, so renew its
-      // self-attestation just as the writer does: null its field, hash the
-      // canonical form, then let the standalone helper atomically replace it.
-      // Pre-attestation manifests have no self-digest to renew, but remain
-      // eligible for the established reap route.
-      if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
-        fresh.integrity.manifest_sha256 = null;
-        fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
-      }
-      await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
-      reaped.push(entry.name);
     } catch {
       // One unreadable or unwritable sibling must not end the sweep.
     }
   }
   return reaped;
+}
+
+/**
+ * Rewrites one run's `in-progress` manifest, and the agent records it left
+ * unsettled, to `abandoned` where its owner is provably gone, by the rules
+ * `reapAbandonedRuns` states. False, with nothing written, for a run already
+ * settled or possibly live. Rejects where the run's files cannot be read or
+ * written.
+ */
+export async function abandonDeadRun(
+  runDir: string,
+  options: { procDir: string; host: string; observer: ReapAbandonedRunsOptions["observer"] }
+): Promise<boolean> {
+  const manifestPath = path.join(runDir, MANIFEST_PATH);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    status?: unknown;
+    owner?: unknown;
+  };
+  if (manifest.status !== "in-progress") {
+    return false;
+  }
+  const reason = await judgeOwnerGone(manifest.owner, options.procDir, options.host);
+  if (reason === null) {
+    return false;
+  }
+  // Judge first, then rewrite a FRESH read — never the snapshot the
+  // judgement was made from, which may predate the owner's own final
+  // flush. For an owner-bearing manifest this ordering closes the race
+  // outright: the owner was observed dead before this read, so every
+  // write that process ever made is visible here, and a finish() that
+  // landed shows terminal below and is skipped. For a no-owner
+  // manifest no such ordering exists — a residual window between this
+  // read and the rename remains, confined to a pre-owner-recording
+  // writer still running mid-upgrade, accepted as transition-era cost.
+  const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    schema_version?: unknown;
+    status?: unknown;
+    abandonment?: AbandonmentRecord;
+    cost_rollup?: CostRollup;
+    files?: FileEntry[];
+    integrity?: { manifest_sha256?: string | null } | null;
+  };
+  if (fresh.status !== "in-progress") {
+    return false;
+  }
+  const abandonment: AbandonmentRecord = {
+    observed_at: new Date().toISOString(),
+    reason,
+    observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
+  };
+  // Agent records first, manifest last: the manifest's files table
+  // carries each agent.json's size and digest from the dead writer's
+  // own tracking, so the one manifest write below must also carry the
+  // rewritten records' refreshed entries or a reaped archive stops
+  // verifying. A reaper dying between the two writes leaves the
+  // manifest `in-progress` and the next sweep re-runs both —
+  // resolution is idempotent (already-abandoned attempts are not added twice).
+  const rewritten = await resolveAbandonedAgentRecords(runDir, abandonment);
+  if (Array.isArray(fresh.files)) {
+    const files = new Map(fresh.files.map((file) => [file.path, file]));
+    for (const [relativePath, update] of rewritten) {
+      files.set(relativePath, { path: relativePath, ...update });
+    }
+    fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
+  }
+  if (canReconcile(fresh.schema_version)) {
+    const rollup = await abandonedCostRollup(runDir);
+    if (rollup !== null) fresh.cost_rollup = rollup;
+  }
+  fresh.status = "abandoned";
+  fresh.abandonment = abandonment;
+  // The reaper changes an attested manifest itself, so renew its
+  // self-attestation just as the writer does: null its field, hash the
+  // canonical form, then let the standalone helper atomically replace it.
+  // Pre-attestation manifests have no self-digest to renew, but remain
+  // eligible for the established reap route.
+  if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
+    fresh.integrity.manifest_sha256 = null;
+    fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
+  }
+  await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
+  return true;
 }
 
 /**
@@ -2089,10 +2127,10 @@ async function resolveAbandonedAgentRecords(
       const agentJsonPath = path.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile(agentJsonPath, "utf8")) as Record<string, unknown>;
       if (agentRecord.status !== "in-progress" &&
-        !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject(agentRecord.abandonment))) {
+        !(agentRecord.status === "abandoned" && canReconcile(agentRecord.schema_version) && isObject(agentRecord.abandonment))) {
         continue;
       }
-      if (agentRecord.schema_version === SCHEMA_VERSION) {
+      if (canReconcile(agentRecord.schema_version)) {
         const reconciled = await reconcileAbandonedAgentRecord(runDir, agentRecord, abandonment);
         agentRecord = reconciled.record;
         for (const file of reconciled.files) rewritten.set(file.path, file);
@@ -2115,13 +2153,9 @@ async function resolveAbandonedAgentRecords(
 }
 
 /**
- * Reconcile one abandoned agent record that a writer of this schema
- * version left `in-progress`, from the evidence that writer persisted.
- * The sweep calls it in place of the bare status flip for records whose
- * `schema_version` is this writer's own; a record of an older version
- * keeps the flip alone, since its live entry carries no target or
- * identity to promote. It returns the reconciled record, and the
- * files-table entries that the sweep's one manifest write must carry for
+ * Reconcile one abandoned agent record from the evidence its writer
+ * persisted. The sweep keeps the bare status flip for versions before 7.
+ * Returns the reconciled record and the files-table entries to publish for
  * every file it rewrote, re-measured or added.
  *
  * Must hold of the returned record:
@@ -2135,7 +2169,7 @@ async function resolveAbandonedAgentRecords(
  *   across settled attempts.
  * - The entry's live transcript, where one exists, is linked in
  *   `transcripts` as `{ attempt, path, format: "jsonl", source, partial:
- *   true, thread_id: null, session_id: null }`, with `source` as the
+ *   true, thread_id: null }`, with `source` as the
  *   engine's settled capture names it (`LIVE_TRANSCRIPTS`), and
  *   `transcripts_unavailable` then reads null. An archive-held path is
  *   already in the archive: its size and digest are measured from disk,
@@ -2171,17 +2205,20 @@ export async function reconcileAbandonedAgentRecord(
       const relativePath = engineHeld
         ? attemptTranscriptPath(reconciled.id as number, live.attempt, 1, transcript.filename, "jsonl")
         : live.transcript;
-      const measured = await stat(source).then(async ({ size }) => engineHeld
-        ? await copyFileStart(source, path.join(runDir, relativePath), size)
-        : { size, sha256: await hashFile(source) }).catch(() => null);
+      const prefix = reconciled.schema_version === SCHEMA_VERSION ? live.transcript_prefix : undefined;
+      const measured = await stat(source).then(async ({ size }) => {
+        if (!engineHeld) return { file: { size, sha256: await hashFile(source) }, start: undefined };
+        return copyTranscript({ path: source, bytes: size }, path.join(runDir, relativePath), prefix);
+      }).catch(() => null);
       if (measured !== null) {
-        files.push({ path: relativePath, ...measured });
+        files.push({ path: relativePath, ...measured.file });
         const transcripts = reconciled.transcripts as Array<Record<string, unknown>>;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
             attempt: live.attempt, path: relativePath, format: "jsonl",
             source: transcript.source,
-            partial: true, thread_id: null, session_id: null
+            partial: true, thread_id: null, session_id: prefix?.session_id ?? null,
+            ...(measured.start === undefined || reconciled.schema_version !== SCHEMA_VERSION ? {} : { start_byte: measured.start })
           });
         }
         reconciled.transcripts_unavailable = null;
@@ -2225,7 +2262,7 @@ async function abandonedCostRollup(runDir: string): Promise<CostRollup | null> {
  * twin of the writer's own projection, so the sweep recomputes a dead
  * run's `cost_rollup` from the same judgements its writer would have
  * made. The sweep recomputes the roll-up only for a run whose records are
- * all of this writer's schema version, after reconciling them; null for
+ * all of a supported schema version, after reconciling them; null for
  * anything else, and the sweep then leaves the roll-up as written.
  *
  * An archived record's attempt starts are best-effort writes, so a record
@@ -2236,7 +2273,7 @@ async function abandonedCostRollup(runDir: string): Promise<CostRollup | null> {
  * attempt had begun.
  */
 export function rollupViewOfArchivedRecord(value: unknown): RollupAgentView | null {
-  if (!isObject(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject(value) || !canReconcile(value.schema_version) || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -2447,34 +2484,61 @@ async function hashFile(filePath: string): Promise<string> {
 const COPY_PIECE_BYTES = 1024 * 1024;
 
 /**
- * Copy the first `bytes` bytes of a file, a piece at a time so that its length
- * costs no memory, and return what the copy holds. Atomic, as
- * `writeAndRename` is. Rejects where the file is shorter than that.
+ * A follower supplies the digest of the whole extent. Continuing the archived
+ * prefix's hash over just the new bytes checks the join without reading the
+ * history again. A sweep has neither a follower nor a running hash, so it
+ * checks the prefix once against what the writer published.
  */
-async function copyFileStart(source: string, destination: string, bytes: number): Promise<{ size: number; sha256: string }> {
+async function copyTranscript(
+  extent: TranscriptExtent,
+  destination: string,
+  prefix?: { bytes: number; hash: Hash } | { bytes: number; sha256: string }
+): Promise<{ start: number; hash: Hash; file: { size: number; sha256: string } }> {
+  const { path: source, bytes } = extent;
+  let start = 0;
+  let hash = createHash("sha256");
+  if (prefix && Number.isSafeInteger(prefix.bytes) && prefix.bytes > 0 && prefix.bytes <= bytes) {
+    if ("hash" in prefix && extent.sha256 !== undefined) {
+      hash = prefix.hash.copy();
+      start = prefix.bytes;
+    } else {
+      const expected = "hash" in prefix ? prefix.hash.copy().digest("hex") : prefix.sha256;
+      for await (const piece of createReadStream(source, { end: prefix.bytes - 1 })) hash.update(piece as Buffer);
+      if (hash.copy().digest("hex") === expected) start = prefix.bytes;
+      else hash = createHash("sha256");
+    }
+  }
   await mkdir(path.dirname(destination), { recursive: true });
   const temporary = path.join(path.dirname(destination), `.${path.basename(destination)}.${process.pid}.${randomUUID()}.tmp`);
-  const hash = createHash("sha256");
+  const fileHash = createHash("sha256");
   let size = 0;
   try {
     await pipeline(
       async function* () {
-        // `end` is the last byte read, so no stream reads none of a file.
-        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+        const range = { start, end: bytes - 1, highWaterMark: COPY_PIECE_BYTES };
+        for await (const piece of start === bytes ? [] : createReadStream(source, range)) {
           hash.update(piece as Buffer);
+          fileHash.update(piece as Buffer);
           size += (piece as Buffer).length;
           yield piece as Buffer;
         }
-        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+        if (start + size < bytes) throw new Error(`${source} holds ${start + size} bytes of the ${bytes} read from it earlier`);
       },
       createWriteStream(temporary)
     );
+    if (extent.sha256 !== undefined && hash.copy().digest("hex") !== extent.sha256) {
+      // The file may have been replaced between turns. Accept a fresh
+      // start only if it reproduces exactly what the follower saw.
+      if (start === 0) throw new Error(`${source} changed after it was read`);
+      await rm(temporary);
+      return copyTranscript(extent, destination);
+    }
     await rename(temporary, destination);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
-  return { size, sha256: hash.digest("hex") };
+  return { start, hash, file: { size, sha256: fileHash.digest("hex") } };
 }
 
 /**

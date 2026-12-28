@@ -153,14 +153,12 @@ const SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal syst
  */
 const DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1_000;
 /**
- * How long a stdout EOF waits for the process's own exit event before
- * terminalising as "stdout closed". Long enough for a reaped death's status
- * to arrive (same-tick in practice), short enough that a live server that
- * closed its pipe still fails promptly.
+ * How long a closed stdout or a broken stdin waits for the process's own exit
+ * event before it settles the transport. A dying app-server closes its pipes
+ * before its exit status can be read, by tens of milliseconds on a busy
+ * machine; a live one that closed a pipe still fails promptly.
  */
-const STDOUT_CLOSE_EXIT_GRACE_MS = 50;
-/** Let a dying app-server supply its exit status and final stderr before a broken stdin settles the transport. */
-const STDIN_CLOSE_EXIT_GRACE_MS = 500;
+const PIPE_CLOSE_EXIT_GRACE_MS = 500;
 /**
  * Codex can announce terminal systemError immediately before its separate
  * diagnostic-bearing error notification. Retain the turn just long enough to
@@ -1043,10 +1041,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
       // ride. EOF can be observed before the exit status is reaped, so give
       // the exit event a short grace to win that race; a server that closed
       // its pipe while still alive fails through the timer as before.
-      const grace = setTimeout(() => {
+      const grace = afterExitGrace(() => {
         this.#failAll(new AppServerExitedError("codex app-server stdout closed"));
-      }, STDOUT_CLOSE_EXIT_GRACE_MS);
-      grace.unref();
+      });
       this.#process.once("exit", () => {
         clearTimeout(grace);
       });
@@ -1874,10 +1871,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
     if (this.#hasExited || this.#stdinFailureGrace !== undefined) {
       return;
     }
-    this.#stdinFailureGrace = setTimeout(() => {
+    this.#stdinFailureGrace = afterExitGrace(() => {
       this.#failAll(new AppServerExitedError("codex app-server stdin closed unexpectedly"));
-    }, STDIN_CLOSE_EXIT_GRACE_MS);
-    this.#stdinFailureGrace.unref();
+    });
   }
 
   #failAll(error: Error): void {
@@ -1942,6 +1938,13 @@ export function appServerErrorFromPayload(method: string, errorPayload: RpcError
         ? new CodexSchemaSubsetUnsupportedError(errorPayload, diagnostic)
         : new AppServerRequestError(method, errorPayload);
   return attachAppServerDiagnostic(error, diagnostic);
+}
+
+/** Runs `fail` once the exit grace is over, unless the timer is cleared first. */
+function afterExitGrace(fail: () => void): NodeJS.Timeout {
+  // A launcher held up past the grace finds the timer due before it has read
+  // an exit that is already waiting, so that exit gets its turn first.
+  return setTimeout(() => setImmediate(fail), PIPE_CLOSE_EXIT_GRACE_MS).unref();
 }
 
 function appServerErrorFromNotification(params: JsonObject): Error {

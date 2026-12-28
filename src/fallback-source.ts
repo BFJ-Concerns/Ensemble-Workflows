@@ -34,9 +34,9 @@ export type FallbackSource =
   | { kind: "later-turn" };
 
 /**
- * One entry of a machine-configured chain that a call goes without, because
- * it could not run at the effort it would take. Every key is a single word,
- * so the archived shape is this one.
+ * One entry of a chain that a call goes without, because the machine's
+ * effort bounds rule out the effort it would run at. Every key is a single
+ * word, so the archived shape is this one.
  */
 export interface FallbackEntryLeftOut {
   /** The entry's position in the chain as declared. */

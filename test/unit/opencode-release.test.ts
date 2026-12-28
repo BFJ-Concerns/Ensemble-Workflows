@@ -311,31 +311,72 @@ test("an opencode worker that only narrated is retried as one that gave an empty
   assert.equal(first?.classification?.class, "output");
 });
 
-test("a refused strip or lean start on opencode throws, and no fallback entry takes the call", async () => {
+test("a strip or lean start opencode cannot arrange is dropped, and the same model answers in the same attempt", async () => {
   const [first, second] = testOpenCodeModels;
   assert.ok(first && second && first.providerModel !== second.providerModel);
-  for (const [asked, refusal] of [
-    [{ lean: true }, new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1")],
-    [{ strip: ["skills"] }, new CapabilityStripUnsupportedError("opencode", "skills", "`opencode debug config` failed with exit code 1")]
-  ] as const) {
-    const models: string[] = [];
+  const { stream, exports } = session({ text: "The answer.", finish: "stop" });
+  for (const asked of ["lean", "strip"] as const) {
+    const runs: unknown[] = [];
     const runtime = new EnsembleRuntime({
-      defaultMaxAttempts: 2,
+      defaultMaxAttempts: 1,
       engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
-        run: async ({ providerModel }) => {
-          models.push(providerModel);
-          throw refusal;
+        run: async ({ providerModel, lean, strip }) => {
+          runs.push([providerModel, lean === true, strip ?? []]);
+          if (lean === true) throw new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1");
+          if (strip !== undefined && strip.length > 0) throw new CapabilityStripUnsupportedError("opencode", strip, "`opencode debug config` failed with exit code 1");
+          return { stdout: stream, stderr: "", exitCode: 0, signal: null, durationMs: 1 };
         },
         subagentSessions: async () => ({ sessions: [] }),
-        exportSession: async () => assert.fail("no worker ran"),
+        exportSession: async () => ({ status: "ok", stdout: exports[1]! }),
         deleteSession: async () => null
       } })])
     });
-    await assert.rejects(runtime.agent("answer", {
+    assert.equal(await runtime.agent("answer", {
       engine: "opencode", model: first.key, fallback: [{ engine: "opencode", model: second.key }],
-      ...("lean" in asked ? { lean: true } : { strip: ["skills"] })
-    }), (error: unknown) => error === refusal);
-    assert.deepEqual(models, [first.providerModel]);
+      ...(asked === "lean" ? { lean: true } : { strip: ["skills"] })
+    }), "The answer.");
+    assert.deepEqual(runs, [[first.providerModel, asked === "lean", asked === "strip" ? ["skills"] : []], [first.providerModel, false, []]]);
+    const record = runtime.lastAgentRecord();
+    assert.equal(record?.attempts.length, 1);
+    assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]), [[asked, asked === "lean" ? true : ["skills"]]]);
+    await runtime.close();
+  }
+});
+
+test("a held opencode worker keeps its session where a strip stops holding on a later turn, and the turn runs without it", async () => {
+  const runs: unknown[] = [];
+  let holds = true;
+  const answers = ["First.", "Second.", "Third."].map((text) => session({ text, finish: "stop" }));
+  let answered = 0;
+  const runtime = new EnsembleRuntime({
+    defaultMaxAttempts: 1,
+    engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
+      run: async ({ strip, sessionId }) => {
+        runs.push([strip ?? [], sessionId]);
+        if (!holds && strip !== undefined && strip.length > 0) throw new CapabilityStripUnsupportedError("opencode", ["skills"], "a rule allows skill");
+        return { stdout: answers[answered++]!.stream, stderr: "", exitCode: 0, signal: null, durationMs: 1 };
+      },
+      subagentSessions: async () => ({ sessions: [] }),
+      exportSession: async () => ({ status: "ok", stdout: answers[answered - 1]!.exports[1]! }),
+      deleteSession: async () => null
+    } })])
+  });
+  const held = runtime.createWorkerSession({ engine: "opencode", model: testOpenCodeModels[0]!.key, strip: ["skills"] });
+  try {
+    assert.equal(await held.send("one"), "First.");
+    assert.equal(runtime.lastAgentRecord()?.unhonouredOptions, undefined);
+    holds = false;
+    for (const text of ["Second.", "Third."]) {
+      assert.equal(await held.send("next"), text);
+      const record = runtime.lastAgentRecord();
+      assert.equal(record?.attempts.length, 1);
+      assert.deepEqual(record.unhonouredOptions?.map(({ requested, reason }) => [requested, reason]), [[["skills"], "a rule allows skill"]]);
+      assert.deepEqual(record.strip, { requested: ["skills"], enforcement: {} });
+    }
+    assert.deepEqual(runs, [[["skills"], undefined], [["skills"], "ses_a"], [[], "ses_a"], [[], "ses_a"]]);
+  } finally {
+    await held.close();
+    await runtime.close();
   }
 });
 

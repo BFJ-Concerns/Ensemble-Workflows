@@ -47,8 +47,8 @@ const preparations: [string, () => EngineAdapter, string, AgentOptions, RegExp][
   ["zcode", () => new ZCodeEngineAdapter({ runner: zcodeRunner(neverRun) }), LONG_TASK, { engine: "zcode", model: zcodeModel }, /no directory for task files/],
   ...[OPENCODE_1, OPENCODE_2].map((release, index): (typeof preparations)[number] => [
     `opencode ${index + 1}`,
-    () => new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: new OpenCodeCliRunner("/bin/false", { release }) }),
-    "work", { engine: "opencode", model: testOpenCodeModels[0]!.key, lean: true }, /./
+    () => new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: new OpenCodeCliRunner("/no/such/opencode", { release }) }),
+    "work", { engine: "opencode", model: testOpenCodeModels[0]!.key }, /ENOENT/
   ]),
   ["claude", () => new ClaudeEngineAdapter({
     controlPlane: new ClaudeCliControlPlane({ claudeBin: "/bin/false", tmuxBin: "/bin/false" })

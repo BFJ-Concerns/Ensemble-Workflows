@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFile, mkdtemp, open, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,7 +32,7 @@ async function assertReadsAs(file: string, { digest, content }: FollowedTranscri
   assert.deepEqual(digest.rows, whole.rows);
   assert.deepEqual([digest.usage, digest.model, digest.effort, digest.version, digest.outstandingTasks, digest.lastAssistantRow],
     [whole.usage, whole.model, whole.effort, whole.version, whole.outstandingTasks, whole.lastAssistantRow]);
-  assert.deepEqual(content, { path: file, bytes: bytes.length });
+  assert.deepEqual(content, { path: file, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
 }
 
 test("a look reads what the transcript gained, however long it already is", async (t) => {

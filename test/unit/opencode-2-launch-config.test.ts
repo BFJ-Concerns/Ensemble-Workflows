@@ -106,7 +106,7 @@ test("opencode 2 refuses a strip or lean start on an answer it cannot read or a 
   for (const [answer, expected] of [
     [{ stdout: "not JSON" }, /succeeded, but what it printed is not a JSON list/],
     [{ stdout: "[]" }, /was asked for its agents and named none/],
-    [{ failure: "`opencode debug agents` failed with exit code 1" }, /: `opencode debug agents` failed with exit code 1\. The worker was not dispatched/]
+    [{ failure: "`opencode debug agents` failed with exit code 1" }, /: `opencode debug agents` failed with exit code 1$/]
   ] as const) {
     for (const [asked, refusal] of [
       [{ strip: ["skills"] }, CapabilityStripUnsupportedError], [{ lean: true }, LeanStartUnsupportedError]
@@ -208,9 +208,9 @@ test("an opencode 2 lean start that still carries context, or cannot reach its m
     ["an agent prompt", { agents: { build: { system: "managed" } } }, undefined, /still loads/],
     ["a policy that admits skills", { policies: [allow("skill.use", "managed")] }, undefined, /still loads/],
     ["no such model", null, "gateway/other",
-      /cannot reach the registered model "gateway\/proof".*or is defined in a configuration file opencode could not read\. .*Removing the lean request helps only in the first case\.$/],
+      /cannot reach the registered model "gateway\/proof".*or is defined in a configuration file opencode could not read/],
     ["a file opencode could not parse", null, "gateway/other",
-      /cannot reach the registered model "gateway\/proof".*opencode could not parse \/operator\/opencode\.json and carried on.*The worker was not dispatched\.$/,
+      /cannot reach the registered model "gateway\/proof".*opencode could not parse \/operator\/opencode\.json and carried on/,
       'level=WARN message="configuration normalization diagnostic" source=/operator/opencode.json path=$ kind=invalid action="rejected malformed JSON or JSONC document"\n']
   ];
   for (const [name, managed, models, expected, log] of cases) {

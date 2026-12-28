@@ -267,7 +267,9 @@ default under `$XDG_DATA_HOME/ensemble/status/` (normally
 before workflow execution; workers stay listed until the run ends. By default
 every run also leaves an archive under `~/.local/share/ensemble/runs/` holding the workflow
 source and arguments, each agent's prompt, attempts, outputs, transcripts,
-and token usage, and a manifest with integrity hashes. A completion sentinel
+and token usage, and a manifest with integrity hashes. Records of finished runs
+are removed after 30 days unless you
+[set another period](docs/configuration.md#run-record-retention). A completion sentinel
 file tells a supervising process when, and how, the run ended. See
 [Run records and live status](docs/run-records.md). Its
 [Token usage and cost](docs/run-records.md#token-usage-and-cost) section defines
@@ -316,13 +318,11 @@ and optimises the executable shim; see
 No script approval is needed for this build route; `npm ci --ignore-scripts`
 also works with development and optional dependencies installed.
 
-The current lockfile also has unresolved audit advisories: denial of
-service findings in the lint toolchain's `minimatch`, `brace-expansion` and
-`js-yaml`, all development dependencies that the launcher does not include.
-`npm audit` gives the affected versions and advisory links;
-`npm audit --omit=dev` shows that the runtime dependencies carry none.
-A successful build does not resolve these advisories. Review dependency
-changes separately rather than applying `npm audit fix --force`, which can
+`npm audit` lists the known advisories against the locked packages, with the
+affected versions and links. Most of those packages are development tools that
+the launcher does not include; `npm audit --omit=dev` lists only what affects
+the runtime dependencies. A successful build does not resolve an advisory.
+Review dependency changes separately rather than applying `npm audit fix --force`, which can
 change the declared tooling versions.
 
 ## Licence

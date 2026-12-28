@@ -249,12 +249,9 @@ test("Claude reports a mid-turn loss before settling its sole attempt and keeps 
   const f = await fixture(10);
   const runtime = new EnsembleRuntime({ defaultMaxAttempts: 3,
     engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: f.plane, config: { pollIntervalMs: 1 } })]) });
-  const records: RuntimeAgentRecord[] = [];
-  const losses: unknown[] = [];
-  runtime.setRunRecorder({
-    recordAgent: async record => { records.push(structuredClone(record)); },
-    recordSessionEvent: async event => { losses.push(event); }
-  } as RunRecordWriter);
+  const writer = await RunRecordWriter.start({ storeDir: path.join(f.dir, "records"), runUuid: "held-mid-loss", cwd: f.dir,
+    workflowPath: path.join(f.dir, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+  runtime.setRunRecorder(writer);
   const held = runtime.createWorkerSession({ engine: "claude" });
   try {
     assert.equal(await held.send("first"), "done");
@@ -268,11 +265,16 @@ test("Claude reports a mid-turn loss before settling its sole attempt and keeps 
     await writeFile(f.mode, "absent");
     assert.equal(await pending, null);
     assert.equal(held.lost, true);
-    assert.equal(losses.length, 1);
-    const record = records.at(-1)!;
+    assert.equal(writer.manifest.session_events.length, 1);
+    const record = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000002/agent.json"), "utf8"));
     assert.equal(record.attempts.length, 1);
-    assert.equal(record.attempts[0]?.failure?.kind, "session-lost");
-    assert.equal(record.attempts[0]?.rawOutput, "partial answer");
+    assert.equal(record.attempts[0].failure.kind, "session-lost");
+    assert.equal(record.attempts[0].raw_output, "partial answer");
+    const [reference] = record.transcripts;
+    assert.equal(reference.partial, true);
+    const evidence = await readFile(path.join(writer.archiveDir, reference.path), "utf8");
+    assert.match(evidence, /partial answer/);
+    assert.doesNotMatch(evidence, /"first"/);
     assert.equal(f.plane.steers, 2);
   } finally { await runtime.close(); await f.dispose(); }
 });
@@ -418,7 +420,7 @@ function toolResultRow(bytes: number): string {
   ] } }) + "\n";
 }
 
-test("a held Claude session's finished turns leave no transcript in memory, and each stays whole in the archive", { timeout: 60_000 }, async () => {
+test("a held Claude session archives each byte once and releases finished transcripts from memory", { timeout: 60_000 }, async () => {
   const f = await fixture();
   const workBytes = 1_000_000;
   const turns = 10;
@@ -443,14 +445,22 @@ test("a held Claude session's finished turns leave no transcript in memory, and 
     await runtime.close();
     await writer.finish({ status: "complete", exitCode: 0, result: null });
 
-    const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8")) as { files: Array<{ path: string; sha256: string }> };
+    const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8")) as { files: Array<{ path: string; sha256: string; size: number }> };
     const whole = await readFile(await f.plane.transcriptPath());
+    const parts: Buffer[] = [];
     for (const [index, end] of ends.entries()) {
-      const record = JSON.parse(await readFile(path.join(writer.archiveDir, `agents/${String(index + 1).padStart(6, "0")}/agent.json`), "utf8")) as { transcripts: Array<{ path: string }> };
-      const archived = await readFile(path.join(writer.archiveDir, record.transcripts[0]!.path));
-      assert.ok(archived.equals(whole.subarray(0, end)), `turn ${index + 1}'s archived transcript is not the session's as that turn left it`);
-      assert.equal(manifest.files.find((file) => file.path === record.transcripts[0]!.path)?.sha256, createHash("sha256").update(archived).digest("hex"));
+      const record = JSON.parse(await readFile(path.join(writer.archiveDir, `agents/${String(index + 1).padStart(6, "0")}/agent.json`), "utf8"));
+      const [reference] = record.transcripts;
+      const archived = await readFile(path.join(writer.archiveDir, reference.path));
+      assert.equal(reference.start_byte, ends[index - 1] ?? 0);
+      assert.equal(reference.partial, false);
+      assert.equal(manifest.files.find((file) => file.path === reference.path)?.sha256, createHash("sha256").update(archived).digest("hex"));
+      parts.push(archived);
+      assert.ok(Buffer.concat(parts).equals(whole.subarray(0, end)), `cannot reconstruct the session through turn ${index + 1}`);
     }
+    const copies = manifest.files.filter(file => file.path.endsWith(".jsonl"));
+    assert.equal(copies.length, turns);
+    assert.equal(copies.reduce((sum, file) => sum + file.size, 0), whole.length);
   } finally { await runtime.close(); await f.dispose(); }
 });
 
@@ -532,7 +542,8 @@ async function heldForCompaction(session: Partial<WorkerSessionOptions>, body: (
 }
 
 const compactions = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compacted" ? [[event.trigger, event.tokensBefore, event.tokensAfter]] : []);
-const unavailable = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason]] : []);
+/** What each turn's record says its worker ran without, and why. */
+const unhonoured = (records: RuntimeAgentRecord[]) => records.map(({ unhonouredOptions }) => (unhonouredOptions ?? []).map(({ option, reason }) => [option, reason] as const));
 
 test("a held Claude session compacts when asked, to the focus it is given, and says why when Claude Code does not", async () => {
   await heldForCompaction({}, async ({ f, held, records, sessionEvents }) => {
@@ -646,34 +657,35 @@ test("a held Claude session's compaction prompt reaches its summaries whole, and
     };
     return given;
   };
-  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, records }) => {
     await held.send("one");
     const given = compacting(f, true);
     assert.equal(await held.compact(), true);
     assert.deepEqual(given, [prompt]);
     await held.send("two");
-    assert.deepEqual(unavailable(sessionEvents), []);
+    assert.deepEqual(unhonoured(records), [[], [], []]);
   });
-  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, records }) => {
     await held.send("one");
     compacting(f, false);
     assert.equal(await held.compact(), true, "the compaction was made, to Claude Code's own instructions");
     assert.equal(await held.compact(), true);
     await held.send("two");
-    assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
-    assert.match(unavailable(sessionEvents)[0]![1]!, /without running the hook/);
+    // The first compaction shows it, and every record from there on says so.
+    assert.deepEqual(unhonoured(records).map((noted) => noted.map(([option]) => option)), [[], ...[1, 2, 3].map(() => ["compaction.prompt"])]);
+    assert.match(unhonoured(records)[1]![0]![1], /without running the hook/);
   });
   for (const [session, reason] of [
     [{ lean: true, compaction: { prompt, atTokens: 50_000 } }, /a lean worker's Claude Code runs no hooks/],
     [{ compaction: { prompt: "x".repeat(10_001), atTokens: 50_000 } }, /reads 10000 characters, and this prompt has 10001/]
   ] as const) {
-    await heldForCompaction(session, async ({ f, held, sessionEvents }) => {
+    await heldForCompaction(session, async ({ f, held, records }) => {
       assert.equal(await held.send("one"), "done");
       const settings = await dispatchedSettings(f.mode);
       assert.equal(settings.hooks, undefined);
       assert.ok(Math.abs(compactsAt(settings.env, 200_000) - 50_000) <= 1, "the threshold is applied without it");
-      assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
-      assert.match(unavailable(sessionEvents)[0]![1]!, reason);
+      assert.deepEqual(unhonoured(records).map((noted) => noted.map(([option]) => option)), [["compaction.prompt"]]);
+      assert.match(unhonoured(records)[0]![0]![1], reason);
     });
   }
 });

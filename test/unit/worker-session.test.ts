@@ -31,6 +31,7 @@ import { RunRecordWriter } from "../../src/run-record.js";
 import type { LiveAttemptStart, RuntimeAgentRecord } from "../../src/run-record.js";
 import type { EngineAdapter, EngineAttemptResult } from "../../src/engines.js";
 import type { FallbackTarget, RuntimeTransport, ThreadStartOptions, TurnResult, TurnStartOptions } from "../../src/types.js";
+import { readClaudeCallTranscript } from "../live/claude-transcript-path.js";
 import { WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
 
 const ignoreAttemptStart: RunRecordWriter["recordAttemptStart"] = async () => undefined;
@@ -616,12 +617,11 @@ test("session creation is validated pre-spawn: schema and unknown keys are rejec
     () => runtime.createWorkerSession({ engine: "codex", identity: "yes" } as never),
     InvalidAgentOptionValueError
   );
-  // Effort is fixed at creation and judged there against the canonical
-  // vocabulary, before the held worker spawns.
-  assert.throws(
-    () => runtime.createWorkerSession({ engine: "codex", effort: "warp-speed" }),
-    InvalidAgentOptionValueError
-  );
+  // Effort is fixed at creation, and one that is wrong on every engine is
+  // refused there, before the held worker spawns.
+  for (const effort of ["ultra", " ", 3 as unknown as string]) {
+    assert.throws(() => runtime.createWorkerSession({ engine: "codex", effort }), InvalidAgentOptionValueError);
+  }
   const session = runtime.createWorkerSession({ engine: "codex" });
   await assert.rejects(session.send("fine", { effort: "high" } as never), UnrecognisedAgentOptionError);
   assert.equal(transport.openedThreads.length, 0);
@@ -969,6 +969,30 @@ async function withClaudeRuntime(
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+test("the Claude archive reader recovers the original submission and every retry on opening and follow-up turns", async (t) => {
+  const store = await mkdtemp(path.join(tmpdir(), "claude-read-retries-"));
+  t.after(() => rm(store, { recursive: true, force: true }));
+  await withClaudeRuntime([{ text: "" }, { text: "first" }, { text: "" }, { text: "" }, { text: "second" }], async (runtime, plane) => {
+    const writer = await RunRecordWriter.start({ storeDir: store, cwd: store, runUuid: "retries",
+      workflowPath: path.join(store, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+    runtime.setRunRecorder(writer);
+    try {
+      const session = runtime.createWorkerSession({ engine: "claude", maxAttempts: 3 });
+      let start = 0;
+      for (const [id, prompt, expected, attempts] of [
+        ["000001", "début", "first", 2], ["000002", "suite", "second", 3]
+      ] as const) {
+        assert.equal(await session.send(prompt), expected);
+        const native = await readFile((await plane.transcriptPath())!);
+        const record = JSON.parse(await readFile(path.join(writer.archiveDir, "agents", id, "agent.json"), "utf8"));
+        assert.equal(record.attempts.length, attempts);
+        assert.deepEqual(await readClaudeCallTranscript(writer.archiveDir, record.transcripts), native.subarray(start));
+        start = native.length;
+      }
+    } finally { await runtime.close(); }
+  });
+});
 
 test("a claude session's follow-up turn steers the created session, never a fresh dispatch", async () => {
   await withClaudeRuntime([{ text: "first reply" }, { text: "second reply" }], async (runtime, controlPlane) => {

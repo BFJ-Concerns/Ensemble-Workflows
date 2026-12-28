@@ -3,12 +3,13 @@ import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { CALLER_IDENTITY_ENV, DISPATCH_REMAP_ENV, RUN_RECORD_DIR_ENV, parseWorkerScopeGrouping, resolveAmbientSettings } from "./ambient-settings.js";
+import { CALLER_IDENTITY_ENV, DISPATCH_REMAP_ENV, RUN_RECORD_DIR_ENV, RUN_RECORD_RETENTION_ENV, parseWorkerScopeGrouping, resolveAmbientSettings } from "./ambient-settings.js";
 import { STRIPPABLE_CAPABILITIES } from "./capability-stripping.js";
 import { CompletionSentinel } from "./completion-sentinel.js";
 import { DispatchRemap } from "./dispatch-remap.js";
 import type { SentinelManifestAttestation, SentinelWorkerOutcomes } from "./completion-sentinel.js";
 import { assertValidFallbackOption, MAX_TIMER_DELAY_MS } from "./engine-option-validation.js";
+import { ENGINE_SUPPORT, engineSupportRows } from "./engine-capabilities.js";
 import { describeError, HoldTimeoutError, InvalidAgentSchemaError, PreSpawnAuthorError } from "./errors.js";
 import { answerHold, defaultHoldsDirectory, enumerateHolds, holdListingState, resolveHoldScope } from "./holds.js";
 import { callerIgnoresHangups } from "./ignored-hangup.js";
@@ -18,6 +19,7 @@ import { checkWorkflowScriptPath, readWorkflowMeta, runWorkflowScript, WorkflowT
 import { StatusFileWriter } from "./status-file.js";
 import { readWorkflowSource } from "./workflow-source-reader.js";
 import { resolveRunId, RunRecordWriter } from "./run-record.js";
+import { expireRunRecords } from "./run-record-expiry.js";
 import { assertCompilableSchema } from "./schema.js";
 import { declaredDirectory, defaultDirectory, readSetting } from "./resource-location.js";
 import { judgeResources } from "./resource-preflight.js";
@@ -36,21 +38,12 @@ import type { RunProgress } from "./progress.js";
 import type { AttemptTallyEntry } from "./attempt-tally.js";
 import type { CompletedAgentOutput, EnsembleRuntime, ShutdownTally, UnfinishedLeg } from "./runtime.js";
 import type { StrippableCapability } from "./capability-stripping.js";
-import type { CompactionControl } from "./compaction.js";
 import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
 import type { Readable, Writable } from "node:stream";
 
 type InterruptSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
 
 const MAX_JSON_ARGS_DEPTH = 256;
-
-/** What a session goes without, as its notice says it, for each thing a script can ask of compaction. */
-const UNAVAILABLE_COMPACTION: Record<CompactionControl, string> = {
-  atTokens: "compaction.atTokens is not applied",
-  prompt: "compaction.prompt is not applied",
-  request: "compact() cannot compact it",
-  focus: "compact() goes ahead without the focus it was given"
-};
 
 const AGENT_INVOCATION_OPTIONS = {
   engine: { type: "string" },
@@ -106,6 +99,14 @@ export interface EnsembleCliOptions {
   runRecordDir?: string | null;
   /** Injectable environment for registry resolution; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Ends the process with the run's exit code, once its output has been
+   * taken. Called when an accepted run's records are written and while
+   * signals, `process.exit` and uncaught exceptions are still absorbed, so
+   * none of them can cut the output short. The launcher gives this. A caller
+   * whose process goes on after the run leaves it out.
+   */
+  endProcess?: (exitCode: number) => Promise<void>;
 }
 
 export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions = {}): Promise<number> {
@@ -132,6 +133,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "workflows (list saved workflows), holds (list open decision holds),\n" +
         "holds answer (answer one). Each subcommand answers its own --help.\n"
     );
+    stdout.write(engineSupportHelp({ sessions: true }));
     return 0;
   }
   if (argv[0] === "--version") {
@@ -177,6 +179,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "validates the reply against a JSON Schema; --identity wraps the result as\n" +
         "{ label, phase, output, failure, answeredBy }.\n"
     );
+    stdout.write(engineSupportHelp({ sessions: false }));
     return 0;
   }
 
@@ -382,6 +385,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
   let statusWriter: StatusFileWriter | null = null;
   let runRecordWriter: RunRecordWriter | null = null;
   let recordingEnabled = false;
+  let stopExpiry: (() => Promise<void>) | null = null;
   let finalRecord: { status: "complete" | "failed" | "timed-out" | "interrupted"; exitCode: number; result: unknown } | null = null;
   // What ended the run. The diagnostic exists on stderr already; a consumer
   // holding only the archive has no way to reconstruct it, so it is
@@ -523,6 +527,12 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       (runtime as { setRunRecorder?: (recorder: RunRecordWriter | null) => void }).setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
     }
+    // Sentinels are written with recording off too, so the store is swept
+    // either way. The sweep shares the run's time and never holds it up.
+    const retentionDays = ambientSettings.runRecordRetentionDays.value;
+    if (sentinelStoreDir && retentionDays !== null) {
+      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, runtimeRunId, stderr);
+    }
 
     const recordFileOf = (event: RuntimeEvent): string | null =>
       typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
@@ -560,17 +570,6 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stderr.write(
           `[${engine}] session ${sessionId}${label} lost its worker ${when}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
           "its context is gone and each later send fails with session-lost\n"
-        );
-        return;
-      }
-      if (event.method === "session/compactionUnavailable") {
-        const engine = typeof event.params.engine === "string" ? event.params.engine : "session";
-        const sessionId = typeof event.params.sessionId === "number" ? event.params.sessionId : "?";
-        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
-        const asked = UNAVAILABLE_COMPACTION[event.params.control as CompactionControl];
-        stderr.write(
-          `[${engine}] session ${sessionId}${label}: ${asked}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
-          "the session carries on\n"
         );
         return;
       }
@@ -651,20 +650,20 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
-      if (event.method === "dispatch/effortNotCarried") {
-        const { agentId, label, entry, effort } = event.params;
+      if (event.method === "dispatch/optionUnhonoured") {
+        const { agentId, label, entry, reason } = event.params;
         const role = typeof label === "string" ? ` (${label})` : "";
+        const target = entry === -1 ? ` on ${targetName(event.params)}` : ` fallback entry ${String(entry)} (${targetName(event.params)})`;
         stderr.write(
-          `[effort] agent ${String(agentId)}${role} fallback entry ${String(entry)} (${targetName(event.params)}) runs at its model's default: ` +
-            `the model has no level for the call's effort ${JSON.stringify(effort)}\n`
+          `[unsupported] agent ${String(agentId)}${role}${target} runs ${unhonouredAccount(event.params)}: ${boundedEvidence(String(reason))}\n`
         );
         return;
       }
       if (event.method === "fallback/entryLeftOut") {
-        const { source, entry, reason } = event.params;
+        const { entry, reason } = event.params;
         stderr.write(
-          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of the machine's chain ${machineChainName(source)} is left out ` +
-            `where a call's effort rules it out: ${boundedEvidence(String(reason))}\n`
+          `[fallback] entry ${String(entry)} (${targetName(event.params)}) of ${chainName(event.params)} is left out ` +
+            `where the machine's effort bounds rule it out: ${boundedEvidence(String(reason))}\n`
         );
         return;
       }
@@ -761,7 +760,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
         const entries = typeof event.params.chainEntries === "number" ? event.params.chainEntries : 0;
         stderr.write(
-          `[${engine}] agent ${agentId}${label} fallback chain not consulted — attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances on availability failures only\n`
+          `[${engine}] agent ${agentId}${label} fallback chain not consulted — attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances only on an availability failure or past an entry that cannot run at its effort\n`
         );
         return;
       }
@@ -1038,10 +1037,15 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           if (statusWriter !== null) {
             await statusWriter.close();
           }
+          await options.endProcess?.(exitCode);
         } finally {
-          // The run's terminal work is done: the handlers come off so a
-          // library caller's process keeps its own signal behaviour.
-          ending.dispose();
+          try {
+            await stopExpiry?.();
+          } finally {
+            // The run's terminal work is done: the handlers come off so a
+            // library caller's process keeps its own signal behaviour.
+            ending.dispose();
+          }
         }
       }
     }
@@ -1116,10 +1120,28 @@ function completedDirectAgentWithNull(runtime: EnsembleRuntime): boolean {
   return completed.some((agent) => agent.output === null);
 }
 
-/** Where a chain from the machine's configuration is declared, as its file spells it. */
-function machineChainName(source: unknown): string {
-  const { kind, target, key } = (source ?? {}) as { kind?: unknown; target?: unknown; key?: unknown };
-  return kind === "target" ? `targets.${String(target)}.fallback` : `fallback.${String(key)}`;
+/** Where a chain is declared: the call that carries it, the script's `defaults`, or its place in the machine's file. */
+function chainName({ source, agentId, label }: Record<string, unknown>): string {
+  const { kind, target, key, engine } = (source ?? {}) as { kind?: unknown; target?: unknown; key?: unknown; engine?: unknown };
+  switch (kind) {
+    case "call": return `agent ${String(agentId)}${typeof label === "string" ? ` (${label})` : ""}'s fallback chain`;
+    case "defaults": return `the script's defaults.${String(engine)}.fallback chain`;
+    case "target": return `the machine's chain targets.${String(target)}.fallback`;
+    default: return `the machine's chain fallback.${String(key)}`;
+  }
+}
+
+/** What a worker runs without, or at instead, as the rest of "agent 3 runs …". */
+function unhonouredAccount({ option, requested }: Record<string, unknown>): string {
+  switch (option) {
+    case "lean": return "without the lean start it asked for";
+    case "strip": return `with its ${(requested as string[]).join(" and ")}, which it asked to strip`;
+    case "compaction.atTokens": return `without its compaction threshold of ${String(requested)} tokens`;
+    case "compaction.prompt": return "without its compaction prompt";
+    case "compact": return "without the compaction that compact() asked for";
+    case "focus": return "without the focus given to compact()";
+    default: return `at its model's default effort, not ${JSON.stringify(requested)}`;
+  }
 }
 
 /** A chain target as a notice names it: `engine/model`, or the engine alone when the target left its model unpinned. */
@@ -1419,8 +1441,8 @@ interface RunEndingWatch {
    * changes nothing — the result already printed stands; an uncaught
    * exception is the run failing to end cleanly, and the terminal path
    * degrades the outcome. An exception replaces an earlier absorbed ending;
-   * an ending that lands during the sentinel's own write, after the last
-   * judgement, is outside every surface.
+   * an ending that lands during the sentinel's own write or later, after the
+   * last judgement, is outside every surface.
    */
   readonly lateEnding: Error | null;
   /** Releases the handlers and restores `process.exit`: only once the launcher's terminal work is done, never on the way there. */
@@ -2363,6 +2385,37 @@ function announceRunRecord(writer: RunRecordWriter, stderr: Writable): void {
   }
 }
 
+/**
+ * Starts removing the store's expired records beside the run. The returned
+ * function ends that work: it lets the removal in hand finish, leaves the
+ * rest to a later run, and says on stderr what became of the operator's
+ * records.
+ */
+function startRunRecordExpiry(storeDir: string, retentionDays: number, runUuid: string, stderr: Writable): () => Promise<void> {
+  const stop = new AbortController();
+  const swept = expireRunRecords({
+    storeDir,
+    retentionDays,
+    signal: stop.signal,
+    observer: { pid: process.pid, runUuid }
+  }).then(({ removed, failure }) => {
+    const period = `${retentionDays} ${retentionDays === 1 ? "day" : "days"}`;
+    if (removed > 0) {
+      stderr.write(
+        `[run-record-expiry] removed ${removed} ${removed === 1 ? "record" : "records"} of finished runs, older than ${period}, from ${storeDir}; ` +
+        `set ${RUN_RECORD_RETENTION_ENV} or run_record.retention_days to keep records longer, or to off to keep them all\n`
+      );
+    }
+    if (failure !== null) {
+      stderr.write(`[run-record-expiry] could not clear ${failure.path} while removing records older than ${period}: ${describeError(failure.error).message}\n`);
+    }
+  }).catch(() => undefined);
+  return async () => {
+    stop.abort();
+    await swept;
+  };
+}
+
 function holdAnswerCommands(program: string, holdId: string, verdicts: string[]): string[] {
   return verdicts.map((verdict) =>
     `${program} holds answer '${holdId.replaceAll("'", "'\"'\"'")}' --verdict='${verdict.replaceAll("'", "'\"'\"'")}'`
@@ -2570,6 +2623,25 @@ function usage(program: string): string {
     ""
   );
   return lines.join("\n");
+}
+
+/** The part of the help answers that says which engine supports which option, and what comes of asking for one it lacks. What only a held session can ask for is left out where there are no sessions. */
+function engineSupportHelp({ sessions }: { sessions: boolean }): string {
+  const engines = Object.keys(ENGINE_SUPPORT) as EngineName[];
+  const line = (head: string, cells: readonly string[]): string =>
+    `  ${head.padEnd(21)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
+  return [
+    "",
+    "What each engine supports:",
+    line("", engines),
+    ...engineSupportRows().filter(({ sessionOnly }) => sessions || !sessionOnly).map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
+    "Asking for one an engine lacks does not stop the run: the worker runs without",
+    "it, a warning goes to stderr and the run record lists it. The same goes for an",
+    "effort its model does not serve. Effort variants are a model's own effort",
+    "names, beside Ensemble's levels. An unknown engine, or a value that no engine",
+    "takes, is refused.",
+    ""
+  ].join("\n");
 }
 
 /**

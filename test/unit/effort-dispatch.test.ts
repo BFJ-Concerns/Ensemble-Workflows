@@ -7,7 +7,7 @@ import test from "node:test";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
 import { appServerErrorFromPayload } from "../../src/app-server.js";
 import { CodexEngineAdapter, EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
-import { attachFailedTurnResult, EffortBoundsUnservedError, InvalidAgentOptionValueError } from "../../src/errors.js";
+import { attachFailedTurnResult, EffortBoundsUnservedError } from "../../src/errors.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
@@ -31,14 +31,14 @@ function fixture(policy?: EffortPolicy, refuse?: "returned" | "thrown" | "availa
       return { runAttempt: async () => {
         attempts++;
         if (refuse === "availability" && options.model === "unknown") throw appServerErrorFromPayload("turn", { code: "serverOverloaded", message: "overloaded" });
-        if (refuse === "thrown") {
+        if (refuse === "thrown" && options.effort !== undefined) {
           const error = appServerErrorFromPayload("turn", { code: "badRequest",
             message: "Unsupported value: reasoning.effort minimal is not supported for this model",
             data: { param: "reasoning.effort", supported_values: ["low", "high"] } });
           attachFailedTurnResult(error, { ...answer(), text: "", resolvedEffort: "minimal" });
           throw error;
         }
-        if (refuse === "returned") return { ...answer(), text: "", resolvedEffort: "minimal",
+        if (refuse === "returned" && options.effort !== undefined) return { ...answer(), text: "", resolvedEffort: "minimal",
           attemptFailure: { kind: "claude-worker-diagnostic", message: "Invalid reasoning_effort: supported values are low and high" },
           diagnostics: { apiError: { status: 400, code: "invalid_request_error" } } };
         if (refuse === "worker-output") return { ...answer(), text: "invalid effort level", deltaText: "invalid effort level" };
@@ -83,15 +83,18 @@ test("a held session resolves once and every turn records the clamp", async () =
 });
 
 for (const kind of ["returned", "thrown"] as const) {
-  test(`a ${kind} provider effort refusal settles once and names no served effort`, async () => {
+  test(`a ${kind} provider effort refusal is asked again once at the model's default, and names no served effort`, async () => {
     const f = fixture(undefined, kind);
     try {
-      assert.equal(await f.runtime.agent("work", { engine: f.engineName, model: "unknown", effort: "low", fallback: [{ engine: f.engineName, model: "gpt-6-luna" }] }), null);
-      assert.equal(f.attempts(), 1);
+      assert.equal(await f.runtime.agent("work", { engine: f.engineName, model: "unknown", effort: "low", maxAttempts: 1, fallback: [{ engine: f.engineName, model: "gpt-6-luna" }] }), "done");
+      assert.deepEqual(f.dispatched.map(({ model, effort }) => [model, effort]), [["unknown", "low"], ["unknown", undefined]]);
       const record = [...f.records.values()][0]!;
       assert.equal(record.resolvedEffort, null);
       assert.equal(record.attempts[0]?.resolvedEffort, null);
-      assert.equal(record.attempts[0]?.failure?.kind, "effort-rejected");
+      assert.deepEqual(record.attempts.map(({ failure }) => failure?.kind), ["effort-rejected", undefined]);
+      assert.deepEqual(record.attempts.map(({ effortResolution }) => effortResolution?.dispatched ?? null), ["low", null],
+        "the refused attempt keeps the effort it was sent with, and the next had none");
+      assert.deepEqual(record.unhonouredOptions?.map(({ option, requested, entry }) => [option, requested, entry]), [["effort", "low", -1]]);
     } finally { await f.runtime.close(); }
   });
 }
@@ -248,14 +251,16 @@ for (const model of ["local-coder", "provider/local-coder"]) {
 
 
 for (const declared of [[], ["think"]]) {
-  test(`opencode rejects unresolved canonical effort with variants ${JSON.stringify(declared)}`, async () => {
+  test(`opencode runs at the model's default where its variants ${JSON.stringify(declared)} hold no level for a canonical effort`, async () => {
     const { runtime, variants } = routedRuntime({ key: "variant-only", providerModel: "provider/variant-only", variants: declared });
     try {
-      await assert.rejects(runtime.agent("work", { engine: "opencode", model: "variant-only", effort: "high" }), InvalidAgentOptionValueError);
-      assert.deepEqual(variants, [], "the provider must not receive an undeclared variant");
+      assert.equal(await runtime.agent("work", { engine: "opencode", model: "variant-only", effort: "high" }), "done");
+      assert.deepEqual(variants, [undefined], "the provider must not receive an undeclared variant");
+      assert.deepEqual(runtime.lastAgentRecord()?.unhonouredOptions?.map(({ option, requested }) => [option, requested]), [["effort", "high"]]);
       if (declared.includes("think")) {
         assert.equal(await runtime.agent("work", { engine: "opencode", model: "variant-only", effort: "think" }), "done");
-        assert.deepEqual(variants, ["think"]);
+        assert.deepEqual(variants, [undefined, "think"]);
+        assert.equal(runtime.lastAgentRecord()?.unhonouredOptions, undefined);
       }
     } finally { await runtime.close(); }
   });

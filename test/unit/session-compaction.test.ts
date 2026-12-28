@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { runEnsembleCli } from "../../src/cli.js";
 import { EngineRegistry } from "../../src/engines.js";
 import {
-  BudgetExceededError, InvalidAgentOptionValueError, SessionBusyError, SessionClosedError, UnrecognisedAgentOptionError
+  BudgetExceededError, CapabilityStripUnsupportedError, InvalidAgentOptionValueError, LeanStartUnsupportedError, SessionBusyError, SessionClosedError, UnrecognisedAgentOptionError
 } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { Scheduler } from "../../src/scheduler.js";
@@ -22,6 +22,10 @@ import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "..
 import type { EngineName, RuntimeEvent, RuntimeOptions, RuntimeTransport, TurnResult } from "../../src/types.js";
 
 type Step = (context: EngineAttemptContext) => Promise<EngineAttemptResult>;
+
+/** What a record says its worker ran without, and which target of the call it was. */
+const unhonoured = (record: RuntimeAgentRecord | undefined): unknown[] =>
+  (record?.unhonouredOptions ?? []).map(({ option, requested, entry, engine }) => [option, requested, entry, engine]);
 
 /** An engine whose held worker plays one scripted step for each attempt of a turn, and one for each compaction. */
 class CompactingEngine implements EngineAdapter {
@@ -155,7 +159,7 @@ test("a compaction runs as a turn of the session, and the session goes on from t
     [event.trigger, event.nativeSession, event.turnInFlight, event.tokensBefore, event.tokensAfter]), [
     ["requested", "native-1", 2, 90_000, 12_000], ["requested", "native-1", 4, 13_000, null]
   ]);
-  assert.deepEqual(events.filter(({ method }) => method === "session/compactionUnavailable"), []);
+  assert.deepEqual(events.filter(({ method }) => method === "dispatch/optionUnhonoured"), []);
   assert.deepEqual(runtime.completedOutputs().map(({ output }) => output), ["one", "two"], "a compaction is no worker's output");
 });
 
@@ -239,8 +243,9 @@ test("the session's compaction settings reach an engine that applies them, and a
   await session.send("a");
   await session.send("b");
   assert.deepEqual(engine.opened.map(({ compaction }) => compaction), [{ atTokens: 40_000, prompt: "Keep the plan." }]);
-  for (const { compaction } of records) assert.deepEqual(compaction, { settings: { atTokens: 40_000, prompt: "Keep the plan." }, unavailable: {} });
-  assert.deepEqual(events.filter(({ method }) => method === "session/compactionUnavailable"), []);
+  for (const { compaction } of records) assert.deepEqual(compaction, { atTokens: 40_000, prompt: "Keep the plan." });
+  assert.deepEqual(records.flatMap(unhonoured), []);
+  assert.deepEqual(events.filter(({ method }) => method === "dispatch/optionUnhonoured"), []);
 
   for (const compaction of [{ atTokens: 0 }, { atTokens: 1.5 }, { atTokens: "9000" }, { prompt: " " }, "9000", null]) {
     assert.throws(() => runtime.createWorkerSession({ engine: "codex", compaction } as never), InvalidAgentOptionValueError, JSON.stringify(compaction));
@@ -250,7 +255,7 @@ test("the session's compaction settings reach an engine that applies them, and a
 
 test("what an engine cannot do about compaction is said once and recorded, and the session runs without it", async (t) => {
   const engine = new CompactingEngine("claude", [answer("one"), answer("two"), answer("three")]);
-  const { runtime, records, sessionEvents, events } = recordingRuntime(t, [engine]);
+  const { runtime, records, events } = recordingRuntime(t, [engine]);
   const session = runtime.createWorkerSession({ engine: "claude", model: "held-model", compaction: { atTokens: 40_000 } });
   assert.equal(await session.send("a"), "one");
   assert.equal(await session.compact(), false);
@@ -258,20 +263,88 @@ test("what an engine cannot do about compaction is said once and recorded, and t
   assert.equal(await session.compact("the plan"), false);
   assert.equal(await session.send("c"), "three");
 
-  assert.deepEqual(sessionEvents.map((event) => event.event === "compaction-unavailable" && event.control), ["atTokens", "request"]);
-  assert.deepEqual(events.filter(({ method }) => method === "session/compactionUnavailable").map(({ params }) => params.control), ["atTokens", "request"]);
-  assert.deepEqual(records.map(({ session: turn }) => turn?.turn), [1, 2, 3], "no turn was spent on a compaction the engine cannot make");
-  for (const { compaction } of records) assert.deepEqual(Object.keys(compaction?.unavailable ?? {}), ["atTokens"]);
+  assert.deepEqual(engine.opened.map(({ compaction }) => compaction), [{}], "the engine is not handed a setting it cannot apply");
+  assert.deepEqual(events.filter(({ method }) => method === "dispatch/optionUnhonoured").map(({ params }) => params.option), ["compaction.atTokens", "compact"]);
+  // The record is written again where compact() finds the engine cannot; the last write of each is the one that stands.
+  const last = [...new Map(records.map((record) => [record.id, record])).values()];
+  assert.deepEqual(last.map(({ session: turn }) => turn?.turn), [1, 2, 3], "no turn was spent on a compaction the engine cannot make");
+  for (const record of last) {
+    assert.deepEqual(record.compaction, { atTokens: 40_000 }, "what was asked for stays on the record");
+    assert.deepEqual(unhonoured(record), [["compaction.atTokens", 40_000, -1, "claude"], ["compact", true, -1, "claude"]]);
+  }
 });
 
 test("a focus the engine cannot take is said, and the compaction is made without it", async (t) => {
-  const engine = new CompactingEngine("codex", [answer("one")], [compacts(9, 3)], { focus: "it takes no focus" });
-  const { runtime, sessionEvents } = recordingRuntime(t, [engine]);
+  const engine = new CompactingEngine("codex", [answer("one"), answer("two")], [compacts(9, 3)], { focus: "it takes no focus" });
+  const { runtime, records, sessionEvents } = recordingRuntime(t, [engine]);
   const session = runtime.createWorkerSession({ engine: "codex" });
   await session.send("a");
   assert.equal(await session.compact("the plan"), true);
   assert.deepEqual(engine.foci, [undefined]);
-  assert.deepEqual(sessionEvents.map(({ event }) => event), ["compaction-unavailable", "compacted"]);
+  assert.deepEqual(sessionEvents.map(({ event }) => event), ["compacted"]);
+  await session.send("b");
+  assert.deepEqual(records.map(unhonoured), [[], [["focus", "the plan", -1, "codex"]], []], "a focus is asked of one compaction alone");
+});
+
+test("a held worker whose strip stops holding is compacted without it, as a turn runs without it", async (t) => {
+  const engine = new CompactingEngine("opencode", [answer("one"), answer("two")], [
+    async () => { throw new CapabilityStripUnsupportedError("opencode", ["skills"], "the project's configuration now allows skills"); },
+    compacts(9, 3)
+  ]);
+  const relaxed: unknown[] = [];
+  const open = engine.createSession.bind(engine);
+  const adapter: EngineAdapter = Object.assign(engine, {
+    capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } } as const,
+    createSession: (options: EngineTurnOptions, observer: EngineSessionObserver) =>
+      ({ ...open(options, observer), relax: (options: unknown) => { relaxed.push(options); } })
+  });
+  const { runtime, records } = recordingRuntime(t, [adapter]);
+  const session = runtime.createWorkerSession({ engine: "opencode", model: "local/model", strip: ["skills", "agents"] });
+  await session.send("a");
+  assert.equal(await session.compact(), true);
+  assert.equal(await session.send("b"), "two");
+  assert.deepEqual(relaxed, [{ strip: ["agents"], lean: false }]);
+  const last = [...new Map(records.map((record) => [record.id, record])).values()];
+  assert.deepEqual(last.map(unhonoured), [[], [["strip", ["skills"], -1, "opencode"]], [["strip", ["skills"], -1, "opencode"]]]);
+});
+
+for (const compactionDrops of ["strip", "lean"] as const) {
+  test(`what a compaction found a held worker cannot keep of its ${compactionDrops} is not asked for again by a later turn`, async (t) => {
+    const refusals = {
+      strip: async () => { throw new CapabilityStripUnsupportedError("opencode", ["skills"], "the project now allows skills"); },
+      lean: async () => { throw new LeanStartUnsupportedError("opencode", "the profile is gone"); }
+    };
+    const turnDrops = compactionDrops === "strip" ? "lean" : "strip";
+    const engine = new CompactingEngine("opencode", [answer("one"), refusals[turnDrops], answer("two")], [refusals[compactionDrops], compacts(9, 3)]);
+    const relaxed: unknown[] = [];
+    const open = engine.createSession.bind(engine);
+    const adapter: EngineAdapter = Object.assign(engine, {
+      capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } } as const,
+      leanStart: { route: "config", detail: "isolated" } as const,
+      createSession: (options: EngineTurnOptions, observer: EngineSessionObserver) =>
+        ({ ...open(options, observer), relax: (options: unknown) => { relaxed.push(options); } })
+    });
+    const { runtime, records } = recordingRuntime(t, [adapter]);
+    const session = runtime.createWorkerSession({ engine: "opencode", model: "local/model", strip: ["skills"], lean: true });
+    await session.send("a");
+    assert.equal(await session.compact(), true);
+    assert.equal(await session.send("b"), "two");
+    assert.deepEqual(relaxed, [
+      compactionDrops === "strip" ? { strip: [], lean: true } : { strip: ["skills"], lean: false }, { strip: [], lean: false }
+    ]);
+    assert.deepEqual(records.at(-1)?.unhonouredOptions?.map(({ option }) => option), [compactionDrops, turnDrops]);
+  });
+}
+
+test("a session whose options are frozen runs without the settings its engine cannot apply", async (t) => {
+  const engine = new CompactingEngine("agy", [answer("one")], [], { atTokens: "agy has no such setting" });
+  const { runtime, records } = recordingRuntime(t, [engine]);
+  const session = runtime.createWorkerSession(Object.freeze({
+    engine: "agy", compaction: Object.freeze({ atTokens: 40_000, prompt: "Keep the plan." })
+  } as const));
+  assert.equal(await session.send("a"), "one");
+  assert.deepEqual(engine.opened.map(({ compaction }) => compaction), [{ prompt: "Keep the plan." }]);
+  assert.deepEqual(records.map(unhonoured), [[["compaction.atTokens", 40_000, -1, "agy"]]]);
 });
 
 test("settings are judged against the engine a fallback chain settles on, and one its worker proves not to apply is recorded", async (t) => {
@@ -280,15 +353,18 @@ test("settings are judged against the engine a fallback chain settles on, and on
     refused.observers[0]!.onCompactionUnavailable?.("atTokens", "from the worker that was replaced");
     landed.observers[0]!.onCompactionUnavailable?.("prompt", "this provider writes its own summary");
     return answer("one", 5_000)(context);
-  }], []);
-  const { runtime, records, sessionEvents } = recordingRuntime(t, [refused, landed]);
+  }, answer("two")], []);
+  const { runtime, records } = recordingRuntime(t, [refused, landed]);
   const session = runtime.createWorkerSession({
     engine: "claude", model: "held-model", compaction: { atTokens: 40_000, prompt: "Keep the plan." }, fallback: [{ engine: "codex", model: "other-model" }]
   });
   assert.equal(await session.send("a"), "one");
-  assert.deepEqual(records.at(-1)?.compaction?.unavailable, { prompt: "this provider writes its own summary" });
-  assert.deepEqual(sessionEvents.map((event) => event.event === "compaction-unavailable" && [event.engine, event.control]),
-    [["claude", "atTokens"], ["claude", "prompt"], ["codex", "prompt"]]);
+  assert.deepEqual(unhonoured(records.at(-1)), [
+    ["compaction.atTokens", 40_000, -1, "claude"], ["compaction.prompt", "Keep the plan.", -1, "claude"], ["compaction.prompt", "Keep the plan.", 0, "codex"]
+  ]);
+  assert.equal(records.at(-1)?.unhonouredOptions?.at(-1)?.reason, "this provider writes its own summary");
+  assert.equal(await session.send("b"), "two");
+  assert.deepEqual(unhonoured(records.at(-1)), [["compaction.prompt", "Keep the plan.", -1, "codex"]], "a later turn repeats what its own worker runs without");
 });
 
 test("a prompt that Ensemble cannot tell whether Codex will use is said to be in doubt, and the session runs", async (t) => {
@@ -298,7 +374,6 @@ test("a prompt that Ensemble cannot tell whether Codex will use is said to be in
     "it is a built-in provider not known here": { readModelProvider: async (id) => ({ id, name: null, baseUrl: null, remoteCompaction: null }) }
   };
   for (const [what, read] of Object.entries(reads)) {
-    const sessionEvents: SessionEventRecord[] = [];
     const transport: RuntimeTransport = {
       cwd: "/fake/repo",
       openThread: async ({ onModelProvider }) => {
@@ -311,13 +386,9 @@ test("a prompt that Ensemble cannot tell whether Codex will use is said to be in
     };
     const runtime = new EnsembleRuntime({ transport, cwd: "/fake/repo", defaultMaxAttempts: 1 });
     t.after(() => runtime.close());
-    runtime.setRunRecorder({
-      recordAttemptStart: async () => {}, recordAttemptEnd: async () => {}, recordAgent: async () => {},
-      recordSessionEvent: async (event: SessionEventRecord) => { sessionEvents.push(event); }
-    } as unknown as RunRecordWriter);
     const session = runtime.createWorkerSession({ engine: "codex", model: "held-model", compaction: { prompt: "Keep the plan." } });
     assert.equal(await session.send("a"), "one", what);
-    assert.deepEqual(sessionEvents.map((event) => event.event === "compaction-unavailable" && event.control), ["prompt"], what);
+    assert.deepEqual(unhonoured(runtime.lastAgentRecord() ?? undefined), [["compaction.prompt", "Keep the plan.", -1, "codex"]], what);
   }
 });
 
@@ -349,24 +420,23 @@ return { full, compacted, left: keeper.contextTokens, window: keeper.contextWind
   });
   assert.equal(exitCode, 0, stderr.text);
   assert.deepEqual(JSON.parse(stdout.text), { full: 70_000, compacted: true, left: 8_000, window: 200_000 });
-  const notices = stderr.text.split("\n").filter((line) => line.startsWith("[agy] session 1 (keeper)"));
+  const notices = stderr.text.split("\n").filter((line) => line.startsWith("[unsupported] agent 1 (keeper) on agy "));
   assert.equal(notices.length, 1, stderr.text);
-  assert.match(notices[0]!, /atTokens.*agy has no such setting/);
+  assert.match(notices[0]!, /compaction.*40000.*agy has no such setting/);
 
   const { archive_path: archive } = JSON.parse(/^\[run-record-archive\] (.*)$/m.exec(stderr.text)![1]!) as { archive_path: string };
   const manifest = JSON.parse(await readFile(path.join(archive, "manifest.json"), "utf8")) as { session_events: Record<string, unknown>[] };
   assert.deepEqual(manifest.session_events.map(({ at, reason, ...event }) => (assert.ok(at && reason), event)), [
-    { session_id: 1, engine: "agy", event: "compaction-unavailable", native_session: null, turns_settled: 0, turn_in_flight: 1, setting: "at_tokens" },
     { session_id: 1, engine: "agy", event: "compacted", native_session: "native-1", turns_settled: 1, turn_in_flight: 2,
       trigger: "requested", tokens_before: 70_000, tokens_after: 8_000 }
   ]);
   const agents = (await readdir(path.join(archive, "agents"))).sort();
   const records = await Promise.all(agents.map(async (agent) =>
     JSON.parse(await readFile(path.join(archive, "agents", agent, "agent.json"), "utf8")) as Record<string, unknown>));
-  assert.deepEqual(records.map(({ session, compaction, context }) => ({ session, compaction, context })), [
+  assert.deepEqual(records.map(({ session, compaction, context, unhonoured_options }) => ({ session, compaction, context, unhonoured_options })), [
     { session: { id: 1, turn: 1 }, context: { tokens: 70_000, window: 200_000 } },
     { session: { id: 1, turn: 2, compaction: { focus: "the plan" } }, context: { tokens: 8_000, window: 200_000 } }
-  ].map((record) => ({ ...record, compaction: {
-    at_tokens: 40_000, prompt: null, unavailable: [{ setting: "at_tokens", reason: "agy has no such setting" }]
-  } })));
+  ].map((record) => ({ ...record, compaction: { at_tokens: 40_000, prompt: null }, unhonoured_options: [
+    { option: "compaction.atTokens", requested: 40_000, entry: -1, engine: "agy", model: null, reason: "agy has no such setting" }
+  ] })));
 });

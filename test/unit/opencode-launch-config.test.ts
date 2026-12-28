@@ -200,7 +200,7 @@ test("a lean opencode 1 worker is given the operator's key though `debug config`
 
 test("a lean opencode 1 worker is refused where opencode reports no key but the mask, or no configuration", async () => {
   await withOpenCode1(({ run }) => assert.rejects(run(), (error: unknown) => error instanceof LeanStartUnsupportedError &&
-    /masks a credential/.test(error.message) && /Remove the lean request/.test(error.message)), '"***"');
+    /masks a credential/.test(error.message)), '"***"');
   await withOpenCode1(({ run }) => assert.rejects(run(), (error: unknown) => error instanceof LeanStartUnsupportedError &&
     /`opencode serve` started, but the request for \/config got no answer/.test(error.message)), "server.close() && process.exit(1)");
 });
@@ -212,8 +212,7 @@ test("a lean profile that cannot keep a credential off disk is refused, and one 
     await profile.write({ permission: {} }, { $schema: "schema", provider: undefined, identities: {} });
     assert.deepEqual((await readdir(profile.directory)).sort(), ["opencode.json", "owner.json"]);
     await assert.rejects(profile.write({ permission: {} }, { provider: { gateway: { options: { apiKey: "fixture-key" } } } }),
-      (error: unknown) => error instanceof LeanStartUnsupportedError && /leaving the key on disk/.test(error.message) &&
-        /Remove the lean request/.test(error.message));
+      (error: unknown) => error instanceof LeanStartUnsupportedError && /leaving the key on disk/.test(error.message));
     for (const file of await readdir(profile.directory)) {
       assert.doesNotMatch(await readFile(path.join(profile.directory, file), "utf8").catch(() => ""), /fixture-key/, file);
     }

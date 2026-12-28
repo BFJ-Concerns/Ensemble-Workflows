@@ -9,8 +9,8 @@ A run leaves three kinds of file:
 | File | Lifetime | Use |
 |---|---|---|
 | Live status file | While the run is active | See what the run is doing now |
-| Completion sentinel | Permanent | Learn that the run ended, and how |
-| Archive (the durable run record) | Permanent; on by default | Explain or audit the run afterwards |
+| Completion sentinel | 30 days after the run ends, unless the machine sets another period | Learn that the run ended, and how |
+| Archive (the durable run record) | The same as the sentinel; on by default | Explain or audit the run afterwards |
 
 ## Starting a long run
 
@@ -24,8 +24,28 @@ node <launcher> review.js src/parser.ts > result.json 2> run.log
 One that may outlast that deadline is started in the background, with the
 same two redirections. Use whatever your tool offers for a command that
 keeps running and reports when it exits, and let the exit be what wakes
-you. Where the tool offers nothing of the kind, detach the command from the
-shell and watch for the completion sentinel instead.
+you.
+
+Where the tool offers nothing of the kind, detach the run, from bash or zsh,
+so that it outlives the shell and terminal it was started from:
+
+```sh
+nohup node <launcher> review.js src/parser.ts > result.json 2> run.log &
+```
+
+Keep `nohup` directly in front of `node`. Node discards the request to ignore
+hangups that `nohup` passes on, so the launcher has to recognise at startup
+that `nohup` started it, and a shell in between can hide that:
+`nohup bash -c 'node <launcher> …'` looks detached, yet a closing terminal
+can still end the run with exit 129. The one thing worth putting between them
+is `setsid`, on a system that has it (`nohup setsid node <launcher> …`),
+where your tool kills a command's leftover processes once the command
+returns: it moves the run out of that command's process group.
+
+Nothing reports a detached run's exit to you. Take the sentinel's path from
+the `[sentinel]` line in `run.log` and wait for that file to exist, in
+commands that each finish inside your tool's deadline. If `run.log` holds an
+error and no such line, the run never started.
 
 The run's stderr file opens with three lines that locate everything else:
 
@@ -35,10 +55,11 @@ The run's stderr file opens with three lines that locate everything else:
 [run-record-archive] {"run_id":"…","archive_path":"…"}
 ```
 
-A healthy run needs nothing from you until it ends. Do not poll its log or
-set recurring wake-ups. Keep one fallback check, set well past the run's
-expected length, for the case the exit never reports: a worker that is
-wedged, or a launcher that was killed outright.
+A healthy run needs nothing from you until it ends. Do not poll its log, or
+set recurring wake-ups for a run whose exit will wake you. Keep one fallback
+check, set well past the run's expected length, for the case where neither
+the exit nor the sentinel arrives: a worker that is wedged, or a launcher
+that was killed outright.
 
 ## The completion sentinel
 
@@ -131,13 +152,19 @@ startup: `runs/cwd/<namespace>/<run-uuid>/` under the data home,
 written as the run goes, so a run that died still leaves a usable partial
 archive.
 
+A later run deletes that directory, sentinel included, when its period is
+up. Copy out of it anything that has to last longer, such as evidence a
+report cites by path. *When records expire* in
+[machine-configuration.md](machine-configuration.md) has the setting, and
+what a `[run-record-expiry]` line on stderr means.
+
 | File | Holds |
 |---|---|
 | `manifest.json` | The run: status, error, settings in force, tallies, events, cost roll-up, integrity table |
 | `result.json` | The outcome: `status`, `exit_code`, `error`, and `value`, which is the return value or the partial-result envelope |
 | `workflow.js`, `args.json` | The script as it ran, and its arguments |
 | `agents/<id>/agent.json` | One record for each worker, written at dispatch and completed as it finishes |
-| `agents/<id>/` transcripts | Each attempt's full transcript, copied in |
+| `agents/<id>/` transcripts | Each attempt's transcript, with just the newly captured bytes for a held Claude session |
 
 In `manifest.json`, to answer questions about the run as a whole:
 
@@ -148,7 +175,7 @@ In `manifest.json`, to answer questions about the run as a whole:
 | Where did dispatches go? | `dispatch_remap`, `dispatch_remap_unmatched`, `named_targets`, `machine_fallback`, `single_family` |
 | What limits applied? | `concurrency`, `budget_ceilings` and `run_timeout_ms`, each with the layer that set it; `effort`, the machine's bounds |
 | What was decided, and by whom? | `hold_events` |
-| Was a session lost or compacted, or a compaction setting not applied? | `session_events` |
+| Was a session lost or compacted? | `session_events` |
 | What did it cost? | `cost_rollup`: usage per engine and per served model, never summed across engines |
 
 A manifest still reading `in-progress` may belong to a dead run. Its
@@ -168,6 +195,7 @@ In an agent record, to explain one worker:
 | What did it use? | `usage` |
 | Where is its work? | `worktrees[]`: every worktree the call kept, each with its `path`, `branch`, `tip_commit`, `made_by`, and `answered_by`, which is `null` where it does not hold the answer. `worktree` is the last alone |
 | Which turn of which session? | `session` |
+| What was it asked for that its engine or model could not honour? | `unhonoured_options[]`: each has its `option`, what was `requested`, the target (`entry`, `engine`, `model`) and the `reason`. Absent where everything was honoured |
 
 A `classification` whose `rule` is `null` is a diagnostic that the runtime
 did not recognise. The raw text is in `failure`.

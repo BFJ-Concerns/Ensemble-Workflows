@@ -19,7 +19,7 @@ import {
   partialWorkerTextOf,
   untilDispatched
 } from "./errors.js";
-import { providerFields } from "./provider-error.js";
+import { providerDiagnostics } from "./provider-error.js";
 import { isZCodeUnlistedRefusal } from "./failure-classification.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
@@ -1100,8 +1100,6 @@ class ZCodeStream {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
     const turnError = this.#turnError;
-    const { status, codes } = providerFields(turnError, turnError?.responseBody);
-    const providerCodes = codes.filter((code) => code !== turnError?.code && code !== turnError?.type);
     const content = transcriptContent(this.#allEvents());
     return {
       /** The last message's text, as zcode's closing result gives it. */
@@ -1126,8 +1124,7 @@ class ZCodeStream {
         outcome: typeof result?.outcome === "string" ? result.outcome : null,
         ...(typeof result?.error === "string" ? { error: result.error } : {}),
         turn_error: turnError === null ? null : {
-          ...(status === undefined ? {} : { http_status: status }),
-          ...(providerCodes.length ? { provider_codes: providerCodes } : {}),
+          ...providerDiagnostics(turnError, [turnError.code, turnError.type]),
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),

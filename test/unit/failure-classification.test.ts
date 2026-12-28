@@ -483,6 +483,62 @@ test("Google's error detail identifies a rejected key independently of the langu
   }
 });
 
+test("outer and inner provider fields both count, including in lists", () => {
+  for (const engine of ENGINES) {
+    for (const [code, rule] of [
+      ["invalid_api_key", "authentication-failure"], ["insufficient_quota", "quota"],
+      ["ENOTFOUND", "provider-unreachable"], ["rate_limit_error", "rate-limit"]
+    ] as const) {
+      for (const body of [
+        { code, error: { message: "Denied" } },
+        { type: code, error: { message: "Denied" } },
+        { status: code, error: { message: "Denied" } },
+        { reason: code, error: { message: "Denied" } },
+        { details: [{ reason: code }], error: { message: "Denied" } },
+        { errors: [{ code, error: { message: "Denied" } }] },
+        { error: { errors: [{ code }] }, errors: [{ message: "Denied" }] },
+        { message: "Denied", error: { code } }
+      ]) {
+        const input = unstatusedFailure(engine, JSON.stringify(body));
+        const failure = diagnoseAttemptFailure(input);
+        const result = classifyAttemptFailure({ ...input, failure });
+        assert.equal(result.class, "availability", engine + input.failure.message);
+        if (rule === "quota") assert.match(result.rule ?? "", /quota|usage-limit/);
+        else assert.equal(result.rule, engine + "." + rule);
+        if (rule === "authentication-failure") assert.match(failure.message, /login|sign in|Configure the provider's credentials/);
+      }
+    }
+  }
+});
+
+test("Codex reads a provider error list alongside the turn message", () => {
+  for (const [body, rule] of [
+    [{ errors: ["Invalid API key"] }, "codex.authentication-failure"],
+    [{ errors: [{ message: "Individual quota reached" }] }, "codex.usage-limit"],
+    [{ input: { message: "Invalid API key" } }, null]
+  ] as const) {
+    const payload = JSON.stringify({ error: { message: "Denied", ...body } });
+    const input = { ...unstatusedFailure("codex", "Denied"), appServerDiagnostic: { code: "other", payload } };
+    assert.equal(classifyAttemptFailure(input).rule, rule);
+  }
+});
+
+test("a named limit or overload decides when a status alone leaves the cause open", () => {
+  for (const status of [400, 403, 407, 422]) {
+    for (const [code, rule] of [
+      ["usageLimitExceeded", "codex.usage-limit"], ["rateLimitExceeded", "codex.rate-limit"], ["serverOverloaded", "codex.server-overloaded"]
+    ] as const) {
+      const input = { ...unstatusedFailure("codex", "Denied"), appServerDiagnostic: { code, httpStatusCode: status } };
+      assert.equal(classifyAttemptFailure(input).rule, rule);
+    }
+    for (const [type, rule] of [["provider.quota", "opencode.usage-limit"], ["provider.rate-limit", "opencode.rate-limit"]] as const) {
+      const input = refusalOf("opencode", status, "Invalid API key");
+      const diagnostics = { opencode: { error_type: type, http_status: status } };
+      assert.equal(classifyAttemptFailure({ ...input, diagnostics }).rule, rule);
+    }
+  }
+});
+
 test("the same provider responses give the same fallback decision across transports", () => {
   for (const engine of ENGINES) {
     for (const [code, expected] of [

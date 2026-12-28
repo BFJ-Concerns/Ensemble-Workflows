@@ -28,23 +28,16 @@ export function providerFields(...values: unknown[]) {
   let status: number | undefined;
   const codes = new Set<string>();
   const words: string[] = [];
-  function readError(entry: unknown) {
-    if (typeof entry === "string") {
-      words.push(entry);
-      return;
-    }
-    if (!isRecord(entry)) return;
-    status ??= responseStatus(entry);
-    const error = isRecord(entry.error) ? entry.error : entry;
+  function readFields(error: Record<string, unknown>) {
     status ??= responseStatus(error);
     for (const field of [error.code, error.type, error.status, error.reason]) {
-      if (typeof field !== "string") continue;
+      if (typeof field !== "string" || field === "error") continue;
       const code = isCode(field) ? field : requestFaultCode(field);
       if (code) codes.add(code);
     }
     if (error.name === "ProviderAuthError") codes.add(error.name);
-    if (isCode(entry.error)) codes.add(entry.error);
-    for (const word of [error.message, entry.error_description, entry.error]) {
+    if (isCode(error.error)) codes.add(error.error);
+    for (const word of [error.message, error.error_description, error.error]) {
       if (typeof word === "string") words.push(word);
     }
     if (Array.isArray(error.details)) {
@@ -66,14 +59,22 @@ export function providerFields(...values: unknown[]) {
       body = response(content) ?? value;
     }
     for (const entry of Array.isArray(body) ? body : [body]) {
-      readError(entry);
+      if (typeof entry === "string") words.push(entry);
       if (!isRecord(entry)) continue;
-      const errors = entry.errors ?? (isRecord(entry.error) ? entry.error.errors : undefined);
-      if (!Array.isArray(errors)) continue;
-      for (const item of errors) {
-        // Cloudflare's authentication error number belongs to this envelope.
-        if (entry.success === false && isRecord(item) && item.code === 10000) codes.add("authentication_error");
-        readError(item);
+      // A gateway can put its own code beside the upstream error. Both
+      // describe the failure, as do entries of either object's errors list.
+      for (const part of [entry, entry.error]) {
+        if (!isRecord(part)) continue;
+        readFields(part);
+        if (!Array.isArray(part.errors)) continue;
+        for (const item of part.errors) {
+          if (typeof item === "string") words.push(item);
+          if (!isRecord(item)) continue;
+          // Cloudflare's authentication error number belongs to this envelope.
+          if (part.success === false && item.code === 10000) codes.add("authentication_error");
+          readFields(item);
+          if (isRecord(item.error)) readFields(item.error);
+        }
       }
     }
   }
@@ -98,6 +99,29 @@ const REFUSALS = [
 /** agy's own allowance notices distinguish a spent balance from a temporary rate limit. */
 const QUOTA_REACHED = /^(?:(?:individual|third-party) quota reached|you have exhausted your (?:quota|capacity)|your (?:organization's )?prepaid balance is insufficient|resource has been used up)\b/i;
 
+/** Keep the match, never a separate response body's text or metadata. */
+function wording(words: string[]) {
+  if (words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "google-key";
+  if (words.some((text) => QUOTA_REACHED.test(text))) return "quota";
+  if (words.some((text) => REFUSAL_CODE.test(text) || REFUSALS.some((phrase) => phrase.test(text)))) return "credential";
+  return undefined;
+}
+
+/** opencode and ZCode can carry the provider response separately from
+ * the message the engine prints. Only the latter belongs in the record. */
+export function providerDiagnostics(error: Record<string, unknown>, recorded: unknown[], data?: Record<string, unknown>) {
+  const envelope = providerFields(error, data);
+  const body = providerFields(data?.responseBody, error.responseBody);
+  const status = envelope.status ?? body.status;
+  const codes = [...new Set([...envelope.codes, ...body.codes])].filter((code) => !recorded.includes(code));
+  const match = wording(body.words);
+  return {
+    ...(status === undefined ? {} : { http_status: status }),
+    ...(codes.length ? { provider_codes: codes } : {}),
+    ...(match === undefined ? {} : { provider_wording: match })
+  };
+}
+
 export type ProviderCause = "authentication-failure" | "usage-limit" | "rate-limit" | "overloaded" |
   "provider-internal-error" | "provider-unreachable" | "request";
 
@@ -116,23 +140,23 @@ export function claudeConnectionFault(message: string): boolean {
 
 /** Read the same provider response the same way on every transport. */
 export function providerCause(status: number | null | undefined, codes: readonly unknown[], messages: string[],
-  fallback?: ProviderCause): ProviderCause | undefined {
+  fallback?: ProviderCause, bodyWording?: unknown): ProviderCause | undefined {
   const fields = providerFields(...messages);
   status ??= fields.status;
-  const words = fields.words;
+  const match = wording(fields.words);
   const names = [...codes, ...fields.codes].filter((code): code is string => typeof code === "string");
   if (status === 401) return "authentication-failure";
-  const quotaNotice = words.some((text) => QUOTA_REACHED.test(text));
+  const quotaNotice = match === "quota" || bodyWording === "quota";
   if (status === 429 && (quotaNotice || fallback === "usage-limit")) return "usage-limit";
   if (status === 402 || names.some((name) => /^(?:insufficient_quota|quota_exceeded|usage_limit_exceeded|billing_error)$/i.test(name))) return "usage-limit";
   if (status === 429 || names.some((name) => /^(?:rate_limit(?:ed|_error|_exceeded)?|model_rate_limited|resource_exhausted)$/i.test(name))) return "rate-limit";
   if (names.some((name) => REFUSAL_CODE.test(name))) return "authentication-failure";
-  // Google's bad-key response uses INVALID_ARGUMENT, just like a malformed request.
-  if (status === 400 && names.includes("INVALID_ARGUMENT") &&
-      words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "authentication-failure";
   // A specific engine limit or overload stands on its own. Transport
   // labels only describe how a more specific response reached the engine.
-  if (status == null && (fallback === "overloaded" || fallback === "usage-limit" || fallback === "rate-limit")) return fallback;
+  if (fallback === "overloaded" || fallback === "usage-limit" || fallback === "rate-limit") return fallback;
+  // Google's bad-key response uses INVALID_ARGUMENT, just like a malformed request.
+  const googleKey = match === "google-key" || bodyWording === "google-key";
+  if (status === 400 && names.includes("INVALID_ARGUMENT") && googleKey) return "authentication-failure";
   if (names.some(requestFaultCode)) return "request";
   if (names.some((name) => CONNECTION_CODES.has(name.toUpperCase()) || /^(?:network_error|connection_error)$/i.test(name))) return "provider-unreachable";
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
@@ -142,6 +166,6 @@ export function providerCause(status: number | null | undefined, codes: readonly
   if (names.some((name) => /^(?:permission_error|permission_denied|insufficient_permissions)$/i.test(name))) return "request";
   if (status == null && fallback) return fallback;
   if (quotaNotice && (status == null || names.includes("FAILED_PRECONDITION"))) return "usage-limit";
-  if (words.some((text) => REFUSAL_CODE.test(text) || REFUSALS.some((phrase) => phrase.test(text)))) return "authentication-failure";
+  if (googleKey || match === "credential" || bodyWording === "credential") return "authentication-failure";
   return undefined;
 }

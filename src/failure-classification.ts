@@ -519,7 +519,7 @@ function classifyCodex(evidence: AttemptFailureEvidence): FailureClassification 
   // summary. A failed request itself can carry its response in the message.
   const summaryOnly = known && status == null && evidence.appServerDiagnostic?.message == null && payload == null;
   const messages = summaryOnly ? [] : codexErrorMessages(evidence);
-  const cause = providerCause(status, codes, messages, named);
+  const cause = providerCause(status, codes, [...new Set([...messages, ...fields.words])], named);
   const rule = availabilityRule("codex", cause);
   if (rule) return { class: "availability", rule };
   if (known) return known;
@@ -530,6 +530,14 @@ function classifyCodex(evidence: AttemptFailureEvidence): FailureClassification 
     return { class: "availability", rule: "codex.provider-unreachable" };
   }
   return { class: "unclassified", rule: null };
+}
+
+/** The provider fields recorded separately from opencode's and ZCode's messages. */
+function reportedCause(error: unknown, names: unknown[], messages: string[], named?: ProviderCause) {
+  const status = objectField(error, "http_status");
+  const codes = objectField(error, "provider_codes");
+  return providerCause(typeof status === "number" ? status : null,
+    [...names, ...(Array.isArray(codes) ? codes : [])], messages, named, objectField(error, "provider_wording"));
 }
 
 /** Read provider fields only on failed requests. Harness errors can carry unrelated stderr. */
@@ -557,12 +565,10 @@ function providerRule(evidence: AttemptFailureEvidence): string | undefined {
       const error = diagnostics?.opencode;
       const type = objectField(error, "error_type");
       const status = objectField(error, "http_status");
-      const codes = objectField(error, "provider_codes");
       const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : undefined;
       const retry = kind === "opencode-retry-promise-broken";
       const account = message.replace(/^opencode (?:run failed|was silent for \d+ms after a promised retry|promised \d+ retries in a row without progress): /, "");
-      const cause = providerCause(typeof status === "number" ? status : null,
-        [type, ...(Array.isArray(codes) ? codes : [])], [account], named);
+      const cause = reportedCause(error, [type], [account], named);
       if (cause === "authentication-failure" || (!cause && status == null && type === "provider.auth")) return "opencode.authentication-failure";
       return retry ? undefined : rule(cause);
     }
@@ -571,12 +577,9 @@ function providerRule(evidence: AttemptFailureEvidence): string | undefined {
       if (isZCodeUnlistedRefusal(message)) return zcodeListingFailureRule(diagnostics);
       const error = objectField(diagnostics?.zcode, "turn_error");
       const names = ["reason", "code", "type"].map((key) => objectField(error, key));
-      const codes = objectField(error, "provider_codes");
-      if (Array.isArray(codes)) names.push(...codes);
       if (names.includes("provider_not_configured")) return "zcode.provider-not-configured";
-      const status = objectField(error, "http_status");
       const text = objectField(error, "message");
-      return rule(providerCause(typeof status === "number" ? status : null, names,
+      return rule(reportedCause(error, names,
         [message.replace(/^zcode run failed: /, ""), ...(typeof text === "string" ? [text] : [])]));
     }
     case "agy": {

@@ -1147,7 +1147,10 @@ The fields present throughout a record's lifetime are:
     gives the error (such as `ProviderAuthError` or Google's `API_KEY_INVALID`
     detail reason). A labelled request fault such as `Error: Bad Request`
     is stored as `bad_request`. Cloudflare's authentication error 10000 in a
-    failed response is stored as `authentication_error`. `subagent_sessions`
+    failed response is stored as `authentication_error`. Where a separate
+    response body contains a recognised message, `provider_wording` records
+    the match (`credential`, `google-key` or `quota`) without copying the body
+    into the diagnostics. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1164,13 +1167,13 @@ The fields present throughout a record's lifetime are:
     attempt stopped in any of these ways, or for a broken retry promise; what
     it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
-    `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
+    `session_export`; its `http_status`, `error_type`, `provider_codes` and `provider_wording` are those of the
     error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
     `code`, `type`, `message`, attribution `reason` and `source`, and where
-    supplied `http_status` and additional `provider_codes`, or
+    supplied `http_status`, additional `provider_codes` and `provider_wording` as above, or
     `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
     where there was any, `listing_failure` (the `provider` and zcode's
     `reason`, such as `HTTP 401`) where zcode called the run's provider or
@@ -1346,7 +1349,8 @@ on the same target.
 Across engines, provider codes for credentials, quota, rate limits,
 overload and connection loss give the corresponding availability rule.
 A generic transport or server label can carry a more specific HTTP
-response. Ensemble reads its status and error entries, including an
+response. Ensemble reads the status and codes on both the response
+and its nested `error` object, including entries in an
 `errors` list. OAuth `invalid_client` and `invalid_grant` identify a
 credential refusal. System codes such as `ENOTFOUND` and `EPIPE` identify
 an unreachable provider.
@@ -1403,7 +1407,7 @@ also lists engine-specific sources of these rules.
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
 | `opencode.worker-lost` | `availability` | A signal ended the worker's process before its turn completed or reported a failure, or its private opencode 2 server died or never became ready (kind `opencode-worker-lost`). The message says which, and the attempt keeps the text the worker had written |
-| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
+| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. An explicit quota or rate limit settles an ambiguous status such as HTTP 403. Generic server and transport labels yield to a more specific provider response |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.provider-unreachable` | `availability` | opencode 2 lost its connection to the provider (`provider.transport`), after its own retries |

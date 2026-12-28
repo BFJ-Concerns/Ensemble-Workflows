@@ -11,6 +11,7 @@ import { finalAssistantText, parseTranscriptText, turnComplete, type TranscriptE
 import { selectLastValidJsonFromText } from "../../src/schema.js";
 import type { JsonSchema } from "../../src/types.js";
 import { inSessionCorrection, WORKER_STANDING_INSTRUCTIONS } from "../../src/worker-instructions.js";
+import { readClaudeCallTranscript, type ClaudeTranscriptReference } from "./claude-transcript-path.js";
 import { findOnlyFile } from "../integration/estate-process.js";
 import { suiteClaudeDaemon } from "./suite-claude-daemon.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
@@ -60,13 +61,13 @@ interface AgentRecord {
     raw_output: unknown;
     validated_output: unknown;
   }>;
-  transcripts: Array<{ path: string }>;
+  transcripts: ClaudeTranscriptReference[];
 }
 
 /** One `agent()` or `send()` call as the archive holds it. */
 interface Call {
   record: AgentRecord;
-  /** The call's last transcript, which in a held session holds every earlier attempt too; empty when it left none, as a command that opened a panel does. */
+  /** The call's submissions and replies across attempts, empty when it left none. */
   transcript: TranscriptEntry[];
 }
 
@@ -88,8 +89,8 @@ async function runWorkflow(dir: string, body: string): Promise<{ output: unknown
   const calls: Call[] = [];
   for (const file of files) {
     const record = JSON.parse(await readFile(path.join(archive, file), "utf8")) as AgentRecord;
-    const reference = record.transcripts.at(-1);
-    calls.push({ record, transcript: reference === undefined ? [] : parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8")) });
+    const bytes = await readClaudeCallTranscript(archive, record.transcripts);
+    calls.push({ record, transcript: parseTranscriptText(bytes.toString("utf8")) });
   }
   return { output: JSON.parse(result.stdout), calls };
 }

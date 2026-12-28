@@ -26,3 +26,17 @@ export async function findClaudeTranscript(projectsRoot: string, sessionId: stri
 function isMissingPath(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
+
+export interface ClaudeTranscriptReference {
+  attempt: number;
+  path: string;
+  start_byte?: number;
+}
+
+/** Read one call's attempts together. A replacement or a full snapshot starts afresh. */
+export async function readClaudeCallTranscript(archive: string, transcripts: ClaudeTranscriptReference[]): Promise<Buffer> {
+  const ordered = transcripts.toSorted((a, b) => a.attempt - b.attempt);
+  const lastSnapshot = ordered.findLastIndex(ref => !ref.start_byte);
+  const parts = ordered.slice(Math.max(0, lastSnapshot));
+  return Buffer.concat(await Promise.all(parts.map(ref => readFile(path.join(archive, ref.path)))));
+}

@@ -267,7 +267,9 @@ default under `$XDG_DATA_HOME/ensemble/status/` (normally
 before workflow execution; workers stay listed until the run ends. By default
 every run also leaves an archive under `~/.local/share/ensemble/runs/` holding the workflow
 source and arguments, each agent's prompt, attempts, outputs, transcripts,
-and token usage, and a manifest with integrity hashes. A completion sentinel
+and token usage, and a manifest with integrity hashes. Records of finished runs
+are removed after 30 days unless you
+[set another period](docs/configuration.md#run-record-retention). A completion sentinel
 file tells a supervising process when, and how, the run ended. See
 [Run records and live status](docs/run-records.md). Its
 [Token usage and cost](docs/run-records.md#token-usage-and-cost) section defines

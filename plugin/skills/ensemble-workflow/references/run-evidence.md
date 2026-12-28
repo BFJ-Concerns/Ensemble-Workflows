@@ -9,8 +9,8 @@ A run leaves three kinds of file:
 | File | Lifetime | Use |
 |---|---|---|
 | Live status file | While the run is active | See what the run is doing now |
-| Completion sentinel | Permanent | Learn that the run ended, and how |
-| Archive (the durable run record) | Permanent; on by default | Explain or audit the run afterwards |
+| Completion sentinel | 30 days after the run ends, unless the machine sets another period | Learn that the run ended, and how |
+| Archive (the durable run record) | The same as the sentinel; on by default | Explain or audit the run afterwards |
 
 ## Starting a long run
 
@@ -130,6 +130,12 @@ startup: `runs/cwd/<namespace>/<run-uuid>/` under the data home,
 `$XDG_DATA_HOME/ensemble/` (normally `~/.local/share/ensemble/`). It is
 written as the run goes, so a run that died still leaves a usable partial
 archive.
+
+A later run deletes that directory, sentinel included, when its period is
+up. Copy out of it anything that has to last longer, such as evidence a
+report cites by path. *When records expire* in
+[machine-configuration.md](machine-configuration.md) has the setting, and
+what a `[run-record-expiry]` line on stderr means.
 
 | File | Holds |
 |---|---|

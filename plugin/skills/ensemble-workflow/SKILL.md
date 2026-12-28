@@ -498,6 +498,9 @@ run's outcome, exit code and a tally of its workers, so the sentinel is the
 run's own account of how it ended. An uncatchable kill leaves no sentinel,
 so keep one fallback check behind the wait.
 
+The sentinel and the archive are deleted 30 days after the run ends, unless
+the machine sets another period. Copy out whatever has to last longer.
+
 A worker dispatched with `isolation: "worktree"` works in a git worktree of
 its own. Changed worktrees are kept and reported, never merged: collecting
 that work is the caller's job.

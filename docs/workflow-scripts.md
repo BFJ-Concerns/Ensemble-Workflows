@@ -2259,7 +2259,8 @@ await builder.close();
   the worker's own session, and opencode 2 from a plugin written for each
   launch. Where hooks or plugins are turned off in the operator's settings,
   the session's first compaction shows it, and the run then says that the
-  `prompt` is not applied.
+  `prompt` is not applied. On opencode 2 a `focus` goes the same way, and its
+  loss is said too, while `compact()` still resolves `true`.
 
   Asking an engine for something it cannot do never stops the session. The
   run says so once on stderr, records it in the manifest's

@@ -32828,7 +32828,7 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = added === null ? null : { type: "session/export", data: added };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null);
+    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null, focus !== void 0);
     const result = {
       text: "",
       resolvedModel: this.#providerModel,
@@ -32854,8 +32854,9 @@ var OpenCodeEngineInvocation = class {
    * Reports the compactions among the messages a session `added`, which only
    * its export shows, with how full its context was at the call before each.
    * The call after the last, where there was one, measures it since.
+   * `focused` tells that the one asked for was given a focus.
    */
-  #noteCompactions(added, context, outcome, occupied) {
+  #noteCompactions(added, context, outcome, occupied, focused = false) {
     const turn = this.#turn;
     if (turn === void 0) return { made: false, failure: null };
     for (const [control, reason] of Object.entries(outcome.compactionUnapplied ?? {})) turn.compactionUnavailable(control, reason);
@@ -32878,8 +32879,10 @@ var OpenCodeEngineInvocation = class {
     if (made) {
       turn.occupancy.tokens = tokens;
       if (tokens !== null) context.onContext?.({ tokens, window: null });
-      if (outcome.compactionInstructed === false && this.#options.compaction?.prompt !== void 0) {
-        turn.compactionUnavailable("prompt", "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins");
+      if (outcome.compactionInstructed === false) {
+        const reason = "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins";
+        if (this.#options.compaction?.prompt !== void 0) turn.compactionUnavailable("prompt", reason);
+        if (focused) turn.compactionUnavailable("focus", reason);
       }
     }
     return { made, failure };

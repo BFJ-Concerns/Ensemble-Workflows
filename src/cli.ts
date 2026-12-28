@@ -3,7 +3,7 @@ import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { CALLER_IDENTITY_ENV, DISPATCH_REMAP_ENV, RUN_RECORD_DIR_ENV, parseWorkerScopeGrouping, resolveAmbientSettings } from "./ambient-settings.js";
+import { CALLER_IDENTITY_ENV, DISPATCH_REMAP_ENV, RUN_RECORD_DIR_ENV, RUN_RECORD_RETENTION_ENV, parseWorkerScopeGrouping, resolveAmbientSettings } from "./ambient-settings.js";
 import { STRIPPABLE_CAPABILITIES } from "./capability-stripping.js";
 import { CompletionSentinel } from "./completion-sentinel.js";
 import { DispatchRemap } from "./dispatch-remap.js";
@@ -19,6 +19,7 @@ import { checkWorkflowScriptPath, readWorkflowMeta, runWorkflowScript, WorkflowT
 import { StatusFileWriter } from "./status-file.js";
 import { readWorkflowSource } from "./workflow-source-reader.js";
 import { resolveRunId, RunRecordWriter } from "./run-record.js";
+import { expireRunRecords } from "./run-record-expiry.js";
 import { assertCompilableSchema } from "./schema.js";
 import { declaredDirectory, defaultDirectory, readSetting } from "./resource-location.js";
 import { judgeResources } from "./resource-preflight.js";
@@ -98,6 +99,14 @@ export interface EnsembleCliOptions {
   runRecordDir?: string | null;
   /** Injectable environment for registry resolution; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Ends the process with the run's exit code, once its output has been
+   * taken. Called when an accepted run's records are written and while
+   * signals, `process.exit` and uncaught exceptions are still absorbed, so
+   * none of them can cut the output short. The launcher gives this. A caller
+   * whose process goes on after the run leaves it out.
+   */
+  endProcess?: (exitCode: number) => Promise<void>;
 }
 
 export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions = {}): Promise<number> {
@@ -376,6 +385,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
   let statusWriter: StatusFileWriter | null = null;
   let runRecordWriter: RunRecordWriter | null = null;
   let recordingEnabled = false;
+  let stopExpiry: (() => Promise<void>) | null = null;
   let finalRecord: { status: "complete" | "failed" | "timed-out" | "interrupted"; exitCode: number; result: unknown } | null = null;
   // What ended the run. The diagnostic exists on stderr already; a consumer
   // holding only the archive has no way to reconstruct it, so it is
@@ -516,6 +526,12 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
       });
       (runtime as { setRunRecorder?: (recorder: RunRecordWriter | null) => void }).setRunRecorder?.(runRecordWriter);
       announceRunRecord(runRecordWriter, stderr);
+    }
+    // Sentinels are written with recording off too, so the store is swept
+    // either way. The sweep shares the run's time and never holds it up.
+    const retentionDays = ambientSettings.runRecordRetentionDays.value;
+    if (sentinelStoreDir && retentionDays !== null) {
+      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, runtimeRunId, stderr);
     }
 
     const recordFileOf = (event: RuntimeEvent): string | null =>
@@ -739,7 +755,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
         const entries = typeof event.params.chainEntries === "number" ? event.params.chainEntries : 0;
         stderr.write(
-          `[${engine}] agent ${agentId}${label} fallback chain not consulted — attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances on availability failures only\n`
+          `[${engine}] agent ${agentId}${label} fallback chain not consulted — attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances only on an availability failure or past an entry that cannot run at its effort\n`
         );
         return;
       }
@@ -1016,10 +1032,15 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           if (statusWriter !== null) {
             await statusWriter.close();
           }
+          await options.endProcess?.(exitCode);
         } finally {
-          // The run's terminal work is done: the handlers come off so a
-          // library caller's process keeps its own signal behaviour.
-          ending.dispose();
+          try {
+            await stopExpiry?.();
+          } finally {
+            // The run's terminal work is done: the handlers come off so a
+            // library caller's process keeps its own signal behaviour.
+            ending.dispose();
+          }
         }
       }
     }
@@ -1415,8 +1436,8 @@ interface RunEndingWatch {
    * changes nothing — the result already printed stands; an uncaught
    * exception is the run failing to end cleanly, and the terminal path
    * degrades the outcome. An exception replaces an earlier absorbed ending;
-   * an ending that lands during the sentinel's own write, after the last
-   * judgement, is outside every surface.
+   * an ending that lands during the sentinel's own write or later, after the
+   * last judgement, is outside every surface.
    */
   readonly lateEnding: Error | null;
   /** Releases the handlers and restores `process.exit`: only once the launcher's terminal work is done, never on the way there. */
@@ -2357,6 +2378,37 @@ function announceRunRecord(writer: RunRecordWriter, stderr: Writable): void {
     // The archive already exists. A broken supervision stream must not turn a
     // durable-record success into a failed run.
   }
+}
+
+/**
+ * Starts removing the store's expired records beside the run. The returned
+ * function ends that work: it lets the removal in hand finish, leaves the
+ * rest to a later run, and says on stderr what became of the operator's
+ * records.
+ */
+function startRunRecordExpiry(storeDir: string, retentionDays: number, runUuid: string, stderr: Writable): () => Promise<void> {
+  const stop = new AbortController();
+  const swept = expireRunRecords({
+    storeDir,
+    retentionDays,
+    signal: stop.signal,
+    observer: { pid: process.pid, runUuid }
+  }).then(({ removed, failure }) => {
+    const period = `${retentionDays} ${retentionDays === 1 ? "day" : "days"}`;
+    if (removed > 0) {
+      stderr.write(
+        `[run-record-expiry] removed ${removed} ${removed === 1 ? "record" : "records"} of finished runs, older than ${period}, from ${storeDir}; ` +
+        `set ${RUN_RECORD_RETENTION_ENV} or run_record.retention_days to keep records longer, or to off to keep them all\n`
+      );
+    }
+    if (failure !== null) {
+      stderr.write(`[run-record-expiry] could not clear ${failure.path} while removing records older than ${period}: ${describeError(failure.error).message}\n`);
+    }
+  }).catch(() => undefined);
+  return async () => {
+    stop.abort();
+    await swept;
+  };
 }
 
 function holdAnswerCommands(program: string, holdId: string, verdicts: string[]): string[] {

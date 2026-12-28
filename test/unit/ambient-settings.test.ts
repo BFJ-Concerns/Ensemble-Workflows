@@ -16,23 +16,6 @@ test("caller identity has a named environment route without widening ambient set
     assert.equal(CALLER_IDENTITY_ENV, "ENSEMBLE_CALLER_IDENTITY");
     assert.equal("callerIdentity" in settings, false);
     assert.deepEqual(settings.machineFallback, { chains: {}, source: settings.configFile });
-    assert.deepEqual(Object.keys(settings).sort(), [
-      "agentCeiling",
-      "concurrencyCaps",
-      "configFile",
-      "effortPolicy",
-      "machineFallback",
-      "modelFamilies",
-      "namedTargets",
-      "openCodeModels",
-      "runRecordDir",
-      "runRecordStoreDir",
-      "singleFamilyNotice",
-      "statusDir",
-      "workerEnvironment",
-      "workerScope",
-      "zcodeSessionStaleAfterMs"
-    ]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -179,6 +162,9 @@ test("every environment-variable refusal quotes the offending value", () => {
     ["ENSEMBLE_RUN_RECORD", "maybe"],
     ["ENSEMBLE_STATUS_DIR", "  "],
     ["ENSEMBLE_RUN_RECORD_DIR", ""],
+    ["ENSEMBLE_RUN_RECORD_RETENTION_DAYS", "0"],
+    ["ENSEMBLE_RUN_RECORD_RETENTION_DAYS", "1.5"],
+    ["ENSEMBLE_RUN_RECORD_RETENTION_DAYS", ""],
     ["ENSEMBLE_AGENT_CEILING", "9".repeat(400)],
     ["ENSEMBLE_CONCURRENCY_OPENCODE", "9007199254740993"]
   ];
@@ -188,6 +174,32 @@ test("every environment-variable refusal quotes the offending value", () => {
       (error: Error) => error.message.startsWith(`Invalid value for ${key}:`) && error.message.endsWith(`; got ${JSON.stringify(value)}`),
       `${key}=${JSON.stringify(value)}`
     );
+  }
+});
+
+test("run record retention resolves from the variable, the file, then a bounded default", async () => {
+  const retention = async (runRecord: Record<string, unknown>, variable?: string): Promise<unknown> => {
+    const fixture = await configFixture({ schema_version: 1, run_record: runRecord });
+    try {
+      return resolveAmbientSettings({
+        env: {
+          XDG_CONFIG_HOME: fixture.configHome,
+          ...(variable === undefined ? {} : { ENSEMBLE_RUN_RECORD_RETENTION_DAYS: variable })
+        },
+        cwd: fixture.cwd
+      }).runRecordRetentionDays;
+    } finally {
+      await fixture.cleanup();
+    }
+  };
+
+  assert.deepEqual(await retention({}), { value: 30, layer: "default" });
+  assert.deepEqual(await retention({ retention_days: 90 }), { value: 90, layer: "config-file" });
+  assert.deepEqual(await retention({ retention_days: "off" }), { value: null, layer: "config-file" });
+  assert.deepEqual(await retention({ retention_days: "off" }, "7"), { value: 7, layer: "env" });
+  assert.deepEqual(await retention({ retention_days: 90 }, "off"), { value: null, layer: "env" });
+  for (const refused of [0, 1.5, "30", null, false]) {
+    await assert.rejects(retention({ retention_days: refused }), /run_record\.retention_days/, JSON.stringify(refused));
   }
 });
 

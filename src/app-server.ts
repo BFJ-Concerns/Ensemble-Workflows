@@ -93,14 +93,24 @@ interface TurnFrame {
   spendless?: boolean;
 }
 
+/** A compaction can outlive its caller. Keep its session observer until the turn ends. */
+interface PendingCompaction {
+  turnId: string | undefined;
+  tokensBeforeCompaction: number | null;
+  onCompacted: TurnProgressObserver["onCompacted"];
+  resume?: () => void;
+}
+
 interface TurnState {
   whitespace: WhitespaceStream;
   progress: TurnProgressObserver;
   threadId: string;
   /** Learned from turn/start, the item recording the turn's own prompt, or the first turn-correlated inbound frame. */
   turnId: string | undefined;
-  /** What the app-server has said to this turn's `turn/start`: nothing yet, that it started, or that it did not. */
-  start: "unanswered" | "accepted" | "refused";
+  /** Waiting to submit, waiting for the start reply, or what the app-server answered. */
+  start: "waiting" | "unanswered" | "accepted" | "refused";
+  /** A compact request has no prompt or start reply naming its turn. */
+  compaction?: PendingCompaction;
   /** Frames that may be this turn's or an unnamed earlier turn's, kept until this turn is named (`#ownerUndecided`). */
   undecided: TurnFrame[];
   startedAt: number;
@@ -143,14 +153,12 @@ const SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal syst
  */
 const DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1_000;
 /**
- * How long a stdout EOF waits for the process's own exit event before
- * terminalising as "stdout closed". Long enough for a reaped death's status
- * to arrive (same-tick in practice), short enough that a live server that
- * closed its pipe still fails promptly.
+ * How long a closed stdout or a broken stdin waits for the process's own exit
+ * event before it settles the transport. A dying app-server closes its pipes
+ * before its exit status can be read, by tens of milliseconds on a busy
+ * machine; a live one that closed a pipe still fails promptly.
  */
-const STDOUT_CLOSE_EXIT_GRACE_MS = 50;
-/** Let a dying app-server supply its exit status and final stderr before a broken stdin settles the transport. */
-const STDIN_CLOSE_EXIT_GRACE_MS = 500;
+const PIPE_CLOSE_EXIT_GRACE_MS = 500;
 /**
  * Codex can announce terminal systemError immediately before its separate
  * diagnostic-bearing error notification. Retain the turn just long enough to
@@ -359,6 +367,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
   readonly #threadUsage = new Map<string, { total: number; context: ContextOccupancy | null }>();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = new Set<string>();
+  /** Timed-out compactions still occupying their threads. */
+  #pendingCompactions = new Map<string, PendingCompaction>();
   /**
    * Each thread's turns given up while their `turn/start` was unanswered.
    * Codex may be running one, under an id nothing has said yet, so until a
@@ -837,6 +847,21 @@ export class CodexAppServerTransport implements RuntimeTransport {
     state.promise.catch(() => undefined);
 
     try {
+      const pending = this.#pendingCompactions.get(threadId);
+      if (pending !== undefined) {
+        // This turn's own deadlines and shutdown still bound the wait.
+        state.start = "waiting";
+        try {
+          await Promise.race([state.promise, new Promise<void>((resolve) => { pending.resume = resolve; })]);
+        } finally {
+          delete pending.resume;
+        }
+        if (this.#turns.get(threadId) !== state) return await state.promise;
+        state.start = "unanswered";
+      }
+      if (method === "thread/compact/start") {
+        state.compaction = { turnId: undefined, tokensBeforeCompaction: null, onCompacted: options.onCompacted };
+      }
       const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -1016,10 +1041,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
       // ride. EOF can be observed before the exit status is reaped, so give
       // the exit event a short grace to win that race; a server that closed
       // its pipe while still alive fails through the timer as before.
-      const grace = setTimeout(() => {
+      const grace = afterExitGrace(() => {
         this.#failAll(new AppServerExitedError("codex app-server stdout closed"));
-      }, STDOUT_CLOSE_EXIT_GRACE_MS);
-      grace.unref();
+      });
       this.#process.once("exit", () => {
         clearTimeout(grace);
       });
@@ -1129,6 +1153,27 @@ export class CodexAppServerTransport implements RuntimeTransport {
       return;
     }
 
+    const pending = this.#pendingCompactions.get(threadId);
+    if (pending !== undefined) {
+      const ended = method === "turn/completed" || isSystemErrorStatus(method, params) ||
+        (method === "error" && params.willRetry !== true);
+      const id = turnIdFromParams(params);
+      if (id !== undefined) {
+        if (pending.turnId === undefined && !this.#settledTurnIds.has(id)) {
+          pending.turnId = id;
+          this.#rememberSettledTurn(id);
+          if (!ended) this.#interruptTurn(threadId, id);
+        }
+        if (pending.turnId !== id) return;
+      }
+      if (ended) this.#releaseCompaction(threadId, pending);
+      else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
+        if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+        if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
+      }
+      return;
+    }
+
     this.#appendTranscript(threadId, {
       direction: "server",
       method,
@@ -1168,7 +1213,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
   #applyToTurn(threadId: string, turn: TurnState, frame: TurnFrame): void {
     // Codex runs no turn for a request it refused, so what it says of one is
     // an earlier turn's, however soon after the refusal it is read.
-    if (turn.start === "refused") return;
+    if (turn.start === "waiting" || turn.start === "refused") return;
     const { method, params, receivedAt: now } = frame;
     const turnId = turnIdFromParams(params);
     if (turn.turnId === undefined && turnId !== undefined && recordsPromptOf(turn, params)) {
@@ -1268,12 +1313,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         }
       }
       if (itemType === "contextCompaction") {
-        const compaction = {
-          nativeSession: threadId,
-          tokensBefore: turn.tokensBeforeCompaction,
-          tokensAfter: this.#threadUsage.get(threadId)?.context?.tokens ?? null
-        };
-        try { turn.progress.onCompacted?.(compaction); } catch { /* Observability cannot fail a turn. */ }
+        this.#reportCompaction(threadId, turn.tokensBeforeCompaction, turn.progress.onCompacted);
       }
       // Codex emits the prompt as a userMessage item once it has written it
       // to the thread's history, whatever then becomes of the turn.
@@ -1296,11 +1336,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       return;
     }
 
-    if (method === "thread/status/changed") {
-      const status = asJsonObject(params.status);
-      if (status?.type === "systemError") {
-        this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
-      }
+    if (isSystemErrorStatus(method, params)) {
+      if (speaksForTurn) this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
       return;
     }
 
@@ -1359,7 +1396,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         this.#armRetryPromiseSilenceDeadline(threadId, turn, params);
         return;
       }
-      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params));
+      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params), { over: turn.compaction !== undefined });
     }
   }
 
@@ -1451,6 +1488,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
       return;
     }
+    if (turn.compaction !== undefined && this.#pendingCompactions.get(threadId) === turn.compaction) {
+      if (turn.start === "refused") this.#releaseCompaction(threadId, turn.compaction);
+      else if (turnId !== undefined && turn.compaction.turnId === undefined) {
+        turn.compaction.turnId = turnId;
+        this.#stopGivenUpTurn(threadId, turnId);
+      }
+      return;
+    }
     const unnamed = this.#unnamedTurns.get(threadId);
     if (unnamed?.delete(turn) !== true) return;
     if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
@@ -1458,6 +1503,17 @@ export class CodexAppServerTransport implements RuntimeTransport {
     // With no unnamed turn left, the frames held for the live turn can be judged.
     const live = this.#turns.get(threadId);
     if (live !== undefined && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, undefined);
+  }
+
+  #reportCompaction(threadId: string, tokensBefore: number | null, report: TurnProgressObserver["onCompacted"]): void {
+    const tokensAfter = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+    try { report?.({ nativeSession: threadId, tokensBefore, tokensAfter }); } catch { /* Observability cannot fail a turn. */ }
+  }
+
+  /** A refusal, terminal failure or completion frees the thread. */
+  #releaseCompaction(threadId: string, pending: PendingCompaction): void {
+    this.#pendingCompactions.delete(threadId);
+    pending.resume?.();
   }
 
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
@@ -1490,7 +1546,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       return undefined;
     }
     const turn = this.#turns.get(threadId);
-    if (turn === undefined || !this.#correlatesWithTurn(turn, params)) {
+    if (turn === undefined || turn.start === "waiting" || !this.#correlatesWithTurn(turn, params)) {
       return undefined;
     }
     return turn;
@@ -1639,11 +1695,18 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (over) {
+    // A systemError ends the turn immediately, even if the caller's deadline
+    // expires while we wait for Codex to supply the diagnostic.
+    if (over || (turn.compaction !== undefined && turn.systemErrorDiagnosticFallback !== undefined)) {
       // Nothing is left running to stop.
+    } else if (turn.start !== "refused" && turn.compaction !== undefined) {
+      turn.compaction.turnId = turn.turnId;
+      turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
+      this.#pendingCompactions.set(threadId, turn.compaction);
+      this.#interruptTurn(threadId, turn.turnId ?? "");
     } else if (turn.turnId !== undefined) {
       this.#interruptTurn(threadId, turn.turnId);
-    } else if (turn.start !== "refused") {
+    } else if (turn.start !== "refused" && turn.start !== "waiting") {
       // Codex may be running this turn under an id it has not told us.
       if (turn.start === "unanswered") {
         this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? new Set<TurnState>()).add(turn));
@@ -1808,10 +1871,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
     if (this.#hasExited || this.#stdinFailureGrace !== undefined) {
       return;
     }
-    this.#stdinFailureGrace = setTimeout(() => {
+    this.#stdinFailureGrace = afterExitGrace(() => {
       this.#failAll(new AppServerExitedError("codex app-server stdin closed unexpectedly"));
-    }, STDIN_CLOSE_EXIT_GRACE_MS);
-    this.#stdinFailureGrace.unref();
+    });
   }
 
   #failAll(error: Error): void {
@@ -1859,6 +1921,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#turns.clear();
     this.#transcripts.clear();
     this.#unnamedTurns.clear();
+    this.#pendingCompactions.clear();
     this.#lateAnswers.clear();
   }
 }
@@ -1875,6 +1938,13 @@ export function appServerErrorFromPayload(method: string, errorPayload: RpcError
         ? new CodexSchemaSubsetUnsupportedError(errorPayload, diagnostic)
         : new AppServerRequestError(method, errorPayload);
   return attachAppServerDiagnostic(error, diagnostic);
+}
+
+/** Runs `fail` once the exit grace is over, unless the timer is cleared first. */
+function afterExitGrace(fail: () => void): NodeJS.Timeout {
+  // A launcher held up past the grace finds the timer due before it has read
+  // an exit that is already waiting, so that exit gets its turn first.
+  return setTimeout(() => setImmediate(fail), PIPE_CLOSE_EXIT_GRACE_MS).unref();
 }
 
 function appServerErrorFromNotification(params: JsonObject): Error {
@@ -2015,6 +2085,10 @@ function isTurnProgressNotification(method: string): boolean {
     // promise/heartbeat alternation defeat the consecutive-promise bound.
     (method.startsWith("item/") && method !== "item/mcpToolCall/progress")
   );
+}
+
+function isSystemErrorStatus(method: string, params: JsonObject): boolean {
+  return method === "thread/status/changed" && asJsonObject(params.status)?.type === "systemError";
 }
 
 /** Whether a frame is the item by which Codex records this turn's prompt, known by the id the prompt was sent under. */

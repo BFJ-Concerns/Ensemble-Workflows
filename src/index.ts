@@ -113,6 +113,7 @@ export {
   WORKER_SCOPE_ENV,
   RUN_RECORD_ENV,
   RUN_RECORD_DIR_ENV,
+  RUN_RECORD_RETENTION_ENV,
   resolveAmbientSettings,
   resolveRunRecordDir,
   resolveStatusDir

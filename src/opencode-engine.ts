@@ -407,7 +407,9 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       const expiry = options.timeoutMs === undefined ? undefined : startedAt + options.timeoutMs;
       try {
         const unfocused = launch.unapplied?.focus;
-        if (unfocused !== undefined) return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0 };
+        if (unfocused !== undefined) {
+          return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0, compactionUnapplied: launch.unapplied };
+        }
         dispatched();
         const answered = await this.#withServer(release, cwd, options, launch.env,
           async (ask) => ({ prevented: await release.compactSession(sessionId, providerModel, ask) }), { timeoutMs: options.timeoutMs });
@@ -775,6 +777,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       ...(lean === true ? { lean } : {}),
       ...(timeoutMs === undefined ? {} : { timeoutMs })
     });
+    this.#noteUnappliedSettings(asked);
     if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
     const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
@@ -803,6 +806,13 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure! };
   }
 
+  /** A launch can tell us which settings it dropped even when it ends without an export. */
+  #noteUnappliedSettings({ compactionUnapplied }: CompactionOutcome): void {
+    for (const [control, reason] of Object.entries(compactionUnapplied ?? {})) {
+      this.#turn?.compactionUnavailable(control as CompactionControl, reason);
+    }
+  }
+
   /**
    * Reports the compactions among the messages a session `added`, which only
    * its export shows, with how full its context was at the call before each.
@@ -814,7 +824,6 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   ): { made: boolean; failure: string | null } {
     const turn = this.#turn;
     if (turn === undefined) return { made: false, failure: null };
-    for (const [control, reason] of Object.entries(outcome.compactionUnapplied ?? {})) turn.compactionUnavailable(control as CompactionControl, reason);
     let made = false;
     let failure: string | null = null;
     let tokens = occupied;
@@ -907,6 +916,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       onCommandStop,
       signal: this.#abortController.signal
     });
+    this.#noteUnappliedSettings(run);
     const printed = parseRunEvents(run.stdout);
     const parsedRun = { ...printed, sessionId: printed.sessionId ?? continued };
     const sessionId = parsedRun.sessionId ?? syntheticSessionId;

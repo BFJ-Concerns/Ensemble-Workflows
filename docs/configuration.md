@@ -7,7 +7,7 @@ configuration file.
 ## How settings resolve
 
 Worker scope grouping, the agent ceiling, each engine's concurrency cap,
-the durable run record, and the live status file each resolve independently
+the durable run record and its retention, and the live status file each resolve independently
 through these layers, highest first:
 
 1. A command-line flag (worker scope grouping, agent ceiling and concurrency
@@ -29,6 +29,7 @@ concurrency caps with the layer that supplied each (`flag`, `env`,
 | Worker scope grouping | `worker` |
 | Agent ceiling (all engines together) | Unbounded |
 | Durable run record | On, stored under `$XDG_DATA_HOME/ensemble/` (normally `~/.local/share/ensemble/`) |
+| Run record retention | 30 days after the run finished |
 | Live status file | On, stored under `$XDG_DATA_HOME/ensemble/status/` |
 | Token budget per engine | Unbounded (set per run with `--budget`) |
 | Whole-run timeout | None (set per run with `--timeout`) |
@@ -61,7 +62,8 @@ version 1:
   },
   "run_record": {
     "enabled": true,
-    "dir": "/path/to/records"
+    "dir": "/path/to/records",
+    "retention_days": 90
   },
   "status": {
     "enabled": true,
@@ -111,6 +113,7 @@ version 1:
 | `concurrency.<engine>` | integer | Maximum workers running at once on that engine |
 | `run_record.enabled` | boolean | Whether runs write a durable run record |
 | `run_record.dir` | string | The record store's data home (see below) |
+| `run_record.retention_days` | integer or `"off"` | Days a finished run's record is kept before it is removed; `"off"` keeps every record (see [Run record retention](#run-record-retention)) |
 | `status.enabled` | boolean | Whether runs publish a live status file |
 | `status.dir` | string | Directory for live status files; must already exist while status is on |
 | `worker_environment.<engine>` | object | Environment variables injected into that engine's workers, each a string or `{ "file": "<path>" }` naming the file that holds the value (see [`worker_environment`](#worker_environment)) |
@@ -278,7 +281,8 @@ Any `claude` process Ensemble launches can start the per-user daemon when it
 is not already running, and that daemon then serves every later Claude session
 on the machine. So that one run's settings do not leak into later sessions,
 the run's own `ENSEMBLE_` settings (`ENSEMBLE_RUN_RECORD`,
-`ENSEMBLE_RUN_RECORD_DIR`, `ENSEMBLE_STATUS`, `ENSEMBLE_STATUS_DIR`,
+`ENSEMBLE_RUN_RECORD_DIR`, `ENSEMBLE_RUN_RECORD_RETENTION_DAYS`,
+`ENSEMBLE_STATUS`, `ENSEMBLE_STATUS_DIR`,
 `ENSEMBLE_AGENT_CEILING`, `ENSEMBLE_CONCURRENCY_*`, `ENSEMBLE_HOLD_SCOPE`, and
 `ENSEMBLE_CALLER_IDENTITY`, `ENSEMBLE_WORKER_SCOPE`) are withheld from every `claude` process Ensemble
 launches; a `worker_environment` declaration of one of those names is still
@@ -548,6 +552,7 @@ as off and the run says nothing.
 | `ENSEMBLE_CONCURRENCY_ZCODE` | zcode concurrency cap |
 | `ENSEMBLE_RUN_RECORD` | Turns the durable run record on or off |
 | `ENSEMBLE_RUN_RECORD_DIR` | The record store's data home |
+| `ENSEMBLE_RUN_RECORD_RETENTION_DAYS` | Days a finished run's record is kept, at least 1; `off` keeps every record (see [Run record retention](#run-record-retention)) |
 | `ENSEMBLE_STATUS` | Turns the live status file on or off |
 | `ENSEMBLE_STATUS_DIR` | Directory for live status files; must already exist while status is on |
 | `ENSEMBLE_CALLER_IDENTITY` | Opaque identity of the invoking session, recorded in the manifest's `caller_identity`; `--caller-identity` overrides it |
@@ -556,7 +561,7 @@ as off and the run says nothing.
 | `ENSEMBLE_HOLD_SCOPE` | Scope for decision holds, inherited by nested invocations; `--hold-scope` overrides it (see [Holds](workflow-scripts.md#holds)) |
 
 The on/off switches accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1`/`0`.
-A malformed ceiling, cap, switch, or directory value that the run would use is
+A malformed ceiling, cap, switch, retention period, or directory value that the run would use is
 refused before the run starts, naming the variable, the accepted form, and the
 value it received; a variable that a flag overrides, or a status directory
 while status is off, is not read. `0` is not a valid ceiling or cap. An empty
@@ -605,6 +610,35 @@ a note explaining that resolution and how to make it independent of cwd.
 
 See [Run records and live status](run-records.md) for what these files
 contain.
+
+### Run record retention
+
+Records of finished runs are removed 30 days after the run finished. Set
+another period in whole days, or `off` to keep every record, with
+`ENSEMBLE_RUN_RECORD_RETENTION_DAYS` or `run_record.retention_days`. The
+variable covers one launch and whatever inherits it; the file covers every
+run on the machine, so a longer period belongs there: any run without the
+setting clears the store by the default. To keep a few records for good, copy
+them out of the store.
+
+Each run started with the `ensemble` command clears the store it writes to,
+for every project in it, while its own work goes on. A store moved with
+`ENSEMBLE_RUN_RECORD_DIR` or `run_record.dir` is cleared in the same way. A run
+with recording off clears it too, since it still leaves a completion sentinel
+there. The run does not wait for the clearing: what is left when it ends is
+left to the next run. When records were removed, one line on stderr says how
+many (see [CLI output](cli.md#output)). A failure to remove one is reported
+there and never fails the run. A caller that uses the library without
+`runEnsembleCli()` clears nothing.
+
+A run that is still open is never removed, however old it is. The period of a
+run that was killed starts when a later run finds it dead. See
+[How records expire](run-records.md#how-records-expire) for how a run is
+judged finished.
+
+An Ensemble too old to know `run_record.retention_days` refuses every run over
+a configuration file that has it, so upgrade every copy on the machine before
+adding it.
 
 ### Publishing status from a library caller
 

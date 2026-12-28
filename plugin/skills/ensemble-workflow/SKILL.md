@@ -389,9 +389,9 @@ A **fallback chain** is an ordered list of other targets for a call:
 `fallback: [{ engine, model, effort? }, …]` on the call or in `defaults`,
 where an entry may be `{ target, effort? }` to name a named target. The
 runtime moves the call to the next entry only on an availability failure,
-meaning the engine refused or lost the worker before it answered: an
+meaning the engine refused or lost the worker before it answered (an
 exhausted allowance, an overloaded provider, a missing sign-in, a dead
-process. A bad answer is retried where it is. `fallback: false` switches a
+process), or past an entry that cannot run at its effort. A bad answer is retried where it is. `fallback: false` switches a
 chain off, including one the machine configuration would supply.
 
 A **named target** is a name the machine configuration binds to an engine,
@@ -498,6 +498,9 @@ archive. It writes the sentinel on every ending it can handle, carrying the
 run's outcome, exit code and a tally of its workers, so the sentinel is the
 run's own account of how it ended. An uncatchable kill leaves no sentinel,
 so keep one fallback check behind the wait.
+
+The sentinel and the archive are deleted 30 days after the run ends, unless
+the machine sets another period. Copy out whatever has to last longer.
 
 A worker dispatched with `isolation: "worktree"` works in a git worktree of
 its own. Changed worktrees are kept and reported, never merged: collecting

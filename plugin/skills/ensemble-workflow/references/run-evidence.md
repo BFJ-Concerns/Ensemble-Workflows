@@ -24,8 +24,28 @@ node <launcher> review.js src/parser.ts > result.json 2> run.log
 One that may outlast that deadline is started in the background, with the
 same two redirections. Use whatever your tool offers for a command that
 keeps running and reports when it exits, and let the exit be what wakes
-you. Where the tool offers nothing of the kind, detach the command from the
-shell and watch for the completion sentinel instead.
+you.
+
+Where the tool offers nothing of the kind, detach the run, from bash or zsh,
+so that it outlives the shell and terminal it was started from:
+
+```sh
+nohup node <launcher> review.js src/parser.ts > result.json 2> run.log &
+```
+
+Keep `nohup` directly in front of `node`. Node discards the request to ignore
+hangups that `nohup` passes on, so the launcher has to recognise at startup
+that `nohup` started it, and a shell in between can hide that:
+`nohup bash -c 'node <launcher> …'` looks detached, yet a closing terminal
+can still end the run with exit 129. The one thing worth putting between them
+is `setsid`, on a system that has it (`nohup setsid node <launcher> …`),
+where your tool kills a command's leftover processes once the command
+returns: it moves the run out of that command's process group.
+
+Nothing reports a detached run's exit to you. Take the sentinel's path from
+the `[sentinel]` line in `run.log` and wait for that file to exist, in
+commands that each finish inside your tool's deadline. If `run.log` holds an
+error and no such line, the run never started.
 
 The run's stderr file opens with three lines that locate everything else:
 
@@ -35,10 +55,11 @@ The run's stderr file opens with three lines that locate everything else:
 [run-record-archive] {"run_id":"…","archive_path":"…"}
 ```
 
-A healthy run needs nothing from you until it ends. Do not poll its log or
-set recurring wake-ups. Keep one fallback check, set well past the run's
-expected length, for the case the exit never reports: a worker that is
-wedged, or a launcher that was killed outright.
+A healthy run needs nothing from you until it ends. Do not poll its log, or
+set recurring wake-ups for a run whose exit will wake you. Keep one fallback
+check, set well past the run's expected length, for the case where neither
+the exit nor the sentinel arrives: a worker that is wedged, or a launcher
+that was killed outright.
 
 ## The completion sentinel
 

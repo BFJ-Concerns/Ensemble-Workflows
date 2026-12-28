@@ -7,8 +7,10 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
+import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
 import type {
   BackgroundTaskWait,
+  ContextOccupancy,
   EngineName,
   EngineTranscriptArtifact,
   FallbackTarget,
@@ -492,7 +494,29 @@ export interface RuntimeAgentRecord {
    * from the archive alone — each turn's prompt, attempts, and usage are
    * this record's own fields, exactly as for a one-shot call.
    */
-  session: { id: number; turn: number } | null;
+  session: {
+    id: number;
+    turn: number;
+    /**
+     * Set where the turn compacted the session's conversation in place of
+     * sending it anything: what the script asked the summary to keep, null
+     * where it asked nothing. `prompt` is then those same words, or empty.
+     */
+    compaction?: { focus: string | null };
+  } | null;
+  /**
+   * The session's compaction settings as the script gave them, beside those
+   * the engine is not applying and why. Null where the session set none, and
+   * for a one-shot call.
+   */
+  compaction: SessionCompaction | null;
+  /**
+   * How full the worker's context was when its engine last told, during this
+   * call or turn: `window` is null where the engine does not tell its size,
+   * and the whole is null where it told nothing, or where a compaction left
+   * the size unknown.
+   */
+  context: ContextOccupancy | null;
   /**
    * What the engine's capture path observed for this turn. Null means this
    * engine has no capture-state observation, never that a capture was lost.
@@ -774,9 +798,12 @@ interface HoldEventEntry {
  * The session lifecycle vocabulary. `lost`: the session's engine established
  * that its held worker is gone for good while the session was still open
  * (`EngineSessionObserver.onLost`). A session the script closed, or the
- * run's ending closed, records nothing.
+ * run's ending closed, records nothing. `compacted`: the engine replaced
+ * the held conversation with a summary, by itself or as the script asked.
+ * `compaction-unavailable`: something the script asked of compaction is not
+ * done for the session, which carries on without it.
  */
-type SessionEventKind = "lost";
+type SessionEventKind = "lost" | "compacted" | "compaction-unavailable";
 
 interface SessionEventEntry {
   /** The run-scoped session ordinal: `session.id` on each of its turns' agent records. */
@@ -795,14 +822,30 @@ interface SessionEventEntry {
   turn_in_flight: number | null;
   /** The engine's account of the event, in its own words. */
   reason: string;
+  /** On `compacted`: whether the script asked for it or the engine chose to. */
+  trigger?: CompactionTrigger;
+  /** On `compacted`: how full the context was before it and after, each null where the engine did not tell. */
+  tokens_before?: number | null;
+  tokens_after?: number | null;
+  /** On `compaction-unavailable`: what is not done. */
+  setting?: string;
   at: string;
 }
 
+
+/** The parts of compaction a script can ask for, as the record names them. */
+const COMPACTION_CONTROL_NAMES: Record<CompactionControl, string> = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };
+
 /** One session lifecycle event, as the runtime hands it to `recordSessionEvent`. */
-export interface SessionEventRecord {
+export type SessionEventRecord = SessionEventFields & (
+  | { event: "lost" }
+  | { event: "compacted"; trigger: CompactionTrigger; tokensBefore: number | null; tokensAfter: number | null }
+  | { event: "compaction-unavailable"; control: CompactionControl }
+);
+
+interface SessionEventFields {
   sessionId: number;
   engine: EngineName;
-  event: SessionEventKind;
   nativeSession: string | null;
   turnsSettled: number;
   turnInFlight: number | null;
@@ -1167,6 +1210,8 @@ export class RunRecordWriter {
       turns_settled: event.turnsSettled,
       turn_in_flight: event.turnInFlight,
       reason: event.reason,
+      ...(event.event === "compacted" ? { trigger: event.trigger, tokens_before: event.tokensBefore, tokens_after: event.tokensAfter } : {}),
+      ...(event.event === "compaction-unavailable" ? { setting: COMPACTION_CONTROL_NAMES[event.control] } : {}),
       at: new Date(event.observedAt).toISOString()
     };
     await this.#serialise(async () => {
@@ -1486,6 +1531,12 @@ export class RunRecordWriter {
       strip: record.strip,
       lean: record.lean,
       session: record.session,
+      compaction: record.compaction === null ? null : {
+        at_tokens: record.compaction.settings.atTokens ?? null,
+        prompt: record.compaction.settings.prompt ?? null,
+        unavailable: Object.entries(record.compaction.unavailable).map(([control, reason]) => ({ setting: COMPACTION_CONTROL_NAMES[control as CompactionControl], reason }))
+      },
+      context: record.context,
       transcript_capture: record.transcriptCapture,
       parse_route: record.parseRoute,
       decode_failure:

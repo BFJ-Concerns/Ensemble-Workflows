@@ -37,12 +37,21 @@ import type { RunProgress } from "./progress.js";
 import type { AttemptTallyEntry } from "./attempt-tally.js";
 import type { CompletedAgentOutput, EnsembleRuntime, ShutdownTally, UnfinishedLeg } from "./runtime.js";
 import type { StrippableCapability } from "./capability-stripping.js";
+import type { CompactionControl } from "./compaction.js";
 import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
 import type { Readable, Writable } from "node:stream";
 
 type InterruptSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
 
 const MAX_JSON_ARGS_DEPTH = 256;
+
+/** What a session goes without, as its notice says it, for each thing a script can ask of compaction. */
+const UNAVAILABLE_COMPACTION: Record<CompactionControl, string> = {
+  atTokens: "compaction.atTokens is not applied",
+  prompt: "compaction.prompt is not applied",
+  request: "compact() cannot compact it",
+  focus: "compact() goes ahead without the focus it was given"
+};
 
 const AGENT_INVOCATION_OPTIONS = {
   engine: { type: "string" },
@@ -559,6 +568,17 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stderr.write(
           `[${engine}] session ${sessionId}${label} lost its worker ${when}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
           "its context is gone and each later send fails with session-lost\n"
+        );
+        return;
+      }
+      if (event.method === "session/compactionUnavailable") {
+        const engine = typeof event.params.engine === "string" ? event.params.engine : "session";
+        const sessionId = typeof event.params.sessionId === "number" ? event.params.sessionId : "?";
+        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
+        const asked = UNAVAILABLE_COMPACTION[event.params.control as CompactionControl];
+        stderr.write(
+          `[${engine}] session ${sessionId}${label}: ${asked}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
+          "the session carries on\n"
         );
         return;
       }

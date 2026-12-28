@@ -165,6 +165,7 @@ export type {
   AgentWaitSnapshot,
   BackgroundTaskWaitSnapshot,
   Budget,
+  ContextOccupancy,
   EngineBudgetCeilings,
   EngineConcurrencyCaps,
   EngineName,
@@ -188,6 +189,7 @@ export type {
   WorkerVariable
 } from "./types.js";
 export { WorkerSession } from "./runtime.js";
+export type { CompactionControl, CompactionGaps, CompactionReport, CompactionSettings } from "./compaction.js";
 export type {
   EngineAdapter,
   EngineAttemptContext,

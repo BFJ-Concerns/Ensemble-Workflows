@@ -64,22 +64,29 @@ export interface OpenCodeLeanProfile {
   close(): Promise<void>;
 }
 
-export async function createOpenCodeLeanProfile(procRoot = "/proc"): Promise<OpenCodeLeanProfile> {
+/** A private directory for one launch, which a later launcher reclaims if this one is killed (`sweepAbandonedOpenCodeProfiles`). */
+export async function createOpenCodePrivateDirectory(): Promise<{ directory: string; close(): Promise<void> }> {
   const owner = await captureProcessOwner("/proc", hostname());
   const directory = await mkdtemp(path.join(tmpdir(), LEAN_DIRECTORY_PREFIX));
-  const configFile = path.join(directory, "opencode.json");
-  let unnamed: FileHandle | undefined;
-  const close = async (): Promise<void> => {
-    await unnamed?.close();
-    unnamed = undefined;
-    await rm(directory, { recursive: true, force: true });
-  };
+  const close = (): Promise<void> => rm(directory, { recursive: true, force: true });
   try {
     await writeFile(path.join(directory, OWNER_FILENAME), JSON.stringify(owner), { mode: 0o600 });
   } catch (error) {
     await close();
     throw error;
   }
+  return { directory, close };
+}
+
+export async function createOpenCodeLeanProfile(procRoot = "/proc"): Promise<OpenCodeLeanProfile> {
+  const { directory, close: remove } = await createOpenCodePrivateDirectory();
+  const configFile = path.join(directory, "opencode.json");
+  let unnamed: FileHandle | undefined;
+  const close = async (): Promise<void> => {
+    await unnamed?.close();
+    unnamed = undefined;
+    await remove();
+  };
   return {
     directory,
     configFile,

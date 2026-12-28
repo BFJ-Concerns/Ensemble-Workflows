@@ -1,9 +1,11 @@
 import { readFile } from "node:fs/promises";
+import { stripVTControlCharacters } from "node:util";
 
 import { cleanedCharacters } from "./claude-prompt-cleaning.js";
 import { ClaudeTranscriptError } from "./errors.js";
-import { addUsage, subtractUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
+import { addUsage, isTokenCount, subtractUsage, tellsMoreUsage, TokenCountReader } from "./usage-summary.js";
 
+import type { CompactionReport } from "./compaction.js";
 import type { TokenUsageBreakdown } from "./types.js";
 
 /**
@@ -31,6 +33,10 @@ export interface TranscriptEntry {
   isCompactSummary?: boolean;
   origin?: { kind?: unknown };
   message?: TranscriptMessage;
+  /** Which kind of `system` row it is: `compact_boundary` where the conversation before it was replaced by a summary. */
+  subtype?: unknown;
+  /** What a `compact_boundary` row tells of its compaction: `trigger` (`manual` or `auto`) and `preTokens`, how full the context was. */
+  compactMetadata?: unknown;
   /** A `system` row's own text, such as Claude Code's notice of an unknown command (`unrunCommand`), or the prompt a `queue-operation` row is about. */
   content?: unknown;
   /** What a `queue-operation` row did with its prompt: `enqueue`, `dequeue` or `remove`. Read by `submissionReceipt`. */
@@ -242,6 +248,8 @@ export function openingCommand(message: string): string | null {
 const UNKNOWN_COMMAND_ROW = "Unknown command: ";
 /** How a row opens that records one of Claude Code's own commands. */
 const COMMAND_NAME_ROW = "<command-name>";
+/** How a row reads that holds what one of them printed. */
+const COMMAND_OUTPUT_ROW = /^<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
 
 /**
  * What Claude Code did with an opening command that ran no skill, read from
@@ -269,6 +277,16 @@ export function unrunCommand(entries: TranscriptEntry[], mark: number, command: 
     if ((entry?.type === "system" || entry?.type === "user") && content.startsWith(`${COMMAND_NAME_ROW}${command}</command-name>`)) {
       return "built-in";
     }
+  }
+  return null;
+}
+
+/** What the first of Claude Code's own commands run at or after `mark` printed, or null while none has ended. */
+export function commandOutput(entries: TranscriptEntry[], mark: number): string | null {
+  for (const entry of entries.slice(Math.max(0, mark))) {
+    const content = entry.content ?? entry.message?.content;
+    const output = typeof content === "string" ? COMMAND_OUTPUT_ROW.exec(content)?.[2] : undefined;
+    if (output !== undefined) return stripVTControlCharacters(output).trim();
   }
   return null;
 }
@@ -501,11 +519,13 @@ class CallUsage {
   /** What each call has told, by its id: a row met again, however late, is not counted twice. */
   #calls = new Map<string, TokenUsageBreakdown>();
   #total: TokenUsageBreakdown | null = null;
+  #latest: TokenUsageBreakdown | null = null;
 
   add({ id, usage, model }: TranscriptMessage): void {
     // A reply Claude Code composed itself was no call, so it has no spend to tell.
     if (usage === undefined && model === SYNTHETIC_MODEL_PLACEHOLDER) return;
     const told = callUsage(usage);
+    if (told.unreadable === undefined && told.totalTokens > 0) this.#latest = told;
     if (typeof id === "string") {
       const earlier = this.#calls.get(id) ?? null;
       // Another row of the call can tell what the first did not.
@@ -518,6 +538,16 @@ class CallUsage {
 
   get total(): TokenUsageBreakdown {
     return this.#total ?? zeroUsage();
+  }
+
+  /** What the calls so far held of the conversation has been replaced, so none of them measures it now. */
+  contextReplaced(): void {
+    this.#latest = null;
+  }
+
+  /** The last call's own usage, or null where no call has told its whole. */
+  get latest(): TokenUsageBreakdown | null {
+    return this.#latest;
   }
 }
 
@@ -543,6 +573,12 @@ function callUsage(reported: unknown): TokenUsageBreakdown {
     totalTokens: inputTokens + cachedInputTokens + outputTokens,
     ...counts.mark
   };
+}
+
+/** A point at which Claude Code replaced a session's conversation with a summary. */
+export interface TranscriptCompaction extends Pick<CompactionReport, "trigger" | "tokensBefore"> {
+  /** The row that records it. */
+  row: number;
 }
 
 /** A background task a session started, as its tool result and notification name it. */
@@ -815,6 +851,8 @@ const BLANK: TranscriptEntry = Object.freeze({});
  */
 export class TranscriptDigest {
   readonly rows: TranscriptEntry[] = [];
+  /** The compactions of the session's conversation, oldest first. */
+  readonly compactions: TranscriptCompaction[] = [];
   #letGoBefore: number;
   #usage = new CallUsage();
   #tasks = new BackgroundTasks();
@@ -841,6 +879,15 @@ export class TranscriptDigest {
     if (news !== null && held) this.#taskNews.set(at, news);
     if (typeof entry.version === "string") this.#version = entry.version;
     this.#noteWorktree(entry);
+    if (entry.type === "system" && entry.subtype === "compact_boundary") {
+      const { trigger, preTokens } = asRecord(entry.compactMetadata) ?? {};
+      this.compactions.push({
+        row: at,
+        ...(trigger === "manual" || trigger === "auto" ? { trigger: trigger === "manual" ? "requested" : "automatic" } : {}),
+        tokensBefore: isTokenCount(preTokens) ? preTokens : this.contextTokens
+      });
+      this.#usage.contextReplaced();
+    }
     if (entry.type !== "assistant") return;
     this.#lastAssistantRow = at;
     this.#model = resolvedModelSince([entry]) ?? this.#model;
@@ -876,6 +923,16 @@ export class TranscriptDigest {
   /** The session's whole token usage (`CallUsage`). */
   get usage(): TokenUsageBreakdown {
     return this.#usage.total;
+  }
+
+  /**
+   * How many tokens the session's last model call read and wrote: what its
+   * context then held. Null before one tells, and from a compaction until
+   * the next call: Claude Code's own count of what a compaction left covers
+   * the summary and none of what is sent beside it.
+   */
+  get contextTokens(): number | null {
+    return this.#usage.latest?.totalTokens ?? null;
   }
 
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
@@ -951,7 +1008,7 @@ function keptOf(entry: TranscriptEntry): TranscriptEntry {
       const { content } = entry.message ?? {};
       const message = { content: typeof content !== "string"
         ? keptBlocks(content, (block) => block.type === "text" && isInterruption(block.text) ? { type: block.type, text: block.text } : { type: block.type })
-        : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) ? content : "" };
+        : submittedUserText(entry) !== null || content.startsWith(COMMAND_NAME_ROW) || COMMAND_OUTPUT_ROW.test(content) ? content : "" };
       return {
         type: entry.type, message,
         ...(entry.isMeta === undefined ? {} : { isMeta: entry.isMeta }),
@@ -964,7 +1021,7 @@ function keptOf(entry: TranscriptEntry): TranscriptEntry {
     case "queue-operation":
       return { type: entry.type, operation: entry.operation, content: entry.content, reason: entry.reason };
     case "system":
-      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW))
+      return typeof entry.content === "string" && (entry.content.startsWith(UNKNOWN_COMMAND_ROW) || entry.content.startsWith(COMMAND_NAME_ROW) || COMMAND_OUTPUT_ROW.test(entry.content))
         ? { type: entry.type, content: entry.content } : BLANK;
     default:
       return BLANK;

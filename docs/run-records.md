@@ -710,16 +710,29 @@ families; their versions are listed in [Schema versions](#schema-versions).
 - `session_events`: what happened to the run's multi-turn workers outside
   any one turn's own outcome, in event order. Each entry is written when the
   event is observed, between turns included, and no settled turn's agent
-  record is changed by it. The one `event` is `"lost"`: the session's engine
-  found its worker gone for good while the session was still open; a session
-  the script or the run's ending closed records nothing. Each entry carries
+  record is changed by it. `event` is one of:
+  - `"lost"`: the session's engine found its worker gone for good while the
+    session was still open; a session the script or the run's ending closed
+    records nothing.
+  - `"compacted"`: the engine replaced the held conversation with a summary.
+    The entry adds `trigger` (`"requested"` by `handle.compact()`, or
+    `"automatic"`), and `tokens_before` and `tokens_after`, how full the
+    context was on each side of it, each `null` where the engine did not
+    tell.
+  - `"compaction-unavailable"`: something the script asked of compaction is
+    not done for this session, which carries on without it. The entry adds
+    `setting`: `"at_tokens"`, `"prompt"`, `"request"` (`handle.compact()`
+    itself) or `"focus"`. Each is recorded once a session, and again for the
+    next engine after a fallback step.
+
+  Every entry carries
   `session_id` (the `session.id` on that session's agent records), `engine`,
   `event`, `native_session` (the engine's own id for the worker, as the
   session's transcripts carry it in `session_id` on Claude and `thread_id`
   on Codex, or `null`), `turns_settled` (how many of the session's turns had
   settled), `turn_in_flight` (the turn then running, or `null` when the
-  session was idle), `reason` (the engine's account), and `at`. The field
-  is an array, empty when no session loss was observed.
+  session was idle), `reason` (why it happened), and `at`. The field is an
+  array, empty when nothing of the kind was observed.
 - `tallies`: `name -> number`, the counts the script recorded with `tally()`,
   stored verbatim (last write per name wins) and written as each is recorded,
   so a count recorded before the run ended is in the archive whether or not
@@ -1045,7 +1058,18 @@ The fields present throughout a record's lifetime are:
   the dispatching engine's route, or `null` when no lean start was requested.
   A missing `lean` field means the context mode is unrecorded.
 - `session`: the held session's run-scoped id and this record's turn number,
-  or `null` for a one-shot call.
+  or `null` for a one-shot call. A turn that was a `handle.compact()` also
+  carries `compaction: { focus }`, the focus it was given or `null`; its
+  `prompt` is then that focus, or empty, and its `validated_output` is `null`
+  whether or not it succeeded.
+- `compaction`: the session's compaction settings, as
+  `{ at_tokens, prompt, unavailable }`, or `null` where the session set none.
+  `unavailable` lists those the engine is not applying, each as
+  `{ setting, reason }`.
+- `context`: how full the worker's context was when its engine last told
+  during the call or turn, as `{ tokens, window }`. `window` is `null` where
+  the engine does not tell its size. The whole is `null` where the engine told
+  nothing, and after a compaction whose result it did not size.
 - `transcript_capture`: what the engine's capture path observed for this turn —
   `"retained"`, `"lost"`, or `null` when the engine does not report capture.
 - `parse_route`: how a schema agent's value was found — `"direct"`,
@@ -1513,7 +1537,7 @@ the disjoint summary vocabulary above.
 
 | Engine | `last` and `total` in the archived event | `raw` shape and native mapping |
 |---|---|---|
-| Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
+| Codex | Notifications that leave the thread's cumulative total where it was, as Codex sends around a compaction, tell how full the context is and are not listed. `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
 | opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals: a held worker's later turn counts only what it spent itself, and so does a subagent it puts to work again. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`, the counter running on through a held worker's turns and attempts). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |

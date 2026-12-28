@@ -4,7 +4,7 @@ import { constants, tmpdir } from "node:os";
 import path from "node:path";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
-import { providerErrorCodes } from "./credential-refusal.js";
+import { providerFields } from "./provider-error.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import { isOpenCodeVariantRefusal, LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
@@ -1818,17 +1818,22 @@ function carriedError(event: unknown): OpenCodeReportedFailure | null {
   if (isRecord(error)) {
     const data = error.data;
     if (isRecord(data) && typeof data.message === "string") {
-      const providerCodes = error.name === "APIError" ? providerErrorCodes(data.responseBody) : [];
+      const api = error.name === "APIError";
+      const { status, codes: providerCodes } = providerFields(api ? data.responseBody : undefined);
+      const httpStatus = api && typeof data.statusCode === "number" ? data.statusCode : status;
       return {
         message: data.message,
-        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {}),
+        ...(httpStatus === undefined ? {} : { status: httpStatus }),
         ...(providerCodes.length === 0 ? {} : { providerCodes })
       };
     }
     if (typeof error.message === "string") {
+      const { codes, status } = providerFields(error);
+      const providerCodes = codes.filter((name) => name !== error.type);
       return {
         message: error.message,
-        ...(typeof error.status === "number" ? { status: error.status } : {}),
+        ...(providerCodes.length === 0 ? {} : { providerCodes }),
+        ...(status === undefined ? {} : { status }),
         ...(typeof error.type === "string" ? { type: error.type } : {})
       };
     }

@@ -1224,12 +1224,32 @@ test("a defaults fallback is checked against the model it dispatches after remap
 
 const unavailableOpenCodeRuns: Array<{ rule: string; run: Partial<OpenCodeRunResult> }> = [
   {
+    rule: "opencode.usage-limit",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_refused",
+        error: { code: "insufficient_quota", type: "provider.unknown", message: "Invalid API key" }
+      })
+    }
+  },
+  {
     rule: "opencode.rate-limit",
     run: {
       exitCode: 1,
       stdout: JSON.stringify({
         type: "error", sessionID: "ses_refused",
         error: { name: "APIError", data: { statusCode: 429, message: "fixture refusing requests" } }
+      })
+    }
+  },
+  {
+    rule: "opencode.authentication-failure",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_refused",
+        error: { name: "APIError", data: { message: "Denied", responseBody: '{"error":{"code":401}}' } }
       })
     }
   },
@@ -1263,7 +1283,7 @@ for (const { rule, run } of unavailableOpenCodeRuns) {
   });
 }
 
-test("a provider's 403 advances the chain of a lean opencode worker and not of an ordinary one", async () => {
+test("a bare 403 stays on the same provider and a lean worker still gives recovery advice", async () => {
   for (const lean of [true, false]) {
     const runner = new FakeOpenCodeRunner({
       runResults: [{
@@ -1280,10 +1300,10 @@ test("a provider's 403 advances the chain of a lean opencode worker and not of a
     try {
       assert.equal(await runtime.agent("fallback", {
         engine: "opencode", model: "glm-5.2", lean, fallback: [{ engine: "opencode", model: "glm-5.2" }]
-      }), lean ? "backup answered" : null);
+      }), null);
       const refused = runtime.lastAgentRecord()?.attempts[0];
-      assert.equal(refused?.failure?.kind, lean ? "authentication-failure" : "opencode-run-error");
-      assert.equal(/Drop `lean` from the call/.test(refused?.failure?.message ?? ""), lean);
+      assert.equal(refused?.failure?.kind, "opencode-run-error");
+      assert.equal(/drop `lean` from the call/i.test(refused?.failure?.message ?? ""), lean);
     } finally {
       await runtime.close();
     }

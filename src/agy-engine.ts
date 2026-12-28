@@ -33,7 +33,7 @@ import { AGY_NOTICE_FAILURE_PREFIX, AgyServerLog, agyNoticeWords, agyReportedErr
 import { CommandContainment, unestablishedStopDiagnostics, type CommandStop } from "./contained-command.js";
 import { defaultAgyConcurrency } from "./concurrency-defaults.js";
 import { isCanonicalEffort, type EngineEffortReport, type ServedEffortLevels } from "./effort-resolution.js";
-import { isServerErrorStatus } from "./failure-classification.js";
+import { agyNoticeCause } from "./failure-classification.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import {
   AcpExitedError,
@@ -55,9 +55,7 @@ import {
   workerExitStatusOf,
   type WorkerExitStatus
 } from "./errors.js";
-import { saysOutright } from "./own-words.js";
 import { startCaptureProvider } from "./provider-capture.js";
-import { namesRequestFault } from "./request-fault.js";
 import { Scheduler } from "./scheduler.js";
 import { addUsage, TokenCountReader } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
@@ -1252,8 +1250,6 @@ function settleTurn(evidence: EngineAttemptResult, turn: AgyTurn, sessionId: str
   }
 }
 
-/** agy 1.6.2's wordings for a used-up allowance, and the provider's status where agy passes that on. */
-const QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
 /** agy 1.6.2's own wording for an overloaded provider when no provider error is parsed. */
 const PROVIDER_HIGH_TRAFFIC = /^(?:our )?servers are experiencing high traffic\b/i;
 
@@ -1280,16 +1276,6 @@ function signInNotRenewed(failed: Error, outage: string): string {
   return `agy could not renew its sign-in because its provider ${why}: ${failed.message} (in agy's log: ${outage})`;
 }
 
-/**
- * Whether the provider's error is an outage: a 5xx, or the 408 agy words as
- * it words a 504, that no name puts on the request. A name in the response
- * counts too, read from the notice as well since agy's log cuts a long one.
- */
-function isProviderOutage(error: AgyReportedError, words: string): boolean {
-  return (isServerErrorStatus(error.status) || error.status === 408) &&
-    ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
-}
-
 /** The notice as a failure's message, with the status and name agy's log gives the error where the notice leaves them out. */
 function noticeMessage(notice: string, logged: AgyReportedError | null): string {
   const message = `${AGY_NOTICE_FAILURE_PREFIX}${notice}`;
@@ -1301,31 +1287,20 @@ function reportedStatus({ name, status }: AgyReportedError): string {
   return `${name} (code ${status})`;
 }
 
-/**
- * What a turn that ended in agy's own notice failed with. `logged` is the
- * provider's error in agy's log, or null where it shows none; the head of the
- * notice then stands in for it. A used-up quota is read from the notice's own
- * words, whatever it quotes, and never where the error's name puts the fault on
- * the request. Overload (503 `UNAVAILABLE`), rate limit
- * (429) and server errors are judged from that parsed error; agy's own
- * high-traffic, lost-connection, timeout and server-error wordings count
- * only where no provider error was parsed, since a provider can quote the
- * same in a refused request. A 401, or a refusal whose words or name reject
- * the credential, is made a credential failure by the runtime's diagnosis
- * (`diagnoseAttemptFailure`). `modelless` is a turn whose session has no
- * model to run on, which agy opens where it could not fetch its model list.
- */
+/** Prefer the server log when agy leaves the provider's status out of the notice. */
 function noticeFailure(notice: string, logged: AgyReportedError | null, modelless: boolean): EngineAttemptFailure {
   const message = noticeMessage(notice, logged);
   const words = agyNoticeWords(notice);
   const error = logged ?? agyReportedError(words);
-  const refusesRequest = error !== null && error.status !== 429 && namesRequestFault([error.name], error.message);
-  if (!refusesRequest && saysOutright(words, QUOTA_REACHED)) return { kind: "agy-quota-reached", message };
-  if (error !== null) {
-    if (isOverloadError(error)) return { kind: "agy-overloaded", message };
-    if (error.status === 429) return { kind: "agy-rate-limited", message };
-    return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  const cause = agyNoticeCause(words, error);
+  if (cause === "usage-limit") {
+    return { kind: "agy-quota-reached", message };
   }
+  if (cause === "rate-limit") return { kind: "agy-rate-limited", message };
+  if (cause === "overloaded" || (cause === "provider-internal-error" && error && isOverloadError(error))) return { kind: "agy-overloaded", message };
+  if (cause === "provider-internal-error") return { kind: "agy-provider-error", message };
+  if (cause === "provider-unreachable") return { kind: "agy-provider-unreachable", message };
+  if (error || cause) return { kind: "agy-turn-error", message };
   if (PROVIDER_HIGH_TRAFFIC.test(words)) return { kind: "agy-overloaded", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };

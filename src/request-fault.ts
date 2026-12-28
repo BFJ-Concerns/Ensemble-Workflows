@@ -1,5 +1,3 @@
-import { responseErrorNames } from "./credential-refusal.js";
-
 /**
  * The names for an error that put the fault on the request itself, which
  * would meet the same answer again. A name for a refused account, such as
@@ -26,14 +24,6 @@ function letters(name: string): string {
   return name.toLowerCase().replace(/[^a-z]/g, "");
 }
 
-/**
- * Whether a server error is named as the request's own fault: by a name the
- * engine gives it, or by one in the provider's response where the engine's
- * `message` passes that on whole. The message's words are not read, since a
- * gateway tells of its upstream's failure in the words a provider uses of a
- * request. A server error with no such name is the provider's, as Codex's
- * and opencode's are by their status alone.
- */
-export function namesRequestFault(names: readonly (string | null)[], message: string): boolean {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && isRequestFault(name));
+export function namesRequestFault(names: readonly string[]): boolean {
+  return names.some(isRequestFault);
 }

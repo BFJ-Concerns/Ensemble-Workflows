@@ -240,10 +240,9 @@ or starts with `~/`, `./` or `../`, or a URL with no `@` or `?` in it.
 
 For a [lean](workflow-scripts.md#lean-workers) opencode worker the step that
 follows the entries is to drop `lean`, and no sign-in step is named: the lean
-start withholds credentials that signing in would not restore. Such a worker's
-failure can be an `authentication-failure` where the provider did not refuse the
-credential itself, as on any 403. It then names no entry and says only to drop
-`lean`.
+start withholds credentials that signing in would not restore. A bare
+403 leaves the cause open and gives the advice to drop `lean` without naming
+a declared credential.
 
 Ensemble's own words never hold the value. A provider can quote the key it
 refuses, and its diagnostic is kept as it was written: in the error and in the

@@ -1039,8 +1039,7 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   `opencode auth login`, or one the provider finds in your environment or home
   directory, such as an AWS profile or Google application credentials. A
   credential that only the project's opencode configuration or an external
-  plugin supplies does not reach it. Any answer that reads as that, a
-  403 or a 400 that speaks of a key as well as a 401, is then recorded
+  plugin supplies does not reach it. A recognised credential refusal is recorded
   as `authentication-failure` with advice to drop `lean`. Every other failed
   lean run, one stopped at its deadline included, keeps its kind and ends with
   the same advice, since a provider can word a missing credential in any way
@@ -1479,12 +1478,22 @@ ahead of any other step.
 These credential failures follow the
 usual attempt bound when the chain is exhausted.
 A malformed agy prompt reply is an output failure and stays on the current
-chain entry. An explicit provider HTTP 401, or a 400, 403, 407 or 422 that says
-the credential itself is refused, identifies an authentication
-failure even when a retry-promise bound ends the turn. Where the engine gives
-no status, its own words decide: a missing or rejected key (`OpenAI API key is
-missing`), a failed authentication or a 401, wherever in a sentence they
-stand. The same words in quotation marks, or said of the prompt, do not count.
+chain entry.
+
+Ensemble reads the provider's HTTP status and error codes on every engine.
+A 401 means authentication failed, a 402 means the allowance ran out and a
+429 means a rate limit or exhausted quota. A specific code can identify a
+bad key (`invalid_api_key`), an exhausted quota (`insufficient_quota`), a
+lost connection or a bad request even inside a generic error. A 408 or 5xx
+otherwise counts as a provider outage. A retry bound still reports a
+recognised credential refusal.
+
+When the cause is unclear (including a bare 400, 403, 407 or 422), Ensemble
+looks for a few known messages such as `Invalid API key`, `OpenAI API key is
+missing` and `Your access token has expired`. Google's `INVALID_ARGUMENT`
+also carries its bad-key message. The match can miss unfamiliar wording or
+pick up quoted text. The attempt keeps the diagnostic and the fallback
+decision.
 A dead or unstartable substrate retains its
 own availability rule if its diagnostic merely quotes a credential error.
 Codex `modelNotFound` errors, and zcode's refusal of a provider or model its
@@ -1775,9 +1784,8 @@ engine's own diagnostic:
   answered: Codex's `usageLimitExceeded`, `rateLimitExceeded`, or
   `serverOverloaded`, a refused connection, Codex running out of its own
   retries (`responseTooManyFailedAttempts`) on a 429 or 5xx, or an app-server
-  that died or never started; a Claude API refusal carrying a 429,
-  503 or 529, or another 5xx whose error has no name that puts the fault on
-  the request, a dispatch
+  that died or never started; a Claude API refusal carrying a 429
+  or a 5xx whose error has no name that puts the fault on the request, a dispatch
   Claude Code refused, a dispatch the daemon never registered, or a session
   that never showed life, or a one-shot Claude worker that left the roster
   before answering (`claude.worker-lost`), or an opencode worker whose process
@@ -2032,8 +2040,8 @@ either. `SSH_AUTH_SOCK` is always passed on.
   without waiting for them or for a follow-up, and Ensemble cancels them.
   - A quota or prepaid balance used up (`agy-quota-reached`,
     `agy.quota-reached`) is availability, so the call moves to its next
-    chain entry. A notice that only quotes such words, or whose error's name
-    puts the fault on the request (`INVALID_ARGUMENT`), is not one. With no
+    chain entry. The allowance notices include `Individual quota reached`
+    and `You have exhausted your quota on this model`. With no
     entry left it retries within the attempt bound and resolves its failure
     value.
   - A rate limit that outlasted agy's own retries (`agy-rate-limited`,
@@ -2049,14 +2057,11 @@ either. `SSH_AUTH_SOCK` is always passed on.
     agy's own words for high traffic where no provider error was parsed.
   - A credential the provider refuses (`authentication-failure`,
     `agy.authentication-failure`) is availability, and the message gives the
-    step that mends it. A 401 in agy's log or notice shows one, as do a 400,
-    403, 407, 422 or 5xx whose words or name refuse the credential itself.
+    step that mends it. The same status, error code and message rules
+    apply as on the other engines.
   - Any other notice (`agy-turn-error`) is unclassified
     (`agy.turn-error`) and retried on agy, unless its words show a failure
-    the runtime knows on every engine, such as a refused sign-in. Words that
-    only speak of a credential, such as
-    `Your API key is missing the required permissions for this model`, or
-    quote a refusal, are not one.
+    the runtime knows on every engine, such as a refused sign-in.
 
   A notice can leave out the provider's status and the name of its error, as
   it does for a model gateway's JSON error. Ensemble reads both from the log

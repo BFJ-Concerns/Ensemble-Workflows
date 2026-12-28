@@ -1099,6 +1099,7 @@ class ZCodeStream {
     const result = this.#result;
     const response = typeof result?.response === "string" ? result.response : null;
     const turnError = this.#turnError;
+    const status = turnError?.statusCode ?? turnError?.status;
     const content = transcriptContent(this.#allEvents());
     return {
       /** The last message's text, as zcode's closing result gives it. */
@@ -1123,6 +1124,7 @@ class ZCodeStream {
         outcome: typeof result?.outcome === "string" ? result.outcome : null,
         ...(typeof result?.error === "string" ? { error: result.error } : {}),
         turn_error: turnError === null ? null : {
+          ...(typeof status === "number" ? { http_status: status } : {}),
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),

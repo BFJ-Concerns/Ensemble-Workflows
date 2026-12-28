@@ -479,8 +479,8 @@ class AgyWorker {
         worker.offersCompaction = offersCompaction;
       });
     } catch (error) {
-      await client.close();
-      await history?.close();
+      const stop = await client.close();
+      await history?.close(stop.outcome);
       if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
           error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
@@ -575,7 +575,7 @@ class AgyWorker {
   close(): Promise<CommandStop> {
     this.guard?.close();
     this.#stop ??= this.client.close().then(async (stop) => {
-      await this.history.close();
+      await this.history.close(stop.outcome);
       return stop;
     });
     return this.#stop;

@@ -6,13 +6,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { AcpClient } from "../../src/acp-client.js";
+import { AgyProviderUnreachableError } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 
 import type { RuntimeEvent } from "../../src/types.js";
 
 /** The ACP peer can report any ID. The history command records every argument, even on failure. */
-async function workspace(t: TestContext, sessionId: string = randomUUID()) {
+async function workspace(t: TestContext, sessionId: string = randomUUID(), listModels = true) {
   const cwd = await mkdtemp(path.join(tmpdir(), "ensemble-agy-history-"));
   const home = path.join(cwd, "private");
   const conversations = path.join(home, ".gemini", "antigravity-cli", "conversations");
@@ -34,7 +36,7 @@ exit 3
     cwd, defaultMaxAttempts: 1,
     workerEnvironment: { agy: {
       HOME: home, PATH: cwd, NODE: process.execPath, DB: database, PEER: path.resolve("test/fixtures/acp/scripted-agent.mjs"),
-      SCRIPTED_ACP_AGENT: JSON.stringify({ sessionId, turns: [[answer], [answer]] })
+      SCRIPTED_ACP_AGENT: JSON.stringify({ sessionId, modelListOnce: listModels ? undefined : path.join(cwd, "listed"), turns: [[answer], [answer]] })
     } }
   });
   const events: RuntimeEvent[] = [];
@@ -102,6 +104,34 @@ test("run end releases a held agy conversation once even when no archive is enab
   await runtime.close();
   assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"), ["conversations", "clean", "--yes", sessionId]);
 });
+
+for (const stage of ["one-shot", "held", "start-up"] as const) {
+  test(`agy retains the conversation and warns when a ${stage} worker's stop is unconfirmed`, async t => {
+    const { runtime, log, database, events, sessionId } = await workspace(t, randomUUID(), stage !== "start-up");
+    // Reap the real peer, then simulate a stop that could not establish the worker's end.
+    const close = AcpClient.prototype.close;
+    t.mock.method(AcpClient.prototype, "close", async function (this: AcpClient) {
+      await close.call(this);
+      return { outcome: { kind: "unconfirmed", reason: "private stop detail" }, attemptAccount: null };
+    });
+    if (stage === "start-up") {
+      await assert.rejects(runtime.agent("one", { engine: "agy", model: "tiered-model" }), AgyProviderUnreachableError);
+    } else if (stage === "held") {
+      const session = runtime.createWorkerSession({ engine: "agy" });
+      assert.equal(await session.send("one"), "answer");
+    } else {
+      assert.equal(await runtime.agent("one", { engine: "agy" }), "answer");
+    }
+    await runtime.close();
+    assert.ok(existsSync(database));
+    assert.ok(!existsSync(log));
+    const warnings = events.filter(event => event.method === "agy/sessionNotDeleted");
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0]!.params.sessionId, sessionId);
+    assert.match(String(warnings[0]!.params.reason), /stop/);
+    assert.ok(!JSON.stringify(warnings).includes("private stop detail"));
+  });
+}
 
 for (const kind of ["existing", "replaced", "prefix", "option"] as const) {
   test(`agy declines unsafe conversation removal (${kind})`, async t => {

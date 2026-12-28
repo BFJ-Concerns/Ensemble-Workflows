@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { agyHome, agyUserHome } from "./agy-conversation-record.js";
 import { commandEnding, runStreamedCommand } from "./streamed-command.js";
-import { DEFAULT_STOP_BOUNDS } from "./worker-scopes.js";
+import { DEFAULT_STOP_BOUNDS, type StopOutcome } from "./worker-scopes.js";
 
 import type { EngineTranscriptArtifact } from "./types.js";
 
@@ -30,10 +30,12 @@ const CLEAN_TIMEOUT_MS = 5_000;
  */
 export class AgyConversation {
   #pending = 0;
-  #closed = false;
+  #stopped = false;
   #remove: () => Promise<void>;
+  #warnUnconfirmed: () => void;
 
-  private constructor(remove: () => Promise<void>) {
+  private constructor(warnUnconfirmed: () => void, remove: () => Promise<void>) {
+    this.#warnUnconfirmed = warnUnconfirmed;
     this.#remove = remove;
   }
 
@@ -41,7 +43,9 @@ export class AgyConversation {
   static async opened(
     id: string, startedAt: number, file: string, cwd: string, env: NodeJS.ProcessEnv, warn: (reason: string, sessionId?: string) => void
   ): Promise<AgyConversation> {
-    const keep = (): AgyConversation => new AgyConversation(async () => warn("Ensemble could not confirm which conversation the worker created"));
+    const unconfirmed = (sessionId?: string): void => warn("Ensemble could not confirm that the worker stopped", sessionId);
+    const keep = (): AgyConversation => new AgyConversation(() => unconfirmed(),
+      async () => warn("Ensemble could not confirm which conversation the worker created"));
     if (!SESSION_ID.test(id)) return keep();
     const database = path.join(agyHome(env, cwd), "conversations", id + ".db");
     const created = await lstat(database).catch(() => null);
@@ -51,7 +55,7 @@ export class AgyConversation {
     // home, even where HOME was relative to that worktree.
     const userHome = agyUserHome(env, cwd);
     const search = (env.PATH ?? "").split(path.delimiter).map(dir => path.resolve(cwd, dir)).join(path.delimiter);
-    return new AgyConversation(async () => {
+    return new AgyConversation(() => unconfirmed(id), async () => {
       try {
         const current = await lstat(database);
         if (!current.isFile() || current.dev !== created.dev || current.ino !== created.ino || current.birthtimeMs !== created.birthtimeMs) {
@@ -84,12 +88,16 @@ export class AgyConversation {
     this.#pending++;
     outstanding.set(transcript, async () => {
       this.#pending--;
-      if (this.#closed && this.#pending === 0) await this.#remove();
+      if (this.#stopped && this.#pending === 0) await this.#remove();
     });
   }
 
-  async close(): Promise<void> {
-    this.#closed = true;
+  async close(outcome: StopOutcome): Promise<void> {
+    if (outcome.kind === "unconfirmed") {
+      this.#warnUnconfirmed();
+      return;
+    }
+    this.#stopped = true;
     if (this.#pending === 0) await this.#remove();
   }
 }

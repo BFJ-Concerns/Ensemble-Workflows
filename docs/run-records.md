@@ -1367,7 +1367,9 @@ resumed.
 
 Ensemble removes a worker's conversation from Antigravity history once
 the worker has closed and every turn's transcript has reached the archive.
-With recording off, closing the worker is enough. A held session stays
+With recording off, closing the worker is enough. If Ensemble cannot
+confirm that the worker stopped, even after a start-up failure, it leaves
+the conversation in place and warns on stderr. A held session stays
 available between turns. If an archive write fails, Ensemble keeps the
 conversation until that write succeeds. It uses `agy conversations clean`
 with the full ID returned when the worker started. If it cannot confirm

@@ -21140,21 +21140,27 @@ var SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 var CLEAN_TIMEOUT_MS = 5e3;
 var AgyConversation = class _AgyConversation {
   #pending = 0;
-  #closed = false;
+  #stopped = false;
   #remove;
-  constructor(remove) {
+  #warnUnconfirmed;
+  constructor(warnUnconfirmed, remove) {
+    this.#warnUnconfirmed = warnUnconfirmed;
     this.#remove = remove;
   }
   /** Only for the reply to this process's session/new. Check the file again before removing it. */
   static async opened(id, startedAt, file, cwd, env, warn) {
-    const keep = () => new _AgyConversation(async () => warn("Ensemble could not confirm which conversation the worker created"));
+    const unconfirmed = (sessionId) => warn("Ensemble could not confirm that the worker stopped", sessionId);
+    const keep = () => new _AgyConversation(
+      () => unconfirmed(),
+      async () => warn("Ensemble could not confirm which conversation the worker created")
+    );
     if (!SESSION_ID.test(id)) return keep();
     const database = path18.join(agyHome(env, cwd), "conversations", id + ".db");
     const created = await lstat2(database).catch(() => null);
     if (!created?.isFile() || Math.floor(created.birthtimeMs) <= startedAt) return keep();
     const userHome = agyUserHome(env, cwd);
     const search = (env.PATH ?? "").split(path18.delimiter).map((dir) => path18.resolve(cwd, dir)).join(path18.delimiter);
-    return new _AgyConversation(async () => {
+    return new _AgyConversation(() => unconfirmed(id), async () => {
       try {
         const current2 = await lstat2(database);
         if (!current2.isFile() || current2.dev !== created.dev || current2.ino !== created.ino || current2.birthtimeMs !== created.birthtimeMs) {
@@ -21190,11 +21196,15 @@ var AgyConversation = class _AgyConversation {
     this.#pending++;
     outstanding.set(transcript, async () => {
       this.#pending--;
-      if (this.#closed && this.#pending === 0) await this.#remove();
+      if (this.#stopped && this.#pending === 0) await this.#remove();
     });
   }
-  async close() {
-    this.#closed = true;
+  async close(outcome) {
+    if (outcome.kind === "unconfirmed") {
+      this.#warnUnconfirmed();
+      return;
+    }
+    this.#stopped = true;
     if (this.#pending === 0) await this.#remove();
   }
 };
@@ -30612,8 +30622,8 @@ var AgyWorker = class _AgyWorker {
         worker.offersCompaction = offersCompaction;
       });
     } catch (error) {
-      await client.close();
-      await history?.close();
+      const stop = await client.close();
+      await history?.close(stop.outcome);
       if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
       const log = new AgyServerLog(agyHome(env, settings.cwd), client.pid);
@@ -30695,7 +30705,7 @@ var AgyWorker = class _AgyWorker {
   close() {
     this.guard?.close();
     this.#stop ??= this.client.close().then(async (stop) => {
-      await this.history.close();
+      await this.history.close(stop.outcome);
       return stop;
     });
     return this.#stop;

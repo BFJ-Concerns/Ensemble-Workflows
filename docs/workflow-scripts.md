@@ -688,9 +688,14 @@ for the version you have:
 | `strip agents` | Yes | Yes | Yes | Yes | Yes |
 | `lean` | No | Yes | Yes | No | No |
 | `effort variants` | No | No | Yes | No | No |
+| `compaction.atTokens` | Yes | Yes | Yes | No | No |
+| `compaction.prompt` | Yes | Yes | Yes | No | No |
+| `compact()` | Yes | Yes | Yes | Yes | Yes |
+| `compact(focus)` | No | Yes | Yes | Yes | Yes |
 
 Effort variants are a model's own effort names, beside Ensemble's canonical
-levels.
+levels. The last four are asked of a held session: see
+[compaction](#multi-turn-sessions).
 
 Asking for something the engine does not support never stops the run. The
 worker runs without it, and Ensemble says so in two places, so that you or the
@@ -703,7 +708,7 @@ agent that launched the run can decide whether to let it finish:
   [`unhonoured_options`](run-records.md#agent-records), which names the
   option, the target it was asked of and the reason.
 
-The same holds where support turns out to be missing only at dispatch:
+The same holds where support turns out to be missing only at dispatch or after it:
 
 - a `strip` or `lean` the engine normally honours, but that Ensemble finds
   does not hold on this machine, because of an operator's own configuration
@@ -711,12 +716,16 @@ The same holds where support turns out to be missing only at dispatch:
 - an `effort` the target's model does not take: a canonical level on a model
   that names none, a variant the model does not declare, a variant on an
   engine that takes only canonical levels, or a level the engine or the
-  provider refuses. The worker runs at its model's default.
+  provider refuses. The worker runs at its model's default;
+- a `compaction` setting or a focus the engine normally takes, but that the
+  session's worker turns out not to apply.
 
-These are found before a worker is given the task, except a provider's refusal
-of a level and an agy `skills` strip that stops holding as the worker runs.
-Each of those fails the attempt, and the next one, on a fresh worker, asks
-without the option; the failed attempt spends none of `maxAttempts`.
+These are found before a worker is given the task, with three exceptions. A
+compaction setting or focus is given up as the worker is found not to apply
+it, and the turn goes on. A provider can refuse a level, and an agy `skills`
+strip can stop holding, as the worker runs: each of those fails the attempt,
+and the next one, on a fresh worker, asks without the option; the failed
+attempt spends none of `maxAttempts`.
 A [held session](#multi-turn-sessions) whose worker has already answered a
 turn cannot be given a fresh one. A strip that stops holding there fails the
 turn, except on opencode, where the turn goes on without it.
@@ -2321,9 +2330,11 @@ await builder.close();
   the session's first compaction shows it, and the run then says that the
   `prompt` is not applied.
 
-  Asking an engine for something it cannot do never stops the session. The
-  run says so once on stderr, records it in the manifest's
-  [`session_events`](run-records.md#manifest), and carries on without it. The
+  Asking an engine for something it cannot do never stops the session. It is
+  warned of and recorded as any other
+  [unsupported option](#unsupported-options) is: a setting or `compact()`
+  itself once, on the turn where it is found, with every later turn's record
+  repeating it, and a `focus` on each compaction made without it. The
   settings are judged on the engine that takes the session, so after a
   fallback step they are judged again on the next one.
 

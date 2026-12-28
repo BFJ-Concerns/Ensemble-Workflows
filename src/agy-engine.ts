@@ -84,7 +84,6 @@ import {
   taskFilePointer
 } from "./worker-instructions.js";
 
-import type { CompactionGaps } from "./compaction.js";
 import type { PreparedStrip, StrippableCapability } from "./capability-stripping.js";
 import type {
   EngineAdapter,
@@ -1818,11 +1817,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities = ENGINE_SUPPORT.agy.strip;
   readonly leanStart = ENGINE_SUPPORT.agy.lean;
-
-  readonly compactionGaps: CompactionGaps = {
-    atTokens: "agy has no setting for how full a session's context gets before it compacts it; watch contextTokens and call compact()",
-    prompt: "agy has no setting for the instructions its summaries are written to; give compact() a focus instead"
-  };
+  readonly compactionGaps = ENGINE_SUPPORT.agy.compaction;
 
   #cwd: string;
   #launch: AgyLaunch;

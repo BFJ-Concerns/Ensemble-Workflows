@@ -29,14 +29,15 @@ function supportIn(file: string): Support {
     support.set(label, { ...support.get(label), [engine.toLowerCase()]: supported(cell) });
   };
   let head: string[] | null = null;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  for (const written of readFileSync(file, "utf8").split("\n")) {
+    const line = written.trim();
     if (!line.startsWith("|")) { head = null; continue; }
     const cells = cellsOf(line);
     if (head === null) { head = cells; continue; }
     if (cells.every((cell) => /^-+$/.test(cell))) continue;
     if (engines.every((engine) => head!.slice(1).some((name) => name.toLowerCase() === engine))) {
       cells.slice(1).forEach((cell, index) => say(cells[0]!, head![index + 1]!, cell));
-    } else if (head[0] === "engine") {
+    } else if (head[0]?.toLowerCase() === "engine") {
       cells.slice(1).forEach((cell, index) => say(head![index + 1]!, cells[0]!, cell));
     }
   }
@@ -64,17 +65,22 @@ test("each shipped adapter declares the support the table gives its engine", asy
       assert.equal(adapter.capabilities?.[capability].route, ENGINE_SUPPORT[name].strip[capability].route, `${name} strip ${capability}`);
     }
     assert.equal(adapter.leanStart?.route, ENGINE_SUPPORT[name].lean.route, `${name} lean`);
+    assert.deepEqual(adapter.compactionGaps, ENGINE_SUPPORT[name].compaction, `${name} compaction`);
     await adapter.close();
   }
 });
 
-test("both help answers print every engine's support for every option", async () => {
+test("both help answers print every engine's support for every option they can be asked for", async () => {
   for (const argv of [["--help"], ["agent", "--help"]]) {
     const lines = (await help(argv)).split("\n");
     const head = lines.find((line) => line.trim().split(/\s+/).join() === engines.join());
     assert.ok(head !== undefined, `${argv.join(" ")} names the engines at the head of a table`);
-    for (const { option, supported: has } of engineSupportRows()) {
+    for (const { option, sessionOnly, supported: has } of engineSupportRows()) {
       const row = lines.find((line) => line.startsWith(`  ${option}  `));
+      if (sessionOnly && argv[0] === "agent") {
+        assert.equal(row, undefined, `a single agent has no session to ask for ${option}`);
+        continue;
+      }
       assert.ok(row !== undefined, `${argv.join(" ")} has a row for ${option}`);
       for (const engine of engines) {
         assert.equal(row.slice(head.indexOf(engine)).split(/\s/)[0], has[engine] ? "yes" : "no", `${argv.join(" ")}: ${option} on ${engine}`);
@@ -87,6 +93,10 @@ test("the tables in the documentation and the skill give the support the runtime
   const rows = engineSupportRows();
   const documented = supportIn("docs/workflow-scripts.md");
   for (const { option, supported: has } of rows) assert.deepEqual(documented.get(option), has, `docs: ${option}`);
+  // The page's own table of compaction heads each column with the setting's name in a script.
+  for (const [column, option] of [["atTokens", "compaction.atTokens"], ["prompt", "compaction.prompt"], ["compact()", "compact()"], ["focus", "compact(focus)"]]) {
+    assert.deepEqual(documented.get(column!), rows.find((row) => row.option === option)?.supported, `docs: ${option} beside what it does`);
+  }
 
   const strip = Object.fromEntries(engines.map((engine) =>
     [engine, rows.filter(({ option }) => option.startsWith("strip ")).every(({ supported: has }) => has[engine])]));

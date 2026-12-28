@@ -17478,7 +17478,6 @@ function abandonedAttemptEntry(live) {
     diagnostics: {}
   };
 }
-var COMPACTION_CONTROL_NAMES = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };
 var RunRecordWriter = class _RunRecordWriter {
   archiveDir;
   manifest;
@@ -17746,7 +17745,6 @@ var RunRecordWriter = class _RunRecordWriter {
       turn_in_flight: event.turnInFlight,
       reason: event.reason,
       ...event.event === "compacted" ? { trigger: event.trigger, tokens_before: event.tokensBefore, tokens_after: event.tokensAfter } : {},
-      ...event.event === "compaction-unavailable" ? { setting: COMPACTION_CONTROL_NAMES[event.control] } : {},
       at: new Date(event.observedAt).toISOString()
     };
     await this.#serialise(async () => {
@@ -18041,9 +18039,8 @@ var RunRecordWriter = class _RunRecordWriter {
       ...record.unhonouredOptions === void 0 ? {} : { unhonoured_options: record.unhonouredOptions },
       session: record.session,
       compaction: record.compaction === null ? null : {
-        at_tokens: record.compaction.settings.atTokens ?? null,
-        prompt: record.compaction.settings.prompt ?? null,
-        unavailable: Object.entries(record.compaction.unavailable).map(([control, reason]) => ({ setting: COMPACTION_CONTROL_NAMES[control], reason }))
+        at_tokens: record.compaction.atTokens ?? null,
+        prompt: record.compaction.prompt ?? null
       },
       context: record.context,
       transcript_capture: record.transcriptCapture,
@@ -18949,7 +18946,10 @@ var ENGINE_SUPPORT = {
       }
     },
     lean: { route: "unsupported", detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
+    }
   },
   claude: {
     // The route only: `prepareStrip` settles which tools each dispatch denies.
@@ -18961,7 +18961,8 @@ var ENGINE_SUPPORT = {
       route: "config",
       detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
     },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {}
   },
   opencode: {
     strip: {
@@ -18969,7 +18970,8 @@ var ENGINE_SUPPORT = {
       agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
     },
     lean: { route: "config", detail: "isolated opencode configuration with provider settings and permissions" },
-    effortVariants: true
+    effortVariants: true,
+    compaction: {}
   },
   agy: {
     // Both routes are prepared and confirmed per working directory (`prepareStrip`).
@@ -18978,7 +18980,11 @@ var ENGINE_SUPPORT = {
       agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
     },
     lean: { route: "unsupported", detail: "no established route withholds agy's user instructions, skills and MCP servers from one session" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      atTokens: "agy has no setting for how full a session's context gets before it compacts it; watch contextTokens and call compact()",
+      prompt: "agy has no setting for the instructions its summaries are written to; give compact() a focus instead"
+    }
   },
   zcode: {
     strip: {
@@ -18989,18 +18995,33 @@ var ENGINE_SUPPORT = {
       }
     },
     lean: { route: "unsupported", detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
+      prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
+    }
   }
 };
+var COMPACTION_OPTIONS = {
+  atTokens: "compaction.atTokens",
+  prompt: "compaction.prompt",
+  request: "compact",
+  focus: "focus"
+};
 function engineSupportRows() {
-  const row = (option, has) => ({
+  const row = (option, has, sessionOnly = false) => ({
     option,
+    sessionOnly,
     supported: Object.fromEntries(Object.entries(ENGINE_SUPPORT).map(([engine, support]) => [engine, has(support)]))
   });
   return [
     ...STRIPPABLE_CAPABILITIES.map((capability) => row(`strip ${capability}`, ({ strip }) => strip[capability].route !== "unsupported")),
     row("lean", ({ lean }) => lean.route !== "unsupported"),
-    row("effort variants", ({ effortVariants }) => effortVariants)
+    row("effort variants", ({ effortVariants }) => effortVariants),
+    row("compaction.atTokens", ({ compaction }) => compaction.atTokens === void 0, true),
+    row("compaction.prompt", ({ compaction }) => compaction.prompt === void 0, true),
+    row("compact()", ({ compaction }) => compaction.request === void 0, true),
+    row("compact(focus)", ({ compaction }) => compaction.focus === void 0, true)
   ];
 }
 
@@ -25426,6 +25447,8 @@ var ClaudeEngineInvocation = class {
   #compactionsReported = 0;
   /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
   #unprovenCompactionPrompt = false;
+  /** The reading of that, which the turn it is made in settles after, so that its record can hold the answer. */
+  #promptJudgement = null;
   /** Follows the transcript of the session `#handle` names. */
   #follower = new ClaudeTranscriptFollower();
   #resolvedModel = null;
@@ -25490,7 +25513,7 @@ var ClaudeEngineInvocation = class {
     return this.#tracked(this.#runAttempt(context));
   }
   #tracked(attempt) {
-    const settlement = attempt.then((result) => this.#withObservedIdentity(result));
+    const settlement = attempt.finally(() => this.#promptJudgement).then((result) => this.#withObservedIdentity(result));
     this.#settlement = settlement;
     return settlement.finally(() => {
       if (this.#usageAtSettlement !== null) {
@@ -26664,7 +26687,7 @@ var ClaudeEngineInvocation = class {
   #judgeCompactionPrompt(handle) {
     if (!this.#unprovenCompactionPrompt) return;
     this.#unprovenCompactionPrompt = false;
-    void (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
+    this.#promptJudgement = (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
       if (!read) this.#noteCompactionPromptUnused("Claude Code compacted the session without running the hook that hands it over, as it does where its settings turn hooks off");
     });
   }
@@ -31363,10 +31386,7 @@ var AgyEngineAdapter = class {
   concurrency;
   capabilities = ENGINE_SUPPORT.agy.strip;
   leanStart = ENGINE_SUPPORT.agy.lean;
-  compactionGaps = {
-    atTokens: "agy has no setting for how full a session's context gets before it compacts it; watch contextTokens and call compact()",
-    prompt: "agy has no setting for the instructions its summaries are written to; give compact() a focus instead"
-  };
+  compactionGaps = ENGINE_SUPPORT.agy.compaction;
   #cwd;
   #launch;
   #ownsCommands;
@@ -34274,10 +34294,7 @@ var ZCodeEngineAdapter = class {
   concurrency;
   capabilities = ENGINE_SUPPORT.zcode.strip;
   leanStart = ENGINE_SUPPORT.zcode.lean;
-  compactionGaps = {
-    atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
-    prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
-  };
+  compactionGaps = ENGINE_SUPPORT.zcode.compaction;
   #scheduler;
   #cwd;
   #runner;
@@ -35636,9 +35653,7 @@ var CodexEngineAdapter = class {
    */
   capabilities = ENGINE_SUPPORT.codex.strip;
   leanStart = ENGINE_SUPPORT.codex.lean;
-  compactionGaps = {
-    focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
-  };
+  compactionGaps = ENGINE_SUPPORT.codex.compaction;
   #transport;
   #scheduler;
   #sessions = /* @__PURE__ */ new Set();
@@ -35904,8 +35919,7 @@ var ClaudeEngineAdapter = class {
   concurrency;
   capabilities = ENGINE_SUPPORT.claude.strip;
   leanStart = ENGINE_SUPPORT.claude.lean;
-  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
-  compactionGaps = {};
+  compactionGaps = ENGINE_SUPPORT.claude.compaction;
   #scheduler;
   #cwd;
   #controlPlane;
@@ -35990,8 +36004,7 @@ var OpenCodeEngineAdapter = class {
   concurrency;
   capabilities = ENGINE_SUPPORT.opencode.strip;
   leanStart = ENGINE_SUPPORT.opencode.lean;
-  /** opencode takes all of it, on either release. */
-  compactionGaps = {};
+  compactionGaps = ENGINE_SUPPORT.opencode.compaction;
   #scheduler;
   #cwd;
   #runner;
@@ -36211,7 +36224,7 @@ var ChainAdvance = class {
   engine;
 };
 function chainTargets(engine, options, chain, namedTarget, remap) {
-  const asked = { strip: options.strip ?? [], lean: options.lean === true };
+  const asked = { strip: options.strip ?? [], lean: options.lean === true, compaction: options.compaction };
   return [
     { ...asked, entry: -1, engine, model: options.model, effort: options.effort, namedTarget, ...remap === void 0 ? {} : { remap } },
     ...chain.map((target) => ({
@@ -36241,6 +36254,9 @@ function optionsForTarget(options, target) {
     },
     get lean() {
       return target.lean;
+    },
+    get compaction() {
+      return target.compaction;
     }
   });
 }
@@ -36997,13 +37013,14 @@ var EnsembleRuntime = class _EnsembleRuntime {
       engine,
       resolvedModel: null,
       resolvedEffort: null,
-      asked: { strip, lean },
+      asked: { strip, lean, compaction: sessionOptions.compaction === void 0 ? void 0 : { ...sessionOptions.compaction } },
       honoured: declaredRoutes(engine, strip, strip, lean),
       fallback,
       namedTarget,
       chain,
       leftOut,
       remap,
+      target: null,
       servingTarget: namedTarget?.name ?? null,
       stalenessThresholdMs: this.#sessionStaleAfterMs(engine.name, sessionOptions.model),
       markStaleness: sessionOptions.stalenessMark ?? true,
@@ -37018,8 +37035,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
       pendingTurn: null,
       closed: false,
       lost: null,
-      compaction: null,
-      compactionRefusals: /* @__PURE__ */ new Set(),
       context: null,
       contextWindow: null
     };
@@ -37085,17 +37100,18 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const gap = (control) => compactionGap(engine.name, engine.compactionGaps, control);
     const refusal2 = gap("request");
     if (refusal2 !== null) {
-      this.#noteCompactionUnavailable(state, "request", refusal2);
+      await this.#noteCompactionUnavailable(state, "request", refusal2);
       return false;
     }
     const unfocused = focus === void 0 ? null : gap("focus");
-    if (unfocused !== null) this.#noteCompactionUnavailable(state, "focus", unfocused);
-    const kept = unfocused === null ? focus : void 0;
     const { record } = await this.#dispatchOnSession(state, {
       prompt: focus ?? "",
       compaction: { focus: focus ?? null },
       maxAttempts: 1,
-      run: (agentRecord, target, _engine, ledger) => this.#runCompaction(state, kept, agentRecord, target, ledger)
+      run: async (agentRecord, target, targetEngine, ledger) => {
+        if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
+        return this.#runCompaction(state, unfocused === null ? focus : void 0, agentRecord, target, targetEngine, ledger);
+      }
     });
     return record.status === "complete";
   }
@@ -37162,7 +37178,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         turn: turnNumber,
         ...dispatch.compaction !== void 0 ? { compaction: dispatch.compaction } : {}
       };
-      agentRecord.compaction = state.compaction;
+      agentRecord.compaction = state.asked.compaction ?? null;
       state.records.push(agentRecord);
       const unsettled = { record: agentRecord, stage: "dispatching" };
       this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -37181,6 +37197,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
             agentRecord,
             queuedAt,
             async (target, targetEngine, ledger, chainRemains) => {
+              state.target = target;
               try {
                 return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
               } finally {
@@ -37248,7 +37265,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         if (state.closed || this.#closed) {
           throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
         }
-        return this.#openEngineSession(state, agentRecord, targetEngine, options, cwd, preparedStrip);
+        return this.#openEngineSession(state, targetEngine, options, cwd, preparedStrip);
       });
     };
     const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, open4);
@@ -37265,9 +37282,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
             served = { session, turn: session.beginTurn(prompt, turn.schema !== void 0 ? { schema: turn.schema } : {}) };
           }
           return served.turn.runAttempt(this.#observingSession(state, context));
-        }, opening ? retire : state.engineSession?.relax === void 0 ? null : async () => {
-          state.engineSession?.relax?.({ strip: [...target.strip], lean: target.lean });
-        });
+        }, opening ? retire : relaxing(state.engineSession, target));
         if (result.resolvedModel === void 0 && agentRecord.resolvedModel !== null && (agentRecord.attempts.at(-1)?.target.engine === target.engine || result.attemptFailure === void 0 && result.text.trim().length > 0)) {
           return { ...result, resolvedModel: agentRecord.resolvedModel };
         }
@@ -37290,17 +37305,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     return outcome;
   }
-  #openEngineSession(state, agentRecord, engine, options, cwd, preparedStrip) {
+  #openEngineSession(state, engine, options, cwd, preparedStrip) {
     if (engine.createSession === void 0) throw new MultiTurnUnsupportedError(engine.name);
     const opened = { session: null };
-    const settings = options.compaction;
-    state.compaction = settings === void 0 ? null : { settings: { ...settings }, unavailable: {} };
-    state.compactionRefusals.clear();
-    agentRecord.compaction = state.compaction;
-    for (const control of ["atTokens", "prompt"]) {
-      const gap = settings?.[control] === void 0 ? null : compactionGap(engine.name, engine.compactionGaps, control);
-      if (gap !== null) this.#noteCompactionUnavailable(state, control, gap);
-    }
     opened.session = engine.createSession(
       {
         ...this.#engineTurnOptions(options, cwd),
@@ -37315,7 +37322,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
         },
         onCompactionUnavailable: (control, reason) => {
           if (opened.session !== null && state.engineSession === opened.session) {
-            this.#noteCompactionUnavailable(state, control, reason);
+            void this.#noteCompactionUnavailable(state, control, reason);
           }
         }
       }
@@ -37324,7 +37331,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     return opened.session;
   }
   /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
-  async #runCompaction(state, focus, agentRecord, target, ledger) {
+  async #runCompaction(state, focus, agentRecord, target, engine, ledger) {
     const { engineSession, placement, options } = state;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -37344,7 +37351,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const startedAt = Date.now();
     try {
       const result = await this.#runRecordedAttempt(target.engine, target, {
-        runAttempt: (context) => invocation.runAttempt(this.#observingSession(state, context, "requested"))
+        runAttempt: (context) => this.#dispatchHonoured(
+          agentRecord,
+          engine,
+          target,
+          () => invocation.runAttempt(this.#observingSession(state, context, "requested")),
+          relaxing(engineSession, target)
+        )
       }, {
         attempt,
         onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
@@ -37395,27 +37408,22 @@ var EnsembleRuntime = class _EnsembleRuntime {
     };
   }
   /**
-   * Something the script asked of compaction is not done for this session.
-   * Said once, on the run's notices and in its record; the session carries
-   * on without it.
+   * A held worker does not do something the script asked of compaction,
+   * found once the worker was open. Noted once for the session, on the record
+   * of its latest turn, which later turns' records repeat; a focus is one
+   * compaction's own, noted on that turn alone.
    */
-  #noteCompactionUnavailable(state, control, reason) {
-    if (state.compactionRefusals.has(control)) return;
-    state.compactionRefusals.add(control);
-    if (state.compaction !== null && (control === "atTokens" || control === "prompt")) state.compaction.unavailable[control] = reason;
-    const event = {
-      ...this.#sessionEventOf(state),
-      event: "compaction-unavailable",
-      nativeSession: null,
-      reason,
-      control
-    };
-    void this.#recordSessionEventSafely(event);
-    this.#emitEvent({
-      method: "session/compactionUnavailable",
-      params: { ...event, label: state.options.label ?? null },
-      receivedAt: event.observedAt
-    });
+  async #noteCompactionUnavailable(state, control, reason) {
+    const { target } = state;
+    const record = state.records.at(-1);
+    if (target === null || record === void 0) return;
+    const option = COMPACTION_OPTIONS[control];
+    const requested = control === "request" ? true : control === "focus" ? record.session?.compaction?.focus : state.asked.compaction?.[control];
+    if (requested === void 0 || requested === null) return;
+    if (record.unhonouredOptions?.some((noted) => noted.entry === target.entry && noted.option === option)) return;
+    this.#noteUnhonoured(record, target, option, requested, reason);
+    state.honoured = carriedOptions(record, target);
+    await this.#recordUnhonoured(record);
   }
   /** Where the session stood as something happened to it. */
   #sessionEventOf(state) {
@@ -38310,7 +38318,8 @@ var EnsembleRuntime = class _EnsembleRuntime {
     try {
       await this.#judgeOptions(agentRecord, engine, target, {
         strip: agentRecord.strip?.requested ?? [],
-        lean: agentRecord.lean !== null
+        lean: agentRecord.lean !== null,
+        compaction: void 0
       });
       const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, dispatch);
       if ("outcome" in preparation) {
@@ -38964,6 +38973,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     const lean = resolveLeanStart(engine.leanStart);
     if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    for (const control of ["atTokens", "prompt"]) {
+      const gap = target.compaction?.[control] === void 0 ? null : compactionGap(engine.name, engine.compactionGaps, control);
+      if (gap !== null) this.#withdraw(record, target, COMPACTION_OPTIONS[control], gap);
+    }
     await this.#recordUnhonoured(record);
   }
   /**
@@ -39027,21 +39040,38 @@ var EnsembleRuntime = class _EnsembleRuntime {
   }
   /** Takes an option out of what a target is asked for, with a warning and its place on the record. */
   #withdraw(record, target, option, reason, capabilities = []) {
-    const requested = option === "strip" ? [...capabilities] : option === "lean" ? true : target.effort;
-    if (option === "strip") {
-      target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
-      if (record.strip !== null) {
-        const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability));
-        record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+    let requested;
+    switch (option) {
+      case "strip":
+        requested = [...capabilities];
+        target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
+        if (record.strip !== null) {
+          const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability));
+          record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+        }
+        break;
+      case "lean":
+        requested = true;
+        target.lean = false;
+        record.lean = { requested: true, route: "unsupported", detail: reason };
+        break;
+      case "effort":
+        requested = target.effort;
+        target.effort = void 0;
+        target.effortResolution = null;
+        record.effortResolution = null;
+        break;
+      default: {
+        const setting = option === "compaction.atTokens" ? "atTokens" : "prompt";
+        const { [setting]: dropped, ...kept } = target.compaction;
+        requested = dropped;
+        target.compaction = kept;
       }
-    } else if (option === "lean") {
-      target.lean = false;
-      record.lean = { requested: true, route: "unsupported", detail: reason };
-    } else {
-      target.effort = void 0;
-      target.effortResolution = null;
-      record.effortResolution = null;
     }
+    this.#noteUnhonoured(record, target, option, requested, reason);
+  }
+  /** Puts an option a target runs without on the record, and says so on the run's notices. */
+  #noteUnhonoured(record, target, option, requested, reason) {
     const unhonoured = {
       option,
       requested,
@@ -39296,12 +39326,15 @@ function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;
 }
 function carriedOptions(record, target) {
-  const unhonoured = record.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
+  const unhonoured = record.unhonouredOptions?.filter(({ entry, option }) => entry === target.entry && option !== "focus").map((option) => ({ ...option, entry: -1 }));
   return {
     strip: record.strip,
     lean: record.lean,
     ...unhonoured === void 0 || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured }
   };
+}
+function relaxing(session, target) {
+  return session?.relax === void 0 ? null : async () => session.relax({ strip: [...target.strip], lean: target.lean });
 }
 function declaredRoutes(engine, asked, inForce, lean) {
   return {
@@ -46588,12 +46621,6 @@ async function readWorkflowSource(scriptPath, signal) {
 
 // src/cli.ts
 var MAX_JSON_ARGS_DEPTH = 256;
-var UNAVAILABLE_COMPACTION = {
-  atTokens: "compaction.atTokens is not applied",
-  prompt: "compaction.prompt is not applied",
-  request: "compact() cannot compact it",
-  focus: "compact() goes ahead without the focus it was given"
-};
 var AGENT_INVOCATION_OPTIONS = {
   engine: { type: "string" },
   target: { type: "string" },
@@ -46632,7 +46659,7 @@ async function runEnsembleCli(argv, options = {}) {
     stdout.write(
       "\nRuns a JavaScript ensemble workflow over a fleet of engine-pinned agents,\nor dispatches a single agent. Workflow and agent runs return JSON on stdout.\nworkflows and holds list prose on stdout; holds --json lists JSON.\n--help and --version print text on stdout. Diagnostics go to stderr.\nSubcommands: agent (one worker on a named engine; prompt from argv or stdin),\nworkflows (list saved workflows), holds (list open decision holds),\nholds answer (answer one). Each subcommand answers its own --help.\n"
     );
-    stdout.write(engineSupportHelp());
+    stdout.write(engineSupportHelp({ sessions: true }));
     return 0;
   }
   if (argv[0] === "--version") {
@@ -46674,7 +46701,7 @@ async function runEnsembleCli(argv, options = {}) {
     stdout.write(
       "\nDispatches one worker on the named engine\n(--engine codex|claude|opencode|agy|zcode), or on the engine and model a\nnamed target binds (--target <name>), and\nprints its result as JSON on stdout. The prompt is the single positional\nargument, or stdin when omitted; put flags before the prompt. --schema\nvalidates the reply against a JSON Schema; --identity wraps the result as\n{ label, phase, output, failure, answeredBy }.\n"
     );
-    stdout.write(engineSupportHelp());
+    stdout.write(engineSupportHelp({ sessions: false }));
     return 0;
   }
   if (argv[0] === "holds" && argv[1] === "answer") {
@@ -46981,17 +47008,6 @@ async function runEnsembleCli(argv, options = {}) {
         const when = typeof event.params.turnInFlight === "number" ? `during turn ${event.params.turnInFlight}` : `while idle after turn ${typeof event.params.turnsSettled === "number" ? event.params.turnsSettled : "?"}`;
         stderr.write(
           `[${engine}] session ${sessionId}${label} lost its worker ${when}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; its context is gone and each later send fails with session-lost
-`
-        );
-        return;
-      }
-      if (event.method === "session/compactionUnavailable") {
-        const engine = typeof event.params.engine === "string" ? event.params.engine : "session";
-        const sessionId = typeof event.params.sessionId === "number" ? event.params.sessionId : "?";
-        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
-        const asked = UNAVAILABLE_COMPACTION[event.params.control];
-        stderr.write(
-          `[${engine}] session ${sessionId}${label}: ${asked}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; the session carries on
 `
         );
         return;
@@ -47416,6 +47432,14 @@ function unhonouredAccount({ option, requested }) {
       return "without the lean start it asked for";
     case "strip":
       return `with its ${requested.join(" and ")}, which it asked to strip`;
+    case "compaction.atTokens":
+      return `without its compaction threshold of ${String(requested)} tokens`;
+    case "compaction.prompt":
+      return "without its compaction prompt";
+    case "compact":
+      return "without the compaction that compact() asked for";
+    case "focus":
+      return "without the focus given to compact()";
     default:
       return `at its model's default effort, not ${JSON.stringify(requested)}`;
   }
@@ -48467,14 +48491,14 @@ function usage(program) {
   );
   return lines.join("\n");
 }
-function engineSupportHelp() {
+function engineSupportHelp({ sessions }) {
   const engines = Object.keys(ENGINE_SUPPORT);
-  const line = (head, cells) => `  ${head.padEnd(17)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
+  const line = (head, cells) => `  ${head.padEnd(21)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
   return [
     "",
     "What each engine supports:",
     line("", engines),
-    ...engineSupportRows().map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
+    ...engineSupportRows().filter(({ sessionOnly }) => sessions || !sessionOnly).map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
     "Asking for one an engine lacks does not stop the run: the worker runs without",
     "it, a warning goes to stderr and the run record lists it. The same goes for an",
     "effort its model does not serve. Effort variants are a model's own effort",

@@ -690,11 +690,6 @@ families; their versions are listed in [Schema versions](#schema-versions).
     `"automatic"`), and `tokens_before` and `tokens_after`, how full the
     context was on each side of it, each `null` where the engine did not
     tell.
-  - `"compaction-unavailable"`: something the script asked of compaction is
-    not done for this session, which carries on without it. The entry adds
-    `setting`: `"at_tokens"`, `"prompt"`, `"request"` (`handle.compact()`
-    itself) or `"focus"`. Each is recorded once a session, and again for the
-    next engine after a fallback step.
 
   Every entry carries
   `session_id` (the `session.id` on that session's agent records), `engine`,
@@ -1034,20 +1029,25 @@ The fields present throughout a record's lifetime are:
   without an option it was asked for (see
   [Unsupported options](workflow-scripts.md#unsupported-options)):
   `[{ option, requested, entry, engine, model, reason }]`. `option` is `strip`,
-  `lean` or `effort`. `requested` is what went unhonoured: the capabilities the
-  worker kept, `true` for a lean start, or the effort asked for. `entry` is
-  `-1` for the call's own target and the chain index after that. A held
-  session's later turns carry the list for the worker that serves them. The
-  `strip`, `effort` and `lean.requested` fields keep what the call asked for.
+  `lean` or `effort`, or on a held session's turns `compaction.atTokens`,
+  `compaction.prompt`, `compact` (`handle.compact()` itself) or `focus` (what
+  `compact()` was told to keep). `requested` is what went unhonoured: the
+  capabilities the worker kept, `true` for a lean start or a `compact`, or the
+  value asked for. `entry` is `-1` for the call's own target and the chain
+  index after that. A held session's later turns carry the list for the worker
+  that serves them, save a `focus`, which is one compaction's own. An engine
+  that cannot compact on request spends no turn on being asked: the `compact`
+  entry is added to the record of the turn before. The `strip`, `effort`,
+  `lean.requested` and `compaction` fields keep what the call asked for.
 - `session`: the held session's run-scoped id and this record's turn number,
   or `null` for a one-shot call. A turn that was a `handle.compact()` also
   carries `compaction: { focus }`, the focus it was given or `null`; its
   `prompt` is then that focus, or empty, and its `validated_output` is `null`
   whether or not it succeeded.
-- `compaction`: the session's compaction settings, as
-  `{ at_tokens, prompt, unavailable }`, or `null` where the session set none.
-  `unavailable` lists those the engine is not applying, each as
-  `{ setting, reason }`.
+- `compaction`: the session's compaction settings as the script gave them,
+  `{ at_tokens, prompt }`, each `null` where it was not set, or `null` where
+  the session set none. One its engine is not applying is in
+  `unhonoured_options`.
 - `context`: how full the worker's context was when its engine last told
   during the call or turn, as `{ tokens, window }`. `window` is `null` where
   the engine does not tell its size. The whole is `null` where the engine told

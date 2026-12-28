@@ -6126,6 +6126,7 @@ test("a held session whose first turn failed before a worker opened still record
   const engine: EngineAdapter = {
     name: "agy", concurrency: 1,
     capabilities: { skills: { route: "config", detail: "test strip" }, agents: { route: "unsupported", detail: "no route" } },
+    compactionGaps: { atTokens: "no such setting" },
     prepareStrip: async (requested) => {
       if (++preparations === 1) throw new SubstrateRefusedError("agy did not start");
       return { engine: "agy", requested, enforcement: { skills: { route: "config", detail: "prepared" } } };
@@ -6143,7 +6144,7 @@ test("a held session whose first turn failed before a worker opened still record
   runtime.onEvent(({ method, params }) => { if (method === "dispatch/optionUnhonoured") announced.push(params.option); });
   try {
     const session = runtime.createWorkerSession({
-      engine: "agy", lean: true, strip: ["skills", "agents"], effort: "thinking"
+      engine: "agy", lean: true, strip: ["skills", "agents"], effort: "thinking", compaction: { atTokens: 40_000 }
     });
     await assert.rejects(session.send("one"), SubstrateRefusedError);
     assert.equal(opened.length, 0, "no worker was opened");
@@ -6151,12 +6152,12 @@ test("a held session whose first turn failed before a worker opened still record
 
     const record = runtime.lastAgentRecord()!;
     assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]).sort(), [
-      ["effort", "thinking"], ["lean", true], ["strip", ["agents"]]
+      ["compaction.atTokens", 40_000], ["effort", "thinking"], ["lean", true], ["strip", ["agents"]]
     ]);
-    assert.deepEqual([record.effort, record.lean?.requested, record.strip?.requested],
-      ["thinking", true, ["skills", "agents"]], "and what it was asked for");
-    assert.deepEqual([opened[0]?.effort, opened[0]?.lean, opened[0]?.strip], [undefined, undefined, ["skills"]]);
-    assert.equal(announced.length, 3, "each is warned of once");
+    assert.deepEqual([record.effort, record.lean?.requested, record.strip?.requested, record.compaction],
+      ["thinking", true, ["skills", "agents"], { atTokens: 40_000 }], "and what it was asked for");
+    assert.deepEqual([opened[0]?.effort, opened[0]?.lean, opened[0]?.strip, opened[0]?.compaction], [undefined, undefined, ["skills"], {}]);
+    assert.equal(announced.length, 4, "each is warned of once");
   } finally { await runtime.close(); }
 });
 

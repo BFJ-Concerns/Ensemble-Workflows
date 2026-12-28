@@ -97,7 +97,7 @@ export interface EngineTurnOptions {
    * again without, as a strip is (`LeanStartUnsupportedError`).
    */
   lean?: boolean;
-  /** A held session's compaction settings, of which the adapter applies those its `compactionGaps` leaves out. */
+  /** What is left of a held session's compaction settings once the runtime has taken out what this adapter's `compactionGaps` lists. */
   compaction?: CompactionSettings;
 }
 
@@ -317,8 +317,9 @@ export interface EngineSessionObserver {
   onLost(loss: EngineSessionLoss): void;
   /**
    * The held worker, once started, turned out not to apply a compaction
-   * setting the engine's `compactionGaps` leaves out. Reporting, as `onLost`
-   * is.
+   * setting, or a focus, that the engine's `compactionGaps` leaves out.
+   * Reporting, as `onLost` is: the runtime warns and records it as
+   * unhonoured.
    */
   onCompactionUnavailable?(control: CompactionControl, reason: string): void;
 }
@@ -338,8 +339,9 @@ export interface EngineAdapter {
   readonly leanStart?: LeanStartSupport;
   /**
    * What this engine cannot do about compacting a held session, each with its
-   * reason. Absent means it can do none of it. Nothing here refuses a session:
-   * the runtime says what is not applied, and carries on.
+   * reason; a shipped engine's is its row of `ENGINE_SUPPORT`. Absent means it
+   * can do none of it. Nothing here refuses a session: the runtime warns and
+   * records what is asked of it as unhonoured, and carries on.
    */
   readonly compactionGaps?: CompactionGaps;
   /**
@@ -566,10 +568,7 @@ export class CodexEngineAdapter implements EngineAdapter {
    */
   readonly capabilities = ENGINE_SUPPORT.codex.strip;
   readonly leanStart = ENGINE_SUPPORT.codex.lean;
-
-  readonly compactionGaps: CompactionGaps = {
-    focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
-  };
+  readonly compactionGaps = ENGINE_SUPPORT.codex.compaction;
 
   #transport: RuntimeTransport;
   #scheduler: Scheduler;
@@ -912,9 +911,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities = ENGINE_SUPPORT.claude.strip;
   readonly leanStart = ENGINE_SUPPORT.claude.lean;
-
-  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
-  readonly compactionGaps: CompactionGaps = {};
+  readonly compactionGaps = ENGINE_SUPPORT.claude.compaction;
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -1035,9 +1032,7 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities = ENGINE_SUPPORT.opencode.strip;
   readonly leanStart = ENGINE_SUPPORT.opencode.lean;
-
-  /** opencode takes all of it, on either release. */
-  readonly compactionGaps: CompactionGaps = {};
+  readonly compactionGaps = ENGINE_SUPPORT.opencode.compaction;
 
   #scheduler: Scheduler;
   #cwd: string;

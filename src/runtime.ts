@@ -23,11 +23,11 @@ import type { FamilyJudgedTarget, ModelFamilyAssignments, SingleFamilyJudgement 
 import type { NamedTargetResolution, NamedTargets, SettledChainEntry } from "./named-targets.js";
 
 import type { PreparedStrip } from "./capability-stripping.js";
-import { ENGINE_SUPPORT } from "./engine-capabilities.js";
+import { COMPACTION_OPTIONS, ENGINE_SUPPORT } from "./engine-capabilities.js";
 import type { UnhonouredOption } from "./engine-capabilities.js";
 import type { FallbackEntryLeftOut, MachineFallback, SelectedFallback } from "./fallback-source.js";
 import { compactionGap } from "./compaction.js";
-import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
+import type { CompactionControl, CompactionSettings, CompactionTrigger } from "./compaction.js";
 import { harnessVersion } from "./harness-version.js";
 import {
   assertDeclaredOpenCodeVariant,
@@ -221,11 +221,13 @@ interface ChainTarget {
   effort: string | undefined;
   /**
    * What this target's worker is still asked for of the call's strip and
-   * lean start. These and `effort` lose what the target turns out not to
-   * honour (`#withdraw`), and every dispatch reads them as they stand.
+   * lean start, and of a session's compaction settings. These and `effort`
+   * lose what the target turns out not to honour (`#withdraw`), and every
+   * dispatch reads them as they stand.
    */
   strip: readonly StrippableCapability[];
   lean: boolean;
+  compaction: CompactionSettings | undefined;
   /** The named target this target was asked for through: the call's own name on entry -1, null on chain entries and literal calls. */
   namedTarget: string | null;
 }
@@ -285,12 +287,12 @@ class ChainAdvance {
  */
 function chainTargets(
   engine: EngineName,
-  options: { model?: string; effort?: string; strip?: readonly StrippableCapability[]; lean?: boolean },
+  options: { model?: string; effort?: string; strip?: readonly StrippableCapability[]; lean?: boolean; compaction?: CompactionSettings },
   chain: readonly DispatchChainEntry[],
   namedTarget: string | null,
   remap?: RemapMatch
 ): ChainTarget[] {
-  const asked = { strip: options.strip ?? [], lean: options.lean === true };
+  const asked = { strip: options.strip ?? [], lean: options.lean === true, compaction: options.compaction };
   return [
     { ...asked, entry: -1, engine, model: options.model, effort: options.effort, namedTarget, ...(remap === undefined ? {} : { remap }) },
     ...chain.map((target) => ({
@@ -307,9 +309,9 @@ function chainTargets(
 
 /**
  * The call's options re-pointed at one of its targets: engine, model,
- * effort, strip and lean start are the target's, read as it stands, since a
- * target can turn out at dispatch not to honour one of them; everything else
- * rides unchanged.
+ * effort, strip, lean start and compaction settings are the target's, read
+ * as it stands, since a target can turn out at dispatch not to honour one of
+ * them; everything else rides unchanged.
  */
 function optionsForTarget<T extends object>(options: T, target: ChainTarget): T {
   return withOptionOverrides(options, {
@@ -317,7 +319,8 @@ function optionsForTarget<T extends object>(options: T, target: ChainTarget): T 
     get model() { return target.model; },
     get effort() { return target.effort; },
     get strip() { return target.strip; },
-    get lean() { return target.lean; }
+    get lean() { return target.lean; },
+    get compaction() { return target.compaction; }
   });
 }
 
@@ -472,6 +475,9 @@ function identifiedFailure(options: { identity?: boolean; label?: string; phase?
   return carrier;
 }
 
+/** The options an engine may not support that hold for every target of a call; an effort is a target's own. */
+type AskedOptions = Pick<ChainTarget, "strip" | "lean" | "compaction">;
+
 /** What an agent record says became of the options its call's engine may not support. */
 type HonouredOptions = Pick<RuntimeAgentRecord, "strip" | "lean" | "unhonouredOptions">;
 
@@ -486,8 +492,8 @@ interface WorkerSessionState {
   /** The same as they stand for the target now serving the session. */
   options: LiteralWorkerSessionOptions;
   engine: EngineAdapter;
-  /** The strip and lean start the session was created with, whatever its worker turned out to honour. */
-  asked: { strip: StrippableCapability[]; lean: boolean };
+  /** What the session was created with of the options an engine may not support, whatever its worker turned out to honour. */
+  asked: AskedOptions;
   /** What the turns' records say of those, for the next one to open with. */
   honoured: HonouredOptions;
   /**
@@ -508,6 +514,11 @@ interface WorkerSessionState {
   leftOut: FallbackEntryLeftOut[];
   remap: RemapMatch | undefined;
   /**
+   * The target of the session's latest dispatch: the running turn's, or the
+   * last one's between turns. Null before the first.
+   */
+  target: ChainTarget | null;
+  /**
    * The name the target now serving the session was reached through: the
    * session's own target until a chain entry answers its creating turn,
    * then that entry's (null for a literal one). Later turns' attempts carry
@@ -527,10 +538,6 @@ interface WorkerSessionState {
   closed: boolean;
   /** The engine's report that the held worker is gone (`EngineSessionObserver.onLost`); null while none has arrived. */
   lost: EngineSessionLoss | null;
-  /** The script's compaction settings, judged against the engine holding the session; null where it gave none. */
-  compaction: SessionCompaction | null;
-  /** What this engine session has been found unable to do about compaction, each said once. */
-  compactionRefusals: Set<CompactionControl>;
   /** How full the held worker's context was when its engine last told; null while that is not known. */
   context: ContextOccupancy | null;
   /** The last context window the engine told of, which outlasts a compaction that leaves the size unknown. */
@@ -1454,13 +1461,14 @@ export class EnsembleRuntime {
       engine,
       resolvedModel: null,
       resolvedEffort: null,
-      asked: { strip, lean },
+      asked: { strip, lean, compaction: sessionOptions.compaction === undefined ? undefined : { ...sessionOptions.compaction } },
       honoured: declaredRoutes(engine, strip, strip, lean),
       fallback,
       namedTarget,
       chain,
       leftOut,
       remap,
+      target: null,
       servingTarget: namedTarget?.name ?? null,
       stalenessThresholdMs: this.#sessionStaleAfterMs(engine.name, sessionOptions.model),
       markStaleness: sessionOptions.stalenessMark ?? true,
@@ -1475,8 +1483,6 @@ export class EnsembleRuntime {
       pendingTurn: null,
       closed: false,
       lost: null,
-      compaction: null,
-      compactionRefusals: new Set(),
       context: null,
       contextWindow: null
     };
@@ -1551,17 +1557,18 @@ export class EnsembleRuntime {
     const gap = (control: CompactionControl): string | null => compactionGap(engine.name, engine.compactionGaps, control);
     const refusal = gap("request");
     if (refusal !== null) {
-      this.#noteCompactionUnavailable(state, "request", refusal);
+      await this.#noteCompactionUnavailable(state, "request", refusal);
       return false;
     }
     const unfocused = focus === undefined ? null : gap("focus");
-    if (unfocused !== null) this.#noteCompactionUnavailable(state, "focus", unfocused);
-    const kept = unfocused === null ? focus : undefined;
     const { record } = await this.#dispatchOnSession(state, {
       prompt: focus ?? "",
       compaction: { focus: focus ?? null },
       maxAttempts: 1,
-      run: (agentRecord, target, _engine, ledger) => this.#runCompaction(state, kept, agentRecord, target, ledger)
+      run: async (agentRecord, target, targetEngine, ledger) => {
+        if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
+        return this.#runCompaction(state, unfocused === null ? focus : undefined, agentRecord, target, targetEngine, ledger);
+      }
     });
     return record.status === "complete";
   }
@@ -1635,7 +1642,7 @@ export class EnsembleRuntime {
         turn: turnNumber,
         ...(dispatch.compaction !== undefined ? { compaction: dispatch.compaction } : {})
       };
-      agentRecord.compaction = state.compaction;
+      agentRecord.compaction = state.asked.compaction ?? null;
       state.records.push(agentRecord);
       const unsettled: UnsettledAgentRecord = { record: agentRecord, stage: "dispatching" };
       this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -1662,6 +1669,7 @@ export class EnsembleRuntime {
             agentRecord,
             queuedAt,
             async (target, targetEngine, ledger, chainRemains) => {
+              state.target = target;
               try {
                 return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
               } finally {
@@ -1762,7 +1770,7 @@ export class EnsembleRuntime {
         if (state.closed || this.#closed) {
           throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
         }
-        return this.#openEngineSession(state, agentRecord, targetEngine, options, cwd, preparedStrip);
+        return this.#openEngineSession(state, targetEngine, options, cwd, preparedStrip);
       });
     };
     const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, open);
@@ -1779,9 +1787,7 @@ export class EnsembleRuntime {
             served = { session, turn: session.beginTurn(prompt, turn.schema !== undefined ? { schema: turn.schema } : {}) };
           }
           return served.turn.runAttempt(this.#observingSession(state, context));
-        }, opening ? retire : state.engineSession?.relax === undefined ? null : async () => {
-          state.engineSession?.relax?.({ strip: [...target.strip], lean: target.lean });
-        });
+        }, opening ? retire : relaxing(state.engineSession, target));
         // A held worker keeps its observed identity across turns. Some
         // transports report the model only when the worker first starts;
         // a later answer from that same worker still has that served model.
@@ -1820,7 +1826,6 @@ export class EnsembleRuntime {
 
   #openEngineSession(
     state: WorkerSessionState,
-    agentRecord: RuntimeAgentRecord,
     engine: EngineAdapter,
     options: LiteralWorkerSessionOptions,
     cwd: string,
@@ -1831,14 +1836,6 @@ export class EnsembleRuntime {
     // dispatch replaces the session, and a report from the one it replaced is
     // nobody's loss.
     const opened: { session: EngineWorkerSession | null } = { session: null };
-    const settings = options.compaction;
-    state.compaction = settings === undefined ? null : { settings: { ...settings }, unavailable: {} };
-    state.compactionRefusals.clear();
-    agentRecord.compaction = state.compaction;
-    for (const control of ["atTokens", "prompt"] as const) {
-      const gap = settings?.[control] === undefined ? null : compactionGap(engine.name, engine.compactionGaps, control);
-      if (gap !== null) this.#noteCompactionUnavailable(state, control, gap);
-    }
     opened.session = engine.createSession(
       {
         ...this.#engineTurnOptions(options, cwd),
@@ -1853,7 +1850,7 @@ export class EnsembleRuntime {
         },
         onCompactionUnavailable: (control, reason) => {
           if (opened.session !== null && state.engineSession === opened.session) {
-            this.#noteCompactionUnavailable(state, control, reason);
+            void this.#noteCompactionUnavailable(state, control, reason);
           }
         }
       }
@@ -1868,6 +1865,7 @@ export class EnsembleRuntime {
     focus: string | undefined,
     agentRecord: RuntimeAgentRecord,
     target: ChainTarget,
+    engine: EngineAdapter,
     ledger: AttemptLedger
   ): Promise<AgentExecutionOutcome> {
     const { engineSession, placement, options } = state;
@@ -1889,7 +1887,8 @@ export class EnsembleRuntime {
     const startedAt = Date.now();
     try {
       const result = await this.#runRecordedAttempt(target.engine, target, {
-        runAttempt: (context) => invocation.runAttempt(this.#observingSession(state, context, "requested"))
+        runAttempt: (context) => this.#dispatchHonoured(agentRecord, engine, target,
+          () => invocation.runAttempt(this.#observingSession(state, context, "requested")), relaxing(engineSession, target))
       }, {
         attempt,
         onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
@@ -1942,23 +1941,24 @@ export class EnsembleRuntime {
   }
 
   /**
-   * Something the script asked of compaction is not done for this session.
-   * Said once, on the run's notices and in its record; the session carries
-   * on without it.
+   * A held worker does not do something the script asked of compaction,
+   * found once the worker was open. Noted once for the session, on the record
+   * of its latest turn, which later turns' records repeat; a focus is one
+   * compaction's own, noted on that turn alone.
    */
-  #noteCompactionUnavailable(state: WorkerSessionState, control: CompactionControl, reason: string): void {
-    if (state.compactionRefusals.has(control)) return;
-    state.compactionRefusals.add(control);
-    if (state.compaction !== null && (control === "atTokens" || control === "prompt")) state.compaction.unavailable[control] = reason;
-    const event: SessionEventRecord = {
-      ...this.#sessionEventOf(state), event: "compaction-unavailable", nativeSession: null, reason, control
-    };
-    void this.#recordSessionEventSafely(event);
-    this.#emitEvent({
-      method: "session/compactionUnavailable",
-      params: { ...event, label: state.options.label ?? null },
-      receivedAt: event.observedAt
-    });
+  async #noteCompactionUnavailable(state: WorkerSessionState, control: CompactionControl, reason: string): Promise<void> {
+    const { target } = state;
+    const record = state.records.at(-1);
+    if (target === null || record === undefined) return;
+    const option = COMPACTION_OPTIONS[control];
+    const requested = control === "request" ? true
+      : control === "focus" ? record.session?.compaction?.focus
+      : state.asked.compaction?.[control];
+    if (requested === undefined || requested === null) return;
+    if (record.unhonouredOptions?.some((noted) => noted.entry === target.entry && noted.option === option)) return;
+    this.#noteUnhonoured(record, target, option, requested, reason);
+    state.honoured = carriedOptions(record, target);
+    await this.#recordUnhonoured(record);
   }
 
   /** Where the session stood as something happened to it. */
@@ -3102,7 +3102,7 @@ export class EnsembleRuntime {
     let completion: AgentExecutionCompletion | undefined;
     try {
       await this.#judgeOptions(agentRecord, engine, target, {
-        strip: agentRecord.strip?.requested ?? [], lean: agentRecord.lean !== null
+        strip: agentRecord.strip?.requested ?? [], lean: agentRecord.lean !== null, compaction: undefined
       });
       const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, dispatch);
       if ("outcome" in preparation) {
@@ -3869,7 +3869,7 @@ export class EnsembleRuntime {
     record: RuntimeAgentRecord,
     engine: EngineAdapter,
     target: ChainTarget,
-    asked: { strip: readonly StrippableCapability[]; lean: boolean }
+    asked: AskedOptions
   ): Promise<void> {
     Object.assign(record, declaredRoutes(engine, asked.strip, target.strip, asked.lean));
     for (const { capability, detail } of judgeStrip(engine.capabilities, target.strip).unsupported) {
@@ -3877,6 +3877,10 @@ export class EnsembleRuntime {
     }
     const lean = resolveLeanStart(engine.leanStart);
     if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    for (const control of ["atTokens", "prompt"] as const) {
+      const gap = target.compaction?.[control] === undefined ? null : compactionGap(engine.name, engine.compactionGaps, control);
+      if (gap !== null) this.#withdraw(record, target, COMPACTION_OPTIONS[control], gap);
+    }
     await this.#recordUnhonoured(record);
   }
 
@@ -3953,25 +3957,49 @@ export class EnsembleRuntime {
   #withdraw(
     record: RuntimeAgentRecord,
     target: ChainTarget,
-    option: UnhonouredOption["option"],
+    option: Exclude<UnhonouredOption["option"], "compact" | "focus">,
     reason: string,
     capabilities: readonly StrippableCapability[] = []
   ): void {
-    const requested = option === "strip" ? [...capabilities] : option === "lean" ? true : target.effort!;
-    if (option === "strip") {
-      target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
-      if (record.strip !== null) {
-        const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability as StrippableCapability));
-        record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+    let requested: UnhonouredOption["requested"];
+    switch (option) {
+      case "strip":
+        requested = [...capabilities];
+        target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
+        if (record.strip !== null) {
+          const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability as StrippableCapability));
+          record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+        }
+        break;
+      case "lean":
+        requested = true;
+        target.lean = false;
+        record.lean = { requested: true, route: "unsupported", detail: reason };
+        break;
+      case "effort":
+        requested = target.effort!;
+        target.effort = undefined;
+        target.effortResolution = null;
+        record.effortResolution = null;
+        break;
+      default: {
+        const setting = option === "compaction.atTokens" ? "atTokens" : "prompt";
+        const { [setting]: dropped, ...kept } = target.compaction!;
+        requested = dropped!;
+        target.compaction = kept;
       }
-    } else if (option === "lean") {
-      target.lean = false;
-      record.lean = { requested: true, route: "unsupported", detail: reason };
-    } else {
-      target.effort = undefined;
-      target.effortResolution = null;
-      record.effortResolution = null;
     }
+    this.#noteUnhonoured(record, target, option, requested, reason);
+  }
+
+  /** Puts an option a target runs without on the record, and says so on the run's notices. */
+  #noteUnhonoured(
+    record: RuntimeAgentRecord,
+    target: ChainTarget,
+    option: UnhonouredOption["option"],
+    requested: UnhonouredOption["requested"],
+    reason: string
+  ): void {
     const unhonoured: UnhonouredOption = {
       option, requested, entry: target.entry, engine: target.engine, model: target.model ?? null, reason
     };
@@ -4289,11 +4317,18 @@ function boundRemains(ledger: AttemptLedger): boolean {
  * target is the session's own.
  */
 function carriedOptions(record: RuntimeAgentRecord, target: ChainTarget): HonouredOptions {
-  const unhonoured = record.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
+  const unhonoured = record.unhonouredOptions
+    ?.filter(({ entry, option }) => entry === target.entry && option !== "focus")
+    .map((option) => ({ ...option, entry: -1 }));
   return {
     strip: record.strip, lean: record.lean,
     ...(unhonoured === undefined || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured })
   };
+}
+
+/** Readies a held worker to be asked again for what its target still stands at, or null where its engine settles that only as it opens. */
+function relaxing(session: EngineWorkerSession | null, target: ChainTarget): (() => Promise<void>) | null {
+  return session?.relax === undefined ? null : async () => session.relax!({ strip: [...target.strip], lean: target.lean });
 }
 
 /**

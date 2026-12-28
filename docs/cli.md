@@ -291,9 +291,12 @@ Logs and diagnostics go to stderr. These lines are written there:
 - `[unsupported] agent <id> (<label>) on <engine>/<model> runs …: <reason>` —
   the worker runs without an option it was asked for, because its engine or
   model does not support it. The line reads `runs without the lean start it
-  asked for`, `runs with its skills, which it asked to strip`, or `runs at its
-  model's default effort, not "<effort>"`. For a fallback entry, `fallback entry
-  <n> (<engine>/<model>)` replaces `on <engine>/<model>`. The run goes on: stop
+  asked for`, `runs with its skills, which it asked to strip`, `runs at its
+  model's default effort, not "<effort>"`, or, for a held session's
+  [compaction](workflow-scripts.md#multi-turn-sessions), `runs without its
+  compaction threshold of <n> tokens`, `… its compaction prompt`, `… the
+  compaction that compact() asked for` or `… the focus given to compact()`. For
+  a fallback entry, `fallback entry <n> (<engine>/<model>)` replaces `on <engine>/<model>`. The run goes on: stop
   it if the option mattered (see
   [Unsupported options](workflow-scripts.md#unsupported-options)).
 - `[fallback] entry <n> (<engine>/<model>) of <chain> is left out where the machine's effort bounds rule it out: <reason>`
@@ -323,10 +326,6 @@ Logs and diagnostics go to stderr. These lines are written there:
   — a session's engine found its worker gone for good, reported when the
   engine observes it; `during turn <n>` replaces the idle clause when a turn
   was running. See [lost workers](workflow-scripts.md#multi-turn-sessions).
-- `[<engine>] session <id> (<label>): <what is not done>: <reason>; the session carries on`
-  — a script asked for a compaction setting, a compaction or a focus that the
-  session's engine cannot give. Each is said once a session. See
-  [compaction](workflow-scripts.md#multi-turn-sessions).
 - `[opencode] opencode session <id>: … could not be deleted: <reason>. …`
   — a held opencode 2 worker closed with a turn left open in its session, and
   Ensemble could not delete the session. The line ends with the command that

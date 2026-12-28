@@ -1271,7 +1271,9 @@ test("a held zcode session compacts when asked, and one zcode compacts by itself
     assert.equal(runner.runs.length, 5, "a focus zcode could not be handed starts no run");
     assert.deepEqual(sessionEvents.flatMap((event) => event.event === "compacted" ? [[event.trigger, event.tokensBefore, event.tokensAfter]] : []),
       [["requested", 60_000, null], ["automatic", 70_000, null]]);
-    assert.deepEqual(sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [event.control] : []), ["atTokens", "prompt"]);
+    for (const { unhonouredOptions } of records) {
+      assert.deepEqual(unhonouredOptions?.map(({ option }) => option), ["compaction.atTokens", "compaction.prompt"]);
+    }
     const failures = records.map(({ attempts }) => attempts.at(-1)?.failure?.message ?? null);
     assert.deepEqual(failures.slice(0, 3), [null, null, null]);
     assert.match(failures[3]!, /it said: Not enough messages to compact/);

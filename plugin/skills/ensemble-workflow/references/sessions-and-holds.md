@@ -92,8 +92,9 @@ the conversation with the engine's own summary of it:
 The budget does not count what a summary cost on `claude`, or on `codex`
 where the provider's service writes it.
 
-Whatever an engine cannot do is said once on stderr and recorded, and the
-session carries on without it. After a compaction `handle.contextTokens` is
+The session carries on without whatever its engine cannot do. A line on stderr
+starting `[unsupported]` says so, and the agent record of that turn lists it
+in `unhonoured_options`. After a compaction `handle.contextTokens` is
 `null` until the next turn where the engine does not say what is left.
 
 **Lost workers.** `handle.lost` becomes `true` once the engine has found

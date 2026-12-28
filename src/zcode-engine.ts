@@ -47,7 +47,6 @@ import { defaultZCodeConcurrency } from "./concurrency-defaults.js";
 import { judgeStrip, type PreparedStrip, type StrippableCapability } from "./capability-stripping.js";
 import { ENGINE_SUPPORT } from "./engine-capabilities.js";
 import { compactionNotMade } from "./compaction.js";
-import type { CompactionGaps } from "./compaction.js";
 import type { EngineEffortReport } from "./effort-resolution.js";
 import type {
   EngineAdapter,
@@ -314,11 +313,7 @@ export class ZCodeEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities = ENGINE_SUPPORT.zcode.strip;
   readonly leanStart = ENGINE_SUPPORT.zcode.lean;
-
-  readonly compactionGaps: CompactionGaps = {
-    atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
-    prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
-  };
+  readonly compactionGaps = ENGINE_SUPPORT.zcode.compaction;
 
   #scheduler: Scheduler;
   #cwd: string;

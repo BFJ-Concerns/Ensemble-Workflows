@@ -532,7 +532,8 @@ async function heldForCompaction(session: Partial<WorkerSessionOptions>, body: (
 }
 
 const compactions = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compacted" ? [[event.trigger, event.tokensBefore, event.tokensAfter]] : []);
-const unavailable = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason]] : []);
+/** What each turn's record says its worker ran without, and why. */
+const unhonoured = (records: RuntimeAgentRecord[]) => records.map(({ unhonouredOptions }) => (unhonouredOptions ?? []).map(({ option, reason }) => [option, reason] as const));
 
 test("a held Claude session compacts when asked, to the focus it is given, and says why when Claude Code does not", async () => {
   await heldForCompaction({}, async ({ f, held, records, sessionEvents }) => {
@@ -622,34 +623,35 @@ test("a held Claude session's compaction prompt reaches its summaries whole, and
     };
     return given;
   };
-  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, records }) => {
     await held.send("one");
     const given = compacting(f, true);
     assert.equal(await held.compact(), true);
     assert.deepEqual(given, [prompt]);
     await held.send("two");
-    assert.deepEqual(unavailable(sessionEvents), []);
+    assert.deepEqual(unhonoured(records), [[], [], []]);
   });
-  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, records }) => {
     await held.send("one");
     compacting(f, false);
     assert.equal(await held.compact(), true, "the compaction was made, to Claude Code's own instructions");
     assert.equal(await held.compact(), true);
     await held.send("two");
-    assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
-    assert.match(unavailable(sessionEvents)[0]![1]!, /without running the hook/);
+    // The first compaction shows it, and every record from there on says so.
+    assert.deepEqual(unhonoured(records).map((noted) => noted.map(([option]) => option)), [[], ...[1, 2, 3].map(() => ["compaction.prompt"])]);
+    assert.match(unhonoured(records)[1]![0]![1], /without running the hook/);
   });
   for (const [session, reason] of [
     [{ lean: true, compaction: { prompt, atTokens: 50_000 } }, /a lean worker's Claude Code runs no hooks/],
     [{ compaction: { prompt: "x".repeat(10_001), atTokens: 50_000 } }, /reads 10000 characters, and this prompt has 10001/]
   ] as const) {
-    await heldForCompaction(session, async ({ f, held, sessionEvents }) => {
+    await heldForCompaction(session, async ({ f, held, records }) => {
       assert.equal(await held.send("one"), "done");
       const settings = await dispatchedSettings(f.mode);
       assert.equal(settings.hooks, undefined);
       assert.ok(Math.abs(compactsAt(settings.env, 200_000) - 50_000) <= 1, "the threshold is applied without it");
-      assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
-      assert.match(unavailable(sessionEvents)[0]![1]!, reason);
+      assert.deepEqual(unhonoured(records).map((noted) => noted.map(([option]) => option)), [["compaction.prompt"]]);
+      assert.match(unhonoured(records)[0]![0]![1], reason);
     });
   }
 });

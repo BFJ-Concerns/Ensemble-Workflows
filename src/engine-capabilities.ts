@@ -1,6 +1,7 @@
 import { STRIPPABLE_CAPABILITIES } from "./capability-stripping.js";
 
 import type { EngineCapabilityTable, StrippableCapability } from "./capability-stripping.js";
+import type { CompactionControl, CompactionGaps } from "./compaction.js";
 import type { LeanStartSupport } from "./lean-start.js";
 import type { EngineName } from "./types.js";
 
@@ -14,6 +15,11 @@ export interface EngineSupport {
    * when it is asked for one.
    */
   effortVariants: boolean;
+  /**
+   * What the engine cannot do about compacting a held session. A setting it
+   * takes can still turn out, once a worker is running, not to apply there.
+   */
+  compaction: CompactionGaps;
 }
 
 const CLAUDE_STRIP_ROUTE =
@@ -45,7 +51,10 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
       }
     },
     lean: { route: "unsupported", detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
+    }
   },
   claude: {
     // The route only: `prepareStrip` settles which tools each dispatch denies.
@@ -57,7 +66,8 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
       route: "config",
       detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
     },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {}
   },
   opencode: {
     strip: {
@@ -65,7 +75,8 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
       agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
     },
     lean: { route: "config", detail: "isolated opencode configuration with provider settings and permissions" },
-    effortVariants: true
+    effortVariants: true,
+    compaction: {}
   },
   agy: {
     // Both routes are prepared and confirmed per working directory (`prepareStrip`).
@@ -74,7 +85,11 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
       agents: { route: "config", detail: "agy custom agent without agy's subagent tools" }
     },
     lean: { route: "unsupported", detail: "no established route withholds agy's user instructions, skills and MCP servers from one session" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      atTokens: "agy has no setting for how full a session's context gets before it compacts it; watch contextTokens and call compact()",
+      prompt: "agy has no setting for the instructions its summaries are written to; give compact() a focus instead"
+    }
   },
   zcode: {
     strip: {
@@ -85,18 +100,30 @@ export const ENGINE_SUPPORT: Readonly<Record<EngineName, EngineSupport>> = {
       }
     },
     lean: { route: "unsupported", detail: "zcode has no per-run switch that withholds the operator's instructions, skill listing and MCP servers" },
-    effortVariants: false
+    effortVariants: false,
+    compaction: {
+      atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
+      prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
+    }
   }
 };
+
+/** Each thing a script can ask of compaction, by the name an {@link UnhonouredOption} gives it. */
+export const COMPACTION_OPTIONS = {
+  atTokens: "compaction.atTokens",
+  prompt: "compaction.prompt",
+  request: "compact",
+  focus: "focus"
+} as const satisfies Record<CompactionControl, string>;
 
 /**
  * One option a call asked for that a target it was dispatched to ran
  * without. Every key is a single word, so the archived shape is this one.
  */
 export interface UnhonouredOption {
-  option: "strip" | "lean" | "effort";
-  /** What went unhonoured: the capabilities the worker kept, `true` for a lean start, or the effort asked for. */
-  requested: readonly StrippableCapability[] | true | string;
+  option: "strip" | "lean" | "effort" | (typeof COMPACTION_OPTIONS)[CompactionControl];
+  /** What went unhonoured: the capabilities the worker kept, `true` for a lean start or a `compact()`, or the value asked for. */
+  requested: readonly StrippableCapability[] | true | string | number;
   /** The target's place in the call's chain: -1 for the call's own, and the entry's declared position otherwise. */
   entry: number;
   engine: EngineName;
@@ -107,18 +134,25 @@ export interface UnhonouredOption {
 /** One option of {@link ENGINE_SUPPORT} as a row to print: what a caller asks for, and whether each engine has it. */
 export interface EngineSupportRow {
   option: string;
+  /** Whether it is asked of a held session alone, and so never of a single agent. */
+  sessionOnly: boolean;
   supported: Readonly<Record<EngineName, boolean>>;
 }
 
 /** The table as rows, for the help text and for checking written tables against. */
 export function engineSupportRows(): EngineSupportRow[] {
-  const row = (option: string, has: (support: EngineSupport) => boolean): EngineSupportRow => ({
+  const row = (option: string, has: (support: EngineSupport) => boolean, sessionOnly = false): EngineSupportRow => ({
     option,
+    sessionOnly,
     supported: Object.fromEntries(Object.entries(ENGINE_SUPPORT).map(([engine, support]) => [engine, has(support)])) as Record<EngineName, boolean>
   });
   return [
     ...STRIPPABLE_CAPABILITIES.map((capability) => row(`strip ${capability}`, ({ strip }) => strip[capability].route !== "unsupported")),
     row("lean", ({ lean }) => lean.route !== "unsupported"),
-    row("effort variants", ({ effortVariants }) => effortVariants)
+    row("effort variants", ({ effortVariants }) => effortVariants),
+    row("compaction.atTokens", ({ compaction }) => compaction.atTokens === undefined, true),
+    row("compaction.prompt", ({ compaction }) => compaction.prompt === undefined, true),
+    row("compact()", ({ compaction }) => compaction.request === undefined, true),
+    row("compact(focus)", ({ compaction }) => compaction.focus === undefined, true)
   ];
 }

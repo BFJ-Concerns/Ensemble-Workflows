@@ -355,6 +355,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #compactionsReported = 0;
   /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
   #unprovenCompactionPrompt = false;
+  /** The reading of that, which the turn it is made in settles after, so that its record can hold the answer. */
+  #promptJudgement: Promise<void> | null = null;
   /** Follows the transcript of the session `#handle` names. */
   #follower = new ClaudeTranscriptFollower();
   #resolvedModel: string | null = null;
@@ -429,7 +431,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #tracked(attempt: Promise<EngineAttemptResult>): Promise<EngineAttemptResult> {
     // close() must be able to await a live attempt so cancellation is not
     // "torn down under a caller still running": track the settlement.
-    const settlement = attempt.then((result) => this.#withObservedIdentity(result));
+    const settlement = attempt.finally(() => this.#promptJudgement).then((result) => this.#withObservedIdentity(result));
     this.#settlement = settlement;
     return settlement.finally(() => {
       if (this.#usageAtSettlement !== null) {
@@ -1823,7 +1825,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #judgeCompactionPrompt(handle: ClaudeSessionHandle): void {
     if (!this.#unprovenCompactionPrompt) return;
     this.#unprovenCompactionPrompt = false;
-    void (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
+    this.#promptJudgement = (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
       if (!read) this.#noteCompactionPromptUnused("Claude Code compacted the session without running the hook that hands it over, as it does where its settings turn hooks off");
     });
   }

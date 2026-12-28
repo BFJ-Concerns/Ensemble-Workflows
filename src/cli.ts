@@ -37,21 +37,12 @@ import type { RunProgress } from "./progress.js";
 import type { AttemptTallyEntry } from "./attempt-tally.js";
 import type { CompletedAgentOutput, EnsembleRuntime, ShutdownTally, UnfinishedLeg } from "./runtime.js";
 import type { StrippableCapability } from "./capability-stripping.js";
-import type { CompactionControl } from "./compaction.js";
 import type { AgentOptions, EngineBudgetCeilings, EngineConcurrencyCaps, EngineName, JsonSchema, RuntimeEvent } from "./types.js";
 import type { Readable, Writable } from "node:stream";
 
 type InterruptSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
 
 const MAX_JSON_ARGS_DEPTH = 256;
-
-/** What a session goes without, as its notice says it, for each thing a script can ask of compaction. */
-const UNAVAILABLE_COMPACTION: Record<CompactionControl, string> = {
-  atTokens: "compaction.atTokens is not applied",
-  prompt: "compaction.prompt is not applied",
-  request: "compact() cannot compact it",
-  focus: "compact() goes ahead without the focus it was given"
-};
 
 const AGENT_INVOCATION_OPTIONS = {
   engine: { type: "string" },
@@ -133,7 +124,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "workflows (list saved workflows), holds (list open decision holds),\n" +
         "holds answer (answer one). Each subcommand answers its own --help.\n"
     );
-    stdout.write(engineSupportHelp());
+    stdout.write(engineSupportHelp({ sessions: true }));
     return 0;
   }
   if (argv[0] === "--version") {
@@ -179,7 +170,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         "validates the reply against a JSON Schema; --identity wraps the result as\n" +
         "{ label, phase, output, failure, answeredBy }.\n"
     );
-    stdout.write(engineSupportHelp());
+    stdout.write(engineSupportHelp({ sessions: false }));
     return 0;
   }
 
@@ -563,17 +554,6 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         stderr.write(
           `[${engine}] session ${sessionId}${label} lost its worker ${when}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
           "its context is gone and each later send fails with session-lost\n"
-        );
-        return;
-      }
-      if (event.method === "session/compactionUnavailable") {
-        const engine = typeof event.params.engine === "string" ? event.params.engine : "session";
-        const sessionId = typeof event.params.sessionId === "number" ? event.params.sessionId : "?";
-        const label = typeof event.params.label === "string" ? ` (${event.params.label})` : "";
-        const asked = UNAVAILABLE_COMPACTION[event.params.control as CompactionControl];
-        stderr.write(
-          `[${engine}] session ${sessionId}${label}: ${asked}: ${boundedEvidence(String(event.params.reason ?? "unknown reason"))}; ` +
-          "the session carries on\n"
         );
         return;
       }
@@ -1130,6 +1110,10 @@ function unhonouredAccount({ option, requested }: Record<string, unknown>): stri
   switch (option) {
     case "lean": return "without the lean start it asked for";
     case "strip": return `with its ${(requested as string[]).join(" and ")}, which it asked to strip`;
+    case "compaction.atTokens": return `without its compaction threshold of ${String(requested)} tokens`;
+    case "compaction.prompt": return "without its compaction prompt";
+    case "compact": return "without the compaction that compact() asked for";
+    case "focus": return "without the focus given to compact()";
     default: return `at its model's default effort, not ${JSON.stringify(requested)}`;
   }
 }
@@ -2584,16 +2568,16 @@ function usage(program: string): string {
   return lines.join("\n");
 }
 
-/** The part of the help answers that says which engine supports which option, and what comes of asking for one it lacks. */
-function engineSupportHelp(): string {
+/** The part of the help answers that says which engine supports which option, and what comes of asking for one it lacks. What only a held session can ask for is left out where there are no sessions. */
+function engineSupportHelp({ sessions }: { sessions: boolean }): string {
   const engines = Object.keys(ENGINE_SUPPORT) as EngineName[];
   const line = (head: string, cells: readonly string[]): string =>
-    `  ${head.padEnd(17)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
+    `  ${head.padEnd(21)}${cells.map((cell) => cell.padEnd(10)).join("")}`.trimEnd();
   return [
     "",
     "What each engine supports:",
     line("", engines),
-    ...engineSupportRows().map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
+    ...engineSupportRows().filter(({ sessionOnly }) => sessions || !sessionOnly).map(({ option, supported }) => line(option, engines.map((engine) => supported[engine] ? "yes" : "no"))),
     "Asking for one an engine lacks does not stop the run: the worker runs without",
     "it, a warning goes to stderr and the run record lists it. The same goes for an",
     "effort its model does not serve. Effort variants are a model's own effort",

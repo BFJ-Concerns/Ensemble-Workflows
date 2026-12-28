@@ -325,15 +325,16 @@ test("a compaction setting opencode did not apply is reported once, and the sess
     { text: "first", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }, { text: "second", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }
   ]);
   opencode.outcomes.push({ compactionInstructed: false }, { compactionInstructed: false });
-  await held(opencode, async ({ session, sessionEvents }) => {
+  await held(opencode, async ({ session, records, events }) => {
     assert.equal(await session.send("one"), "first");
     assert.equal(await session.compact(), true);
     assert.equal(await session.compact(), true);
     assert.equal(await session.send("two"), "second");
-    const reported = sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason] as const] : []);
-    assert.deepEqual(reported.map(([control]) => control), ["atTokens", "prompt"]);
-    assert.match(reported[0]![1], /the limits could not be read/);
-    assert.match(reported[1]![1], /refuses plugins/);
+    const unhonoured = records.at(-1)?.unhonouredOptions ?? [];
+    assert.deepEqual(unhonoured.map(({ option }) => option), ["compaction.atTokens", "compaction.prompt"]);
+    assert.match(unhonoured[0]!.reason, /the limits could not be read/);
+    assert.match(unhonoured[1]!.reason, /refuses plugins/);
+    assert.equal(events.filter(({ method }) => method === "dispatch/optionUnhonoured").length, 2);
   }, { session: { compaction: { atTokens: 50_000, prompt: "Keep the plan." } } });
 });
 

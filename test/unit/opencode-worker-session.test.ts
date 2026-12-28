@@ -328,13 +328,12 @@ for (const release of [1, 2] as const) {
         { text: "partial", run: { exitCode: 143, ...stop, compactionUnapplied: { atTokens: reason } } },
         { text: "second" }
       ]);
-      await held(opencode, async ({ session, records, sessionEvents, events }) => {
+      await held(opencode, async ({ session, records, events }) => {
         assert.equal(await session.send("one"), null);
         assert.equal(await session.send("two"), "second");
         assert.deepEqual(opencode.runs.map(run => run.compaction?.atTokens), [50_000, undefined]);
-        assert.deepEqual(settled(records).map(record => record.compaction?.unavailable.atTokens), [reason, reason]);
-        assert.deepEqual(sessionEvents.flatMap(event => event.event === "compaction-unavailable" ? [event.control] : []), ["atTokens"]);
-        assert.equal(events.filter(event => event.method === "session/compactionUnavailable").length, 1);
+        assert.deepEqual(settled(records).map(record => record.unhonouredOptions?.find(({ option }) => option === "compaction.atTokens")?.reason), [reason, reason]);
+        assert.equal(events.filter(event => event.method === "dispatch/optionUnhonoured").length, 1);
       }, { runtime: { defaultMaxAttempts: 1 }, session: { timeoutMs: 350, compaction: { atTokens: 50_000 } } });
     });
   }
@@ -345,7 +344,7 @@ test("a compaction setting opencode did not apply is reported once, and the sess
     { text: "first", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }, { text: "second" }
   ]);
   opencode.outcomes.push({ compactionInstructed: false }, { compactionInstructed: false });
-  await held(opencode, async ({ session, sessionEvents }) => {
+  await held(opencode, async ({ session, records, events }) => {
     assert.equal(await session.send("one"), "first");
     assert.equal(await session.compact(), true);
     assert.equal(await session.compact(), true);
@@ -353,10 +352,11 @@ test("a compaction setting opencode did not apply is reported once, and the sess
     assert.deepEqual(opencode.runs.map(run => run.compaction), [
       { atTokens: 50_000, prompt: "Keep the plan." }, { prompt: "Keep the plan." }
     ], "a later launch must not apply the threshold reported unavailable for this session");
-    const reported = sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason] as const] : []);
-    assert.deepEqual(reported.map(([control]) => control), ["atTokens", "prompt"]);
-    assert.match(reported[0]![1], /the limits could not be read/);
-    assert.match(reported[1]![1], /refuses plugins/);
+    const unhonoured = records.at(-1)?.unhonouredOptions ?? [];
+    assert.deepEqual(unhonoured.map(({ option }) => option), ["compaction.atTokens", "compaction.prompt"]);
+    assert.match(unhonoured[0]!.reason, /the limits could not be read/);
+    assert.match(unhonoured[1]!.reason, /refuses plugins/);
+    assert.equal(events.filter(({ method }) => method === "dispatch/optionUnhonoured").length, 2);
   }, { session: { compaction: { atTokens: 50_000, prompt: "Keep the plan." } } });
 });
 
@@ -364,11 +364,11 @@ test("a focus opencode left out of a summary is reported, and the compaction sti
   for (const compaction of [undefined, { prompt: "Keep the plan." }]) {
     const opencode = new ScriptedOpenCode(2, [{ text: "first" }]);
     opencode.outcomes.push({ compactionInstructed: false });
-    await held(opencode, async ({ session, sessionEvents }) => {
+    await held(opencode, async ({ session, records }) => {
       assert.equal(await session.send("one"), "first");
       assert.equal(await session.compact("the plan"), true);
-      const reported = sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [event.control] : []);
-      assert.deepEqual(reported, compaction === undefined ? ["focus"] : ["prompt", "focus"]);
+      const reported = (records.at(-1)?.unhonouredOptions ?? []).map(({ option }) => option);
+      assert.deepEqual(reported, compaction === undefined ? ["focus"] : ["compaction.prompt", "focus"]);
     }, { session: compaction === undefined ? {} : { compaction } });
   }
 });

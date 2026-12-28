@@ -175,7 +175,7 @@ In `manifest.json`, to answer questions about the run as a whole:
 | Where did dispatches go? | `dispatch_remap`, `dispatch_remap_unmatched`, `named_targets`, `machine_fallback`, `single_family` |
 | What limits applied? | `concurrency`, `budget_ceilings` and `run_timeout_ms`, each with the layer that set it; `effort`, the machine's bounds |
 | What was decided, and by whom? | `hold_events` |
-| Was a session lost or compacted, or a compaction setting not applied? | `session_events` |
+| Was a session lost or compacted? | `session_events` |
 | What did it cost? | `cost_rollup`: usage per engine and per served model, never summed across engines |
 
 A manifest still reading `in-progress` may belong to a dead run. Its
@@ -195,6 +195,7 @@ In an agent record, to explain one worker:
 | What did it use? | `usage` |
 | Where is its work? | `worktrees[]`: every worktree the call kept, each with its `path`, `branch`, `tip_commit`, `made_by`, and `answered_by`, which is `null` where it does not hold the answer. `worktree` is the last alone |
 | Which turn of which session? | `session` |
+| What was it asked for that its engine or model could not honour? | `unhonoured_options[]`: each has its `option`, what was `requested`, the target (`entry`, `engine`, `model`) and the `reason`. Absent where everything was honoured |
 
 A `classification` whose `rule` is `null` is a diagnostic that the runtime
 did not recognise. The raw text is in `failure`.

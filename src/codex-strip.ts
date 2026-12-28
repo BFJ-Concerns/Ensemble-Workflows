@@ -37,7 +37,7 @@ async function installedSkillNames(transport: RuntimeTransport, cwd: string | un
   if (transport.listSkills === undefined) {
     throw new CapabilityStripUnsupportedError(
       "codex",
-      "skills",
+      ["skills"],
       "the transport cannot retrieve the app-server's stabilised skill discovery result"
     );
   }
@@ -48,7 +48,8 @@ async function installedSkillNames(transport: RuntimeTransport, cwd: string | un
  * Codex's configuration layers that yield to a thread's own overlay, by the
  * type `config/read` reports as a setting's origin. The two it reports for
  * `managed_config.toml` outrank the overlay and are left out, as any layer
- * this list does not know is: a strip is refused on what cannot be judged.
+ * this list does not know is: a strip does not count as held on what cannot
+ * be judged.
  */
 const LAYERS_BELOW_THREAD_OVERLAY: ReadonlySet<string> = new Set([
   "packagedDefaults",
@@ -80,7 +81,7 @@ export async function requireAgentToolsWithheld(
       ? "the transport cannot read back a started thread's agent settings"
       : agentToolsRetainedBy(await transport.readThreadAgentSettings(threadId, cwd));
   if (retained !== null) {
-    throw new CapabilityStripUnsupportedError("codex", "agents", retained);
+    throw new CapabilityStripUnsupportedError("codex", ["agents"], retained);
   }
 }
 

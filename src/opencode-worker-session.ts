@@ -70,6 +70,10 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
     return { runAttempt: (context) => this.#runAttempt(turn, (invocation) => invocation.runAttempt(context)) };
   }
 
+  relax({ strip, lean }: Pick<EngineTurnOptions, "strip" | "lean">): void {
+    this.#options = { ...this.#options, strip: strip ?? [], lean: lean ?? false };
+  }
+
   /** opencode compacts a session at a request to its server, and by no command of its own. */
   compact(focus: string | undefined): EngineInvocation {
     const turn = this.#turn("", undefined);

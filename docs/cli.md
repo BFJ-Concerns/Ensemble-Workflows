@@ -63,7 +63,9 @@ Run `node /opt/ensemble.mjs --help` for orientation;
 ```
 
 `--help` and `--version` print text on stdout, and each subcommand answers its
-own `--help`.
+own `--help`. `--help` and `agent --help` also print which engine supports
+`strip`, `lean` and effort variants, the table under
+[Unsupported options](workflow-scripts.md#unsupported-options).
 
 ## Running a workflow
 
@@ -90,7 +92,7 @@ a script argument spelled like a run option, put `--` before the script path:
 | `--worker-scope worker\|run` | Systemd scope grouping for workers. Overrides environment and configuration (see [Configuration](configuration.md)) |
 | `--hold-scope <scope>` | Scope for decision holds raised during the run. Overrides `ENSEMBLE_HOLD_SCOPE` |
 | `--remap key=engine[:model]` | Repeatable [dispatch remap](workflow-scripts.md#dispatch-remap) rule. The flag list overrides `ENSEMBLE_DISPATCH_REMAP` |
-| `--lean` | Start every worker in the run without the operator's interactive context; an engine that cannot arrange it refuses the dispatch before the worker spawns (see [Lean workers](workflow-scripts.md#lean-workers)) |
+| `--lean` | Start every worker in the run without the operator's interactive context (see [Lean workers](workflow-scripts.md#lean-workers)). On an engine that [cannot arrange it](workflow-scripts.md#unsupported-options) the worker starts as usual, with a warning |
 
 `--budget`, `--concurrency`, `--strip` and `--remap` may be repeated.
 Every other option may appear once. `--worker-scope`, `--concurrency` and `--agent-ceiling` sit on top of the
@@ -116,7 +118,7 @@ the prompt.
 | `--engine <engine>` | `codex`, `claude`, `opencode`, `agy`, or `zcode`. Required unless `--target` is given |
 | `--target <name>` | A named target from the machine configuration's [`targets`](configuration.md#targets) section, in place of `--engine` and `--model`. Given beside either, it fails the run before the worker spawns, naming the configuration file, as does a name the file does not bind |
 | `--model <model>` | Model to run. Required for opencode, and for zcode as `provider/model` |
-| `--effort <effort>` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; resolved against known served levels and [machine bounds](configuration.md#effort). On opencode, a declared raw variant is also accepted when no machine bound applies |
+| `--effort <effort>` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; resolved against known served levels and [machine bounds](configuration.md#effort). On opencode, a declared raw variant is also taken when no machine bound applies. An effort the engine or model does not take is [dropped with a warning](workflow-scripts.md#unsupported-options) |
 | `--schema '<json>'`, `--schema @file` | JSON Schema the answer must satisfy; the validated value is printed. A schema Ensemble cannot compile is a usage error (exit 2), naming the inline argument or resolved file path, the invalid location and a correction |
 | `--identity` | Print the identified result `{ label, phase, output, failure, answeredBy }` instead of the bare output |
 | `--fallback '<json>'`, `--fallback @file` | An ordered array of `{ engine, model, effort? }` or `{ target, effort? }` entries, or `false` to disable fallback. Invalid values are refused before any worker starts |
@@ -291,13 +293,23 @@ Logs and diagnostics go to stderr. These lines are written there:
   an unclassified failure (including a recognised client refusal), or a final
   output failure, left declared entries untried. The line names the failure's
   class and matching rule, if any. Neither kind of failure advances the chain.
-- `[effort] agent <id> (<label>) fallback entry <n> (<engine>/<model>) runs at its model's default: …`
-  — the entry took the call's effort and its model has no level for it (see
-  [Fallback chains](workflow-scripts.md#fallback-chains)).
-- `[fallback] entry <n> (<engine>/<model>) of the machine's chain <key> is left out where a call's effort rules it out: <reason>`
-  — an entry in the machine configuration cannot run at the effort it would
-  take, so calls go without it. `<key>` is where the file declares the chain.
-  Each entry and reason is said once a run.
+- `[unsupported] agent <id> (<label>) on <engine>/<model> runs …: <reason>` —
+  the worker runs without an option it was asked for, because its engine or
+  model does not support it. The line reads `runs without the lean start it
+  asked for`, `runs with its skills, which it asked to strip`, `runs at its
+  model's default effort, not "<effort>"`, or, for a held session's
+  [compaction](workflow-scripts.md#multi-turn-sessions), `runs without its
+  compaction threshold of <n> tokens`, `… its compaction prompt`, `… the
+  compaction that compact() asked for` or `… the focus given to compact()`. For
+  a fallback entry, `fallback entry <n> (<engine>/<model>)` replaces `on <engine>/<model>`. The run goes on: stop
+  it if the option mattered (see
+  [Unsupported options](workflow-scripts.md#unsupported-options)).
+- `[fallback] entry <n> (<engine>/<model>) of <chain> is left out where the machine's effort bounds rule it out: <reason>`
+  — an entry cannot run at the effort it would
+  take, so the call goes without it. `<chain>` names the call, the script's
+  `defaults` or the place in the machine's file that declares the chain.
+  Each entry and reason is said once a run, or once a call for a call's own
+  chain.
 - `[codex] app-server (pid <pid>) scope placement refused: <reason>` — the
   app-server could not be moved into its scope. Placement is best-effort: a
   live app-server can still dispatch threads, but the process may have exited
@@ -319,10 +331,6 @@ Logs and diagnostics go to stderr. These lines are written there:
   — a session's engine found its worker gone for good, reported when the
   engine observes it; `during turn <n>` replaces the idle clause when a turn
   was running. See [lost workers](workflow-scripts.md#multi-turn-sessions).
-- `[<engine>] session <id> (<label>): <what is not done>: <reason>; the session carries on`
-  — a script asked for a compaction setting, a compaction or a focus that the
-  session's engine cannot give. Each is said once a session. See
-  [compaction](workflow-scripts.md#multi-turn-sessions).
 - `[opencode] opencode session <id>: … could not be deleted: <reason>. …`
   — a held opencode 2 worker closed with a turn left open in its session, and
   Ensemble could not delete the session. The line ends with the command that

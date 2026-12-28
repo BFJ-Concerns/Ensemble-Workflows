@@ -41,6 +41,7 @@ import {
   defaultOpenCodeConcurrency
 } from "./concurrency-defaults.js";
 
+import { ENGINE_SUPPORT } from "./engine-capabilities.js";
 import { unusedCompactionPrompt } from "./codex-compaction-prompt.js";
 import { compactionNotMade } from "./compaction.js";
 import type { CompactionControl, CompactionGaps, CompactionSettings } from "./compaction.js";
@@ -75,10 +76,12 @@ export interface EngineTurnOptions {
   // Omitted → unbounded per turn. No default; see the runtime's resolution below.
   timeoutMs?: number;
   /**
-   * The call's effective capability strip (run-wide ∪ per-call), already
-   * enforcement-checked by the runtime against this adapter's declared
-   * table. Adapters act only on their `config`-routed capabilities;
-   * `absent` ones need nothing by construction.
+   * What is left of the call's effective strip (run-wide ∪ per-call) once
+   * the runtime has taken out what this adapter's declared table does not
+   * support. Adapters act only on their `config`-routed capabilities;
+   * `absent` ones need nothing by construction. An adapter that finds one
+   * does not hold rejects with `CapabilityStripUnsupportedError` before the
+   * worker is given its prompt, and is dispatched again without it.
    */
   strip?: StrippableCapability[];
   /**
@@ -88,9 +91,13 @@ export interface EngineTurnOptions {
    * re-derived.
    */
   preparedStrip?: PreparedStrip;
-  /** Start without the operator's interactive context, using this adapter's declared route. */
+  /**
+   * Start without the operator's interactive context, using this adapter's
+   * declared route. One that cannot be arranged is refused, and dispatched
+   * again without, as a strip is (`LeanStartUnsupportedError`).
+   */
   lean?: boolean;
-  /** A held session's compaction settings, of which the adapter applies those its `compactionGaps` leaves out. */
+  /** What is left of a held session's compaction settings once the runtime has taken out what this adapter's `compactionGaps` lists. */
   compaction?: CompactionSettings;
 }
 
@@ -253,6 +260,14 @@ export interface EngineSessionTurn {
 export interface EngineWorkerSession {
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation;
   /**
+   * Takes the place of the strip and lean start the session was opened with,
+   * for every attempt from here on. For an engine that arranges them afresh
+   * for each turn, and so can find one no longer holds while the session has
+   * a conversation to keep. Omitted, they are settled once the session's
+   * creating turn has run.
+   */
+  relax?(options: Pick<EngineTurnOptions, "strip" | "lean">): void;
+  /**
    * Returns the invocation that compacts the session's conversation, keeping
    * what `focus` names. Run as a turn, under the session's own deadline, but
    * attempted once. It returns a result with no text, or a
@@ -302,8 +317,9 @@ export interface EngineSessionObserver {
   onLost(loss: EngineSessionLoss): void;
   /**
    * The held worker, once started, turned out not to apply a compaction
-   * setting the engine's `compactionGaps` leaves out. Reporting, as `onLost`
-   * is.
+   * setting, or a focus, that the engine's `compactionGaps` leaves out.
+   * Reporting, as `onLost` is: the runtime warns and records it as
+   * unhonoured.
    */
   onCompactionUnavailable?(control: CompactionControl, reason: string): void;
 }
@@ -312,18 +328,20 @@ export interface EngineAdapter {
   readonly name: EngineName;
   readonly concurrency: number;
   /**
-   * How this engine discharges each strippable capability. Absent
-   * reads as "cannot enforce anything": the runtime fails a strip request
-   * loud before the worker spawns, so an adapter that never considered
-   * stripping can never silently dispatch an unrestricted worker.
+   * How this engine discharges each strippable capability; a shipped
+   * engine's is its row of `ENGINE_SUPPORT`. Absent reads as "cannot enforce
+   * anything": the runtime warns and records every strip asked of it as
+   * unhonoured, so an adapter that never considered stripping can never
+   * silently dispatch an unrestricted worker.
    */
   readonly capabilities?: EngineCapabilityTable;
-  /** Absent means a lean start cannot be arranged; requests refuse pre-spawn. */
+  /** Absent means a lean start cannot be arranged. */
   readonly leanStart?: LeanStartSupport;
   /**
    * What this engine cannot do about compacting a held session, each with its
-   * reason. Absent means it can do none of it. Nothing here refuses a session:
-   * the runtime says what is not applied, and carries on.
+   * reason; a shipped engine's is its row of `ENGINE_SUPPORT`. Absent means it
+   * can do none of it. Nothing here refuses a session: the runtime warns and
+   * records what is asked of it as unhonoured, and carries on.
    */
   readonly compactionGaps?: CompactionGaps;
   /**
@@ -338,8 +356,8 @@ export interface EngineAdapter {
    * it. The record's strip entry takes the returned `enforcement`, until a
    * turn reports its own (`TurnResult.stripEnforcement`), and
    * `EngineTurnOptions.preparedStrip` carries the object to the dispatch.
-   * A rejection with `CapabilityStripUnsupportedError` refuses the worker
-   * before it spawns. A substrate refusal is recorded as an availability
+   * After a rejection with `CapabilityStripUnsupportedError` the runtime
+   * prepares again without the capabilities it names. A substrate refusal is recorded as an availability
    * failure and advances a remaining chain entry without requesting a worker.
    */
   prepareStrip?(strip: readonly StrippableCapability[], context: StripPreparationContext): Promise<PreparedStrip>;
@@ -548,27 +566,9 @@ export class CodexEngineAdapter implements EngineAdapter {
    * heuristic can under-strip a future multi-stage discovery; the boundary
    * test must keep running on Codex upgrades.
    */
-  readonly capabilities: EngineCapabilityTable = {
-    skills: {
-      route: "config",
-      detail:
-        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start disables bundled skills and denies every discovered name, removing the skill listing and invoked body; discovery grows then repeats or stays unchanged across every sample, including plugin scope (up to 10 samples at 1000 ms spacing; re-verify per codex-cli upgrade); skills are listed again as each stripped thread starts; Codex reports no thread's own skills, so the overlay is not read back"
-    },
-    agents: {
-      route: "config",
-      detail:
-        "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which refuses the strip where a layer that outranks the thread's own settings turns it on"
-    }
-  };
-
-  readonly leanStart: LeanStartSupport = {
-    route: "unsupported",
-    detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers"
-  };
-
-  readonly compactionGaps: CompactionGaps = {
-    focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
-  };
+  readonly capabilities = ENGINE_SUPPORT.codex.strip;
+  readonly leanStart = ENGINE_SUPPORT.codex.lean;
+  readonly compactionGaps = ENGINE_SUPPORT.codex.compaction;
 
   #transport: RuntimeTransport;
   #scheduler: Scheduler;
@@ -906,30 +906,12 @@ export interface ClaudeEngineAdapterOptions {
   config?: ClaudeEngineConfig;
 }
 
-const CLAUDE_STRIP_ROUTE =
-  "permissions.deny in the per-dispatch settings file, derived from the served Claude Code's live tool surface";
-
 export class ClaudeEngineAdapter implements EngineAdapter {
   readonly name = "claude" satisfies EngineName;
   readonly concurrency: number;
-  /**
-   * The route only. Which tools a strip denies is settled per dispatch by
-   * `prepareStrip` from the served Claude Code's live tool surface, and the
-   * record's detail is replaced by that preparation's.
-   */
-  readonly capabilities: EngineCapabilityTable = {
-    skills: { route: "config", detail: CLAUDE_STRIP_ROUTE },
-    agents: { route: "config", detail: CLAUDE_STRIP_ROUTE }
-  };
-
-  /** Safe mode preserves native tools, authentication and permissions while disabling custom context. */
-  readonly leanStart: LeanStartSupport = {
-    route: "config",
-    detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
-  };
-
-  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
-  readonly compactionGaps: CompactionGaps = {};
+  readonly capabilities = ENGINE_SUPPORT.claude.strip;
+  readonly leanStart = ENGINE_SUPPORT.claude.lean;
+  readonly compactionGaps = ENGINE_SUPPORT.claude.compaction;
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -1048,18 +1030,9 @@ export interface OpenCodeEngineAdapterOptions {
 export class OpenCodeEngineAdapter implements EngineAdapter {
   readonly name = "opencode" satisfies EngineName;
   readonly concurrency: number;
-  readonly capabilities: EngineCapabilityTable = {
-    skills: { route: "config", detail: "opencode's skill permission is denied" },
-    agents: { route: "config", detail: "opencode's permissions for its agent tools are denied" }
-  };
-
-  readonly leanStart: LeanStartSupport = {
-    route: "config",
-    detail: "isolated opencode configuration with provider settings and permissions"
-  };
-
-  /** opencode takes all of it, on either release. */
-  readonly compactionGaps: CompactionGaps = {};
+  readonly capabilities = ENGINE_SUPPORT.opencode.strip;
+  readonly leanStart = ENGINE_SUPPORT.opencode.lean;
+  readonly compactionGaps = ENGINE_SUPPORT.opencode.compaction;
 
   #scheduler: Scheduler;
   #cwd: string;

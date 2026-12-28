@@ -438,10 +438,12 @@ the entry by its route. A key or route that would name two entries is invalid.
 | `variants` | No | The served variants the model accepts as `effort` |
 | `stale_after_minutes` | No | A whole number of idle minutes after which a held worker on this model is marked stale (see [Sessions](workflow-scripts.md#multi-turn-sessions)). Prompt-cache lifetimes differ from provider to provider, so Ensemble assumes none: without this its held workers are never marked |
 
-With no `variants` declared, a raw variant request on that model throws before the
-worker spawns. Take variants from the provider's own listing: opencode 1
-forwards an unknown variant without complaint, and opencode 2 fails the run,
-which settles the call as an effort rejection.
+A request for a variant the entry does not declare is
+[not sent](workflow-scripts.md#unsupported-options): the worker runs at the
+model's default. Take variants from the provider's own listing: opencode 1
+forwards one the provider does not know without complaint, and opencode 2 fails
+the run, which Ensemble records as an effort rejection and tries again at the
+model's default.
 
 ### `targets`
 
@@ -490,9 +492,9 @@ A model-specific chain takes precedence over the engine's chain. The call,
 script defaults and named-target binding all take precedence over the map.
 Use `fallback: false` in a call or in script defaults to stop inheritance.
 
-An entry here, or in a binding's chain, that cannot run at the effort a call
-brings or the entry names is
-[left out for that call](workflow-scripts.md#fallback-chains) and never fails it.
+An entry here, or in a binding's chain, whose effort the
+[machine's bounds](#effort) rule out, whether a call brings it or the entry
+names it, is [left out for that call](workflow-scripts.md#fallback-chains) and never fails it.
 
 ### `model_families`
 

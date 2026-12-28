@@ -87,7 +87,7 @@ test("a held Codex session compacts itself at the threshold it was given and whe
   }
   assert.deepEqual(sessionEvents.map((event) => event.event === "compacted" && [event.trigger, event.turnInFlight, event.tokensBefore]),
     [["automatic", 3, 60_010], ["requested", 4, 9_010]]);
-  assert.deepEqual(events.filter(({ method }) => method === "session/compactionUnavailable"), []);
+  assert.deepEqual(events.filter(({ method }) => method === "dispatch/optionUnhonoured"), []);
 });
 
 /** A model provider of the operator's own, with whatever else its configuration says. */
@@ -128,16 +128,18 @@ for (const [what, promptIsSent, config] of PROVIDERS) {
     await mkdir(codexHome);
     await writeFile(path.join(codexHome, "config.toml"), `model = "provider-wire-probe"\n${config(provider.baseUrl)}\n`);
     await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-none" }));
-    const { runtime, sessionEvents } = await codexRuntime(place, codexHome, root, { AWS_BEARER_TOKEN_BEDROCK: "none", AWS_REGION: "us-east-1" });
+    const { runtime, events } = await codexRuntime(place, codexHome, root, { AWS_BEARER_TOKEN_BEDROCK: "none", AWS_REGION: "us-east-1" });
     const session = runtime.createWorkerSession({ engine: "codex", timeoutMs: 20_000, compaction: { prompt: PROMPT } });
     await session.send("task");
     // Said before the session's first compaction, so a script's author can act on it.
-    assert.deepEqual(Object.keys(runtime.lastAgentRecord()!.compaction?.unavailable ?? {}), promptIsSent ? [] : ["prompt"]);
+    const unhonoured = () => runtime.lastAgentRecord()!.unhonouredOptions?.map(({ option }) => option) ?? [];
+    assert.deepEqual(unhonoured(), promptIsSent ? [] : ["compaction.prompt"]);
     assert.equal(await session.compact(), true);
     const compaction = provider.requests().at(-1)!;
     assert.equal(compaction.serviceCompaction, !promptIsSent);
     assert.equal(compaction.messages.some(({ text }) => text === PROMPT), promptIsSent);
-    assert.equal(sessionEvents.filter(({ event }) => event === "compaction-unavailable").length, promptIsSent ? 0 : 1);
+    assert.deepEqual(unhonoured(), promptIsSent ? [] : ["compaction.prompt"]);
+    assert.equal(events.filter(({ method }) => method === "dispatch/optionUnhonoured").length, promptIsSent ? 0 : 1);
   });
 }
 

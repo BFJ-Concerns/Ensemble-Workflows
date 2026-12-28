@@ -40,7 +40,7 @@ const answer = (text: string): Step => async () =>
   ({ text, deltaText: text, durationMs: 1, firstDeltaMs: 1, items: {}, tokenUsageEvents: [] });
 const refuses: Step = async () => { throw new SubstrateRefusedError("no worker could be started"); };
 const breaks: Step = async () => { throw new Error("the worker broke"); };
-const unenforceable: Step = async () => { throw new CapabilityStripUnsupportedError("claude", "agents", "no such rule"); };
+const unenforceable: Step = async () => { throw new CapabilityStripUnsupportedError("claude", ["agents"], "no such rule"); };
 
 function runtimeOver(
   engines: ScriptedEngine[], records: RuntimeAgentRecord[] = [], worktreeManager?: WorktreeIsolationManager

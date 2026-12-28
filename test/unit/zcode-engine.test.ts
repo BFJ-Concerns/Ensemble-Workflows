@@ -8,9 +8,7 @@ import { EngineRegistry } from "../../src/engines.js";
 import { ChainEngine } from "./chain-engine-fakes.js";
 import {
   AgentPromptRejectedError,
-  CapabilityStripUnsupportedError,
   EngineShutdownError,
-  LeanStartUnsupportedError,
   SubstrateRefusedError,
   ZCodeModelRequiredError,
   ZCodeSubstrateRefusedError
@@ -1111,15 +1109,17 @@ test("a held zcode session that named no effort keeps its first level, whatever 
   ]);
 });
 
-test("a requested effort zcode refuses for a model the listing lacks still settles as effort-rejected", async () => {
+test("a requested effort zcode refuses for a model the listing lacks is dropped, and zcode chooses among the levels the model serves", async () => {
   const runner = new FakeZCodeRunner([
-    failedRun(null, 'Unsupported reasoning level "max" for model "z-ai/glm-5.3-flash" from provider "nanogpt". Supported levels: disabled, enabled.')
+    failedRun(null, 'Unsupported reasoning level "max" for model "z-ai/glm-5.3-flash" from provider "nanogpt". Supported levels: disabled, enabled.'),
+    finishedRun("sess_default", "done")
   ], { models: PARTIAL_LISTING, modelsExit: 1 });
   const { runtime, records } = runtimeWith(runner);
   try {
-    await runtime.agent("go", { engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash", effort: "max" }).catch(() => null);
-    assert.equal(runner.runs.length, 1);
-    assert.equal(records.at(-1)?.attempts[0]?.failure?.kind, "effort-rejected");
+    assert.equal(await runtime.agent("go", { engine: "zcode", model: "nanogpt/z-ai/glm-5.3-flash", effort: "max", maxAttempts: 1 }), "done");
+    const record = records.at(-1);
+    assert.deepEqual(record?.attempts.map(({ failure }) => failure?.kind), ["effort-rejected", undefined]);
+    assert.deepEqual(record?.unhonouredOptions?.map(({ option, requested }) => [option, requested]), [["effort", "max"]]);
   } finally {
     await runtime.close();
   }
@@ -1138,36 +1138,40 @@ test("a zcode call without a provider-qualified model is refused before it spawn
   }
 });
 
-test("a zcode strip withholds the tools by name, and a lean start is refused", async () => {
-  const runner = new FakeZCodeRunner([finishedRun("sess_a", "ok")]);
+test("a zcode strip withholds the tools by name, and a lean start runs as usual", async () => {
+  const runner = new FakeZCodeRunner([finishedRun("sess_a", "ok"), finishedRun("sess_b", "as usual")]);
   const { runtime, records } = runtimeWith(runner);
   try {
     await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", strip: ["skills", "agents"] });
     assert.deepEqual(runner.runs[0]?.disallowedTools, ["Skill", "Agent", "CreateWorkflow"]);
     assert.equal(records.at(-1)?.strip?.enforcement.skills?.route, "config");
-    await assert.rejects(runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", lean: true }), LeanStartUnsupportedError);
-    assert.equal(runner.runs.length, 1);
+    assert.equal(await runtime.agent("go", { engine: "zcode", model: "gateway/gpt-6.2-sol", lean: true }), "as usual");
+    assert.deepEqual(records.at(-1)?.unhonouredOptions?.map(({ option }) => option), ["lean"]);
   } finally {
     await runtime.close();
   }
 });
 
-test("zcode refuses a requested strip when the CLI does not advertise the flag", async () => {
+test("a strip zcode's CLI does not advertise the flag for is dropped and recorded, one-shot or held", async () => {
   const help = FORK_HELP.replace("--disallowed-tools ", "--disallowed-tools-extra ");
-  const runner = new FakeZCodeRunner([finishedRun("sess_unstripped", "ok")], { help });
+  const runner = new FakeZCodeRunner(["one", "two"].map((text) => finishedRun("sess_unstripped", text)), { help });
   const { runtime, records } = runtimeWith(runner);
   const target = { engine: "zcode", model: "gateway/gpt-6.2-sol" } as const;
   try {
-    await assert.rejects(runtime.agent("go", { ...target, strip: ["skills"] }), {
-      name: CapabilityStripUnsupportedError.name, message: /does not offer --disallowed-tools/
-    });
+    const ranWithout = (capability: string): void => {
+      const record = records.at(-1);
+      assert.deepEqual(record?.unhonouredOptions?.map(({ requested }) => requested), [[capability]]);
+      assert.match(record?.unhonouredOptions?.[0]?.reason ?? "", /does not offer --disallowed-tools/);
+      assert.deepEqual(record?.strip, { requested: [capability], enforcement: {} });
+      assert.equal(record?.attempts.length, 1);
+    };
+    assert.equal(await runtime.agent("go", { ...target, strip: ["skills"] }), "one");
+    ranWithout("skills");
     const session = runtime.createWorkerSession({ ...target, strip: ["agents"] });
-    await assert.rejects(session.send("go"), CapabilityStripUnsupportedError);
+    assert.equal(await session.send("go"), "two");
+    ranWithout("agents");
     await session.close();
-    assert.deepEqual(runner.inspections, [["--help"]]);
-    assert.equal(runner.runs.length, 0);
-    assert.ok(records.every((record) => record.attempts.length === 0));
-    assert.equal(await runtime.agent("go", target), "ok");
+    assert.deepEqual(runner.runs.map(({ disallowedTools }) => disallowedTools ?? []), [[], []]);
   } finally {
     await runtime.close();
   }
@@ -1267,7 +1271,9 @@ test("a held zcode session compacts when asked, and one zcode compacts by itself
     assert.equal(runner.runs.length, 5, "a focus zcode could not be handed starts no run");
     assert.deepEqual(sessionEvents.flatMap((event) => event.event === "compacted" ? [[event.trigger, event.tokensBefore, event.tokensAfter]] : []),
       [["requested", 60_000, null], ["automatic", 70_000, null]]);
-    assert.deepEqual(sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [event.control] : []), ["atTokens", "prompt"]);
+    for (const { unhonouredOptions } of records) {
+      assert.deepEqual(unhonouredOptions?.map(({ option }) => option), ["compaction.atTokens", "compaction.prompt"]);
+    }
     const failures = records.map(({ attempts }) => attempts.at(-1)?.failure?.message ?? null);
     assert.deepEqual(failures.slice(0, 3), [null, null, null]);
     assert.match(failures[3]!, /it said: Not enough messages to compact/);

@@ -63,7 +63,7 @@ a model from the rule or from `defaults`, since those engines require one.
 
 **Effort** carries over as the canonical level the call asked for, and is
 resolved afresh for the destination's model. A call whose effort is a raw
-opencode variant name cannot be moved to another engine; it is refused.
+opencode variant name runs at the model's default on another engine.
 
 **Reach.** The rules are read for a call's first dispatch and again, with
 the same precedence, for each fallback entry the call reaches. A rule's
@@ -231,15 +231,14 @@ binding or from the machine's map. Where a doer and its checker have to
 stay on different families, both say `fallback: false`.
 
 **When the chain advances.** Only on an availability failure, where the engine
-refused or lost the worker before it answered, or past an entry whose engine
-finds that its model cannot run at the entry's effort. Each step dispatches the same
+refused or lost the worker before it answered, or past an entry whose effort
+the machine's bounds turn out to rule out. Each step dispatches the same
 prompt, schema, placement, `strip` and `lean` afresh on the next entry, and
 spends none of the call's attempts. A bad answer is retried on the same
 target and never moves the chain.
 
-- Every entry has to support what the call asks for. An entry on an engine
-  that cannot honour the call's `strip` or `lean` is refused before the
-  first dispatch.
+- An entry on an engine that cannot honour the call's `strip` or `lean` runs
+  without it.
 - A step to another engine is admitted again under that engine's
   concurrency cap and token budget, and a budget refusal there throws.
 - Codex entries share the run's one app-server. Once it has died, a later

@@ -616,12 +616,11 @@ test("session creation is validated pre-spawn: schema and unknown keys are rejec
     () => runtime.createWorkerSession({ engine: "codex", identity: "yes" } as never),
     InvalidAgentOptionValueError
   );
-  // Effort is fixed at creation and judged there against the canonical
-  // vocabulary, before the held worker spawns.
-  assert.throws(
-    () => runtime.createWorkerSession({ engine: "codex", effort: "warp-speed" }),
-    InvalidAgentOptionValueError
-  );
+  // Effort is fixed at creation, and one that is wrong on every engine is
+  // refused there, before the held worker spawns.
+  for (const effort of ["ultra", " ", 3 as unknown as string]) {
+    assert.throws(() => runtime.createWorkerSession({ engine: "codex", effort }), InvalidAgentOptionValueError);
+  }
   const session = runtime.createWorkerSession({ engine: "codex" });
   await assert.rejects(session.send("fine", { effort: "high" } as never), UnrecognisedAgentOptionError);
   assert.equal(transport.openedThreads.length, 0);

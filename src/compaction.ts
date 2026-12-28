@@ -24,12 +24,6 @@ export type CompactionControl = keyof CompactionSettings | "request" | "focus";
 /** What an engine cannot do of that, each with the reason a script's operator is given. */
 export type CompactionGaps = Readonly<Partial<Record<CompactionControl, string>>>;
 
-/** A session's settings, and those of them its engine is not applying. */
-export interface SessionCompaction {
-  settings: CompactionSettings;
-  unavailable: Partial<Record<CompactionControl, string>>;
-}
-
 /** What set a compaction off: the script asked for it, or the engine made it by itself. */
 export type CompactionTrigger = "requested" | "automatic";
 

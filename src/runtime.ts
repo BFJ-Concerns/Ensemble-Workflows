@@ -28,7 +28,7 @@ import { COMPACTION_OPTIONS, ENGINE_SUPPORT } from "./engine-capabilities.js";
 import type { UnhonouredOption } from "./engine-capabilities.js";
 import type { FallbackEntryLeftOut, MachineFallback, SelectedFallback } from "./fallback-source.js";
 import { compactionGap } from "./compaction.js";
-import type { CompactionControl, CompactionSettings, CompactionTrigger } from "./compaction.js";
+import type { CompactionControl, CompactionSettings } from "./compaction.js";
 import { harnessVersion } from "./harness-version.js";
 import {
   assertDeclaredOpenCodeVariant,
@@ -1566,6 +1566,7 @@ export class EnsembleRuntime {
       await this.#noteCompactionUnavailable(state, "request", refusal);
       return false;
     }
+    let confirmed = false;
     const unfocused = focus === undefined ? null : gap("focus");
     const { record } = await this.#dispatchOnSession(state, {
       prompt: focus ?? "",
@@ -1573,10 +1574,12 @@ export class EnsembleRuntime {
       maxAttempts: 1,
       run: async (agentRecord, target, targetEngine, ledger) => {
         if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
-        return this.#runCompaction(state, unfocused === null ? focus : undefined, agentRecord, target, targetEngine, ledger);
+        return this.#runCompaction(state, unfocused === null ? focus : undefined, agentRecord, target, targetEngine, ledger, () => {
+          confirmed = true;
+        });
       }
     });
-    return record.status === "complete";
+    return confirmed || record.status === "complete";
   }
 
   async #dispatchOnSession(state: WorkerSessionState, dispatch: SessionDispatch): Promise<{ output: unknown; record: RuntimeAgentRecord }> {
@@ -1877,7 +1880,8 @@ export class EnsembleRuntime {
     agentRecord: RuntimeAgentRecord,
     target: ChainTarget,
     engine: EngineAdapter,
-    ledger: AttemptLedger
+    ledger: AttemptLedger,
+    confirm: () => void
   ): Promise<AgentExecutionOutcome> {
     const { engineSession, placement, options } = state;
     if (state.closed || this.#closed) {
@@ -1899,7 +1903,7 @@ export class EnsembleRuntime {
     try {
       const result = await this.#runRecordedAttempt(target.engine, target, {
         runAttempt: (context) => this.#dispatchHonoured(agentRecord, engine, target,
-          () => invocation.runAttempt(this.#observingSession(state, context, "requested")), relaxing(engineSession, target))
+          () => invocation.runAttempt(this.#observingSession(state, context, confirm)), relaxing(engineSession, target))
       }, {
         attempt,
         onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
@@ -1923,7 +1927,7 @@ export class EnsembleRuntime {
   }
 
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
-  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, awaited: CompactionTrigger = "automatic"): EngineAttemptContext {
+  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, confirm?: () => void): EngineAttemptContext {
     const session = state.engineSession;
     const occupy = (occupancy: ContextOccupancy | null): void => {
       state.context = occupancy;
@@ -1935,8 +1939,9 @@ export class EnsembleRuntime {
       onContext: (occupancy) => {
         if (state.engineSession === session) occupy(occupancy);
       },
-      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = confirm === undefined ? "automatic" : "requested", confirmsRequest }) => {
         if (state.engineSession !== session) return;
+        if (confirmsRequest === true) confirm?.();
         occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
         void this.#recordSessionEventSafely({
           ...this.#sessionEventOf(state),

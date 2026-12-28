@@ -2361,7 +2361,10 @@ await builder.close();
   fallback step they are judged again on the next one.
 
   `compact()` resolves `true` once the engine shows that it compacted the
-  conversation. If opencode's export after the request is unreadable, the
+  conversation. On agy a checkpoint confirms the request even if the
+  follow-up fails. That failure remains in the attempt record. A checkpoint
+  found before submission belongs to the earlier turn.
+  If opencode's export after the request is unreadable, the
   outcome is unknown. The call returns `false`, clears `contextTokens` and
   reports the uncertainty. A later export can still confirm the summary and
   its cost, which count once on the attempt that discovers them.

@@ -333,6 +333,8 @@ class AgyWorker {
   #recordOf: (conversation: string) => string;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
+  /** Sizes reported on a request whose checkpoint might still arrive before the next turn. */
+  awaitingCheckpoint: { tokensBefore: number | null; after: ContextOccupancy | null } | null = null;
   /**
    * A turn that ended unjudged, so the record may hold steps past
    * `#judgedSteps` that are not the next turn's. It names the turn's
@@ -522,12 +524,36 @@ class AgyWorker {
    * retry knows whether the message it would correct reached the worker
    * whole.
    */
-  async judgeUnjudged(): Promise<{ reached: boolean; cut: AgyRecordedCut | null } | null> {
-    if (this.#unjudged === null) return null;
-    const { message } = this.#unjudged;
+  async judgeUnjudged(context: EngineAttemptContext): Promise<{ reached: boolean; cut: AgyRecordedCut | null } | null> {
+    if (this.#sends.size === 0) return null;
+    // Even after a reply, a checkpoint may have arrived between turns. Take
+    // the boundary before sending anything that could produce another one.
+    const earlier = this.#unjudged;
     this.#unjudged = null;
-    const { cut, received } = await this.judgeTurn(message);
-    return { cut, reached: received };
+    const { cut, received, checkpoints } = await this.judgeTurn(earlier?.message ?? null);
+    if (checkpoints > 0 && this.awaitingCheckpoint !== null) {
+      const { tokensBefore, after } = this.awaitingCheckpoint;
+      this.reportCheckpoint(context, tokensBefore, after, false);
+      this.reportAutomatic(context, checkpoints - 1);
+    } else {
+      this.reportAutomatic(context, checkpoints);
+    }
+    this.awaitingCheckpoint = null;
+    return earlier === null ? null : { cut, reached: received };
+  }
+
+  reportCheckpoint(context: EngineAttemptContext, tokensBefore: number | null, after: ContextOccupancy | null, confirmsRequest: boolean): void {
+    this.contextTokens = after?.tokens ?? null;
+    safely(() => context.onContext?.(after));
+    safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "requested", confirmsRequest, tokensBefore, tokensAfter: this.contextTokens }));
+  }
+
+  reportAutomatic(context: EngineAttemptContext, count: number): void {
+    // Only the final size was measured. The record does not say how full the context was at a checkpoint.
+    for (let remaining = count; remaining > 0; remaining--) {
+      const tokensAfter = remaining === 1 ? this.contextTokens : null;
+      safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "automatic", tokensBefore: null, tokensAfter }));
+    }
   }
 
   /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
@@ -559,12 +585,11 @@ class AgyWorker {
     this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
   }
 
-  /** Whether agy's record shows it compacted the conversation in the turn just judged, or in a step written since. */
-  async compacted(judged: AgyRecordReading): Promise<boolean> {
+  /** Allow a checkpoint to reach the record after the reply. */
+  async checkpoints(judged: AgyRecordReading): Promise<number> {
     const until = Date.now() + CHECKPOINT_MS;
     for (let reading = judged; ; reading = await this.judgeTurn(null)) {
-      if (reading.compacted) return true;
-      if (Date.now() >= until) return false;
+      if (reading.checkpoints > 0 || Date.now() >= until) return reading.checkpoints;
       await delay(CHECKPOINT_POLL_MS);
     }
   }
@@ -829,8 +854,8 @@ interface AgyTurn {
   unprovenStrip: EngineAttemptFailure | null;
   /** Whether the worker's model was let see the turn's message. */
   shown: boolean;
-  /** Whether agy's record shows it compacted the conversation during the turn. */
-  compacted: boolean;
+  /** Summaries the record shows for this turn. */
+  checkpoints: number;
   /** The file the turn's task went to, where it was too long to send in the message. */
   taskFile: TaskFile | null;
 }
@@ -910,7 +935,7 @@ async function runTurn(
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
-    compacted: false,
+    checkpoints: 0,
     taskFile
   };
   let stopping: AgyTurnStop | null = null;
@@ -1105,7 +1130,7 @@ async function runTurn(
   }
   const ending = turn.ending as AgyTurn["ending"];
   const holds = repliesShowMessageHeld(turn);
-  // Only a reply can pass for an answer, so only a replied turn is judged.
+  // Only a reply can pass for an answer. A checkpoint can stand even without one.
   if (ending.kind === "replied") {
     const judged = await worker.judgeTurn(message);
     const { cut, received, modelMessage } = judged;
@@ -1119,14 +1144,13 @@ async function runTurn(
       answered: !compacting && ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: !compacting && turn.replies.some(({ usage }) => usage !== null)
     });
-    turn.compacted = compacting && turnCompleted(turn) ? await worker.compacted(judged) : judged.compacted;
-    if (turn.compacted && !compacting) {
-      // The record does not say how full the context was when agy chose to compact it.
-      safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore: null, tokensAfter: worker.contextTokens }));
-    }
+    turn.checkpoints = compacting && turnCompleted(turn) ? await worker.checkpoints(judged) : judged.checkpoints;
+    if (!compacting) worker.reportAutomatic(context, turn.checkpoints);
   } else {
     turn.reached = holds ?? false;
-    worker.leaveUnjudged(holds === null ? message : null);
+    // The conversation can have been replaced before the follow-up timed out or the worker left.
+    if (compacting) turn.checkpoints = (await worker.judgeTurn(message)).checkpoints;
+    else worker.leaveUnjudged(holds === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
@@ -1582,7 +1606,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         // correction builds on the message the session holds, so where agy
         // cut that message, or nothing shows it arrived, the turn is sent
         // again whole instead.
-        const left = await worker.judgeUnjudged();
+        const left = await worker.judgeUnjudged(context);
         if (left?.reached === true) {
           this.#opened = true;
           if (unproven) turnDelivered = true;
@@ -1630,7 +1654,7 @@ class AgyWorkerSession implements EngineWorkerSession {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const worker = this.#worker;
-        if (worker !== null && (await worker.judgeUnjudged())?.reached === true) this.#opened = true;
+        if (worker !== null && (await worker.judgeUnjudged(context))?.reached === true) this.#opened = true;
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (worker === null || !this.#opened) return compactionNotMade("no message has reached the agy worker, so there is no conversation to compact");
@@ -1650,16 +1674,15 @@ class AgyWorkerSession implements EngineWorkerSession {
             if (reports > 1) after = occupancy;
           }
         }, true);
-        if (ran.compacted) {
-          const measured = after as ContextOccupancy | null;
-          worker.contextTokens = measured?.tokens ?? null;
-          safely(() => context.onContext?.(measured));
-          safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore, tokensAfter: worker.contextTokens }));
+        if (ran.checkpoints > 0) {
+          worker.reportCheckpoint(context, tokensBefore, after, true);
+          worker.reportAutomatic(context, ran.checkpoints - 1);
         } else {
+          worker.awaitingCheckpoint = { tokensBefore, after };
           worker.contextTokens = tokensBefore;
         }
         const result = await this.#settleRun(worker, ran, context, null);
-        if (ran.compacted || result.attemptFailure !== undefined) return result;
+        if (ran.checkpoints > 0 || result.attemptFailure !== undefined) return result;
         return { ...result, attemptFailure: compactionNotMade("agy ended the turn, and its record of the conversation shows no compaction").attemptFailure! };
       })
     };

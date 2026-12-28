@@ -70,8 +70,11 @@ of the window on `codex`, `agy` and `zcode`, and `null` elsewhere. Compaction re
 the conversation with the engine's own summary of it:
 
 - `await handle.compact(focus?)` compacts the session now, on every engine.
-  It resolves `true` once the engine shows it compacted, and `false`
-  otherwise. It runs as one of the session's turns, with a budget check, a
+  It resolves `true` once the engine confirms this request replaced the
+  conversation, even if an `agy` follow-up fails. It resolves `false`
+  otherwise, including when an unreadable `opencode` export leaves the
+  outcome unknown and clears `handle.contextTokens`.
+  It runs as one of the session's turns, with a budget check, a
   concurrency slot and an agent record of its own, and is attempted once.
   After a timeout on `claude` or `codex`, the next `send()` or `compact()`
   waits for the earlier command to finish (including an interruption on

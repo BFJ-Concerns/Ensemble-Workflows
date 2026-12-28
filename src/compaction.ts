@@ -29,6 +29,8 @@ export type CompactionTrigger = "requested" | "automatic";
 
 /** One compaction an engine made. A size is null where the engine has not told it. */
 export interface CompactionReport {
+  /** This request already replaced the conversation, even if a follow-up fails. A late report of a previous request cannot confirm this one. */
+  confirmsRequest?: boolean;
   /** What set it off, where the engine tells that. Left out, a compaction made while the script waits for one is the script's. */
   trigger?: CompactionTrigger;
   /** The engine's own identity for the held worker, as its transcripts carry it. */

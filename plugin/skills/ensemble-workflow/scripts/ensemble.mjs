@@ -20927,14 +20927,14 @@ async function readAgyConversationRecord(record, judged, sent = null) {
   try {
     text = await readFile9(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, received: false, modelMessage: null, compacted: false };
+    return { steps: judged, cut: null, received: false, modelMessage: null, checkpoints: 0 };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
   let copies = 0;
   let modelMessage = null;
-  let compacted = false;
+  let checkpoints = 0;
   for (const [index, line] of lines.entries()) {
     if (index < judged && sent === null) continue;
     let step;
@@ -20945,7 +20945,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
-    if (type === "CHECKPOINT" && index >= judged) compacted = true;
+    if (type === "CHECKPOINT" && index >= judged) checkpoints += 1;
     if (typeof content !== "string") continue;
     if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
     if (index < judged) continue;
@@ -20954,7 +20954,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, compacted };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, checkpoints };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -30575,6 +30575,8 @@ var AgyWorker = class _AgyWorker {
   #recordOf;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
+  /** Sizes reported on a request whose checkpoint might still arrive before the next turn. */
+  awaitingCheckpoint = null;
   /**
    * A turn that ended unjudged, so the record may hold steps past
    * `#judgedSteps` that are not the next turn's. It names the turn's
@@ -30747,12 +30749,31 @@ var AgyWorker = class _AgyWorker {
    * retry knows whether the message it would correct reached the worker
    * whole.
    */
-  async judgeUnjudged() {
-    if (this.#unjudged === null) return null;
-    const { message } = this.#unjudged;
+  async judgeUnjudged(context) {
+    if (this.#sends.size === 0) return null;
+    const earlier = this.#unjudged;
     this.#unjudged = null;
-    const { cut, received } = await this.judgeTurn(message);
-    return { cut, reached: received };
+    const { cut, received, checkpoints } = await this.judgeTurn(earlier?.message ?? null);
+    if (checkpoints > 0 && this.awaitingCheckpoint !== null) {
+      const { tokensBefore, after } = this.awaitingCheckpoint;
+      this.reportCheckpoint(context, tokensBefore, after, false);
+      this.reportAutomatic(context, checkpoints - 1);
+    } else {
+      this.reportAutomatic(context, checkpoints);
+    }
+    this.awaitingCheckpoint = null;
+    return earlier === null ? null : { cut, reached: received };
+  }
+  reportCheckpoint(context, tokensBefore, after, confirmsRequest) {
+    this.contextTokens = after?.tokens ?? null;
+    safely(() => context.onContext?.(after));
+    safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "requested", confirmsRequest, tokensBefore, tokensAfter: this.contextTokens }));
+  }
+  reportAutomatic(context, count) {
+    for (let remaining = count; remaining > 0; remaining--) {
+      const tokensAfter = remaining === 1 ? this.contextTokens : null;
+      safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "automatic", tokensBefore: null, tokensAfter }));
+    }
   }
   /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
   async judgeTurn(sent) {
@@ -30781,12 +30802,11 @@ var AgyWorker = class _AgyWorker {
     this.guard?.sending(this.session.id);
     this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
   }
-  /** Whether agy's record shows it compacted the conversation in the turn just judged, or in a step written since. */
-  async compacted(judged) {
+  /** Allow a checkpoint to reach the record after the reply. */
+  async checkpoints(judged) {
     const until = Date.now() + CHECKPOINT_MS;
     for (let reading = judged; ; reading = await this.judgeTurn(null)) {
-      if (reading.compacted) return true;
-      if (Date.now() >= until) return false;
+      if (reading.checkpoints > 0 || Date.now() >= until) return reading.checkpoints;
       await delay4(CHECKPOINT_POLL_MS);
     }
   }
@@ -31023,7 +31043,7 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
-    compacted: false,
+    checkpoints: 0,
     taskFile
   };
   let stopping = null;
@@ -31206,13 +31226,12 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
       answered: !compacting && ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: !compacting && turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
-    turn.compacted = compacting && turnCompleted(turn) ? await worker.compacted(judged) : judged.compacted;
-    if (turn.compacted && !compacting) {
-      safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore: null, tokensAfter: worker.contextTokens }));
-    }
+    turn.checkpoints = compacting && turnCompleted(turn) ? await worker.checkpoints(judged) : judged.checkpoints;
+    if (!compacting) worker.reportAutomatic(context, turn.checkpoints);
   } else {
     turn.reached = holds2 ?? false;
-    worker.leaveUnjudged(holds2 === null ? message : null);
+    if (compacting) turn.checkpoints = (await worker.judgeTurn(message)).checkpoints;
+    else worker.leaveUnjudged(holds2 === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
@@ -31539,7 +31558,7 @@ var AgyWorkerSession = class {
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        const left = await worker.judgeUnjudged();
+        const left = await worker.judgeUnjudged(context);
         if (left?.reached === true) {
           this.#opened = true;
           if (unproven) turnDelivered = true;
@@ -31579,7 +31598,7 @@ var AgyWorkerSession = class {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const worker = this.#worker;
-        if (worker !== null && (await worker.judgeUnjudged())?.reached === true) this.#opened = true;
+        if (worker !== null && (await worker.judgeUnjudged(context))?.reached === true) this.#opened = true;
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (worker === null || !this.#opened) return compactionNotMade("no message has reached the agy worker, so there is no conversation to compact");
@@ -31599,16 +31618,15 @@ var AgyWorkerSession = class {
             if (reports > 1) after = occupancy;
           }
         }, true);
-        if (ran.compacted) {
-          const measured = after;
-          worker.contextTokens = measured?.tokens ?? null;
-          safely(() => context.onContext?.(measured));
-          safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore, tokensAfter: worker.contextTokens }));
+        if (ran.checkpoints > 0) {
+          worker.reportCheckpoint(context, tokensBefore, after, true);
+          worker.reportAutomatic(context, ran.checkpoints - 1);
         } else {
+          worker.awaitingCheckpoint = { tokensBefore, after };
           worker.contextTokens = tokensBefore;
         }
         const result = await this.#settleRun(worker, ran, context, null);
-        if (ran.compacted || result.attemptFailure !== void 0) return result;
+        if (ran.checkpoints > 0 || result.attemptFailure !== void 0) return result;
         return { ...result, attemptFailure: compactionNotMade("agy ended the turn, and its record of the conversation shows no compaction").attemptFailure };
       })
     };
@@ -37360,6 +37378,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       await this.#noteCompactionUnavailable(state, "request", refusal2);
       return false;
     }
+    let confirmed = false;
     const unfocused = focus === void 0 ? null : gap("focus");
     const { record } = await this.#dispatchOnSession(state, {
       prompt: focus ?? "",
@@ -37367,10 +37386,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
       maxAttempts: 1,
       run: async (agentRecord, target, targetEngine, ledger) => {
         if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
-        return this.#runCompaction(state, unfocused === null ? focus : void 0, agentRecord, target, targetEngine, ledger);
+        return this.#runCompaction(state, unfocused === null ? focus : void 0, agentRecord, target, targetEngine, ledger, () => {
+          confirmed = true;
+        });
       }
     });
-    return record.status === "complete";
+    return confirmed || record.status === "complete";
   }
   async #dispatchOnSession(state, dispatch) {
     const options = state.options;
@@ -37592,7 +37613,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     return opened.session;
   }
   /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
-  async #runCompaction(state, focus, agentRecord, target, engine, ledger) {
+  async #runCompaction(state, focus, agentRecord, target, engine, ledger, confirm) {
     const { engineSession, placement, options } = state;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -37616,7 +37637,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           agentRecord,
           engine,
           target,
-          () => invocation.runAttempt(this.#observingSession(state, context, "requested")),
+          () => invocation.runAttempt(this.#observingSession(state, context, confirm)),
           relaxing(engineSession, target)
         )
       }, {
@@ -37641,7 +37662,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
-  #observingSession(state, context, awaited = "automatic") {
+  #observingSession(state, context, confirm) {
     const session = state.engineSession;
     const occupy = (occupancy) => {
       state.context = occupancy;
@@ -37653,8 +37674,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       onContext: (occupancy) => {
         if (state.engineSession === session) occupy(occupancy);
       },
-      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = confirm === void 0 ? "automatic" : "requested", confirmsRequest }) => {
         if (state.engineSession !== session) return;
+        if (confirmsRequest === true) confirm?.();
         occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
         void this.#recordSessionEventSafely({
           ...this.#sessionEventOf(state),

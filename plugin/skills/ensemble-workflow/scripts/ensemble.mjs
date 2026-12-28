@@ -26680,8 +26680,7 @@ function readBoundedLines(stream, options) {
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
 var SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal systemError without a diagnostic";
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
-var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
-var STDIN_CLOSE_EXIT_GRACE_MS = 500;
+var PIPE_CLOSE_EXIT_GRACE_MS = 500;
 var SYSTEM_ERROR_DIAGNOSTIC_GRACE_MS = 50;
 var MAX_APP_SERVER_STDOUT_LINE_BYTES = 1024 * 1024;
 var DECODE_FAILURE_BUFFER_PREFIX_BYTES = 512;
@@ -27336,10 +27335,9 @@ ${standing}`;
       if (this.#hasExited) {
         return;
       }
-      const grace = setTimeout(() => {
+      const grace = afterExitGrace(() => {
         this.#failAll(new AppServerExitedError("codex app-server stdout closed"));
-      }, STDOUT_CLOSE_EXIT_GRACE_MS);
-      grace.unref();
+      });
       this.#process.once("exit", () => {
         clearTimeout(grace);
       });
@@ -27966,10 +27964,9 @@ ${standing}`;
     if (this.#hasExited || this.#stdinFailureGrace !== void 0) {
       return;
     }
-    this.#stdinFailureGrace = setTimeout(() => {
+    this.#stdinFailureGrace = afterExitGrace(() => {
       this.#failAll(new AppServerExitedError("codex app-server stdin closed unexpectedly"));
-    }, STDIN_CLOSE_EXIT_GRACE_MS);
-    this.#stdinFailureGrace.unref();
+    });
   }
   #failAll(error) {
     if (this.#hasExited) {
@@ -28023,6 +28020,9 @@ function appServerErrorFromPayload(method, errorPayload) {
   const diagnostic = appServerDiagnosticFromPayload(errorPayload);
   const error = errorPayload.code === -32001 ? new AppServerBackpressureError(method, errorPayload) : payloadContainsInvalidJsonSchema(errorPayload) ? new CodexSchemaSubsetUnsupportedError(errorPayload, diagnostic) : new AppServerRequestError(method, errorPayload);
   return attachAppServerDiagnostic(error, diagnostic);
+}
+function afterExitGrace(fail) {
+  return setTimeout(() => setImmediate(fail), PIPE_CLOSE_EXIT_GRACE_MS).unref();
 }
 function appServerErrorFromNotification(params) {
   return appServerTurnError("turn notification", errorPayloadFromNotification(params));

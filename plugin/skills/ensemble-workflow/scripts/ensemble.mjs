@@ -23375,6 +23375,7 @@ var TranscriptDigest = class {
   #model = null;
   #effort = null;
   #lastAssistantRow = -1;
+  #contextRow = -1;
   /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
   constructor(entries = [], letGoBefore = 0) {
     this.#letGoBefore = letGoBefore;
@@ -23401,7 +23402,9 @@ var TranscriptDigest = class {
     this.#lastAssistantRow = at2;
     this.#model = resolvedModelSince([entry]) ?? this.#model;
     this.#effort = effortSince([entry]) ?? this.#effort;
+    const previous = this.#usage.latest;
     this.#usage.add(entry.message ?? {});
+    if (this.#usage.latest !== previous) this.#contextRow = at2;
   }
   /** Lets go of the rows before `row`, which no turn still to be judged reads. */
   letGo(row) {
@@ -23436,6 +23439,10 @@ var TranscriptDigest = class {
    */
   get contextTokens() {
     return this.#usage.latest?.totalTokens ?? null;
+  }
+  /** Which transcript row last measured the context, even when successive calls used the same number of tokens. */
+  get contextRow() {
+    return this.#contextRow;
   }
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
   get outstandingTasks() {
@@ -25822,6 +25829,7 @@ var ClaudeEngineInvocation = class {
   #nudgeTexts = /* @__PURE__ */ new Set();
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued = [];
+  #attemptDeadline = Infinity;
   #pollIntervalMs;
   #receiptTimeoutMs;
   #firstLifeTimeoutMs;
@@ -25830,6 +25838,7 @@ var ClaudeEngineInvocation = class {
   #handle = null;
   /** How many of the session's compactions have been reported. */
   #compactionsReported = 0;
+  #contextReportedAt = -1;
   /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
   #unprovenCompactionPrompt = false;
   /** The reading of that, which the turn it is made in settles after, so that its record can hold the answer. */
@@ -25917,7 +25926,13 @@ var ClaudeEngineInvocation = class {
       ...result.resolvedEffort === void 0 && this.#resolvedEffort !== null ? { resolvedEffort: this.#resolvedEffort } : {}
     };
   }
+  #checkDeadline() {
+    if (Date.now() >= this.#attemptDeadline) {
+      throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
+    }
+  }
   #beginAttempt() {
+    this.#attemptDeadline = this.#multiTurn ? Date.now() + (this.#options.timeoutMs ?? Infinity) : Infinity;
     this.#reportedUsage = null;
     this.#usageAtSettlement = null;
     this.#waits = [];
@@ -25998,7 +26013,8 @@ var ClaudeEngineInvocation = class {
           diagnostics: this.#handle.launchFailure.diagnostics
         });
       }
-      const evidence = error instanceof Error && fromIndex !== null ? await this.#tryFailureEvidence(fromIndex, error) : null;
+      const evidenceFrom = fromIndex ?? this.#pendingCompaction;
+      const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError && evidence !== null && fromIndex !== null) {
         const completed = this.#collectAtShutdown(evidence, fromIndex);
         if (completed !== null) return completed;
@@ -26097,6 +26113,7 @@ var ClaudeEngineInvocation = class {
       const before = await this.#readTranscript(handle, context);
       this.#reportUsage(handle, before.digest, context);
       mark = before.digest.rows.length;
+      this.#checkDeadline();
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === void 0 ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
@@ -26105,7 +26122,8 @@ var ClaudeEngineInvocation = class {
       const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
     } catch (error) {
-      const evidence = error instanceof Error && mark !== null ? await this.#tryFailureEvidence(mark, error) : null;
+      const evidenceFrom = mark ?? this.#pendingCompaction;
+      const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError) {
         attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
         throw error;
@@ -26121,7 +26139,7 @@ var ClaudeEngineInvocation = class {
    * come to rest without a word of it. `notMade` says why nothing was.
    */
   async #followCompaction(handle, mark, observers) {
-    const deadline = Date.now() + (this.#options.timeoutMs ?? Infinity);
+    const deadline = this.#attemptDeadline;
     let absences = 0;
     let restingPolls = 0;
     for (; ; ) {
@@ -26135,6 +26153,7 @@ var ClaudeEngineInvocation = class {
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
         this.#pendingCompaction = null;
+        this.#checkDeadline();
         return { transcript, notMade: made ? null : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
       absences = status.present ? 0 : absences + 1;
@@ -26269,6 +26288,7 @@ var ClaudeEngineInvocation = class {
     if (submission.carriesTurn) this.#collectFrom(submission.mark);
     const onInputClosed = submission.onInputClosed ?? (openingCommand(submission.message) === null ? (closed) => closedPromptPreface(closed, submission.message) : void 0);
     const textFor = (closed) => closed !== void 0 && onInputClosed !== void 0 ? onInputClosed(closed) : submission.message;
+    this.#checkDeadline();
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== void 0 ? { onInputClosed } : {});
     const closedInput = outcome.closedInput ?? submission.closedInput;
     if (!outcome.submitted) {
@@ -26508,6 +26528,7 @@ var ClaudeEngineInvocation = class {
         const replaced = await this.#commandInReplacingSession(handle, status, command);
         if (replaced !== null) return { state: "command-not-skill", command, ran: replaced };
       }
+      this.#checkDeadline();
       const expired = Date.now() >= deadline;
       if (command !== null && status !== null && (dialog.held(status) || expired && status.waitingFor === CLAUDE_COMMAND_DIALOG)) {
         return { state: "command-not-skill", command, ran: "interactive" };
@@ -26666,7 +26687,7 @@ var ClaudeEngineInvocation = class {
    */
   async #runToCompletion(handle, fromIndex, observers, opening) {
     const startedAt = Date.now();
-    const deadline = startedAt + (this.#options.timeoutMs ?? Infinity);
+    const deadline = this.#multiTurn ? this.#attemptDeadline : startedAt + (this.#options.timeoutMs ?? Infinity);
     const firstLifeDeadline = startedAt + this.#firstLifeTimeoutMs;
     const whitespace = new WhitespaceStream(startedAt);
     let observedEntries = fromIndex;
@@ -26682,6 +26703,7 @@ var ClaudeEngineInvocation = class {
     const openingDialog = this.#commandDialogWatch();
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       if (transcript !== null) {
         this.#nativeLifeObserved = true;
@@ -26860,8 +26882,9 @@ var ClaudeEngineInvocation = class {
   }
   /** A poll gap that ends early — by rejecting — the moment close() aborts. */
   #pollDelay(maxMs = Infinity) {
+    this.#checkDeadline();
     return delay2(
-      Math.max(0, Math.min(this.#pollIntervalMs, maxMs)),
+      Math.max(0, Math.min(this.#pollIntervalMs, maxMs, this.#attemptDeadline - Date.now())),
       AbortSignal.any([this.#abortController.signal, this.#lossController.signal]),
       () => this.#closed || this.#lost === null ? new EngineShutdownError("claude") : new ClaudeWorkerLostError(this.#lost.reason)
     );
@@ -26966,7 +26989,7 @@ var ClaudeEngineInvocation = class {
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(collectionMark, error) {
+  async #tryFailureEvidence(collectionMark, observers, error) {
     const fromIndex = this.#answerFrom(collectionMark);
     let handle = this.#handle;
     let transcript;
@@ -26976,7 +26999,8 @@ var ClaudeEngineInvocation = class {
       handle = { sessionId: retained.sessionId };
       transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
-      transcript = await this.#tryReadTranscript(this.#handle);
+      transcript = await this.#tryReadTranscript(this.#handle, observers);
+      if (transcript !== null) this.#reportContext(this.#handle, transcript.digest, observers);
     }
     if (handle === null || transcript === null) return null;
     const replies = this.#ownReplies(transcript.digest);
@@ -27031,23 +27055,7 @@ var ClaudeEngineInvocation = class {
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle, digest, observers) {
-    const { contextTokens, compactions } = digest;
-    if (observers !== void 0) {
-      for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
-        this.#judgeCompactionPrompt(handle);
-        try {
-          observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...trigger === void 0 ? {} : { trigger } });
-        } catch {
-        }
-      }
-      this.#compactionsReported = compactions.length;
-    }
-    if (contextTokens !== null) {
-      try {
-        observers?.onContext?.({ tokens: contextTokens, window: null });
-      } catch {
-      }
-    }
+    if (observers !== void 0) this.#reportContext(handle, digest, observers);
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === void 0) {
@@ -27067,6 +27075,25 @@ var ClaudeEngineInvocation = class {
       params: event.raw,
       receivedAt: Date.now()
     });
+  }
+  /** A poll or the final failure read can reveal the same rows. Publish each observation once. */
+  #reportContext(handle, digest, observers) {
+    const { contextTokens, contextRow, compactions } = digest;
+    for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
+      this.#judgeCompactionPrompt(handle);
+      try {
+        observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...trigger === void 0 ? {} : { trigger } });
+      } catch {
+      }
+    }
+    this.#compactionsReported = compactions.length;
+    if (contextTokens !== null && contextRow > this.#contextReportedAt) {
+      this.#contextReportedAt = contextRow;
+      try {
+        observers.onContext?.({ tokens: contextTokens, window: null });
+      } catch {
+      }
+    }
   }
   /**
    * Finds out, at the session's first compaction, whether its prompt went
@@ -27103,6 +27130,7 @@ var ClaudeEngineInvocation = class {
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#contextReportedAt = -1;
     this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     this.#pending = null;

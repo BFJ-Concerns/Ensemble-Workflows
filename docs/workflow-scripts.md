@@ -2374,7 +2374,11 @@ await builder.close();
   The next request waits until Codex reports completion, a terminal error
   or a refusal to start. The run records any summary the worker completed
   in the meantime.
-  If either wait times out, the new request stays unsent.
+  If either wait times out, the new request stays unsent. On Claude the wait,
+  delivery and collection share the attempt's deadline. The last transcript
+  read on failure still counts towards context and compaction reporting.
+  A turn without a fresh measurement leaves its record's context empty, even
+  where the handle still has a measurement from a previous turn.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.
 

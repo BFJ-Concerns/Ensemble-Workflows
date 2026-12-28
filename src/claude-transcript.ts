@@ -864,6 +864,7 @@ export class TranscriptDigest {
   #model: string | null = null;
   #effort: string | null = null;
   #lastAssistantRow = -1;
+  #contextRow = -1;
 
   /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
   constructor(entries: Iterable<TranscriptEntry> = [], letGoBefore = 0) {
@@ -892,7 +893,9 @@ export class TranscriptDigest {
     this.#lastAssistantRow = at;
     this.#model = resolvedModelSince([entry]) ?? this.#model;
     this.#effort = effortSince([entry]) ?? this.#effort;
+    const previous = this.#usage.latest;
     this.#usage.add(entry.message ?? {});
+    if (this.#usage.latest !== previous) this.#contextRow = at;
   }
 
   /** Lets go of the rows before `row`, which no turn still to be judged reads. */
@@ -933,6 +936,11 @@ export class TranscriptDigest {
    */
   get contextTokens(): number | null {
     return this.#usage.latest?.totalTokens ?? null;
+  }
+
+  /** Which transcript row last measured the context, even when successive calls used the same number of tokens. */
+  get contextRow(): number {
+    return this.#contextRow;
   }
 
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */

@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
-import { wasUndispatched } from "../../src/errors.js";
+import { ClaudePollTimeoutError, wasUndispatched } from "../../src/errors.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { heldBytes } from "../held-memory.js";
@@ -598,6 +598,53 @@ test("a timed-out Claude compaction finishes before another command or message c
     assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
     f.plane.rowsFor = undefined;
     assert.equal(await held.send("two"), "done");
+  });
+});
+
+test("an earlier Claude compaction that settles at the next attempt's deadline leaves its new input unsent", async (t) => {
+  await heldForCompaction({ timeoutMs: 10_000 }, async ({ f, held, sessionEvents }) => {
+    assert.equal(await held.send("one"), "done");
+    const now = Date.now;
+    let elapsed = 0;
+    t.mock.method(Date, "now", () => now() + elapsed);
+    f.plane.rowsFor = async () => [];
+    // The first poll checks for a live worker. The second follows its command.
+    let polls = 0;
+    f.plane.poll = async () => {
+      if (++polls % 2 === 0) elapsed += 10_000;
+      if (polls === 4) {
+        const late = [...boundary("manual", 42_000), printed("stdout", "Compacted")];
+        await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+      }
+      return { present: true, status: "busy", state: "working" };
+    };
+    assert.equal(await held.compact("first"), false);
+    assert.equal(await held.send("second"), null);
+    assert.equal(f.plane.steers, 2);
+    assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
+  });
+});
+
+test("the final Claude failure read reports its summary and size once, and an unmetered reply inherits neither", async () => {
+  await heldForCompaction({}, async ({ f, held, records, sessionEvents }) => {
+    assert.equal(await held.send("one"), "done");
+    const poll = f.plane.poll.bind(f.plane);
+    f.plane.rowsFor = async (message) => {
+      f.plane.poll = async () => {
+        f.plane.poll = poll;
+        const late = [...boundary("auto", 90_000), reply("msg-2", "late", 12_000)];
+        await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+        throw new ClaudePollTimeoutError("deadline reached");
+      };
+      return [{ type: "user", message: { content: message } }];
+    };
+    assert.equal(await held.send("two"), null);
+    assert.equal(held.contextTokens, 12_000);
+    f.plane.rowsFor = undefined;
+    assert.equal(await held.send("three"), "done");
+    assert.equal(held.contextTokens, 12_000);
+    assert.deepEqual(records.map(record => record.context?.tokens ?? null), [null, 12_000, null]);
+    assert.deepEqual(compactions(sessionEvents), [["automatic", 90_000, null]]);
   });
 });
 

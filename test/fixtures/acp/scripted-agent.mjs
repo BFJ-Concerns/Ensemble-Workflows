@@ -6,7 +6,7 @@
 //
 // SCRIPTED_ACP_AGENT holds the script as JSON:
 //   { signedOut?: true, unanswered?: true, renewals?: string[], modelListOnce?: path, signInAfterFirstRefusal?: path,
-//     protocolVersion?: number, turns?: Step[][], counter?: path,
+//     protocolVersion?: number, sessionId?: string, turns?: Step[][], counter?: path,
 //     record?: { bound: number | number[], modelMessage?: string },
 //     skills?: path[], signedInSkills?: path[], skillsFrom?: path, unhideable?: path[], unhideableFrom?: path,
 //     modelLists?: { lists: name[][], opened: path }, keyringSignIn?: true | "unanswered",
@@ -381,7 +381,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id, error: { code: -32000, message: "Authentication required" } });
     }
     // agy names a session by a UUID; with a record, ids differ across agents as agy's do.
-    const sessionId = !keepsRecord ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`;
+    const sessionId = script.sessionId ?? (!keepsRecord ? `session-${sessions.size + 1}` : `session-${process.pid}-${sessions.size + 1}`);
     const session = { model: "tiered-model", level: "high", cancelled: undefined, offered: listedModels() };
     sessions.set(sessionId, session);
     // One write, so the update can reach the client in the same read as the reply.

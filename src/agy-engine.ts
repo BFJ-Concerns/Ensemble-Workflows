@@ -30,6 +30,7 @@ import {
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
+import { AgyConversation } from "./agy-history.js";
 import { AgyModelListing } from "./agy-model-listing.js";
 import { AGY_NOTICE_FAILURE_PREFIX, AgyServerLog, agyNoticeWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import { compactionNotMade } from "./compaction.js";
@@ -315,6 +316,7 @@ interface AgyWorkerSettings {
 class AgyWorker {
   readonly client: AcpClient;
   readonly session: AcpSession;
+  readonly history: AgyConversation;
   /** The level the model runs at, where it has one to report. */
   readonly effort: string | null;
   /** This worker's session usage: a replacement worker starts its own. */
@@ -344,11 +346,12 @@ class AgyWorker {
   #sends = new Map<string, number>();
 
   private constructor(
-    client: AcpClient, session: AcpSession, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
+    client: AcpClient, session: AcpSession, history: AgyConversation, effort: string | null, account: AgyAccount, recordOf: (conversation: string) => string,
     home: string, guard: AgyStripGuard | null, route: (worker: AgyWorker) => void
   ) {
     this.client = client;
     this.session = session;
+    this.history = history;
     this.effort = effort;
     this.account = account;
     this.#recordOf = recordOf;
@@ -425,6 +428,7 @@ class AgyWorker {
 
   /** Starts the server under `env` and readies its session; every rejection stops the process first. */
   static async #start(launch: AgyLaunch, settings: AgyWorkerSettings, env: NodeJS.ProcessEnv): Promise<AgyWorker> {
+    const startedAt = Date.now();
     let client: AcpClient;
     try {
       client = await AcpClient.start({
@@ -456,13 +460,17 @@ class AgyWorker {
       noteCommands(update);
       if (settings.customisation !== undefined && listsCommand(update, settings.customisation.marker)) loaded.resolve(true);
     };
+    let history: AgyConversation | undefined;
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
+      history = await AgyConversation.opened(session.id, startedAt, launch.bin, settings.cwd, env, (reason, sessionId) => {
+        safely(() => launch.onEvent?.({ method: "agy/sessionNotDeleted", params: { reason, sessionId: sessionId ?? null }, receivedAt: Date.now() }));
+      });
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
       const recordOf = (conversation: string): string => agyConversationRecordPath(env, settings.cwd, conversation);
-      return new AgyWorker(client, session, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
+      return new AgyWorker(client, session, history, effort, new AgyAccount(launch.onEvent), recordOf, agyHome(env, settings.cwd), settings.guard ?? null, (worker) => {
         deliver = (update) => {
           noteCommands(update);
           worker.offersCompaction = offersCompaction;
@@ -472,6 +480,7 @@ class AgyWorker {
       });
     } catch (error) {
       await client.close();
+      await history?.close();
       if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
           error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
@@ -565,7 +574,10 @@ class AgyWorker {
   /** Stops the process; every call shares the one stop. */
   close(): Promise<CommandStop> {
     this.guard?.close();
-    this.#stop ??= this.client.close();
+    this.#stop ??= this.client.close().then(async (stop) => {
+      await this.history.close();
+      return stop;
+    });
     return this.#stop;
   }
 
@@ -798,6 +810,7 @@ interface AgyTurn {
   endedAt: number;
   /** The turn as it was exchanged, one JSON value per line. */
   transcript: string[];
+  artifact: EngineTranscriptArtifact;
   /** Stops of the turn's worker, for the attempt's account: the caller adds the stop of a worker that is gone or was stopped. */
   stops: CommandStop[];
   /**
@@ -876,12 +889,17 @@ async function runTurn(
   worker: AgyWorker, sent: DeliverableMessage, timeoutMs: number | undefined, context: EngineAttemptContext, compacting = false
 ): Promise<AgyTurn> {
   const { message, taskFile } = sent;
+  const artifact: EngineTranscriptArtifact = {
+    filename: "transcript.agy.jsonl", format: "jsonl", source: "agy acp session/update stream",
+    sessionId: worker.session.id, content: null
+  };
+  worker.history.startTurn(artifact);
   await worker.log.startTurn();
   const startedAt = Date.now();
   const turn: AgyTurn = {
     ending: { kind: "lost", error: new Error("unsettled") },
     replies: [], finalText: "", notice: null, loggedError: null, renewalOutage: null, written: new MessageTexts(), startedAt, firstDeltaAt: null, endedAt: startedAt,
-    transcript: [],
+    transcript: [], artifact,
     stops: [],
     reached: false,
     promptCut: null,
@@ -1198,14 +1216,8 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
   const ending = turn.ending;
   const usageEvents = worker.account.usage(worker, turn.replies, context);
   const requestError = ending.kind === "rejected" ? ending.error : turn.cancellationError;
-  const transcript: EngineTranscriptArtifact = {
-    filename: "transcript.agy.jsonl",
-    format: "jsonl",
-    source: "agy acp session/update stream",
-    content: `${turn.transcript.join("\n")}\n`,
-    sessionId: worker.session.id,
-    ...(turnCompleted(turn) ? {} : { partial: true })
-  };
+  turn.artifact.content = `${turn.transcript.join("\n")}\n`;
+  if (!turnCompleted(turn)) turn.artifact.partial = true;
   const model = worker.model;
   const { guard } = worker;
   const stripHeld = ending.kind !== "strip-refused" && turn.unprovenStrip === null;
@@ -1219,7 +1231,7 @@ function turnEvidence(worker: AgyWorker, turn: AgyTurn, context: EngineAttemptCo
     firstDeltaMs: turn.firstDeltaAt === null ? null : turn.firstDeltaAt - turn.startedAt,
     items: {},
     tokenUsageEvents: usageEvents,
-    transcripts: [transcript],
+    transcripts: [turn.artifact],
     diagnostics: {
       agy: {
         session_id: worker.session.id,

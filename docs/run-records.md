@@ -1365,6 +1365,15 @@ the last reply did not stop with `length` or `content-filter`; a held
 session's transcripts are per turn, each naming the zcode session id it
 resumed.
 
+Ensemble removes a worker's conversation from Antigravity history once
+the worker has closed and every turn's transcript has reached the archive.
+With recording off, closing the worker is enough. A held session stays
+available between turns. If an archive write fails, Ensemble keeps the
+conversation until that write succeeds. It uses `agy conversations clean`
+with the full ID returned when the worker started. If it cannot confirm
+ownership or removal, it warns on stderr and leaves the worker's result and
+run record intact. Antigravity may retain other files such as its own logs.
+
 #### Failure classification rules
 
 Every rule a failed attempt's `classification.rule` can name, with its class.

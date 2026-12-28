@@ -586,6 +586,11 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
         );
         return;
       }
+      if (event.method === "agy/sessionNotDeleted") {
+        const which = typeof event.params.sessionId === "string" ? `Conversation ${boundedEvidence(event.params.sessionId)}` : "A worker conversation";
+        stderr.write(`[agy] ${which} may remain in your history. ${boundedEvidence(String(event.params.reason))}.\n`);
+        return;
+      }
       if (event.method === "opencode/sessionNotDeleted") {
         const owner = boundedEvidence(String(event.params.owner ?? "a held worker's opencode session"));
         // This line is the account's only copy, and it ends with the command that clears the session.

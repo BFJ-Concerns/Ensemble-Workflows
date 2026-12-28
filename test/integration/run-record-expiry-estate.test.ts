@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { access, chmod, mkdir, mkdtemp, open as openFile, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 
 import { expireRunRecords } from "../../src/run-record-expiry.js";
 import { hermeticEstateEnvironment, runNode } from "./estate-process.js";
@@ -128,6 +131,58 @@ test("a removal that fails is reported without failing the run, and a later run 
   assert.doesNotMatch(next.stderr, /could not clear/);
 });
 
+for (const { name, leftRunning, interrupt } of [
+  { name: "a signal", leftRunning: "", interrupt: true },
+  { name: "a process.exit the script left behind", leftRunning: "setInterval(() => process.exit(7), 5);", interrupt: false }
+]) {
+  test(`${name} while a finished run waits for the clearing leaves its exit code alone`, { timeout: 60_000 }, async (t) => {
+    const estate = await openEstate(t);
+    // An old record whose manifest is a pipe: the clearing stops at it until
+    // the test closes its end.
+    const record = path.join(estate.store, "runs", "cwd", "0".repeat(24), "held");
+    await mkdir(record, { recursive: true });
+    const pipe = path.join(record, "manifest.json");
+    await promisify(execFile)("mkfifo", [pipe]);
+    await age(record, 31);
+
+    const run = await estate.openRun({}, process.cwd(), leftRunning);
+    const held = await openOncePipeIsRead(pipe);
+    try {
+      await run.letFinish();
+      const sentinelPath = path.join(run.directory, "completion-sentinel.json");
+      while (((await readJson(sentinelPath)) as { outcome?: string } | null)?.outcome !== "complete") await delay(10);
+      // Long enough for the run to be waiting on nothing but the clearing.
+      for (let round = 0; round < 25; round += 1) {
+        if (interrupt) run.interrupt();
+        await delay(20);
+      }
+    } finally {
+      await held.close();
+    }
+    assert.deepEqual(await run.closed, { code: 0, signal: null });
+  });
+}
+
+/** Opens a pipe for writing once something is reading it; opening one nobody reads is refused. */
+async function openOncePipeIsRead(pipe: string) {
+  for (;;) {
+    try {
+      return await openFile(pipe, constants.O_WRONLY | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+      await delay(10);
+    }
+  }
+}
+
+async function readJson(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 async function statusOf(runDirectory: string): Promise<string> {
   return (JSON.parse(await readFile(path.join(runDirectory, "manifest.json"), "utf8")) as { status: string }).status;
 }
@@ -195,7 +250,7 @@ async function openEstate(t: { after(cleanup: () => Promise<void>): void }) {
       return runNode([bundledCliPath, "--json-args", JSON.stringify({ paths, withinMs }), waitsForGone], environment(overrides), 30_000);
     },
     /** A run whose script has started and ends only once released. */
-    async openRun(overrides: NodeJS.ProcessEnv = {}, cwd = process.cwd()) {
+    async openRun(overrides: NodeJS.ProcessEnv = {}, cwd = process.cwd(), beforeReturn = "") {
       const name = `open-${opened += 1}`;
       const file = await script(`${name}.mjs`, `
         const { existsSync } = await import("node:fs");
@@ -203,13 +258,15 @@ async function openEstate(t: { after(cleanup: () => Promise<void>): void }) {
         while (!existsSync(${JSON.stringify(path.join(root, name))})) {
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
+        ${beforeReturn}
         return "released";`);
       const child = spawn(process.execPath, [bundledCliPath, file], { cwd, env: environment(overrides), stdio: ["ignore", "ignore", "pipe"] });
       children.add(child);
-      const closed = new Promise<void>((resolve) => child.once("close", () => {
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once("close", (code, signal) => {
         children.delete(child);
-        resolve();
+        resolve({ code, signal });
       }));
+      const letFinish = () => writeFile(path.join(root, name), "");
       let stderr = "";
       await new Promise<void>((resolve, reject) => {
         child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
@@ -220,8 +277,13 @@ async function openEstate(t: { after(cleanup: () => Promise<void>): void }) {
       });
       return {
         directory: announcedDirectory(stderr),
+        closed,
+        letFinish,
+        interrupt(): void {
+          child.kill("SIGTERM");
+        },
         async release(): Promise<void> {
-          await writeFile(path.join(root, name), "");
+          await letFinish();
           await closed;
         },
         async kill(): Promise<void> {

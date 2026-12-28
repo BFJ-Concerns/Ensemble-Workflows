@@ -46098,8 +46098,11 @@ async function runEnsembleCli(argv, options = {}) {
             await statusWriter.close();
           }
         } finally {
-          ending.dispose();
-          await stopExpiry?.();
+          try {
+            await stopExpiry?.();
+          } finally {
+            ending.dispose();
+          }
         }
       }
     }

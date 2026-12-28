@@ -1022,10 +1022,13 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
             await statusWriter.close();
           }
         } finally {
-          // The run's terminal work is done: the handlers come off so a
-          // library caller's process keeps its own signal behaviour.
-          ending.dispose();
-          await stopExpiry?.();
+          try {
+            await stopExpiry?.();
+          } finally {
+            // The run's terminal work is done: the handlers come off so a
+            // library caller's process keeps its own signal behaviour.
+            ending.dispose();
+          }
         }
       }
     }

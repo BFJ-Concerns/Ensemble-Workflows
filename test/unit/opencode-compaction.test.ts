@@ -256,7 +256,8 @@ test("an opencode 1 worker keeps a configuration that parses only once its refer
 test("a compaction opencode's server refuses is a failure that says so", async () => {
   for (const [release, refused] of [[1, "/session/ses_a/summarize"], [2, "/api/session/ses_a/compact"], [2, "/api/experimental/session/ses_a/wait"]] as const) {
     await withOpenCode(release, { answers: { [refused]: 503 } }, async ({ runner, directory }) => {
-      const { failure, deadlineExpired } = await runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel });
+      const { failure, deadlineExpired, turnLeftOpen } = await runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel });
+      assert.equal(turnLeftOpen === true, refused.endsWith("/wait"), "only an accepted request can be left running");
       assert.match(failure ?? "", new RegExp(`${refused} with HTTP 503`));
       assert.equal(deadlineExpired, false);
     });

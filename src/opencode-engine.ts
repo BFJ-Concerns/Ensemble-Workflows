@@ -153,6 +153,15 @@ export interface UsageEventCount {
 /** How many tokens a session's context held at its last model call; null where that is not known. */
 export interface SessionOccupancy {
   tokens: number | null;
+  /** A requested summary whose export could not be read. Keep the boundary, never the conversation. */
+  unconfirmed?: {
+    before: ExportMark;
+    tokens: number | null;
+    outcome: CompactionOutcome;
+    focused: boolean;
+    continued: boolean;
+    booked: OpenCodeUsage;
+  };
 }
 
 /** One turn of a held worker, as a run of it needs to know the worker's session and reports on it. */
@@ -412,13 +421,13 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         }
         dispatched();
         const answered = await this.#withServer(release, cwd, options, launch.env,
-          async (ask) => ({ prevented: await release.compactSession(sessionId, providerModel, ask) }), { timeoutMs: options.timeoutMs });
+          (ask) => release.compactSession(sessionId, providerModel, ask), { timeoutMs: options.timeoutMs });
         const failure = "failure" in answered ? answered.failure : answered.prevented;
         const deadlineExpired = failure !== null && expiry !== undefined && Date.now() >= expiry;
         return {
           failure, deadlineExpired, durationMs: Date.now() - startedAt,
           // The session may still hold the request, or a summary cut short.
-          ...(release.openTurns !== undefined && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered) ? { turnLeftOpen: true } : {}),
+          ...(release.openTurns !== undefined && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered || answered.turnLeftOpen === true) ? { turnLeftOpen: true } : {}),
           ...await compactionOutcome(launch)
         };
       } finally {
@@ -691,6 +700,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   #onEvent: ((event: RuntimeEvent) => void) | undefined;
   #reportedUsage: TokenUsageBreakdown | null = null;
   readonly #usageEvents: UsageEventCount;
+  #recoveredUsage: TokenUsageEvent | null = null;
   #abortController = new AbortController();
   /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
@@ -764,9 +774,9 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       return compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact");
     }
     this.#reportedUsage = null;
-    const before = await this.#sessionBefore(sessionId, onCommandStop);
+    const before = await this.#sessionBefore(sessionId, context, onCommandStop);
     if ("unsent" in before) return before.unsent;
-    if (before.session === null) return compactionNotMade(`opencode's export of the session ${sessionId} could not be read, so a compaction of it would not be seen`);
+    if (before.session === null || !Array.isArray(before.session.messages)) return compactionNotMade(`opencode's export of the session ${sessionId} could not be read, so a compaction of it would not be seen`);
     context.onIdentity?.({ resolvedModel: this.#providerModel, resolvedEffort: null });
     const { compaction, strip, lean, timeoutMs } = this.#options;
     const asked = await this.#runner.compactSession({
@@ -782,7 +792,8 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
     const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
-    const added = session === null ? null : exportSince(session, before.session);
+    const mark = exportMark(before.session);
+    const added = session !== null && Array.isArray(session.messages) ? exportSince(session, mark) : null;
     const usage = added === null ? { breakdown: null, cost: null } : usageFromExport(added, { breakdown: null, cost: null });
     if (usage.breakdown !== null) {
       const event = this.#reportUsage(sessionId, usage.breakdown, usage.cost);
@@ -797,13 +808,59 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       diagnostics: { opencode: { session_export: diagnostic } }
     };
     if (made) return result;
+    const unknown = asked.compactionUnapplied?.focus === undefined && (added === null || (asked.turnLeftOpen === true && failure === null));
+    if (unknown && this.#turn !== undefined) {
+      const occupancy = this.#turn.occupancy;
+      occupancy.unconfirmed = { before: mark, tokens: occupancy.tokens, outcome: asked, focused: focus !== undefined, continued: false, booked: usage };
+      occupancy.tokens = null;
+      context.onContext?.(null);
+    }
+    const uncertainty = "opencode's compaction outcome is unknown" +
+      (added === null ? " because its session export could not be read" : "");
     if (asked.deadlineExpired) {
-      throw attachFailedTurnResult(new TurnTimeoutError(`opencode did not compact the session within ${timeoutMs}ms`, {
+      const message = `opencode did not compact the session within ${timeoutMs}ms`;
+      throw attachFailedTurnResult(new TurnTimeoutError(unknown ? `${uncertainty} after ${timeoutMs}ms` : message, {
         kind: "turn", timeoutMs: timeoutMs ?? 0, threadId: sessionId
       }), result);
     }
+    if (unknown) {
+      const message = asked.failure === null ? uncertainty : `${uncertainty}: ${asked.failure}`;
+      return { ...result, attemptFailure: compactionNotMade(message).attemptFailure! };
+    }
     const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
     return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure! };
+  }
+
+  /** A later export may be the first proof of the previous request. Its cost is separate from the new run's stream. */
+  #reconcileSummary(sessionId: string, session: OpenCodeExport, context: EngineAttemptContext): void {
+    const occupancy = this.#turn?.occupancy;
+    const pending = occupancy?.unconfirmed;
+    if (occupancy === undefined || pending === undefined || !Array.isArray(session.messages)) return;
+    delete occupancy.unconfirmed;
+    const added = exportSince(session, pending.before);
+    const summary = messagesOf(added).find(message => compactionOf(messageFields(message)) !== null);
+    if (summary === undefined) return;
+    const fields = messageFields(summary);
+    // A run whose opening export was broken has already reported its own calls from the stream.
+    const usage = pending.continued
+      ? { breakdown: aggregateOpenCodeUsage([fields.tokens]), cost: fields.cost }
+      : usageFromExport(added, { breakdown: null, cost: null });
+    if (usage.breakdown !== null) {
+      const unbooked = subtractUsage(usage.breakdown, pending.booked.breakdown);
+      this.#recoveredUsage = this.#usageEvent(sessionId, unbooked, unbooked, costSince(usage.cost, pending.booked.cost));
+      if (this.#recoveredUsage !== null) {
+        this.#announceUsage(this.#recoveredUsage);
+        context.onUsage?.(this.#recoveredUsage);
+      }
+    }
+    const later = occupancy.tokens;
+    this.#noteCompactions({ messages: [summary] }, {
+      ...context, onCompacted: report => context.onCompacted?.({ trigger: "requested", ...report })
+    }, pending.outcome, pending.tokens, pending.focused);
+    if (later !== null) {
+      occupancy.tokens = later;
+      context.onContext?.({ tokens: later, window: null });
+    }
   }
 
   /** A launch can tell us which settings it dropped even when it ends without an export. */
@@ -898,9 +955,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       }
     };
     const continued = this.#turn?.sessionId ?? null;
-    const occupied = this.#turn?.occupancy.tokens ?? null;
-    const before = continued === null ? null : await this.#sessionBefore(continued, onCommandStop);
+    const before = continued === null ? null : await this.#sessionBefore(continued, context, onCommandStop);
     if (before !== null && "unsent" in before) return before.unsent;
+    const occupied = this.#turn?.occupancy.tokens ?? null;
+    if (this.#turn?.occupancy.unconfirmed !== undefined) this.#turn.occupancy.unconfirmed.continued = true;
     const run = await this.#runner.run({
       prompt: this.#message(before === null ? [] : before.session === null ? null : promptIds(before.session), context.previousFailure),
       cwd: this.#cwd,
@@ -1007,12 +1065,13 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         ({ session: exportData, diagnostic: exportDiagnostic } = await this.#readSession(parsedRun.sessionId, onCommandStop));
         if (exportData !== null && before !== null) {
           if (before.session === null) {
+            this.#reconcileSummary(sessionId, exportData, context);
             exportData = null;
             exportDiagnostic = {
               status: "unusable", error: "the session could not be read before this turn, so its export does not show which part is the turn's"
             };
           } else {
-            exportData = exportSince(exportData, before.session);
+            exportData = exportSince(exportData, exportMark(before.session));
           }
         }
         // Without a usable export to show every tool call, the worker may have started
@@ -1167,7 +1226,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
    * printed of it cannot be read.
    */
   async #sessionBefore(
-    sessionId: string, onCommandStop: (stop: CommandStop) => void
+    sessionId: string, context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void
   ): Promise<{ session: OpenCodeExport | null } | { unsent: EngineAttemptResult }> {
     const { session, diagnostic, refusal } = await this.#readSession(sessionId, onCommandStop);
     if (this.#abortController.signal.aborted) {
@@ -1180,7 +1239,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       markUndispatched(refusal);
       throw refusal;
     }
-    if (diagnostic.status !== "command-failed") return { session };
+    if (diagnostic.status !== "command-failed") {
+      if (session !== null) this.#reconcileSummary(sessionId, session, context);
+      return { session };
+    }
     const unsent = (kind: "session-lost" | "opencode-run-error", message: string): { unsent: EngineAttemptResult } => ({
       unsent: {
         text: "", resolvedModel: this.#providerModel, deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],
@@ -1361,7 +1423,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       : this.#usageEvent(sessionId, usage.breakdown, usage.breakdown, usage.cost);
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
-      tokenUsageEvents: [...(usageEvent === null ? [] : [usageEvent]), ...subagents.events],
+      tokenUsageEvents: [...(this.#recoveredUsage === null ? [] : [this.#recoveredUsage]), ...(usageEvent === null ? [] : [usageEvent]), ...subagents.events],
       transcripts: events.length === 0 ? [] : [{
         filename: OPENCODE_TRANSCRIPT.filename,
         format: "jsonl",
@@ -1561,14 +1623,20 @@ function promptIds(session: OpenCodeExport): string[] {
     .flatMap(({ role, type, id }) => (role ?? type) === "user" && typeof id === "string" ? [id] : []);
 }
 
-/** What a session's export holds that the one read `before` did not: the messages added since, and what was spent since. */
-function exportSince(session: OpenCodeExport, before: OpenCodeExport): OpenCodeExport {
-  const held = new Set(messagesOf(before).map((message) => messageFields(message).id));
+function exportMark(session: OpenCodeExport) {
+  const held = new Set(messagesOf(session).map((message) => messageFields(message).id));
   held.delete(undefined);
+  return { held, tokens: session.info?.tokens, cost: session.info?.cost };
+}
+
+type ExportMark = ReturnType<typeof exportMark>;
+
+/** What a session's export holds that the one read `before` did not: the messages added since, and what was spent since. */
+function exportSince(session: OpenCodeExport, before: ExportMark): OpenCodeExport {
   return {
     ...session,
-    info: { ...session.info, tokens: tokensSince(session.info?.tokens, before.info?.tokens), cost: costSince(session.info?.cost, before.info?.cost) },
-    messages: messagesOf(session).filter((message) => !held.has(messageFields(message).id))
+    info: { ...session.info, tokens: tokensSince(session.info?.tokens, before.tokens), cost: costSince(session.info?.cost, before.cost) },
+    messages: messagesOf(session).filter((message) => !before.held.has(messageFields(message).id))
   };
 }
 

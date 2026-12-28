@@ -80,8 +80,8 @@ export interface OpenCodeRelease {
   arrangeCompaction(
     env: NodeJS.ProcessEnv, compaction: OpenCodeCompaction, inquiry: OpenCodeInquiry, limits: () => Promise<OpenCodeModelLimits | null>
   ): Promise<ArrangedCompaction>;
-  /** Has a private server compact the session, and waits until it has. Resolves to what prevented it, or null. */
-  compactSession(sessionId: string, providerModel: string, ask: OpenCodeAsk): Promise<string | null>;
+  /** A failure waiting after acceptance can leave a turn for the service to resume. */
+  compactSession(sessionId: string, providerModel: string, ask: OpenCodeAsk): Promise<{ prevented: string | null; turnLeftOpen?: boolean }>;
   /** Arranges the worker's stripped or lean configuration. */
   prepareLaunch(request: OpenCodeLaunchRequest): Promise<OpenCodeLaunchConfig>;
 }
@@ -106,7 +106,7 @@ export const OPENCODE_1: OpenCodeRelease = {
   async compactSession(sessionId, providerModel, ask) {
     const { provider, model } = splitRoute(providerModel);
     const answer = await ask(`/session/${sessionId}/summarize`, { body: { providerID: provider, modelID: model } });
-    return "failure" in answer ? answer.failure : null;
+    return { prevented: "failure" in answer ? answer.failure : null };
   },
   prepareLaunch: prepareOpenCode1Launch
 };
@@ -134,9 +134,9 @@ export const OPENCODE_2: OpenCodeRelease = {
   async compactSession(sessionId, _providerModel, ask) {
     // The request only queues the compaction, which runs at once in a session at rest.
     const queued = await ask(`/api/session/${sessionId}/compact`, { body: {} });
-    if ("failure" in queued) return queued.failure;
+    if ("failure" in queued) return { prevented: queued.failure };
     const settled = await ask(`/api/experimental/session/${sessionId}/wait`, { body: {} });
-    return "failure" in settled ? settled.failure : null;
+    return "failure" in settled ? { prevented: settled.failure, turnLeftOpen: true } : { prevented: null };
   },
   apiArguments: (request) => ["--standalone", "api", "get", request],
   readPassedOver,

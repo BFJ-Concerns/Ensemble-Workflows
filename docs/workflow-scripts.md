@@ -1806,7 +1806,8 @@ export it had already read. If the deletion fails,
 that clears it.
 
 A worker held by `session()` keeps its session after an attempt that left a
-turn open, since the next turn continues it. Ensemble deletes that session
+turn open, since the next turn continues it. That includes a compaction
+opencode 2 accepted when the wait for it failed. Ensemble deletes that session
 when the worker closes, and only then: a background service that starts while
 the worker is idle can resume the open turn. If the deletion fails, stderr
 names the session and the command that clears it. A held worker whose every
@@ -2360,7 +2361,11 @@ await builder.close();
   fallback step they are judged again on the next one.
 
   `compact()` resolves `true` once the engine shows that it compacted the
-  conversation. It resolves `false` where the engine did not, and before the
+  conversation. If opencode's export after the request is unreadable, the
+  outcome is unknown. The call returns `false`, clears `contextTokens` and
+  reports the uncertainty. A later export can still confirm the summary and
+  its cost, which count once on the attempt that discovers them.
+  It also resolves `false` where the engine did not compact, and before the
   session's first turn. An engine can refuse, as opencode 2 does while there
   is little to summarise. A compaction runs as one of the session's turns:
   `send()` throws until it settles, it holds an engine slot, the spend the

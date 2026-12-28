@@ -1770,6 +1770,10 @@ narrow the work), or the Codex transport's request deadline (where raising
 
 ### Stopped opencode 2 workers
 
+Ensemble creates opencode 2 sessions with `--archived` so they stay out of
+interactive history. They remain available by ID for later turns and export.
+The `session list` command below includes archived sessions.
+
 opencode 2 keeps a mark on a session whose turn was cut off, and its
 background service resumes every marked session when it next starts: it tells
 the model to carry on, and the model can run commands again. A worker Ensemble
@@ -1777,7 +1781,7 @@ stops must not come back that way. So a stop first sends SIGTERM to
 `opencode run` alone and gives it up to five seconds to cancel its turn and
 its subagents' turns, which clears the mark; the stop described under
 [Retries](#retries) then ends whatever is left. The cancelled session stays
-in opencode's own list.
+in opencode's archive.
 
 If opencode does not cancel in that time, or its process was killed from
 outside, Ensemble deletes the session from opencode's store, subagents'
@@ -1797,8 +1801,7 @@ turn open, since the next turn continues it. Ensemble deletes that session
 when the worker closes, and only then: a background service that starts while
 the worker is idle can resume the open turn. If the deletion fails, stderr
 names the session and the command that clears it. A held worker whose every
-turn ended cleanly leaves its session in opencode's list, as a one-shot worker
-does.
+turn ended cleanly leaves its session archived, as a one-shot worker does.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its
@@ -2170,10 +2173,13 @@ either. `SSH_AUTH_SOCK` is always passed on.
   shapes the retry's message without being added to the earlier attempt's
   record. Each retry's message is judged on its own. Where
   the record is absent or unreadable, the turn's answer stands.
-- **What agy leaves behind:** each session leaves its conversation database
-  under `~/.gemini/antigravity-cli/conversations/` and each process a
-  presence lock, which agy itself never removes. The sessions that confirm
-  a strip leave the same.
+- **What agy leaves behind:** agy creates a conversation database under
+  `~/.gemini/antigravity-cli/conversations/`, even for a session that only
+  lists models or checks a strip. Ensemble removes the conversation from
+  history once the worker has stopped and any run record has captured all
+  its turns. A failed transcript write leaves the conversation in place.
+  Ensemble warns on stderr if it cannot confirm ownership or removal.
+  Each process also leaves a presence lock, which agy never removes.
 
 ### Budgets
 

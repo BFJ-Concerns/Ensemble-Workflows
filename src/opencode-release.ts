@@ -123,7 +123,8 @@ export const OPENCODE_2: OpenCodeRelease = {
   openingArguments: ["--standalone", "session", "list"],
   runArguments: ({ providerModel, variant, sessionId }) => [
     "run", "--standalone", "--auto", "--format", "json",
-    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, ...sessionArguments(sessionId)
+    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`,
+    ...(sessionId === undefined ? ["--archived"] : []), ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
   serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0"],

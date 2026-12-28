@@ -33,10 +33,13 @@ export interface AgyRecordedCut {
   record: string;
 }
 
-/** agy's own directory for an agy whose environment is `env`, started in `cwd`: a relative `HOME` names it from there. */
+/** A relative HOME names a directory from the worker's cwd. */
+export function agyUserHome(env: NodeJS.ProcessEnv, cwd: string): string {
+  return env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
+}
+
 export function agyHome(env: NodeJS.ProcessEnv, cwd: string): string {
-  const home = env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
-  return path.join(home, ".gemini", "antigravity-cli");
+  return path.join(agyUserHome(env, cwd), ".gemini", "antigravity-cli");
 }
 
 /** The record of the session `sessionId`, which agy keeps under its home. */

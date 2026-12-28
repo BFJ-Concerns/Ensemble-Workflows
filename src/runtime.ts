@@ -8,6 +8,7 @@ import { AdmissionController } from "./admission.js";
 import { TokenBudget, tokenUsageEventFromParams } from "./budget.js";
 import { assertValidStripOption, effectiveStrip, judgeStrip } from "./capability-stripping.js";
 import { effectiveLean, resolveLeanStart } from "./lean-start.js";
+import { capturedAgyTranscript } from "./agy-history.js";
 import { LIVE_TRANSCRIPTS } from "./live-transcript.js";
 import { unestablishedStopsOf } from "./contained-command.js";
 import { isTimeoutFailureKind, runEndingFailureKind } from "./cost-rollup.js";
@@ -2567,7 +2568,13 @@ export class EnsembleRuntime {
       // session, so it is let go here: the archive holds it now, and a run
       // that keeps no archive has no use for it. One that could not be
       // archived is kept for the record's next write.
-      for (const attempt of attempts) attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
+      for (const attempt of attempts) {
+        const transcripts = attempt.transcripts;
+        attempt.transcripts = withoutTranscriptContent(attempt).transcripts;
+        if (attempt.target.engine === "agy") {
+          for (const transcript of transcripts) await capturedAgyTranscript(transcript);
+        }
+      }
     });
   }
 

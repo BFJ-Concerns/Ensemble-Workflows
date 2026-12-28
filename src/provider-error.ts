@@ -3,12 +3,10 @@ import { requestFaultCode } from "./request-fault.js";
 /** Codex can prefix the same HTTP failure with "stream error:" on a streaming request. */
 const HTTP_FAILURE = /^(?:(?:unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i;
 
-function response(body: string): Record<string, unknown> | undefined {
+function response(body: string): unknown {
   if (!body.startsWith("{") && !body.startsWith("[")) return undefined;
   try {
-    const value: unknown = JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
-    const first: unknown = Array.isArray(value) ? value[0] : value;
-    return isRecord(first) ? first : undefined;
+    return JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
   } catch {
     return undefined;
   }
@@ -24,16 +22,20 @@ function responseStatus(error: Record<string, unknown>): number | undefined {
     typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599);
 }
 
-/** Read a provider error and any separately carried response body. Keep
- * codes, never the rest of a detail object or an arbitrary error label. */
-export function providerFields(...values: unknown[]): { status?: number; codes: string[] } {
+/** Read only the response and its error entries. Values echoed in input,
+ * metadata and other nested objects do not describe the failed request. */
+export function providerFields(...values: unknown[]) {
   let status: number | undefined;
   const codes = new Set<string>();
-  for (const value of values) {
-    const body = typeof value === "string" ? response(value.trim()) : Array.isArray(value) ? value[0] as unknown : value;
-    if (!isRecord(body)) continue;
-    status ??= responseStatus(body);
-    const error = isRecord(body.error) ? body.error : body;
+  const words: string[] = [];
+  function readError(entry: unknown) {
+    if (typeof entry === "string") {
+      words.push(entry);
+      return;
+    }
+    if (!isRecord(entry)) return;
+    status ??= responseStatus(entry);
+    const error = isRecord(entry.error) ? entry.error : entry;
     status ??= responseStatus(error);
     for (const field of [error.code, error.type, error.status, error.reason]) {
       if (typeof field !== "string") continue;
@@ -41,23 +43,48 @@ export function providerFields(...values: unknown[]): { status?: number; codes: 
       if (code) codes.add(code);
     }
     if (error.name === "ProviderAuthError") codes.add(error.name);
-    if (isCode(body.error)) codes.add(body.error);
-    // Google puts the specific reason in google.rpc.ErrorInfo alongside
-    // other detail types. Only the immediate reason describes the error.
+    if (isCode(entry.error)) codes.add(entry.error);
+    for (const word of [error.message, entry.error_description, entry.error]) {
+      if (typeof word === "string") words.push(word);
+    }
     if (Array.isArray(error.details)) {
       for (const detail of error.details) {
         if (isRecord(detail) && isCode(detail.reason)) codes.add(detail.reason);
       }
     }
   }
-  return { ...(status === undefined ? {} : { status }), codes: [...codes] };
+
+  for (const value of values) {
+    let body = value;
+    if (typeof value === "string") {
+      const text = value.trim().replace(/^stream error:\s*/i, "");
+      const http = HTTP_FAILURE.exec(text);
+      if (http) status ??= Number(http[1]);
+      const content = http
+        ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart()
+        : text.replace(/^Error from provider:\s*/i, "");
+      body = response(content) ?? value;
+    }
+    for (const entry of Array.isArray(body) ? body : [body]) {
+      readError(entry);
+      if (!isRecord(entry)) continue;
+      const errors = entry.errors ?? (isRecord(entry.error) ? entry.error.errors : undefined);
+      if (!Array.isArray(errors)) continue;
+      for (const item of errors) {
+        // Cloudflare's authentication error number belongs to this envelope.
+        if (entry.success === false && isRecord(item) && item.code === 10000) codes.add("authentication_error");
+        readError(item);
+      }
+    }
+  }
+  return { status, codes: [...codes], words };
 }
 
 function isCode(value: unknown): value is string {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 
-const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
+const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|invalid_client|invalid_grant|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
 
 // Engine and SDK diagnostics. Match a known phrase, without interpreting the surrounding prose.
 const REFUSALS = [
@@ -74,41 +101,46 @@ const QUOTA_REACHED = /^(?:(?:individual|third-party) quota reached|you have exh
 export type ProviderCause = "authentication-failure" | "usage-limit" | "rate-limit" | "overloaded" |
   "provider-internal-error" | "provider-unreachable" | "request";
 
-/** Read the same provider response the same way on every transport. */
-export function providerCause(status: number | null | undefined, codes: readonly unknown[], messages: string[]): ProviderCause | undefined {
-  const names = codes.filter((code): code is string => typeof code === "string");
-  const words = messages.flatMap((message) => {
-    const text = message.trim().replace(/^stream error:\s*/i, "");
-    const http = HTTP_FAILURE.exec(text);
-    if (http) status ??= Number(http[1]);
-    const content = http
-      ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart()
-      : text.replace(/^Error from provider:\s*/i, "");
-    const body = response(content);
-    if (!body) return [message];
-    const fields = providerFields(body);
-    names.push(...fields.codes);
-    status ??= fields.status;
-    const error = isRecord(body.error) ? body.error : body;
-    return [error.message, body.error_description, body.error].filter((word): word is string => typeof word === "string");
-  });
+const CONNECTION_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EHOSTUNREACH", "ENETUNREACH",
+  "ENETDOWN", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"
+]);
 
+/** Claude Code prints the system error in parentheses when no status came back. */
+export function claudeConnectionFault(message: string): boolean {
+  for (const [, code] of message.matchAll(/\((E[A-Z_]+)\)/g)) {
+    if (code && CONNECTION_CODES.has(code)) return true;
+  }
+  return /\bRequest timed out\b/.test(message);
+}
+
+/** Read the same provider response the same way on every transport. */
+export function providerCause(status: number | null | undefined, codes: readonly unknown[], messages: string[],
+  fallback?: ProviderCause): ProviderCause | undefined {
+  const fields = providerFields(...messages);
+  status ??= fields.status;
+  const words = fields.words;
+  const names = [...codes, ...fields.codes].filter((code): code is string => typeof code === "string");
   if (status === 401) return "authentication-failure";
   const quotaNotice = words.some((text) => QUOTA_REACHED.test(text));
-  if (status === 429 && quotaNotice) return "usage-limit";
+  if (status === 429 && (quotaNotice || fallback === "usage-limit")) return "usage-limit";
   if (status === 402 || names.some((name) => /^(?:insufficient_quota|quota_exceeded|usage_limit_exceeded|billing_error)$/i.test(name))) return "usage-limit";
   if (status === 429 || names.some((name) => /^(?:rate_limit(?:ed|_error|_exceeded)?|model_rate_limited|resource_exhausted)$/i.test(name))) return "rate-limit";
   if (names.some((name) => REFUSAL_CODE.test(name))) return "authentication-failure";
   // Google's bad-key response uses INVALID_ARGUMENT, just like a malformed request.
   if (status === 400 && names.includes("INVALID_ARGUMENT") &&
       words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "authentication-failure";
+  // A specific engine limit or overload stands on its own. Transport
+  // labels only describe how a more specific response reached the engine.
+  if (status == null && (fallback === "overloaded" || fallback === "usage-limit" || fallback === "rate-limit")) return fallback;
   if (names.some(requestFaultCode)) return "request";
-  if (names.some((name) => /^(?:network_error|connection_error|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/i.test(name))) return "provider-unreachable";
+  if (names.some((name) => CONNECTION_CODES.has(name.toUpperCase()) || /^(?:network_error|connection_error)$/i.test(name))) return "provider-unreachable";
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
   if (status == null && names.includes("server_error")) return "provider-internal-error";
   if (status === 408 || (status != null && status >= 500 && status <= 599)) return "provider-internal-error";
   if (status != null && ![400, 403, 407, 422].includes(status)) return undefined;
   if (names.some((name) => /^(?:permission_error|permission_denied|insufficient_permissions)$/i.test(name))) return "request";
+  if (status == null && fallback) return fallback;
   if (quotaNotice && (status == null || names.includes("FAILED_PRECONDITION"))) return "usage-limit";
   if (words.some((text) => REFUSAL_CODE.test(text) || REFUSALS.some((phrase) => phrase.test(text)))) return "authentication-failure";
   return undefined;

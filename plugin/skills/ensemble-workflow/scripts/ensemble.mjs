@@ -20845,9 +20845,7 @@ var HTTP_FAILURE = /^(?:(?:unexpected )?HTTP(?: status)?|(?:unexpected |Request 
 function response(body) {
   if (!body.startsWith("{") && !body.startsWith("[")) return void 0;
   try {
-    const value = JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
-    const first = Array.isArray(value) ? value[0] : value;
-    return isRecord(first) ? first : void 0;
+    return JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
   } catch {
     return void 0;
   }
@@ -20861,11 +20859,15 @@ function responseStatus(error) {
 function providerFields(...values) {
   let status;
   const codes = /* @__PURE__ */ new Set();
-  for (const value of values) {
-    const body = typeof value === "string" ? response(value.trim()) : Array.isArray(value) ? value[0] : value;
-    if (!isRecord(body)) continue;
-    status ??= responseStatus(body);
-    const error = isRecord(body.error) ? body.error : body;
+  const words = [];
+  function readError2(entry) {
+    if (typeof entry === "string") {
+      words.push(entry);
+      return;
+    }
+    if (!isRecord(entry)) return;
+    status ??= responseStatus(entry);
+    const error = isRecord(entry.error) ? entry.error : entry;
     status ??= responseStatus(error);
     for (const field of [error.code, error.type, error.status, error.reason]) {
       if (typeof field !== "string") continue;
@@ -20873,19 +20875,42 @@ function providerFields(...values) {
       if (code) codes.add(code);
     }
     if (error.name === "ProviderAuthError") codes.add(error.name);
-    if (isCode(body.error)) codes.add(body.error);
+    if (isCode(entry.error)) codes.add(entry.error);
+    for (const word of [error.message, entry.error_description, entry.error]) {
+      if (typeof word === "string") words.push(word);
+    }
     if (Array.isArray(error.details)) {
       for (const detail of error.details) {
         if (isRecord(detail) && isCode(detail.reason)) codes.add(detail.reason);
       }
     }
   }
-  return { ...status === void 0 ? {} : { status }, codes: [...codes] };
+  for (const value of values) {
+    let body = value;
+    if (typeof value === "string") {
+      const text = value.trim().replace(/^stream error:\s*/i, "");
+      const http = HTTP_FAILURE.exec(text);
+      if (http) status ??= Number(http[1]);
+      const content = http ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart() : text.replace(/^Error from provider:\s*/i, "");
+      body = response(content) ?? value;
+    }
+    for (const entry of Array.isArray(body) ? body : [body]) {
+      readError2(entry);
+      if (!isRecord(entry)) continue;
+      const errors = entry.errors ?? (isRecord(entry.error) ? entry.error.errors : void 0);
+      if (!Array.isArray(errors)) continue;
+      for (const item of errors) {
+        if (entry.success === false && isRecord(item) && item.code === 1e4) codes.add("authentication_error");
+        readError2(item);
+      }
+    }
+  }
+  return { status, codes: [...codes], words };
 }
 function isCode(value) {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
-var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|invalid_client|invalid_grant|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
 var REFUSALS = [
   /\b(?:HTTP|status code) 401\b|\b401 Unauthorized\b/i,
   /\b(?:invalid (?:x-)?api key|incorrect api key provided|missing api key|no api key provided|missing bearer or basic authentication)\b/i,
@@ -20894,35 +20919,45 @@ var REFUSALS = [
   /^(?:Missing auth header|Could not load the default credentials|The security token included in the request is invalid)\b/i
 ];
 var QUOTA_REACHED = /^(?:(?:individual|third-party) quota reached|you have exhausted your (?:quota|capacity)|your (?:organization's )?prepaid balance is insufficient|resource has been used up)\b/i;
-function providerCause(status, codes, messages) {
-  const names = codes.filter((code) => typeof code === "string");
-  const words = messages.flatMap((message) => {
-    const text = message.trim().replace(/^stream error:\s*/i, "");
-    const http = HTTP_FAILURE.exec(text);
-    if (http) status ??= Number(http[1]);
-    const content = http ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart() : text.replace(/^Error from provider:\s*/i, "");
-    const body = response(content);
-    if (!body) return [message];
-    const fields = providerFields(body);
-    names.push(...fields.codes);
-    status ??= fields.status;
-    const error = isRecord(body.error) ? body.error : body;
-    return [error.message, body.error_description, body.error].filter((word) => typeof word === "string");
-  });
+var CONNECTION_CODES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "EPIPE"
+]);
+function claudeConnectionFault(message) {
+  for (const [, code] of message.matchAll(/\((E[A-Z_]+)\)/g)) {
+    if (code && CONNECTION_CODES.has(code)) return true;
+  }
+  return /\bRequest timed out\b/.test(message);
+}
+function providerCause(status, codes, messages, fallback) {
+  const fields = providerFields(...messages);
+  status ??= fields.status;
+  const words = fields.words;
+  const names = [...codes, ...fields.codes].filter((code) => typeof code === "string");
   if (status === 401) return "authentication-failure";
   const quotaNotice = words.some((text) => QUOTA_REACHED.test(text));
-  if (status === 429 && quotaNotice) return "usage-limit";
+  if (status === 429 && (quotaNotice || fallback === "usage-limit")) return "usage-limit";
   if (status === 402 || names.some((name) => /^(?:insufficient_quota|quota_exceeded|usage_limit_exceeded|billing_error)$/i.test(name))) return "usage-limit";
   if (status === 429 || names.some((name) => /^(?:rate_limit(?:ed|_error|_exceeded)?|model_rate_limited|resource_exhausted)$/i.test(name))) return "rate-limit";
   if (names.some((name) => REFUSAL_CODE.test(name))) return "authentication-failure";
   if (status === 400 && names.includes("INVALID_ARGUMENT") && words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "authentication-failure";
+  if (status == null && (fallback === "overloaded" || fallback === "usage-limit" || fallback === "rate-limit")) return fallback;
   if (names.some(requestFaultCode)) return "request";
-  if (names.some((name) => /^(?:network_error|connection_error|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/i.test(name))) return "provider-unreachable";
+  if (names.some((name) => CONNECTION_CODES.has(name.toUpperCase()) || /^(?:network_error|connection_error)$/i.test(name))) return "provider-unreachable";
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
   if (status == null && names.includes("server_error")) return "provider-internal-error";
   if (status === 408 || status != null && status >= 500 && status <= 599) return "provider-internal-error";
   if (status != null && ![400, 403, 407, 422].includes(status)) return void 0;
   if (names.some((name) => /^(?:permission_error|permission_denied|insufficient_permissions)$/i.test(name))) return "request";
+  if (status == null && fallback) return fallback;
   if (quotaNotice && (status == null || names.includes("FAILED_PRECONDITION"))) return "usage-limit";
   if (words.some((text) => REFUSAL_CODE.test(text) || REFUSALS.some((phrase) => phrase.test(text)))) return "authentication-failure";
   return void 0;
@@ -21044,12 +21079,12 @@ var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "ClaudeHeldWhitespaceStreamError"
 ]);
 var CODEX_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
-  ["usageLimitExceeded", "codex.usage-limit"],
-  ["rateLimitExceeded", "codex.rate-limit"],
-  ["serverOverloaded", "codex.server-overloaded"],
-  ["httpConnectionFailed", "codex.provider-unreachable"],
-  ["responseStreamConnectionFailed", "codex.provider-unreachable"],
-  ["internalServerError", "codex.provider-internal-error"]
+  ["usageLimitExceeded", "usage-limit"],
+  ["rateLimitExceeded", "rate-limit"],
+  ["serverOverloaded", "overloaded"],
+  ["httpConnectionFailed", "provider-unreachable"],
+  ["responseStreamConnectionFailed", "provider-unreachable"],
+  ["internalServerError", "provider-internal-error"]
 ]);
 var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   // The substrate died or never came up: the worker was lost before answering.
@@ -21070,7 +21105,6 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
-var CLAUDE_CONNECTION_FAULT = /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -21140,17 +21174,17 @@ var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
 var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
-  ["provider.quota", "opencode.usage-limit"],
-  ["provider.chatgpt-limit", "opencode.usage-limit"],
-  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
-  ["provider.go-limit", "opencode.usage-limit"],
-  ["provider.go-active", "opencode.usage-limit"],
-  ["provider.free-limit", "opencode.usage-limit"],
-  ["provider.budget-limit", "opencode.usage-limit"],
-  ["provider.model-budget-limit", "opencode.usage-limit"],
-  ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"],
-  ["provider.transport", "opencode.provider-unreachable"]
+  ["provider.quota", "usage-limit"],
+  ["provider.chatgpt-limit", "usage-limit"],
+  ["provider.chatgpt-workspace-limit", "usage-limit"],
+  ["provider.go-limit", "usage-limit"],
+  ["provider.go-active", "usage-limit"],
+  ["provider.free-limit", "usage-limit"],
+  ["provider.budget-limit", "usage-limit"],
+  ["provider.model-budget-limit", "usage-limit"],
+  ["provider.rate-limit", "rate-limit"],
+  ["provider.internal", "provider-internal-error"],
+  ["provider.transport", "provider-unreachable"]
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -21246,17 +21280,17 @@ function classifyCodex(evidence) {
   const fields = providerFields(payload);
   const status = httpStatusCode ?? fields.status;
   const codes = [code, ...fields.codes];
-  const messages = status == null && (known || named) ? [] : codexErrorMessages(evidence);
-  const cause = providerCause(status, codes, messages);
+  const summaryOnly = known && status == null && evidence.appServerDiagnostic?.message == null && payload == null;
+  const messages = summaryOnly ? [] : codexErrorMessages(evidence);
+  const cause = providerCause(status, codes, messages, named);
   const rule = availabilityRule("codex", cause);
   if (rule) return { class: "availability", rule };
   if (known) return known;
-  if (status == null && named) return { class: "availability", rule: named };
-  if (code === "other") {
-    if (cause === "request") return { class: "unclassified", rule: "codex.provider-request-rejected" };
-    if (status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
-      return { class: "availability", rule: "codex.provider-unreachable" };
-    }
+  if (cause === "request" && (code === "other" || named || code === "responseTooManyFailedAttempts")) {
+    return { class: "unclassified", rule: "codex.provider-request-rejected" };
+  }
+  if (code === "other" && status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
   }
   return { class: "unclassified", rule: null };
 }
@@ -21273,7 +21307,7 @@ function providerRule(evidence) {
       const cause = providerCause(status, [api?.type, generic ? null : code], [message]);
       if (cause === "provider-internal-error" && status === 503) return "claude.service-unavailable";
       if (cause === "provider-internal-error" && status === 529) return "claude.overloaded";
-      if (!cause && status == null && code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)) return "claude.provider-unreachable";
+      if (!cause && status == null && code === "server_error" && claudeConnectionFault(message)) return "claude.provider-unreachable";
       return rule(cause);
     }
     case "opencode": {
@@ -21285,15 +21319,15 @@ function providerRule(evidence) {
       const codes = objectField(error, "provider_codes");
       const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : void 0;
       const retry = kind === "opencode-retry-promise-broken";
-      if (named && status == null && !Array.isArray(codes)) return retry ? void 0 : named;
+      const account = message.replace(/^opencode (?:run failed|was silent for \d+ms after a promised retry|promised \d+ retries in a row without progress): /, "");
       const cause = providerCause(
         typeof status === "number" ? status : null,
         [type, ...Array.isArray(codes) ? codes : []],
-        [message.replace(/^(?:opencode run failed|opencode was silent for \d+ms after a promised retry): /, "")]
+        [account],
+        named
       );
       if (cause === "authentication-failure" || !cause && status == null && type === "provider.auth") return "opencode.authentication-failure";
-      if (retry || cause === "request") return void 0;
-      return named === "opencode.usage-limit" ? named : rule(cause) ?? named;
+      return retry ? void 0 : rule(cause);
     }
     case "zcode": {
       if (kind !== "zcode-run-error" && kind !== "engine-error" || isProviderEffortRejection(evidence)) return void 0;

@@ -378,24 +378,93 @@ function refusalOf(engine: "codex" | "claude" | "opencode" | "agy", status: numb
 
 test("Codex forwards the status and body of a failed stream even without a separate HTTP field", () => {
   for (const [message, rule] of [
+    ["HTTP 401", "codex.authentication-failure"],
     ["unexpected status 429 Too Many Requests", "codex.rate-limit"],
     ["unexpected status 502 Bad Gateway", "codex.provider-internal-error"],
     ['unexpected status 403 Forbidden: {"error":{"code":"invalid_api_key"}}', "codex.authentication-failure"],
     ['unexpected status 500: {"error":{"type":"Bad Request"}}', "codex.provider-request-rejected"],
     ['unexpected HTTP status 429: {"error":{"code":"insufficient_quota"}}', "codex.usage-limit"]
   ]) {
-    for (const prefix of ["", "stream error: "]) {
-      const text = prefix + message;
-      const error = appServerErrorFromPayload("turn notification", {
-        code: "other", message: text, data: { error: { message: text, codexErrorInfo: "other" } }
-      });
-      const input = evidence({
-        engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
-      });
-      const failure = diagnoseAttemptFailure(input);
-      assert.equal(classifyAttemptFailure({ ...input, failure }).rule, rule, text);
-      if (rule === "codex.authentication-failure") assert.match(failure.message, /codex login/);
+    for (const code of ["other", "httpConnectionFailed", "responseStreamConnectionFailed", "internalServerError"]) {
+      for (const prefix of ["", "stream error: "]) {
+        const text = prefix + message;
+        const error = appServerErrorFromPayload("turn notification", {
+          code, message: text, data: { error: { message: text, codexErrorInfo: code } }
+        });
+        const input = evidence({
+          engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
+        });
+        const messageOnly = evidence({
+          engine: "codex", failure: { kind: error.name, message: text }, appServerDiagnostic: { code }
+        });
+        for (const attempt of [input, messageOnly]) {
+          const failure = diagnoseAttemptFailure(attempt);
+          assert.equal(classifyAttemptFailure({ ...attempt, failure }).rule, rule, code + text);
+          if (rule === "codex.authentication-failure") assert.match(failure.message, /codex login/);
+        }
+      }
     }
+  }
+});
+
+test("a specific response inside an opencode transport or server error decides the fallback", () => {
+  for (const type of ["provider.internal", "provider.transport"]) {
+    for (const [code, expected] of [
+      ["context_length_exceeded", "opencode.run-error"], ["invalid_api_key", "opencode.authentication-failure"],
+      ["insufficient_quota", "opencode.usage-limit"], ["rate_limit_exceeded", "opencode.rate-limit"],
+      ["ENOTFOUND", "opencode.provider-unreachable"]
+    ]) {
+      const body = JSON.stringify({ error: { code, message: "Denied" } });
+      const input = { ...unstatusedFailure("opencode", body), diagnostics: { opencode: { error_type: type } } };
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(classifyAttemptFailure({ ...input, failure }).rule, expected, type + body);
+      if (code === "invalid_api_key") assert.match(failure.message, /opencode auth login/);
+    }
+  }
+});
+
+test("all provider connection codes advance the chain, including those Claude prints in parentheses", () => {
+  for (const code of ["ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "ENETDOWN", "EHOSTUNREACH", "ECONNABORTED",
+    "EPIPE", "ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"]) {
+    for (const engine of ENGINES) {
+      const input = unstatusedFailure(engine, JSON.stringify({ error: { code, message: "Denied" } }));
+      assert.deepEqual(classifyAttemptFailure(input), { class: "availability", rule: engine + ".provider-unreachable" }, engine + code);
+    }
+    const claude = unstatusedFailure("claude", `API Error: Connection failed (${code})`);
+    assert.equal(classifyAttemptFailure({ ...claude, diagnostics: { apiError: { code: "server_error" } } }).rule, "claude.provider-unreachable");
+  }
+});
+
+test("OAuth refusals and provider error lists retain the sign-in remedy on each engine", () => {
+  for (const engine of ENGINES) {
+    for (const body of [
+      { error: "invalid_client", error_description: "Denied" },
+      { error: "invalid_grant", error_description: "Denied" },
+      { error: { code: "invalid_grant", message: "Denied" } },
+      { success: false, errors: [{ code: 10000, message: "Authentication error" }] },
+      { errors: [null, { message: "Authentication error" }] },
+      { errors: ["Invalid API key"] },
+      { error: { errors: [{ code: "invalid_grant" }] } },
+      [{ message: "Denied" }, { error: { code: "invalid_client" } }]
+    ]) {
+      for (const prefix of ["", "HTTP 400: "]) {
+        const input = unstatusedFailure(engine, prefix + JSON.stringify(body));
+        const failure = diagnoseAttemptFailure(input);
+        assert.equal(failure.kind, "authentication-failure", engine + input.failure.message);
+        assert.match(failure.message, /login|sign in|Configure the provider's credentials/);
+        assert.equal(classifyAttemptFailure({ ...input, failure }).rule, engine + ".authentication-failure");
+      }
+    }
+    for (const body of [
+      { error: "invalid_scope" }, { error: "temporarily_unavailable" },
+      { errors: [{ input: { code: "invalid_grant", message: "Authentication error" } }] },
+      { error: { input: { errors: ["Invalid API key"] } } }
+    ]) {
+      const input = unstatusedFailure(engine, "HTTP 400: " + JSON.stringify(body));
+      assert.deepEqual(diagnoseAttemptFailure(input), input.failure);
+    }
+    const outage = unstatusedFailure(engine, 'HTTP 503: {"errors":[{"message":"Authentication error"}]}');
+    assert.deepEqual(diagnoseAttemptFailure(outage), outage.failure);
   }
 });
 
@@ -713,7 +782,7 @@ test("credential words do not override an established availability diagnosis", (
     [evidence({ engine: "codex", failure: { kind: "CodexSubstrateRefusedError", message: "Recent stderr: HTTP 401" } }), "codex.substrate-refused"],
     [evidence({ engine: "claude", failure: { kind: "ClaudeDispatchError", message: "authentication failed" } }), "claude.dispatch-refused"],
     [evidence({ engine: "claude", failure: { kind: "claude-registration-timeout", message: "invalid_api_key" } }), "claude.no-registration"],
-    [evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "HTTP 401" }, appServerDiagnostic: { code: "httpConnectionFailed" } }), "codex.provider-unreachable"]
+    [evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Recent stderr: HTTP 401" }, appServerDiagnostic: { code: "httpConnectionFailed" } }), "codex.provider-unreachable"]
   ];
   for (const [input, rule] of cases) {
     const failure = diagnoseAttemptFailure(input);
@@ -871,6 +940,14 @@ test("an opencode run error is classed by the condition opencode names, then by 
     [{ http_status: 503 }, [kept, "opencode.provider-internal-error"]]
   ] as const) {
     assert.deepEqual(classed(diagnostic), expected, JSON.stringify(diagnostic));
+  }
+});
+
+test("both opencode retry bounds preserve the provider's refusal inside a generic failure", () => {
+  for (const reason of ["was silent for 900000ms after a promised retry", "promised 5 retries in a row without progress"]) {
+    const failure = { kind: "opencode-retry-promise-broken", message: `opencode ${reason}: {"error":"invalid_grant"}` };
+    const input = evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.internal" } } });
+    assert.match(diagnoseAttemptFailure(input).message, /opencode auth login/);
   }
 });
 

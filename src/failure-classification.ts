@@ -1,7 +1,7 @@
 import { agyNoticeFailureWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
-import { providerCause, providerFields, type ProviderCause } from "./provider-error.js";
+import { claudeConnectionFault, providerCause, providerFields, type ProviderCause } from "./provider-error.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -242,13 +242,13 @@ const OUTPUT_FAILURE_KINDS = new Set([
  * the table lists only those whose meaning is settled; an unlisted name is
  * left `unclassified` with `rule: null` rather than guessed.
  */
-const CODEX_AVAILABILITY_CODES = new Map<string, string>([
-  ["usageLimitExceeded", "codex.usage-limit"],
-  ["rateLimitExceeded", "codex.rate-limit"],
-  ["serverOverloaded", "codex.server-overloaded"],
-  ["httpConnectionFailed", "codex.provider-unreachable"],
-  ["responseStreamConnectionFailed", "codex.provider-unreachable"],
-  ["internalServerError", "codex.provider-internal-error"]
+const CODEX_AVAILABILITY_CODES = new Map<string, ProviderCause>([
+  ["usageLimitExceeded", "usage-limit"],
+  ["rateLimitExceeded", "rate-limit"],
+  ["serverOverloaded", "overloaded"],
+  ["httpConnectionFailed", "provider-unreachable"],
+  ["responseStreamConnectionFailed", "provider-unreachable"],
+  ["internalServerError", "provider-internal-error"]
 ]);
 
 /** Thrown error classes (the attempt's `failure.kind`) whose meaning is fixed by this harness. */
@@ -271,16 +271,6 @@ const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
   ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
-
-/**
- * How a lost connection to the API reads once Claude Code's own retries are
- * spent: the code `server_error` with no status, since nothing answered, and
- * the system's name for the fault in the words, as in "API Error: Connection
- * refused … (ECONNREFUSED)", or "Request timed out" where the API took the
- * request and never replied (driven on 2.1.357).
- */
-const CLAUDE_CONNECTION_FAULT =
-  /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 
 /**
  * The availability class moves a call down its fallback chain, where the
@@ -382,18 +372,18 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
  * opencode has already spent its own request retries on a rate limit, an
  * internal error or a lost connection before the run fails on it.
  */
-const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
-  ["provider.quota", "opencode.usage-limit"],
-  ["provider.chatgpt-limit", "opencode.usage-limit"],
-  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
-  ["provider.go-limit", "opencode.usage-limit"],
-  ["provider.go-active", "opencode.usage-limit"],
-  ["provider.free-limit", "opencode.usage-limit"],
-  ["provider.budget-limit", "opencode.usage-limit"],
-  ["provider.model-budget-limit", "opencode.usage-limit"],
-  ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"],
-  ["provider.transport", "opencode.provider-unreachable"]
+const OPENCODE_AVAILABILITY_TYPES = new Map<string, ProviderCause>([
+  ["provider.quota", "usage-limit"],
+  ["provider.chatgpt-limit", "usage-limit"],
+  ["provider.chatgpt-workspace-limit", "usage-limit"],
+  ["provider.go-limit", "usage-limit"],
+  ["provider.go-active", "usage-limit"],
+  ["provider.free-limit", "usage-limit"],
+  ["provider.budget-limit", "usage-limit"],
+  ["provider.model-budget-limit", "usage-limit"],
+  ["provider.rate-limit", "rate-limit"],
+  ["provider.internal", "provider-internal-error"],
+  ["provider.transport", "provider-unreachable"]
 ]);
 
 /**
@@ -525,19 +515,19 @@ function classifyCodex(evidence: AttemptFailureEvidence): FailureClassification 
   const fields = providerFields(payload);
   const status = httpStatusCode ?? fields.status;
   const codes = [code, ...fields.codes];
-  // A broken retry promise can quote the last retry message. Only structured
-  // evidence can replace that failure or a named transport failure.
-  const messages = status == null && (known || named) ? [] : codexErrorMessages(evidence);
-  const cause = providerCause(status, codes, messages);
+  // A broken retry promise can quote the previous request in the harness
+  // summary. A failed request itself can carry its response in the message.
+  const summaryOnly = known && status == null && evidence.appServerDiagnostic?.message == null && payload == null;
+  const messages = summaryOnly ? [] : codexErrorMessages(evidence);
+  const cause = providerCause(status, codes, messages, named);
   const rule = availabilityRule("codex", cause);
   if (rule) return { class: "availability", rule };
   if (known) return known;
-  if (status == null && named) return { class: "availability", rule: named };
-  if (code === "other") {
-    if (cause === "request") return { class: "unclassified", rule: "codex.provider-request-rejected" };
-    if (status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
-      return { class: "availability", rule: "codex.provider-unreachable" };
-    }
+  if (cause === "request" && (code === "other" || named || code === "responseTooManyFailedAttempts")) {
+    return { class: "unclassified", rule: "codex.provider-request-rejected" };
+  }
+  if (code === "other" && status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
   }
   return { class: "unclassified", rule: null };
 }
@@ -558,7 +548,7 @@ function providerRule(evidence: AttemptFailureEvidence): string | undefined {
       const cause = providerCause(status, [api?.type, generic ? null : code], [message]);
       if (cause === "provider-internal-error" && status === 503) return "claude.service-unavailable";
       if (cause === "provider-internal-error" && status === 529) return "claude.overloaded";
-      if (!cause && status == null && code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)) return "claude.provider-unreachable";
+      if (!cause && status == null && code === "server_error" && claudeConnectionFault(message)) return "claude.provider-unreachable";
       return rule(cause);
     }
     case "opencode": {
@@ -570,12 +560,11 @@ function providerRule(evidence: AttemptFailureEvidence): string | undefined {
       const codes = objectField(error, "provider_codes");
       const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : undefined;
       const retry = kind === "opencode-retry-promise-broken";
-      if (named && status == null && !Array.isArray(codes)) return retry ? undefined : named;
-      const cause = providerCause(typeof status === "number" ? status : null, [type, ...(Array.isArray(codes) ? codes : [])],
-        [message.replace(/^(?:opencode run failed|opencode was silent for \d+ms after a promised retry): /, "")]);
+      const account = message.replace(/^opencode (?:run failed|was silent for \d+ms after a promised retry|promised \d+ retries in a row without progress): /, "");
+      const cause = providerCause(typeof status === "number" ? status : null,
+        [type, ...(Array.isArray(codes) ? codes : [])], [account], named);
       if (cause === "authentication-failure" || (!cause && status == null && type === "provider.auth")) return "opencode.authentication-failure";
-      if (retry || cause === "request") return undefined;
-      return named === "opencode.usage-limit" ? named : rule(cause) ?? named;
+      return retry ? undefined : rule(cause);
     }
     case "zcode": {
       if ((kind !== "zcode-run-error" && kind !== "engine-error") || isProviderEffortRejection(evidence)) return undefined;

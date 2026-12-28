@@ -1146,7 +1146,8 @@ The fields present throughout a record's lifetime are:
     as `provider.quota`) and `provider_codes`, the names opencode or the provider
     gives the error (such as `ProviderAuthError` or Google's `API_KEY_INVALID`
     detail reason). A labelled request fault such as `Error: Bad Request`
-    is stored as `bad_request`. `subagent_sessions`
+    is stored as `bad_request`. Cloudflare's authentication error 10000 in a
+    failed response is stored as `authentication_error`. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1344,6 +1345,11 @@ on the same target.
 
 Across engines, provider codes for credentials, quota, rate limits,
 overload and connection loss give the corresponding availability rule.
+A generic transport or server label can carry a more specific HTTP
+response. Ensemble reads its status and error entries, including an
+`errors` list. OAuth `invalid_client` and `invalid_grant` identify a
+credential refusal. System codes such as `ENOTFOUND` and `EPIPE` identify
+an unreachable provider.
 HTTP 408 and 5xx give `<engine>.provider-internal-error` unless a more
 specific code or rule below applies. A named request fault such as
 `context_length_exceeded` keeps the call on the same target. The table

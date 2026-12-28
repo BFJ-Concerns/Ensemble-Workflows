@@ -456,10 +456,10 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     };
   }
 
-  #checkDeadline(): void {
-    if (Date.now() >= this.#attemptDeadline) {
-      throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-    }
+  #checkDeadline(deadline = this.#attemptDeadline): void {
+    if (Date.now() < deadline) return;
+    const subject = this.#pendingCompaction === null ? "worker" : "the compaction";
+    throw new ClaudePollTimeoutError(`${subject} did not complete within ${this.#options.timeoutMs}ms`);
   }
 
   #beginAttempt(): void {
@@ -663,6 +663,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    */
   async #foundGone(handle: ClaudeSessionHandle): Promise<boolean> {
     for (let misses = 1; ; misses += 1) {
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       if (this.#lost !== null) return true;
@@ -710,7 +711,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const result: EngineAttemptResult = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure! };
     } catch (error) {
-      const evidenceFrom = mark ?? this.#pendingCompaction;
+      const evidenceFrom = mark ?? this.#pendingCompaction ?? (this.#pending === null ? null : this.#collectionMark);
       const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError) {
         attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
@@ -730,11 +731,11 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   async #followCompaction(
     handle: ClaudeSessionHandle, mark: number, observers: AttemptObservers
   ): Promise<{ transcript: FollowedTranscript; notMade: string | null }> {
-    const deadline = this.#attemptDeadline;
     let absences = 0;
     let restingPolls = 0;
     for (;;) {
       this.#assertOpen();
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       const transcript = await this.#readTranscript(handle, observers);
@@ -753,7 +754,6 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
         throw new ClaudeWorkerLostError("worker left the roster before completing");
       }
-      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
       await this.#pollDelay();
     }
   }
@@ -1171,6 +1171,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const dialog = this.#commandDialogWatch();
     for (;;) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       const receipt: SubmissionReceipt | CommandNotSkill =
         transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
@@ -1512,9 +1513,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             throw new ClaudeCommandNotSkillError(commandNotSkillAccount(opening.what, openingCommandName, "interactive"));
           }
           await this.#pollDelay();
-          if (Date.now() >= deadline) {
-            throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-          }
+          this.#checkDeadline(deadline);
           continue;
         }
         // The request can settle while the roster poll is in flight. Read
@@ -1573,10 +1572,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         settledPolls = 0;
       }
 
-      if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` +
-          (queued === undefined ? "" : `, and ${queued.what} was still queued behind its running turn`));
-      }
+      this.#checkDeadline(deadline);
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
   }
@@ -1736,7 +1732,6 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * absent transcript is `null`, and nothing here polls or retries.
    */
   async #tryFailureEvidence(collectionMark: number, observers: AttemptObservers, error: Error): Promise<FailureEvidence | null> {
-    const fromIndex = this.#answerFrom(collectionMark);
     let handle: Pick<ClaudeSessionHandle, "sessionId"> | null = this.#handle;
     let transcript: FollowedTranscript | null;
     if (this.#handle === null) {
@@ -1750,7 +1745,19 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       transcript = await this.#tryReadTranscript(this.#handle, observers);
       if (transcript !== null) this.#reportContext(this.#handle, transcript.digest, observers);
     }
+    // Delivery itself can exhaust the deadline. The final read may be the
+    // first receipt, and text before the worker took the message is earlier work.
+    const pending = this.#queued[0] ?? this.#pending;
+    if (error instanceof ClaudePollTimeoutError && pending !== null) {
+      const receipt = transcript === null ? null : this.#receiptOf(transcript.digest.rows, pending);
+      if (receipt?.state === "verified") this.#receivedAt(pending, receipt.at);
+      else if (receipt?.state === "queued" || (receipt === null && this.#queued.length > 0)) {
+        if (!pending.resumes) this.#answerMark = NOT_YET_RECEIVED;
+        error.message += `, and ${pending.what} was still queued behind its running turn`;
+      }
+    }
     if (handle === null || transcript === null) return null;
+    const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(transcript.digest);
     return {
       handle,

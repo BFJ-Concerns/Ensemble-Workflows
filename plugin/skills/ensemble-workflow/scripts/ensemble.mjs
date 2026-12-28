@@ -25926,10 +25926,10 @@ var ClaudeEngineInvocation = class {
       ...result.resolvedEffort === void 0 && this.#resolvedEffort !== null ? { resolvedEffort: this.#resolvedEffort } : {}
     };
   }
-  #checkDeadline() {
-    if (Date.now() >= this.#attemptDeadline) {
-      throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-    }
+  #checkDeadline(deadline = this.#attemptDeadline) {
+    if (Date.now() < deadline) return;
+    const subject = this.#pendingCompaction === null ? "worker" : "the compaction";
+    throw new ClaudePollTimeoutError(`${subject} did not complete within ${this.#options.timeoutMs}ms`);
   }
   #beginAttempt() {
     this.#attemptDeadline = this.#multiTurn ? Date.now() + (this.#options.timeoutMs ?? Infinity) : Infinity;
@@ -26078,6 +26078,7 @@ var ClaudeEngineInvocation = class {
    */
   async #foundGone(handle) {
     for (let misses = 1; ; misses += 1) {
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       if (this.#lost !== null) return true;
@@ -26122,7 +26123,7 @@ var ClaudeEngineInvocation = class {
       const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
     } catch (error) {
-      const evidenceFrom = mark ?? this.#pendingCompaction;
+      const evidenceFrom = mark ?? this.#pendingCompaction ?? (this.#pending === null ? null : this.#collectionMark);
       const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError) {
         attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
@@ -26139,11 +26140,11 @@ var ClaudeEngineInvocation = class {
    * come to rest without a word of it. `notMade` says why nothing was.
    */
   async #followCompaction(handle, mark, observers) {
-    const deadline = this.#attemptDeadline;
     let absences = 0;
     let restingPolls = 0;
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       const transcript = await this.#readTranscript(handle, observers);
@@ -26161,7 +26162,6 @@ var ClaudeEngineInvocation = class {
         this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
         throw new ClaudeWorkerLostError("worker left the roster before completing");
       }
-      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
       await this.#pollDelay();
     }
   }
@@ -26520,6 +26520,7 @@ var ClaudeEngineInvocation = class {
     const dialog = this.#commandDialogWatch();
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
       let status = null;
@@ -26804,9 +26805,7 @@ var ClaudeEngineInvocation = class {
             throw new ClaudeCommandNotSkillError(commandNotSkillAccount(opening.what, openingCommandName, "interactive"));
           }
           await this.#pollDelay();
-          if (Date.now() >= deadline) {
-            throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-          }
+          this.#checkDeadline(deadline);
           continue;
         }
         const canNudge = this.#nudges < this.#blockedRecoveryBound && await this.#controlPlane.tmuxAvailable();
@@ -26852,9 +26851,7 @@ var ClaudeEngineInvocation = class {
       } else {
         settledPolls = 0;
       }
-      if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` + (queued === void 0 ? "" : `, and ${queued.what} was still queued behind its running turn`));
-      }
+      this.#checkDeadline(deadline);
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
   }
@@ -26990,7 +26987,6 @@ var ClaudeEngineInvocation = class {
    * absent transcript is `null`, and nothing here polls or retries.
    */
   async #tryFailureEvidence(collectionMark, observers, error) {
-    const fromIndex = this.#answerFrom(collectionMark);
     let handle = this.#handle;
     let transcript;
     if (this.#handle === null) {
@@ -27002,7 +26998,17 @@ var ClaudeEngineInvocation = class {
       transcript = await this.#tryReadTranscript(this.#handle, observers);
       if (transcript !== null) this.#reportContext(this.#handle, transcript.digest, observers);
     }
+    const pending = this.#queued[0] ?? this.#pending;
+    if (error instanceof ClaudePollTimeoutError && pending !== null) {
+      const receipt = transcript === null ? null : this.#receiptOf(transcript.digest.rows, pending);
+      if (receipt?.state === "verified") this.#receivedAt(pending, receipt.at);
+      else if (receipt?.state === "queued" || receipt === null && this.#queued.length > 0) {
+        if (!pending.resumes) this.#answerMark = NOT_YET_RECEIVED;
+        error.message += `, and ${pending.what} was still queued behind its running turn`;
+      }
+    }
     if (handle === null || transcript === null) return null;
+    const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(transcript.digest);
     return {
       handle,

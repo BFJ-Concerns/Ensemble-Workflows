@@ -34,12 +34,14 @@ admitted in the order they asked.
 | `schema` | Enforced by the backend, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked |
 | `strip` | Yes | Yes | Yes | Yes | Yes |
 | `lean` | No | Yes | Yes | No | No |
+| `effort` variants | No | No | Yes | No | No |
 | `session()` | Yes | Yes | Yes | Yes | Yes |
 | Fallback chain entry | Yes | Yes | Yes | Yes | Yes |
 | Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input; the runtime sets no limit | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
 
-"No" means the worker runs without it, as *`strip` and `lean`* describes. A
-task sent as a file is one the worker is told to read, and nothing checks that it read all
+"No" means the worker runs without it, as *`strip` and `lean`* describes, or
+at its model's default where it was asked for an `effort` variant, one of a
+model's own names beside the canonical levels. A task sent as a file is one the worker is told to read, and nothing checks that it read all
 of it; see *Prompt size* under `agy` and `zcode`.
 
 ## `codex`

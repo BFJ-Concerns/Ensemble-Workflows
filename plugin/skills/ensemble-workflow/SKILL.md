@@ -276,13 +276,13 @@ Every call names its engine through `engine`, or through `target` (see
 *Fallback chains and named targets*). No engine is the default: a call with
 neither throws before any worker spawns.
 
-| `engine` | Runs on | Needs | `model` | `session()` | `strip` | `lean` |
-|---|---|---|---|---|---|---|
-| `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
-| `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
-| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | Yes | Yes | Yes |
-| `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | Yes | No |
-| `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
+| `engine` | Runs on | Needs | `model` | `session()` | `strip` | `lean` | `effort` variants |
+|---|---|---|---|---|---|---|---|
+| `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No | No |
+| `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes | No |
+| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | Yes | Yes | Yes | Yes |
+| `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | Yes | No | No |
+| `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No | No |
 
 All five honour the same contract: the answer text, or with a `schema` a
 value that validates against it, or `null` when the worker failed. An option

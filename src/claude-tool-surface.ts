@@ -46,8 +46,8 @@ import type { CapturedProviderRequest } from "./provider-capture.js";
  * - Permission denies remove native tools from the tools array and the
  *   deferred listing. A provider-side tool can ignore them: `advisor`
  *   requires `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1` as well as its name's
- *   deny rule. Confirmation refuses if it remains offered under the
- *   derived settings.
+ *   deny rule. Where it remains offered under the derived settings, the
+ *   strip does not hold and the worker runs without it.
  */
 
 /** How a tool reached the model on the probe's requests. */
@@ -368,7 +368,7 @@ export function unrelatedToolsLost(derived: DerivedClaudeStrip, confirmation: Cl
   return derived.classes.unrelated.filter((name) => !remaining.has(name));
 }
 
-/** The settings a strip's rules travel in, as the record and a refusal name them. */
+/** The settings a strip's rules travel in, as the record names them and as the warning does where one does not hold. */
 function settingsDescription(derived: DerivedClaudeStrip): string {
   const deny = `permissions.deny ${JSON.stringify(derived.permissionDenyRules)}`;
   return Object.keys(derived.settingsEnv).length === 0 ? deny : `${deny} and env ${JSON.stringify(derived.settingsEnv)}`;

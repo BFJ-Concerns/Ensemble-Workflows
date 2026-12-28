@@ -101,9 +101,11 @@ test("the tables in the documentation and the skill give the support the runtime
   const strip = Object.fromEntries(engines.map((engine) =>
     [engine, rows.filter(({ option }) => option.startsWith("strip ")).every(({ supported: has }) => has[engine])]));
   const lean = rows.find(({ option }) => option === "lean")?.supported;
+  const variants = rows.find(({ option }) => option === "effort variants")?.supported;
   for (const page of ["SKILL.md", "references/engines.md"]) {
     const taught = supportIn(`plugin/skills/ensemble-workflow/${page}`);
     assert.deepEqual(taught.get("strip"), strip, `${page}: strip`);
     assert.deepEqual(taught.get("lean"), lean, `${page}: lean`);
+    assert.deepEqual(taught.get("effort variants"), variants, `${page}: effort variants`);
   }
 });

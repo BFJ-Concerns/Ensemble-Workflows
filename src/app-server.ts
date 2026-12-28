@@ -1158,16 +1158,18 @@ export class CodexAppServerTransport implements RuntimeTransport {
 
     const pending = this.#pendingCompactions.get(threadId);
     if (pending !== undefined) {
+      const ended = method === "turn/completed" || isSystemErrorStatus(method, params) ||
+        (method === "error" && params.willRetry !== true);
       const id = turnIdFromParams(params);
       if (id !== undefined) {
         if (pending.turnId === undefined && !this.#settledTurnIds.has(id)) {
           pending.turnId = id;
           this.#rememberSettledTurn(id);
-          if (method !== "turn/completed") this.#interruptTurn(threadId, id);
+          if (!ended) this.#interruptTurn(threadId, id);
         }
         if (pending.turnId !== id) return;
       }
-      if (method === "turn/completed") this.#releaseCompaction(threadId, pending);
+      if (ended) this.#releaseCompaction(threadId, pending);
       else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
         if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
         if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
@@ -1337,11 +1339,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
       return;
     }
 
-    if (method === "thread/status/changed") {
-      const status = asJsonObject(params.status);
-      if (status?.type === "systemError") {
-        this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
-      }
+    if (isSystemErrorStatus(method, params)) {
+      if (speaksForTurn) this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
       return;
     }
 
@@ -1400,7 +1399,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         this.#armRetryPromiseSilenceDeadline(threadId, turn, params);
         return;
       }
-      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params));
+      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params), { over: turn.compaction !== undefined });
     }
   }
 
@@ -1514,7 +1513,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     try { report?.({ nativeSession: threadId, tokensBefore, tokensAfter }); } catch { /* Observability cannot fail a turn. */ }
   }
 
-  /** Only a refusal or turn/completed establishes that the thread is free. */
+  /** A refusal, terminal failure or completion frees the thread. */
   #releaseCompaction(threadId: string, pending: PendingCompaction): void {
     this.#pendingCompactions.delete(threadId);
     pending.resume?.();
@@ -1699,13 +1698,15 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (!over && turn.start !== "refused" && turn.compaction !== undefined) {
+    // A systemError ends the turn immediately, even if the caller's deadline
+    // expires while we wait for Codex to supply the diagnostic.
+    if (over || (turn.compaction !== undefined && turn.systemErrorDiagnosticFallback !== undefined)) {
+      // Nothing is left running to stop.
+    } else if (turn.start !== "refused" && turn.compaction !== undefined) {
       turn.compaction.turnId = turn.turnId;
       turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
       this.#pendingCompactions.set(threadId, turn.compaction);
       this.#interruptTurn(threadId, turn.turnId ?? "");
-    } else if (over) {
-      // Nothing is left running to stop.
     } else if (turn.turnId !== undefined) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused" && turn.start !== "waiting") {
@@ -2081,6 +2082,10 @@ function isTurnProgressNotification(method: string): boolean {
     // promise/heartbeat alternation defeat the consecutive-promise bound.
     (method.startsWith("item/") && method !== "item/mcpToolCall/progress")
   );
+}
+
+function isSystemErrorStatus(method: string, params: JsonObject): boolean {
+  return method === "thread/status/changed" && asJsonObject(params.status)?.type === "systemError";
 }
 
 /** Whether a frame is the item by which Codex records this turn's prompt, known by the id the prompt was sent under. */

@@ -27786,16 +27786,17 @@ ${standing}`;
     }
     const pending = this.#pendingCompactions.get(threadId);
     if (pending !== void 0) {
+      const ended = method === "turn/completed" || isSystemErrorStatus(method, params) || method === "error" && params.willRetry !== true;
       const id = turnIdFromParams(params);
       if (id !== void 0) {
         if (pending.turnId === void 0 && !this.#settledTurnIds.has(id)) {
           pending.turnId = id;
           this.#rememberSettledTurn(id);
-          if (method !== "turn/completed") this.#interruptTurn(threadId, id);
+          if (!ended) this.#interruptTurn(threadId, id);
         }
         if (pending.turnId !== id) return;
       }
-      if (method === "turn/completed") this.#releaseCompaction(threadId, pending);
+      if (ended) this.#releaseCompaction(threadId, pending);
       else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
         if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
         if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
@@ -27941,11 +27942,8 @@ ${standing}`;
       }
       return;
     }
-    if (method === "thread/status/changed") {
-      const status = asJsonObject(params.status);
-      if (status?.type === "systemError") {
-        this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
-      }
+    if (isSystemErrorStatus(method, params)) {
+      if (speaksForTurn) this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
       return;
     }
     if (method === "turn/completed") {
@@ -27986,7 +27984,7 @@ ${standing}`;
         this.#armRetryPromiseSilenceDeadline(threadId, turn, params);
         return;
       }
-      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params));
+      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params), { over: turn.compaction !== void 0 });
     }
   }
   /**
@@ -28094,7 +28092,7 @@ ${standing}`;
     } catch {
     }
   }
-  /** Only a refusal or turn/completed establishes that the thread is free. */
+  /** A refusal, terminal failure or completion frees the thread. */
   #releaseCompaction(threadId, pending) {
     this.#pendingCompactions.delete(threadId);
     pending.resume?.();
@@ -28252,12 +28250,12 @@ ${standing}`;
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (!over && turn.start !== "refused" && turn.compaction !== void 0) {
+    if (over || turn.compaction !== void 0 && turn.systemErrorDiagnosticFallback !== void 0) {
+    } else if (turn.start !== "refused" && turn.compaction !== void 0) {
       turn.compaction.turnId = turn.turnId;
       turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
       this.#pendingCompactions.set(threadId, turn.compaction);
       this.#interruptTurn(threadId, turn.turnId ?? "");
-    } else if (over) {
     } else if (turn.turnId !== void 0) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused" && turn.start !== "waiting") {
@@ -28554,6 +28552,9 @@ function isTurnProgressNotification(method) {
   // resuming — the reset set's rationale. Counting it would let a
   // promise/heartbeat alternation defeat the consecutive-promise bound.
   method.startsWith("item/") && method !== "item/mcpToolCall/progress";
+}
+function isSystemErrorStatus(method, params) {
+  return method === "thread/status/changed" && asJsonObject(params.status)?.type === "systemError";
 }
 function recordsPromptOf(turn, params) {
   const item = asJsonObject(params.item);

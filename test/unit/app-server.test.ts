@@ -1508,6 +1508,28 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   }
 });
 
+for (const ending of ["status", "status-with-error", "error"] as const) {
+  for (const timing of ["before", "after"] as const) {
+    test(`Codex accepts more input after a compaction ends by ${ending} ${timing} its timeout without turn/completed`, async () => {
+      const codexBin = await fakeCodexFailingTurnServer(`compaction-terminal-${timing}-${ending}`);
+      const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
+      const runtime = new EnsembleRuntime({ transport, defaultMaxAttempts: 1 });
+      try {
+        for (const next of ["send", "compact"]) {
+          const session = runtime.createWorkerSession({ engine: "codex", timeoutMs: 250 });
+          assert.equal(await session.send("open"), "ready");
+          assert.equal(await session.compact(), false);
+          if (next === "send") assert.equal(await session.send("continue"), "ready");
+          else assert.equal(await session.compact(), true);
+          await session.close();
+        }
+      } finally {
+        await runtime.close();
+      }
+    });
+  }
+}
+
 for (const named of ["early", "late"] as const) {
   for (const next of ["send", "compact"]) {
     test(`Codex waits for a timed-out compaction named ${named} before ${next} and records its late summary`, async () => {
@@ -2503,6 +2525,7 @@ async function fakeCodexFailingTurnServer(
     | "delayed-first-delta"
     | "recycled-thread-stragglers"
     | "recycled-thread-straggler-before-ack"
+    | `compaction-terminal-${"before" | "after"}-${"status" | "status-with-error" | "error"}`
     | `compaction-named-${"early" | "late"}`
     | "unnamed-turn-reports-late"
 ): Promise<string> {
@@ -2546,6 +2569,33 @@ reader.on("line", (line) => {
     send({ id: message.id, result: { thread: { id: "thread-" + threadCounter } } });
     return;
   }
+  if (mode.startsWith("compaction-terminal-")) {
+    const threadId = message.params.threadId;
+    const finish = () => {
+      if (mode.includes("-status")) {
+        send({ method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });
+      }
+      if (mode.endsWith("-error")) {
+        send({ method: "error", params: { threadId, turnId: threadId + "-failed", willRetry: false, error: { message: "summary failed" } } });
+      }
+    };
+    if (message.method === "turn/interrupt") {
+      send({ id: message.id, result: {} });
+      if (mode.includes("-after-")) setTimeout(finish, 30);
+    } else if (message.method === "thread/compact/start" || message.method === "turn/start") {
+      send({ id: message.id, result: {} });
+      if (++turnCounter % 3 === 2) {
+        send({ method: "turn/started", params: { threadId, turn: { id: threadId + "-failed" } } });
+        if (mode.includes("-before-")) finish();
+        return;
+      }
+      const id = "turn-" + turnCounter;
+      const item = message.method === "turn/start" ? { type: "agentMessage", text: "ready" } : { type: "contextCompaction" };
+      send({ method: "item/completed", params: { threadId, turnId: id, item } });
+      send({ method: "turn/completed", params: { threadId, turn: { id } } });
+    }
+    return;
+  }
   if (mode.startsWith("compaction-named-")) {
     const threadId = message.params.threadId;
     const started = () => send({ method: "turn/started", params: { threadId, turn: { id: "slow" } } });
@@ -2553,6 +2603,7 @@ reader.on("line", (line) => {
       send({ id: message.id, result: {} });
       if (!message.params.turnId) started();
       else {
+        send({ method: "error", params: { threadId, turnId: "slow", willRetry: true, error: { message: "retrying" } } });
         setTimeout(() => send({ method: "item/completed", params: { threadId, turnId: "slow", item: { type: "contextCompaction" } } }), 30);
         setTimeout(() => {
           turnCounter++;

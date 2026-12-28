@@ -2289,8 +2289,9 @@ await builder.close();
   Claude Code can still be compacting after a timeout. The next `send()` or
   `compact()` waits for that command to finish before submitting anything.
   On Codex, Ensemble asks the worker to interrupt a timed-out compaction.
-  The next request waits until Codex reports that the turn ended or refused
-  to start. The run records any summary the worker completed in the meantime.
+  The next request waits until Codex reports completion, a terminal error
+  or a refusal to start. The run records any summary the worker completed
+  in the meantime.
   If either wait times out, the new request stays unsent.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.

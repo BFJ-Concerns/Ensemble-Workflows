@@ -2288,7 +2288,10 @@ await builder.close();
   would: while another turn is unsettled, after `close()` and past the budget.
   Claude Code can still be compacting after a timeout. The next `send()` or
   `compact()` waits for that command to finish before submitting anything.
-  If the wait times out too, the new request stays unsent.
+  On Codex, if a compaction times out before Codex gives it a turn ID, the
+  next request waits for that ID or a refusal. Ensemble uses the ID to
+  interrupt the compaction and recognise any late results.
+  If either wait times out, the new request stays unsent.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.
 

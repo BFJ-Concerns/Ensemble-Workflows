@@ -1508,6 +1508,20 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   }
 });
 
+test("a Codex compaction named after its timeout cannot answer the next compaction", async () => {
+  const codexBin = await fakeCodexFailingTurnServer("late-compaction");
+  const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
+  try {
+    const threadId = await transport.openThread({});
+    await assert.rejects(transport.compactThread(threadId, { timeoutMs: 100 }), TurnTimeoutError);
+    let compacted = false;
+    await transport.compactThread(threadId, { timeoutMs: 2_000, onCompacted: () => { compacted = true; } });
+    assert.equal(compacted, false, "only the first request compacted the conversation");
+  } finally {
+    await transport.close();
+  }
+});
+
 test("a held turn is retried with its own prompt when an earlier turn's prompt is reported late", async () => {
   const codexBin = await fakeCodexFailingTurnServer("unnamed-turn-reports-late");
   const transport = await CodexAppServerTransport.start({ ...defaultTransportOptions(codexBin), requestTimeoutMs: 250 });
@@ -2474,6 +2488,7 @@ async function fakeCodexFailingTurnServer(
     | "delayed-first-delta"
     | "recycled-thread-stragglers"
     | "recycled-thread-straggler-before-ack"
+    | "late-compaction"
     | "unnamed-turn-reports-late"
 ): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-fake-codex-failing-"));
@@ -2514,6 +2529,22 @@ reader.on("line", (line) => {
     }
     threadCounter += 1;
     send({ id: message.id, result: { thread: { id: "thread-" + threadCounter } } });
+    return;
+  }
+  if (mode === "late-compaction") {
+    const threadId = message.params.threadId;
+    if (message.method === "thread/compact/start") {
+      send({ id: message.id, result: {} });
+      if (++turnCounter === 2) {
+        setTimeout(() => send({ method: "turn/completed", params: { threadId, turn: { id: "second" } } }), 150);
+      }
+    } else if (message.method === "turn/interrupt" && message.params.turnId === "") {
+      setTimeout(() => {
+        send({ method: "turn/started", params: { threadId, turn: { id: "first" } } });
+        send({ method: "item/completed", params: { threadId, turnId: "first", item: { type: "contextCompaction" } } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: "first" } } });
+      }, 30);
+    }
     return;
   }
   if (message.method === "turn/start") {

@@ -57,6 +57,7 @@ import {
   isRunEnding,
   LeanStartUnsupportedError,
   markRunEnding,
+  markUndispatched,
   MissingEngineError,
   MultiTurnUnsupportedError,
   OpenCodeModelRequiredError,
@@ -3936,7 +3937,9 @@ export class EnsembleRuntime {
         // An ordinary opencode launch would let the checkout choose where
         // the operator's credentials go. Only another target can take over.
         if (target.lean && engine.name === "opencode" && error instanceof LeanStartUnsupportedError) {
-          throw new SubstrateRefusedError(error.message, { cause: error });
+          const refusal = new SubstrateRefusedError(error.message, { cause: error });
+          markUndispatched(refusal);
+          throw refusal;
         }
         if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
         await this.#recordUnhonoured(record);

@@ -32679,18 +32679,20 @@ var OpenCodeCliRunner = class {
   async #launch(release, env, options, compaction) {
     const { cwd, providerModel } = options;
     const answer = (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0);
-    const launch = await release.prepareLaunch({
-      env,
-      strip: options.strip ?? [],
-      lean: options.lean === true,
-      onLeanContext: options.onLeanContext,
-      providerModel,
-      cwd,
-      run: answer,
-      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
-    });
-    if (compaction === void 0) return launch;
+    let profile;
     try {
+      const launch = await release.prepareLaunch({
+        env,
+        strip: options.strip ?? [],
+        lean: options.lean === true,
+        onLeanContext: options.onLeanContext,
+        providerModel,
+        cwd,
+        run: answer,
+        serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+      });
+      if (compaction === void 0) return launch;
+      profile = launch;
       const inquiry = {
         providerModel,
         cwd,
@@ -32715,7 +32717,10 @@ var OpenCodeCliRunner = class {
         }
       };
     } catch (error) {
-      await launch.close?.().catch(() => void 0);
+      await profile?.close?.().catch(() => void 0);
+      if (options.lean === true && error instanceof Error && "syscall" in error && "code" in error) {
+        throw new SubstrateRefusedError(`opencode could not prepare its isolated configuration: ${error.message}`, { cause: error });
+      }
       throw error;
     }
   }
@@ -39193,7 +39198,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
         return await dispatch();
       } catch (error) {
         if (target.lean && engine.name === "opencode" && error instanceof LeanStartUnsupportedError) {
-          throw new SubstrateRefusedError(error.message, { cause: error });
+          const refusal2 = new SubstrateRefusedError(error.message, { cause: error });
+          markUndispatched(refusal2);
+          throw refusal2;
         }
         if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
         await this.#recordUnhonoured(record);

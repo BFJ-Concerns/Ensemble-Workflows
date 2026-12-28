@@ -359,18 +359,20 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     const { cwd, providerModel } = options;
     // Run by hand, only a command under the worker's own environment meets the same configuration.
     const answer = (command: string[], asked: NodeJS.ProcessEnv) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined);
-    const launch = await release.prepareLaunch({
-      env,
-      strip: options.strip ?? [],
-      lean: options.lean === true,
-      onLeanContext: options.onLeanContext,
-      providerModel,
-      cwd,
-      run: answer,
-      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
-    });
-    if (compaction === undefined) return launch;
+    let profile: OpenCodeLaunchConfig | undefined;
     try {
+      const launch = await release.prepareLaunch({
+        env,
+        strip: options.strip ?? [],
+        lean: options.lean === true,
+        onLeanContext: options.onLeanContext,
+        providerModel,
+        cwd,
+        run: answer,
+        serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+      });
+      if (compaction === undefined) return launch;
+      profile = launch;
       const inquiry: OpenCodeInquiry = {
         providerModel, cwd, env: launch.env,
         run: (command) => answer(command, launch.env),
@@ -393,7 +395,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         }
       };
     } catch (error) {
-      await launch.close?.().catch(() => undefined);
+      await profile?.close?.().catch(() => undefined);
+      // File creation, writes and links can fail even after the directory
+      // was made. Neither a run nor a compaction has been sent yet.
+      if (options.lean === true && error instanceof Error && "syscall" in error && "code" in error) {
+        throw new SubstrateRefusedError(`opencode could not prepare its isolated configuration: ${error.message}`, { cause: error });
+      }
       throw error;
     }
   }

@@ -19,11 +19,14 @@ import type { RuntimeEvent } from "../../src/types.js";
 
 const PROMPT = "Write down the plan and every open question.";
 
-async function codexRuntime(t: TestContext, codexHome: string, home: string, cwd: string, environment: Record<string, string> = {}): Promise<{
+/** Codex writes to its home until its runtime has closed, so what is in `closings` ends before the directory is removed. */
+interface Workspace { root: string; cwd: string; closings: Array<() => Promise<void>> }
+
+async function codexRuntime({ cwd, closings }: Workspace, codexHome: string, home: string, environment: Record<string, string> = {}): Promise<{
   runtime: EnsembleRuntime; sessionEvents: SessionEventRecord[]; events: RuntimeEvent[];
 }> {
   const runtime = await EnsembleRuntime.create({ cwd, defaultMaxAttempts: 1, workerEnvironment: { codex: { ...environment, HOME: home, CODEX_HOME: codexHome } } });
-  t.after(() => runtime.close());
+  closings.push(() => runtime.close());
   const sessionEvents: SessionEventRecord[] = [];
   const events: RuntimeEvent[] = [];
   runtime.setRunRecorder({
@@ -35,21 +38,25 @@ async function codexRuntime(t: TestContext, codexHome: string, home: string, cwd
   return { runtime, sessionEvents, events };
 }
 
-async function workspace(t: TestContext): Promise<{ root: string; cwd: string }> {
+async function workspace(t: TestContext): Promise<Workspace> {
   const root = await mkdtemp(path.join(tmpdir(), "ensemble-codex-compaction-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const closings: Workspace["closings"] = [];
+  t.after(async () => {
+    try { for (const close of closings) await close(); } finally { await rm(root, { recursive: true, force: true }); }
+  });
   const cwd = path.join(root, "work");
   await mkdir(cwd);
-  return { root, cwd };
+  return { root, cwd, closings };
 }
 
 test("a held Codex session compacts itself at the threshold it was given and when asked, to the session's own prompt, and pays for each call once", async (t) => {
-  const { root, cwd } = await workspace(t);
+  const place = await workspace(t);
+  const { root } = place;
   // The second turn passes the threshold; Codex compacts as the third begins.
   const provider = await startAnsweringProvider((request) => [30_000, 60_000, 61_000, 9_000, 9_500, 5_000][request - 1]!);
   t.after(() => provider.close());
   const { home, codexHome } = await seedCodexHome(root, provider.baseUrl);
-  const { runtime, sessionEvents, events } = await codexRuntime(t, codexHome, home, cwd);
+  const { runtime, sessionEvents, events } = await codexRuntime(place, codexHome, home);
   const session = runtime.createWorkerSession({ engine: "codex", compaction: { atTokens: 50_000, prompt: PROMPT } });
   const last = (request: number) => provider.requests()[request - 1]!.messages.at(-1)!;
   const spent = () => provider.requests().reduce((sum, { totalTokens }) => sum + totalTokens, 0);
@@ -113,14 +120,15 @@ const PROVIDERS: readonly [what: string, promptIsSent: boolean, config: (baseUrl
 
 for (const [what, promptIsSent, config] of PROVIDERS) {
   test(`a compaction prompt on ${what} is ${promptIsSent ? "sent, and nothing is said against it" : "never sent, and is said not to apply"}`, async (t) => {
-    const { root, cwd } = await workspace(t);
+    const place = await workspace(t);
+    const { root } = place;
     const provider = await startAnsweringProvider(() => 1_000);
     t.after(() => provider.close());
     const codexHome = path.join(root, ".codex");
     await mkdir(codexHome);
     await writeFile(path.join(codexHome, "config.toml"), `model = "provider-wire-probe"\n${config(provider.baseUrl)}\n`);
     await writeFile(path.join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-none" }));
-    const { runtime, sessionEvents } = await codexRuntime(t, codexHome, root, cwd, { AWS_BEARER_TOKEN_BEDROCK: "none", AWS_REGION: "us-east-1" });
+    const { runtime, sessionEvents } = await codexRuntime(place, codexHome, root, { AWS_BEARER_TOKEN_BEDROCK: "none", AWS_REGION: "us-east-1" });
     const session = runtime.createWorkerSession({ engine: "codex", timeoutMs: 20_000, compaction: { prompt: PROMPT } });
     await session.send("task");
     // Said before the session's first compaction, so a script's author can act on it.
@@ -134,14 +142,15 @@ for (const [what, promptIsSent, config] of PROVIDERS) {
 }
 
 test("a session's compaction threshold counts the whole context, whatever the operator's Codex configuration has it count", async (t) => {
-  const { root, cwd } = await workspace(t);
+  const place = await workspace(t);
+  const { root } = place;
   // All but the last few tokens stood before the conversation began.
   const provider = await startAnsweringProvider(() => 60_000);
   t.after(() => provider.close());
   const { home, codexHome } = await seedCodexHome(root, provider.baseUrl);
   const config = path.join(codexHome, "config.toml");
   await writeFile(config, `model_auto_compact_token_limit_scope = "body_after_prefix"\n${await readFile(config, "utf8")}`);
-  const { runtime, sessionEvents } = await codexRuntime(t, codexHome, home, cwd);
+  const { runtime, sessionEvents } = await codexRuntime(place, codexHome, home);
   const session = runtime.createWorkerSession({ engine: "codex", compaction: { atTokens: 50_000 } });
   await session.send("first task");
   await session.send("second task");

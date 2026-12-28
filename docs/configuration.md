@@ -629,7 +629,8 @@ many (see [CLI output](cli.md#output)). A failure to remove one is reported
 there and never fails the run. A caller that uses the library without
 `runEnsembleCli()` clears nothing.
 
-A run that is still open is never removed, however old it is. See
+A run that is still open is never removed, however old it is. The period of a
+run that was killed starts when a later run finds it dead. See
 [How records expire](run-records.md#how-records-expire) for how a run is
 judged finished.
 

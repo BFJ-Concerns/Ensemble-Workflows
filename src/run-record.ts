@@ -1931,80 +1931,97 @@ export async function reapAbandonedRuns(options: ReapAbandonedRunsOptions): Prom
       continue;
     }
     try {
-      const manifestPath = path.join(options.namespaceDir, entry.name, MANIFEST_PATH);
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        status?: unknown;
-        owner?: unknown;
-      };
-      if (manifest.status !== "in-progress") {
-        continue;
+      const runDir = path.join(options.namespaceDir, entry.name);
+      if (await abandonDeadRun(runDir, { procDir, host, observer: options.observer })) {
+        reaped.push(entry.name);
       }
-      const reason = await judgeOwnerGone(manifest.owner, procDir, host);
-      if (reason === null) {
-        continue;
-      }
-      // Judge first, then rewrite a FRESH read — never the snapshot the
-      // judgement was made from, which may predate the owner's own final
-      // flush. For an owner-bearing manifest this ordering closes the race
-      // outright: the owner was observed dead before this read, so every
-      // write that process ever made is visible here, and a finish() that
-      // landed shows terminal below and is skipped. For a no-owner
-      // manifest no such ordering exists — a residual window between this
-      // read and the rename remains, confined to a pre-owner-recording
-      // writer still running mid-upgrade, accepted as transition-era cost.
-      const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        schema_version?: unknown;
-        status?: unknown;
-        abandonment?: AbandonmentRecord;
-        cost_rollup?: CostRollup;
-        files?: FileEntry[];
-        integrity?: { manifest_sha256?: string | null } | null;
-      };
-      if (fresh.status !== "in-progress") {
-        continue;
-      }
-      const abandonment: AbandonmentRecord = {
-        observed_at: new Date().toISOString(),
-        reason,
-        observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
-      };
-      // Agent records first, manifest last: the manifest's files table
-      // carries each agent.json's size and digest from the dead writer's
-      // own tracking, so the one manifest write below must also carry the
-      // rewritten records' refreshed entries or a reaped archive stops
-      // verifying. A reaper dying between the two writes leaves the
-      // manifest `in-progress` and the next sweep re-runs both —
-      // resolution is idempotent (already-abandoned attempts are not added twice).
-      const rewritten = await resolveAbandonedAgentRecords(path.join(options.namespaceDir, entry.name), abandonment);
-      if (Array.isArray(fresh.files)) {
-        const files = new Map(fresh.files.map((file) => [file.path, file]));
-        for (const [relativePath, update] of rewritten) {
-          files.set(relativePath, { path: relativePath, ...update });
-        }
-        fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
-      }
-      if (fresh.schema_version === SCHEMA_VERSION) {
-        const rollup = await abandonedCostRollup(path.join(options.namespaceDir, entry.name));
-        if (rollup !== null) fresh.cost_rollup = rollup;
-      }
-      fresh.status = "abandoned";
-      fresh.abandonment = abandonment;
-      // The reaper changes an attested manifest itself, so renew its
-      // self-attestation just as the writer does: null its field, hash the
-      // canonical form, then let the standalone helper atomically replace it.
-      // Pre-attestation manifests have no self-digest to renew, but remain
-      // eligible for the established reap route.
-      if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
-        fresh.integrity.manifest_sha256 = null;
-        fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
-      }
-      await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
-      reaped.push(entry.name);
     } catch {
       // One unreadable or unwritable sibling must not end the sweep.
     }
   }
   return reaped;
+}
+
+/**
+ * Rewrites one run's `in-progress` manifest, and the agent records it left
+ * unsettled, to `abandoned` where its owner is provably gone, by the rules
+ * `reapAbandonedRuns` states. False, with nothing written, for a run already
+ * settled or possibly live. Rejects where the run's files cannot be read or
+ * written.
+ */
+export async function abandonDeadRun(
+  runDir: string,
+  options: { procDir: string; host: string; observer: ReapAbandonedRunsOptions["observer"] }
+): Promise<boolean> {
+  const manifestPath = path.join(runDir, MANIFEST_PATH);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    status?: unknown;
+    owner?: unknown;
+  };
+  if (manifest.status !== "in-progress") {
+    return false;
+  }
+  const reason = await judgeOwnerGone(manifest.owner, options.procDir, options.host);
+  if (reason === null) {
+    return false;
+  }
+  // Judge first, then rewrite a FRESH read — never the snapshot the
+  // judgement was made from, which may predate the owner's own final
+  // flush. For an owner-bearing manifest this ordering closes the race
+  // outright: the owner was observed dead before this read, so every
+  // write that process ever made is visible here, and a finish() that
+  // landed shows terminal below and is skipped. For a no-owner
+  // manifest no such ordering exists — a residual window between this
+  // read and the rename remains, confined to a pre-owner-recording
+  // writer still running mid-upgrade, accepted as transition-era cost.
+  const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    schema_version?: unknown;
+    status?: unknown;
+    abandonment?: AbandonmentRecord;
+    cost_rollup?: CostRollup;
+    files?: FileEntry[];
+    integrity?: { manifest_sha256?: string | null } | null;
+  };
+  if (fresh.status !== "in-progress") {
+    return false;
+  }
+  const abandonment: AbandonmentRecord = {
+    observed_at: new Date().toISOString(),
+    reason,
+    observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
+  };
+  // Agent records first, manifest last: the manifest's files table
+  // carries each agent.json's size and digest from the dead writer's
+  // own tracking, so the one manifest write below must also carry the
+  // rewritten records' refreshed entries or a reaped archive stops
+  // verifying. A reaper dying between the two writes leaves the
+  // manifest `in-progress` and the next sweep re-runs both —
+  // resolution is idempotent (already-abandoned attempts are not added twice).
+  const rewritten = await resolveAbandonedAgentRecords(runDir, abandonment);
+  if (Array.isArray(fresh.files)) {
+    const files = new Map(fresh.files.map((file) => [file.path, file]));
+    for (const [relativePath, update] of rewritten) {
+      files.set(relativePath, { path: relativePath, ...update });
+    }
+    fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
+  }
+  if (fresh.schema_version === SCHEMA_VERSION) {
+    const rollup = await abandonedCostRollup(runDir);
+    if (rollup !== null) fresh.cost_rollup = rollup;
+  }
+  fresh.status = "abandoned";
+  fresh.abandonment = abandonment;
+  // The reaper changes an attested manifest itself, so renew its
+  // self-attestation just as the writer does: null its field, hash the
+  // canonical form, then let the standalone helper atomically replace it.
+  // Pre-attestation manifests have no self-digest to renew, but remain
+  // eligible for the established reap route.
+  if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
+    fresh.integrity.manifest_sha256 = null;
+    fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
+  }
+  await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
+  return true;
 }
 
 /**

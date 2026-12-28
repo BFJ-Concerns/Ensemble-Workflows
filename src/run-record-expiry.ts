@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { SENTINEL_FILENAME } from "./completion-sentinel.js";
-import { judgeOwnerGone } from "./process-owner-evidence.js";
+import { abandonDeadRun } from "./run-record.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NAMESPACE_DIRECTORY = /^[0-9a-f]{24}$/;
@@ -20,6 +20,8 @@ export interface ExpireRunRecordsOptions {
   retentionDays: number;
   /** Stops the sweep between records; the next sweep takes up what is left. */
   signal?: AbortSignal;
+  /** The sweeping run, recorded in the manifest of each dead run it marks abandoned. */
+  observer: { pid: number; runUuid: string };
   procDir?: string;
   /** Judged-same-host boundary; defaults to this machine's hostname. */
   host?: string;
@@ -40,8 +42,10 @@ export interface RunRecordExpiry {
  * abandoned.
  *
  * Age alone never condemns a record: a run can wait on a hold for longer
- * than any period. It must also have ended on evidence (`runHasEnded`), and
- * one whose ending cannot be established is kept.
+ * than any period. Its files must also say it ended. A run found dead with
+ * nothing yet saying so may have died a moment ago, so this sweep only marks
+ * it abandoned, and that write starts its period. A run whose ending cannot
+ * be established is kept.
  *
  * Never rejects: housekeeping must not fail the run that performs it.
  */
@@ -68,6 +72,10 @@ export async function expireRunRecords(options: ExpireRunRecordsOptions): Promis
     ((await attempt(directory, () => readdir(directory, { withFileTypes: true }))) ?? [])
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name);
+  const unwrittenSinceCutoff = async (runDir: string): Promise<boolean> => {
+    const lastWritten = await attempt(runDir, async () => (await stat(runDir)).mtimeMs);
+    return lastWritten !== null && lastWritten < cutoff;
+  };
   const remove = async (directory: string): Promise<boolean> =>
     (await attempt(directory, async () => {
       await rm(directory, { recursive: true, force: true });
@@ -86,8 +94,18 @@ export async function expireRunRecords(options: ExpireRunRecordsOptions): Promis
     for (const run of await directoriesIn(namespaceDir)) {
       if (stopped()) return result;
       const runDir = path.join(namespaceDir, run);
-      const lastWritten = await attempt(runDir, async () => (await stat(runDir)).mtimeMs);
-      if (lastWritten === null || lastWritten >= cutoff || !(await runHasEnded(runDir, options))) continue;
+      if (!(await unwrittenSinceCutoff(runDir))) continue;
+      const state = await recordedState(runDir);
+      if (state === "in-progress") {
+        await attempt(runDir, () => abandonDeadRun(runDir, {
+          procDir: options.procDir ?? "/proc",
+          host: options.host ?? os.hostname(),
+          observer: options.observer
+        }));
+      }
+      // Asked again once the ending has been read: the run may have ended, or
+      // another sweep marked it abandoned, since the first answer.
+      if (state !== "ended" || !(await unwrittenSinceCutoff(runDir))) continue;
       const condemned = path.join(expiredDir, `${namespace}-${run}`);
       const moved = await attempt(runDir, async () => {
         await mkdir(expiredDir, { recursive: true });
@@ -107,27 +125,22 @@ export async function expireRunRecords(options: ExpireRunRecordsOptions): Promis
 }
 
 /**
- * Whether the run is over, on evidence: its launcher wrote the sentinel,
- * its manifest carries a terminal status, or the process that owned it is
- * provably gone. Anything else, including a directory with neither file
- * (a live run with recording off has only that) and a run on another host,
- * may still be open.
+ * What a run's own files say of it: `ended` where its launcher wrote the
+ * sentinel or its manifest carries a terminal status, `in-progress` where
+ * the manifest says that, and `unknown` for anything else, such as a
+ * directory with neither file (a live run with recording off has only that).
  */
-async function runHasEnded(runDir: string, options: ExpireRunRecordsOptions): Promise<boolean> {
+async function recordedState(runDir: string): Promise<"ended" | "in-progress" | "unknown"> {
   try {
-    if ((await stat(path.join(runDir, SENTINEL_FILENAME))).isFile()) return true;
+    if ((await stat(path.join(runDir, SENTINEL_FILENAME))).isFile()) return "ended";
   } catch {
     // No sentinel: the manifest decides.
   }
   try {
-    const manifest = JSON.parse(await readFile(path.join(runDir, "manifest.json"), "utf8")) as {
-      status?: unknown;
-      owner?: unknown;
-    };
-    if (typeof manifest.status !== "string") return false;
-    return manifest.status !== "in-progress" ||
-      (await judgeOwnerGone(manifest.owner, options.procDir ?? "/proc", options.host ?? os.hostname())) !== null;
+    const { status } = JSON.parse(await readFile(path.join(runDir, "manifest.json"), "utf8")) as { status?: unknown };
+    if (typeof status !== "string") return "unknown";
+    return status === "in-progress" ? "in-progress" : "ended";
   } catch {
-    return false;
+    return "unknown";
   }
 }

@@ -18347,49 +18347,55 @@ async function reapAbandonedRuns(options) {
       continue;
     }
     try {
-      const manifestPath = path8.join(options.namespaceDir, entry.name, MANIFEST_PATH);
-      const manifest = JSON.parse(await readFile4(manifestPath, "utf8"));
-      if (manifest.status !== "in-progress") {
-        continue;
+      const runDir = path8.join(options.namespaceDir, entry.name);
+      if (await abandonDeadRun(runDir, { procDir, host, observer: options.observer })) {
+        reaped.push(entry.name);
       }
-      const reason = await judgeOwnerGone(manifest.owner, procDir, host);
-      if (reason === null) {
-        continue;
-      }
-      const fresh = JSON.parse(await readFile4(manifestPath, "utf8"));
-      if (fresh.status !== "in-progress") {
-        continue;
-      }
-      const abandonment = {
-        observed_at: (/* @__PURE__ */ new Date()).toISOString(),
-        reason,
-        observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
-      };
-      const rewritten = await resolveAbandonedAgentRecords(path8.join(options.namespaceDir, entry.name), abandonment);
-      if (Array.isArray(fresh.files)) {
-        const files = new Map(fresh.files.map((file) => [file.path, file]));
-        for (const [relativePath, update] of rewritten) {
-          files.set(relativePath, { path: relativePath, ...update });
-        }
-        fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
-      }
-      if (fresh.schema_version === SCHEMA_VERSION) {
-        const rollup = await abandonedCostRollup(path8.join(options.namespaceDir, entry.name));
-        if (rollup !== null) fresh.cost_rollup = rollup;
-      }
-      fresh.status = "abandoned";
-      fresh.abandonment = abandonment;
-      if (fresh.integrity !== void 0 && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
-        fresh.integrity.manifest_sha256 = null;
-        fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
-      }
-      await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}
-`);
-      reaped.push(entry.name);
     } catch {
     }
   }
   return reaped;
+}
+async function abandonDeadRun(runDir, options) {
+  const manifestPath = path8.join(runDir, MANIFEST_PATH);
+  const manifest = JSON.parse(await readFile4(manifestPath, "utf8"));
+  if (manifest.status !== "in-progress") {
+    return false;
+  }
+  const reason = await judgeOwnerGone(manifest.owner, options.procDir, options.host);
+  if (reason === null) {
+    return false;
+  }
+  const fresh = JSON.parse(await readFile4(manifestPath, "utf8"));
+  if (fresh.status !== "in-progress") {
+    return false;
+  }
+  const abandonment = {
+    observed_at: (/* @__PURE__ */ new Date()).toISOString(),
+    reason,
+    observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
+  };
+  const rewritten = await resolveAbandonedAgentRecords(runDir, abandonment);
+  if (Array.isArray(fresh.files)) {
+    const files = new Map(fresh.files.map((file) => [file.path, file]));
+    for (const [relativePath, update] of rewritten) {
+      files.set(relativePath, { path: relativePath, ...update });
+    }
+    fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
+  }
+  if (fresh.schema_version === SCHEMA_VERSION) {
+    const rollup = await abandonedCostRollup(runDir);
+    if (rollup !== null) fresh.cost_rollup = rollup;
+  }
+  fresh.status = "abandoned";
+  fresh.abandonment = abandonment;
+  if (fresh.integrity !== void 0 && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
+    fresh.integrity.manifest_sha256 = null;
+    fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
+  }
+  await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}
+`);
+  return true;
 }
 async function resolveAbandonedAgentRecords(runDir, abandonment) {
   const rewritten = /* @__PURE__ */ new Map();
@@ -45266,6 +45272,10 @@ async function expireRunRecords(options) {
     }
   };
   const directoriesIn = async (directory) => (await attempt(directory, () => readdir13(directory, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  const unwrittenSinceCutoff = async (runDir) => {
+    const lastWritten = await attempt(runDir, async () => (await stat10(runDir)).mtimeMs);
+    return lastWritten !== null && lastWritten < cutoff;
+  };
   const remove = async (directory) => await attempt(directory, async () => {
     await rm11(directory, { recursive: true, force: true });
     return true;
@@ -45281,8 +45291,16 @@ async function expireRunRecords(options) {
     for (const run of await directoriesIn(namespaceDir)) {
       if (stopped()) return result;
       const runDir = path31.join(namespaceDir, run);
-      const lastWritten = await attempt(runDir, async () => (await stat10(runDir)).mtimeMs);
-      if (lastWritten === null || lastWritten >= cutoff || !await runHasEnded(runDir, options)) continue;
+      if (!await unwrittenSinceCutoff(runDir)) continue;
+      const state = await recordedState(runDir);
+      if (state === "in-progress") {
+        await attempt(runDir, () => abandonDeadRun(runDir, {
+          procDir: options.procDir ?? "/proc",
+          host: options.host ?? os2.hostname(),
+          observer: options.observer
+        }));
+      }
+      if (state !== "ended" || !await unwrittenSinceCutoff(runDir)) continue;
       const condemned = path31.join(expiredDir, `${namespace}-${run}`);
       const moved = await attempt(runDir, async () => {
         await mkdir9(expiredDir, { recursive: true });
@@ -45299,17 +45317,17 @@ async function expireRunRecords(options) {
   }
   return result;
 }
-async function runHasEnded(runDir, options) {
+async function recordedState(runDir) {
   try {
-    if ((await stat10(path31.join(runDir, SENTINEL_FILENAME))).isFile()) return true;
+    if ((await stat10(path31.join(runDir, SENTINEL_FILENAME))).isFile()) return "ended";
   } catch {
   }
   try {
-    const manifest = JSON.parse(await readFile16(path31.join(runDir, "manifest.json"), "utf8"));
-    if (typeof manifest.status !== "string") return false;
-    return manifest.status !== "in-progress" || await judgeOwnerGone(manifest.owner, options.procDir ?? "/proc", options.host ?? os2.hostname()) !== null;
+    const { status } = JSON.parse(await readFile16(path31.join(runDir, "manifest.json"), "utf8"));
+    if (typeof status !== "string") return "unknown";
+    return status === "in-progress" ? "in-progress" : "ended";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -45674,7 +45692,7 @@ async function runEnsembleCli(argv, options = {}) {
     }
     const retentionDays = ambientSettings.runRecordRetentionDays.value;
     if (sentinelStoreDir && retentionDays !== null) {
-      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, stderr);
+      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, runtimeRunId, stderr);
     }
     const recordFileOf = (event) => typeof event.params.agentId === "number" ? writtenAgentRecordFile(runtime, event.params.agentId) : null;
     runtime.onEvent((event) => {
@@ -46995,9 +47013,14 @@ function announceRunRecord(writer, stderr) {
   } catch {
   }
 }
-function startRunRecordExpiry(storeDir, retentionDays, stderr) {
+function startRunRecordExpiry(storeDir, retentionDays, runUuid, stderr) {
   const stop = new AbortController();
-  const swept = expireRunRecords({ storeDir, retentionDays, signal: stop.signal }).then(({ removed, failure }) => {
+  const swept = expireRunRecords({
+    storeDir,
+    retentionDays,
+    signal: stop.signal,
+    observer: { pid: process.pid, runUuid }
+  }).then(({ removed, failure }) => {
     const period = `${retentionDays} ${retentionDays === 1 ? "day" : "days"}`;
     if (removed > 0) {
       stderr.write(

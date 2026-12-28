@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 
+import { expireRunRecords } from "../../src/run-record-expiry.js";
 import { hermeticEstateEnvironment, runNode } from "./estate-process.js";
 
 const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ensemble.mjs");
@@ -16,22 +17,18 @@ test("a run clears expired records of finished runs and leaves open ones alone",
   const finished = await estate.finishedRun();
   const unrecorded = await estate.finishedRun({ ENSEMBLE_RUN_RECORD: "off" });
   const recent = await estate.finishedRun();
-  const open = await estate.openRun();
-  const openUnrecorded = await estate.openRun({ ENSEMBLE_RUN_RECORD: "off" });
-  // Killed in a project nothing runs in again, so no later run there marks
-  // it abandoned.
-  const killed = await estate.openRun({}, await estate.project("deserted"));
-  await killed.kill();
-
+  // The open runs clear nothing themselves, so only the run below can.
+  const open = await estate.openRun({ ENSEMBLE_RUN_RECORD_RETENTION_DAYS: "off" });
+  const openUnrecorded = await estate.openRun({ ENSEMBLE_RUN_RECORD: "off", ENSEMBLE_RUN_RECORD_RETENTION_DAYS: "off" });
   await age(recent, 29);
-  for (const directory of [finished, unrecorded, open.directory, openUnrecorded.directory, killed.directory]) {
+  for (const directory of [finished, unrecorded, open.directory, openUnrecorded.directory]) {
     await age(directory, 31);
   }
 
-  const sweep = await estate.runUntilGone([finished, unrecorded, killed.directory]);
+  const sweep = await estate.runUntilGone([finished, unrecorded]);
   assert.equal(sweep.code, 0, sweep.stderr);
   assert.equal(JSON.parse(sweep.stdout), "gone", sweep.stderr);
-  assert.match(sweep.stderr, /^\[run-record-expiry\] removed 3 records .*30 days.*ENSEMBLE_RUN_RECORD_RETENTION_DAYS/m);
+  assert.match(sweep.stderr, /^\[run-record-expiry\] removed 2 records .*30 days.*ENSEMBLE_RUN_RECORD_RETENTION_DAYS/m);
   assert.equal((JSON.parse(await readFile(path.join(recent, "manifest.json"), "utf8")) as { status: string }).status, "complete");
 
   // The open runs still have their directories, and end as any run does.
@@ -64,6 +61,76 @@ test("the retention setting keeps records for longer, or for good", { timeout: 6
   const byDefault = await estate.runUntilGone([old]);
   assert.equal(JSON.parse(byDefault.stdout), "gone", byDefault.stderr);
 });
+
+test("a run that dies after a wait longer than the period keeps its record for the whole period from when it was found dead", { timeout: 60_000 }, async (t) => {
+  const estate = await openEstate(t);
+  // Killed in a project nothing runs in again, so only the clearing of the
+  // whole store ever finds it dead.
+  const killed = await estate.openRun({}, await estate.project("deserted"));
+  await killed.kill();
+  await age(killed.directory, 31);
+
+  for (let sweep = 0; sweep < 2; sweep += 1) {
+    assert.deepEqual(await estate.sweep(), { removed: 0, failure: null });
+    assert.equal(await statusOf(killed.directory), "abandoned");
+  }
+
+  await age(killed.directory, 29);
+  assert.deepEqual(await estate.sweep(), { removed: 0, failure: null });
+  await age(killed.directory, 31);
+  assert.deepEqual(await estate.sweep(), { removed: 1, failure: null });
+  await assert.rejects(access(killed.directory), { code: "ENOENT" });
+});
+
+test("a record from another host is kept and left as it is", { timeout: 60_000 }, async (t) => {
+  const estate = await openEstate(t);
+  const elsewhere = await estate.openRun({}, await estate.project("shared"));
+  await elsewhere.kill();
+  // Its process is gone from this machine, which says nothing of the other.
+  const manifestPath = path.join(elsewhere.directory, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { owner: { host: string } };
+  manifest.owner.host = "another-host.invalid";
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await age(elsewhere.directory, 400);
+
+  assert.deepEqual(await estate.sweep(), { removed: 0, failure: null });
+  assert.equal(await statusOf(elsewhere.directory), "in-progress");
+});
+
+test("a removal that fails is reported without failing the run, and a later run finishes it", {
+  timeout: 60_000,
+  skip: process.getuid?.() === 0 ? "root can delete from a directory that refuses writes" : false
+}, async (t) => {
+  const estate = await openEstate(t);
+  const record = await estate.finishedRun();
+  // The record can be moved out of its place, but not deleted.
+  const stubborn = path.join(record, "stubborn");
+  await mkdir(stubborn);
+  await writeFile(path.join(stubborn, "file"), "");
+  await age(record, 31);
+  await chmod(stubborn, 0o500);
+
+  const expired = path.join(estate.store, "runs", ".expired");
+  const failed = await estate.runUntilGone([record]);
+  const [leftover, ...others] = await readdir(expired);
+  assert.ok(leftover, failed.stderr);
+  await chmod(path.join(expired, leftover, "stubborn"), 0o700);
+  assert.deepEqual(others, []);
+  assert.equal(failed.code, 0, failed.stderr);
+  assert.equal(JSON.parse(failed.stdout), "gone", failed.stderr);
+  assert.match(failed.stderr, /^\[run-record-expiry\] could not clear .*(EACCES|EPERM)/m);
+
+  // What is left has the form an interrupted removal leaves: part of a
+  // record, already out of its place.
+  const next = await estate.runUntilGone([path.join(expired, leftover)]);
+  assert.equal(next.code, 0, next.stderr);
+  assert.equal(JSON.parse(next.stdout), "gone", next.stderr);
+  assert.doesNotMatch(next.stderr, /could not clear/);
+});
+
+async function statusOf(runDirectory: string): Promise<string> {
+  return (JSON.parse(await readFile(path.join(runDirectory, "manifest.json"), "utf8")) as { status: string }).status;
+}
 
 /** Dates a run's directory as it would stand had its last write been that long ago. */
 async function age(directory: string, days: number): Promise<void> {
@@ -115,6 +182,10 @@ async function openEstate(t: { after(cleanup: () => Promise<void>): void }) {
   return {
     store,
     project,
+    /** One whole clearing by the default period, which a run may end before finishing. */
+    sweep() {
+      return expireRunRecords({ storeDir: store, retentionDays: 30, observer: { pid: process.pid, runUuid: "later-run" } });
+    },
     async finishedRun(overrides: NodeJS.ProcessEnv = {}): Promise<string> {
       const run = await runNode([bundledCliPath, finishes], environment(overrides), 30_000);
       assert.equal(run.code, 0, run.stderr);

@@ -506,16 +506,17 @@ removed once nothing has been written to it for the retention period: 30 days
 unless [configured otherwise](configuration.md#run-record-retention). The
 clock is the modification time of the run's directory, which its last write
 sets: the sentinel for a run that ended, or the `abandoned` rewrite for a
-[run that died](#runs-that-die). A tool that must keep a record should copy it
+[run that died](#runs-that-die). A dead run's record is therefore kept for the
+whole period after a later run first found it dead, however long the run had
+been quiet before. A tool that must keep a record should copy it
 out of the store within that time.
 
-A run counts as finished when any of these holds:
-
-- its directory has a completion sentinel;
-- its manifest has a terminal `status`;
-- its manifest is `in-progress` and its `owner` shows a dead run by the rule
-  under [Runs that die](#runs-that-die), or it has no `owner` block, as only
-  versions that recorded none leave it.
+A run counts as finished when its directory has a completion sentinel or its
+manifest has a terminal `status`. Clearing the store also looks at each
+manifest still `in-progress` after nothing has been written beside it for the
+period. Where its `owner` shows a dead run, or it has no `owner` block, as only
+versions that recorded none leave it, it is rewritten as `abandoned` and its
+period starts then.
 
 Every other directory is kept whatever its age: a run that is still going or
 waiting on a hold, one recorded on another host, and one with nothing in it
@@ -565,7 +566,8 @@ start. A reader decides liveness from it, in this order:
    filesystem on the reader's side — is undecidable, never assumed live or
    dead.
 
-The next run that starts in the same namespace applies the same rule and
+The next run that starts in the same namespace applies the same rule, as does
+any run [clearing the store](#how-records-expire) of old records, and
 rewrites a provably dead run's manifest to `status: "abandoned"`, with an
 `abandonment` block saying what was observed, when, and by which run. It also
 flips that run's agent records that are still `in-progress` to `"abandoned"`

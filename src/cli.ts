@@ -520,7 +520,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
     // either way. The sweep shares the run's time and never holds it up.
     const retentionDays = ambientSettings.runRecordRetentionDays.value;
     if (sentinelStoreDir && retentionDays !== null) {
-      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, stderr);
+      stopExpiry = startRunRecordExpiry(sentinelStoreDir, retentionDays, runtimeRunId, stderr);
     }
 
     const recordFileOf = (event: RuntimeEvent): string | null =>
@@ -2353,9 +2353,14 @@ function announceRunRecord(writer: RunRecordWriter, stderr: Writable): void {
  * rest to a later run, and says on stderr what became of the operator's
  * records.
  */
-function startRunRecordExpiry(storeDir: string, retentionDays: number, stderr: Writable): () => Promise<void> {
+function startRunRecordExpiry(storeDir: string, retentionDays: number, runUuid: string, stderr: Writable): () => Promise<void> {
   const stop = new AbortController();
-  const swept = expireRunRecords({ storeDir, retentionDays, signal: stop.signal }).then(({ removed, failure }) => {
+  const swept = expireRunRecords({
+    storeDir,
+    retentionDays,
+    signal: stop.signal,
+    observer: { pid: process.pid, runUuid }
+  }).then(({ removed, failure }) => {
     const period = `${retentionDays} ${retentionDays === 1 ? "day" : "days"}`;
     if (removed > 0) {
       stderr.write(

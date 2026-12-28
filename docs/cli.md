@@ -455,7 +455,10 @@ had. Any other error writing to either stream remains a failure.
   so the run ends as an interruption. Its envelope has nowhere to be printed
   then, and is in the archive's `result.json`. A run whose caller asked for
   hangups to be ignored goes on, workers and all: start it with
-  `nohup node <launcher> …`, or from a script that has run `trap '' HUP`. Node
+  `nohup node <launcher> …`, or from a script that has run `trap '' HUP` and
+  stays the launcher's parent. `exec node <launcher> …` in that script loses the
+  protection, and so does `bash -c "trap '' HUP; node <launcher> …"`, where bash
+  replaces itself with its last command. Node
   does not keep that request, so the launcher works it out at startup from
   what `nohup` and the shell leave to see. Where stdin is not a terminal it can
   tell only a `nohup` that bash or zsh ran directly before `node`, so

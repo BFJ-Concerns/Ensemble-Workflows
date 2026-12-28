@@ -34151,7 +34151,7 @@ var OpenCodeWorkerSession = class {
     return { runAttempt: (context) => this.#runAttempt(turn, (invocation) => invocation.runAttempt(context)) };
   }
   relax({ strip, lean }) {
-    this.#settings = { ...this.#settings, options: { ...this.#settings.options, strip: strip ?? [], lean: lean ?? false } };
+    this.#options = { ...this.#options, strip: strip ?? [], lean: lean ?? false };
   }
   /** opencode compacts a session at a request to its server, and by no command of its own. */
   compact(focus) {

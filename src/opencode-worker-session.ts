@@ -50,7 +50,7 @@ interface HeldState {
  * it closes: a subagent's turn may still be open.
  */
 export class OpenCodeWorkerSession implements EngineWorkerSession {
-  #settings: OpenCodeWorkerSessionOptions;
+  readonly #settings: OpenCodeWorkerSessionOptions;
   readonly #state: HeldState = {
     sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 },
     occupancy: { tokens: null }
@@ -71,7 +71,7 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
   }
 
   relax({ strip, lean }: Pick<EngineTurnOptions, "strip" | "lean">): void {
-    this.#settings = { ...this.#settings, options: { ...this.#settings.options, strip: strip ?? [], lean: lean ?? false } };
+    this.#options = { ...this.#options, strip: strip ?? [], lean: lean ?? false };
   }
 
   /** opencode compacts a session at a request to its server, and by no command of its own. */

@@ -13,7 +13,7 @@ const agentPath = await findOnlyFile(dataHome, "agent.json");
 const agent = await readJson(agentPath);
 const fixtureKeys = await readJson(new URL("../fixtures/run-record/v7-agent-keys.json", import.meta.url));
 
-assert.equal(agent.schema_version, 7);
+assert.equal(agent.schema_version, 8);
 assert.equal(agent.kind, "agent_record");
 assert.deepEqual(Object.keys(agent).sort(), fixtureKeys);
 

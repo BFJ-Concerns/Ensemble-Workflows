@@ -468,6 +468,8 @@ export interface ContextOccupancy {
 export interface TranscriptExtent {
   path: string;
   bytes: number;
+  /** Digest at the time of the read, to distinguish an append from a rewritten session. */
+  sha256?: string;
 }
 
 /**

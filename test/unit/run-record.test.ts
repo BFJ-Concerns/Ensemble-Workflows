@@ -11,6 +11,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { Writable } from "node:stream";
 
 import "../without-inherited-git-settings.js";
+import { documentedSchemaVersion } from "../documented-schema-versions.js";
 import { readArchiveIntegrity } from "../archive-integrity-reader.js";
 import { EngineRegistry } from "../../src/engines.js";
 import { DIGEST_RECIPE } from "../../src/canonical-document.js";
@@ -259,11 +260,11 @@ test("run record manifest and agent schemas are fixture-locked", async () => {
   for (const leaf of Object.values(rollup).flatMap((models) => Object.values(models))) {
     assert.deepEqual(Object.keys(leaf).sort(), leafKeys);
   }
-  assert.equal(manifest.schema_version, 7);
+  assert.equal(manifest.schema_version, documentedSchemaVersion("Durable run records"));
   assert.equal(manifest.kind, "run_manifest");
   assert.equal(manifest.caller_identity, "session:run-record-test");
   assert.equal(manifest.machine_fallback, null);
-  assert.equal(agent.schema_version, 7);
+  assert.equal(agent.schema_version, 8);
   assert.equal(agent.kind, "agent_record");
   assert.equal(agent.header_identity, "original_request");
   assert.deepEqual(manifest.concurrency, {
@@ -1099,7 +1100,7 @@ for (const branch of ["ensemble-workflows/example", null]) {
       worktrees: unknown;
       parse_route: string | null;
     };
-    assert.equal(agent.schema_version, 7);
+    assert.equal(agent.schema_version, 8);
     if (branch === null) {
       await assert.rejects(execFileAsync(process.execPath, [
         path.resolve("test/consumers/read-worktree-v6.mjs"), path.join(writer.archiveDir, "agents/000001/agent.json")
@@ -2177,10 +2178,9 @@ test("an interrupted worker's archive names its termination cause and why no tra
     kind: "run-interrupted",
     message: "the run ended (interrupted) while this worker's turn was in flight"
   });
-  // This is a cold read of the real writer's v3 record. No transcript
-  // survives an interruption, but the array's type remains stable and its
+  // This interrupted worker left no transcript. The array's type remains stable and its
   // sibling carries the reason a consumer needs to interpret the empty list.
-  assert.equal(interruptedAgent.schema_version, 7);
+  assert.equal(interruptedAgent.schema_version, 8);
   assert.ok(Array.isArray(interruptedAgent.transcripts));
   assert.deepEqual(interruptedAgent.transcripts, []);
   assert.equal(interruptedAgent.transcripts_unavailable, "worker-interrupted");
@@ -3068,10 +3068,18 @@ for (const engine of ["codex", "claude", "opencode", "zcode"] as const) {
         const completed = agentRecord(1, engine, null, 7);
         completed.resolvedModel = "served-model";
         completed.attempts[0]!.resolvedModel = "served-model";
+        const external = path.join(scratch, "external-claude.jsonl");
+        const opening = Buffer.from('{"text":"début"}\n');
+        if (engine === "claude") {
+          completed.session = { id: 3, turn: 1 };
+          await writeFile(external, opening);
+          completed.attempts[0]!.transcripts = [claudeCapture(external, opening)];
+        }
         await writer.recordAgent(completed);
         const completedPath = path.join(writer.archiveDir, "agents/000001/agent.json");
         const completedBytes = await readFile(completedPath);
         const running = agentRecord(2, engine, null, 0);
+        if (engine === "claude") running.session = { id: 3, turn: 2 };
         running.status = "in-progress";
         running.attempts = [];
         running.queuedMs = 0;
@@ -3096,11 +3104,10 @@ for (const engine of ["codex", "claude", "opencode", "zcode"] as const) {
           await writeFile(file, expected);
           assert.notEqual((await readManifest()).files.find((entry: { path: string }) => entry.path === relative).size, expected.length);
         } else {
-          const external = path.join(scratch, "external-claude.jsonl");
           // Preserve bytes even when death cut a UTF-8 character short.
           expected = Buffer.concat([Buffer.from('{"type":"assistant"}\n'), Buffer.from([0xe2, 0x82])]);
-          await writeFile(external, expected);
           await writer.referenceEngineTranscript(2, 1, external);
+          await writeFile(external, Buffer.concat([opening, expected]));
         }
         const manifestPath = path.join(writer.archiveDir, "manifest.json");
         const manifest = await readManifest();
@@ -3142,6 +3149,10 @@ for (const engine of ["codex", "claude", "opencode", "zcode"] as const) {
         assert.equal(abandoned.transcripts.length, 1);
         assert.equal(abandoned.transcripts[0].partial, true);
         assert.equal(abandoned.transcripts[0].attempt, 1);
+        if (engine === "claude") {
+          assert.equal(abandoned.transcripts[0].start_byte, opening.length);
+          assert.equal(abandoned.transcripts[0].session_id, "native");
+        }
         if (engine === "opencode") {
           assert.equal(abandoned.transcripts[0].source, "opencode run --format json");
           assert.match(abandoned.transcripts[0].path, /attempt-001-1-transcript\.opencode\.jsonl$/);
@@ -3334,5 +3345,89 @@ test("a transcript an engine keeps in its own file is copied in as far as the tu
     const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8")) as { files: unknown[] };
     assert.deepEqual(manifest.files.filter((file) => (file as { path: string }).path === first.transcripts[0]!.path),
       [{ path: first.transcripts[0]!.path, size: bytes, sha256: sha256(Buffer.from(turn)) }]);
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+});
+
+function claudeCapture(file: string, bytes: Buffer, partial = false) {
+  return {
+    filename: "transcript.claude.jsonl", source: "claude-session-jsonl", format: "jsonl" as const,
+    sessionId: "native", partial, content: { path: file, bytes: bytes.length, sha256: sha256(bytes) }
+  };
+}
+
+test("a held Claude retry keeps each attempt's bytes and partial flag across repeated writes and a replaced file", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "ensemble-record-retry-"));
+  try {
+    const writer = await RunRecordWriter.start({ storeDir: scratch, cwd: scratch, runUuid: "retry",
+      workflowPath: path.join(scratch, "workflow.js"), workflowSource: "return true;", args: [], cliFlags: { jsonArgs: false } });
+    const source = path.join(scratch, "session.jsonl");
+    const first = Buffer.from('{"answer":"déjà"}\n');
+    const retry = Buffer.from('{"answer":"again"}\n');
+    const together = Buffer.concat([first, retry]);
+    const record = agentRecord(1, "claude", null, 0);
+    record.session = { id: 2, turn: 1 };
+    const attempt = record.attempts[0]!;
+    attempt.status = "failed";
+    attempt.transcripts = [claudeCapture(source, first, true)];
+    record.attempts.push({ ...attempt, attempt: 2, status: "complete", transcripts: [claudeCapture(source, together)] });
+    // The first attempt can land but the next is short. A second write still
+    // carries both extents, then another attempt leaves no new bytes at all.
+    await writeFile(source, first);
+    await assert.rejects(writer.recordAgent(record), /holds .* bytes/);
+    await writeFile(source, together);
+    await writer.recordAgent(record);
+    const next = agentRecord(2, "claude", null, 0);
+    next.session = { id: 2, turn: 2 };
+    next.status = "failed";
+    next.attempts[0]!.status = "failed";
+    next.attempts[0]!.transcripts = [claudeCapture(source, together, true)];
+    await writer.recordAgent(next);
+
+    const replacement = Buffer.from('{"answer":"a new transcript longer than the first two combined"}\n');
+    await writeFile(source, replacement);
+    const last = agentRecord(3, "claude", null, 0);
+    last.session = { id: 2, turn: 3 };
+    last.attempts[0]!.transcripts = [claudeCapture(source, replacement)];
+    await writer.recordAgent(last);
+    await writer.recordAgent(record);
+    await writer.finish({ status: "complete", exitCode: 0, result: true });
+    const read = async (id: number) => {
+      const agent = JSON.parse(await readFile(path.join(writer.archiveDir, `agents/00000${id}/agent.json`), "utf8"));
+      return Promise.all(agent.transcripts.map(async (ref: { path: string; attempt: number; start_byte: number; partial: boolean }) =>
+        [ref.attempt, ref.start_byte, ref.partial, await readFile(path.join(writer.archiveDir, ref.path))]));
+    };
+    assert.deepEqual(await read(1), [[1, 0, true, first], [2, first.length, false, retry]]);
+    assert.deepEqual(await read(2), [[1, together.length, true, Buffer.alloc(0)]]);
+    assert.deepEqual(await read(3), [[1, 0, false, replacement]]);
+    assert.deepEqual((await readArchiveIntegrity(writer.archiveDir)).filesLost, []);
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+});
+
+test("a sweep of a version 7 Claude record preserves its full session snapshot", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "ensemble-legacy-claude-"));
+  try {
+    const source = path.join(scratch, "session.jsonl");
+    const native = '{"text":"first"}\n{"text":"next"}\n';
+    await writeFile(source, native);
+    const agent = JSON.stringify({
+      schema_version: 7, kind: "agent_record", id: 2, engine: "claude", session: { id: 1, turn: 2 },
+      status: "in-progress", attempts: [], transcripts: [], resolved_model: null,
+      current_attempt: { attempt: 1, started_at: "2026-12-20T12:00:00Z", target: { engine: "claude", model: null },
+        resolved_model: null, resolved_effort: null, transcript: source }
+    });
+    await writeAgentRecordBytes(scratch, "run", "000002", agent);
+    const relative = "agents/000002/agent.json";
+    await writeAttestedRunManifest(scratch, "run", {
+      schema_version: 7, status: "in-progress", owner: { pid: 999999, start_ticks: "1", host: hostname() }
+    }, [fileEntry(relative, agent)]);
+    const procDir = path.join(scratch, "proc");
+    await writeProcStat(procDir, process.pid, "1111");
+    assert.deepEqual(await reapAbandonedRuns({ namespaceDir: scratch, procDir,
+      observer: { pid: process.pid, runUuid: "next" } }), ["run"]);
+    const recovered = JSON.parse(await readFile(path.join(scratch, "run", relative), "utf8"));
+    assert.equal(recovered.schema_version, 7);
+    assert.equal(recovered.transcripts[0].partial, true);
+    assert.equal(recovered.transcripts[0].start_byte, undefined);
+    assert.equal(await readFile(path.join(scratch, "run", recovered.transcripts[0].path), "utf8"), native);
   } finally { await rm(scratch, { recursive: true, force: true }); }
 });

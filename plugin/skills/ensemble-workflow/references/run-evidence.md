@@ -164,7 +164,7 @@ what a `[run-record-expiry]` line on stderr means.
 | `result.json` | The outcome: `status`, `exit_code`, `error`, and `value`, which is the return value or the partial-result envelope |
 | `workflow.js`, `args.json` | The script as it ran, and its arguments |
 | `agents/<id>/agent.json` | One record for each worker, written at dispatch and completed as it finishes |
-| `agents/<id>/` transcripts | Each attempt's full transcript, copied in |
+| `agents/<id>/` transcripts | Each attempt's transcript, with just the newly captured bytes for a held Claude session |
 
 In `manifest.json`, to answer questions about the run as a whole:
 

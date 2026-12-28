@@ -30,7 +30,7 @@ import {
   type AgyRecordedCut,
   type AgyRecordReading
 } from "./agy-conversation-record.js";
-import { AgyConversation } from "./agy-history.js";
+import { AGY_STOP_UNCONFIRMED, AgyConversation } from "./agy-history.js";
 import { AgyModelListing } from "./agy-model-listing.js";
 import { AGY_NOTICE_FAILURE_PREFIX, AgyServerLog, agyNoticeWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import { compactionNotMade } from "./compaction.js";
@@ -429,6 +429,12 @@ class AgyWorker {
   /** Starts the server under `env` and readies its session; every rejection stops the process first. */
   static async #start(launch: AgyLaunch, settings: AgyWorkerSettings, env: NodeJS.ProcessEnv): Promise<AgyWorker> {
     const startedAt = Date.now();
+    const warn = (reason: string, sessionId?: string): void => {
+      safely(() => launch.onEvent?.({ method: "agy/sessionNotDeleted", params: { reason, sessionId: sessionId ?? null }, receivedAt: Date.now() }));
+    };
+    const beforeSession = (stop: CommandStop): void => {
+      if (stop.outcome.kind === "unconfirmed") warn(AGY_STOP_UNCONFIRMED);
+    };
     let client: AcpClient;
     try {
       client = await AcpClient.start({
@@ -440,6 +446,7 @@ class AgyWorker {
         commands: launch.commands,
         clientInfo: launch.clientInfo,
         permissionPolicy: AGY_PERMISSION_POLICY,
+        onInitialisationStop: beforeSession,
         onDecodeFailure: (failure) => launch.onEvent?.({
           method: "transport/decodeFailed",
           params: { byteLength: failure.byteLength, linePrefix: failure.linePrefix },
@@ -463,9 +470,7 @@ class AgyWorker {
     let history: AgyConversation | undefined;
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
-      history = await AgyConversation.opened(session.id, startedAt, launch.bin, settings.cwd, env, (reason, sessionId) => {
-        safely(() => launch.onEvent?.({ method: "agy/sessionNotDeleted", params: { reason, sessionId: sessionId ?? null }, receivedAt: Date.now() }));
-      });
+      history = await AgyConversation.opened(session.id, startedAt, launch.bin, settings.cwd, env, warn);
       if (settings.customisation !== undefined) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
@@ -480,7 +485,8 @@ class AgyWorker {
       });
     } catch (error) {
       const stop = await client.close();
-      await history?.close(stop.outcome);
+      if (history === undefined) beforeSession(stop);
+      else await history.close(stop.outcome);
       if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError ||
           error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;

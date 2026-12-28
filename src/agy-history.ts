@@ -20,6 +20,7 @@ export function capturedAgyTranscript(transcript: EngineTranscriptArtifact): Pro
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export const AGY_STOP_UNCONFIRMED = "Ensemble could not confirm that the worker stopped";
 const CLEAN_TIMEOUT_MS = 5_000;
 
 /**
@@ -43,7 +44,7 @@ export class AgyConversation {
   static async opened(
     id: string, startedAt: number, file: string, cwd: string, env: NodeJS.ProcessEnv, warn: (reason: string, sessionId?: string) => void
   ): Promise<AgyConversation> {
-    const unconfirmed = (sessionId?: string): void => warn("Ensemble could not confirm that the worker stopped", sessionId);
+    const unconfirmed = (sessionId?: string): void => warn(AGY_STOP_UNCONFIRMED, sessionId);
     const keep = (): AgyConversation => new AgyConversation(() => unconfirmed(),
       async () => warn("Ensemble could not confirm which conversation the worker created"));
     if (!SESSION_ID.test(id)) return keep();

@@ -21137,6 +21137,7 @@ function capturedAgyTranscript(transcript) {
   return acknowledge();
 }
 var SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+var AGY_STOP_UNCONFIRMED = "Ensemble could not confirm that the worker stopped";
 var CLEAN_TIMEOUT_MS = 5e3;
 var AgyConversation = class _AgyConversation {
   #pending = 0;
@@ -21149,7 +21150,7 @@ var AgyConversation = class _AgyConversation {
   }
   /** Only for the reply to this process's session/new. Check the file again before removing it. */
   static async opened(id, startedAt, file, cwd, env, warn) {
-    const unconfirmed = (sessionId) => warn("Ensemble could not confirm that the worker stopped", sessionId);
+    const unconfirmed = (sessionId) => warn(AGY_STOP_UNCONFIRMED, sessionId);
     const keep = () => new _AgyConversation(
       () => unconfirmed(),
       async () => warn("Ensemble could not confirm which conversation the worker created")
@@ -29228,7 +29229,11 @@ var AcpClient = class _AcpClient {
       });
       return client;
     } catch (error) {
-      await client.close();
+      const stop = await client.close();
+      try {
+        options.onInitialisationStop?.(stop);
+      } catch {
+      }
       throw error;
     }
   }
@@ -30573,6 +30578,12 @@ var AgyWorker = class _AgyWorker {
   /** Starts the server under `env` and readies its session; every rejection stops the process first. */
   static async #start(launch, settings, env) {
     const startedAt = Date.now();
+    const warn = (reason, sessionId) => {
+      safely(() => launch.onEvent?.({ method: "agy/sessionNotDeleted", params: { reason, sessionId: sessionId ?? null }, receivedAt: Date.now() }));
+    };
+    const beforeSession = (stop) => {
+      if (stop.outcome.kind === "unconfirmed") warn(AGY_STOP_UNCONFIRMED);
+    };
     let client;
     try {
       client = await AcpClient.start({
@@ -30584,6 +30595,7 @@ var AgyWorker = class _AgyWorker {
         commands: launch.commands,
         clientInfo: launch.clientInfo,
         permissionPolicy: AGY_PERMISSION_POLICY,
+        onInitialisationStop: beforeSession,
         onDecodeFailure: (failure) => launch.onEvent?.({
           method: "transport/decodeFailed",
           params: { byteLength: failure.byteLength, linePrefix: failure.linePrefix },
@@ -30606,9 +30618,7 @@ var AgyWorker = class _AgyWorker {
     let history;
     try {
       const session = await client.newSession({ cwd: settings.cwd, onUpdate: (update) => deliver(update) });
-      history = await AgyConversation.opened(session.id, startedAt, launch.bin, settings.cwd, env, (reason, sessionId) => {
-        safely(() => launch.onEvent?.({ method: "agy/sessionNotDeleted", params: { reason, sessionId: sessionId ?? null }, receivedAt: Date.now() }));
-      });
+      history = await AgyConversation.opened(session.id, startedAt, launch.bin, settings.cwd, env, warn);
       if (settings.customisation !== void 0) await confirmLoaded(client, loaded, launch.stripLoadTimeoutMs ?? STRIP_LOAD_MS);
       if (session.model !== null) launch.models.note(session.model.values);
       const effort = await applySettings(session, settings);
@@ -30623,7 +30633,8 @@ var AgyWorker = class _AgyWorker {
       });
     } catch (error) {
       const stop = await client.close();
-      await history?.close(stop.outcome);
+      if (history === void 0) beforeSession(stop);
+      else await history.close(stop.outcome);
       if (error instanceof ModelNotListedError || error instanceof InvalidAgentOptionValueError || error instanceof CapabilityStripUnsupportedError || error instanceof AgyProviderUnreachableError) throw error;
       const signInRefused = error instanceof AcpRequestError && error.code === AGY_AUTHENTICATION_REQUIRED;
       const log = new AgyServerLog(agyHome(env, settings.cwd), client.pid);

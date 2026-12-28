@@ -190,6 +190,8 @@ export interface AcpClientOptions {
   commands: CommandContainment;
   clientInfo: { name: string; version: string };
   permissionPolicy: AcpPermissionPolicy;
+  /** A failed initialize stops the process before the caller has a client to close. */
+  onInitialisationStop?: (stop: CommandStop) => void;
   onDecodeFailure?: (failure: AcpDecodeFailure) => void;
   /** The bound on every request but a prompt. */
   requestTimeoutMs?: number;
@@ -275,7 +277,12 @@ export class AcpClient {
       });
       return client;
     } catch (error) {
-      await client.close();
+      const stop = await client.close();
+      try {
+        options.onInitialisationStop?.(stop);
+      } catch {
+        // Reporting the stop must preserve the initialisation failure.
+      }
       throw error;
     }
   }

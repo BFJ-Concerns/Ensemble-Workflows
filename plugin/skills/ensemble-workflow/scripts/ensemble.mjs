@@ -31976,7 +31976,7 @@ function parseConfigContent(text) {
 }
 
 // src/opencode-compaction.ts
-function modelLimits(model) {
+function modelSizes(model) {
   const { limit } = object(model);
   if (!isObject2(limit)) return null;
   const size = (value) => typeof value === "number" && value > 0 ? value : 0;
@@ -31990,12 +31990,31 @@ function splitRoute(providerModel) {
 function joined(...instructions) {
   return instructions.filter((text) => text !== void 0).join("\n\n");
 }
-function openCode1ModelLimits(listing, providerModel) {
+var LIMITS_UNKNOWN = "opencode did not show how full it lets the model's context get by itself, which the threshold must not pass";
+var LONGEST_REPLY = 32e3;
+var INPUT_RESERVE = 2e4;
+async function openCode1ModelLimits(providerModel, env, run) {
+  const listed = await run(["models", splitRoute(providerModel).provider, "--verbose"]);
+  const sizes = "failure" in listed ? null : listedModelSizes(listed.stdout, providerModel);
+  if (sizes === null) return null;
+  const { context, output, input } = sizes;
+  if (context === 0) return { ...sizes, compactsAt: Infinity };
+  const allowed = Number(env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX);
+  const longest = Number.isInteger(allowed) && allowed > 0 ? allowed : LONGEST_REPLY;
+  const reply = Math.min(output, longest) || longest;
+  if (input === void 0) return { ...sizes, compactsAt: Math.max(0, context - reply) };
+  const configured = await run(["debug", "config"]);
+  const config = "failure" in configured ? null : parseObject(configured.stdout);
+  if (config === null) return null;
+  const { reserved } = object(config.compaction);
+  return { ...sizes, compactsAt: Math.max(0, input - (typeof reserved === "number" ? reserved : Math.min(INPUT_RESERVE, reply))) };
+}
+function listedModelSizes(listing, providerModel) {
   const lines = listing.split(/\r?\n/);
   const named = lines.findIndex((line) => line.trim() === providerModel);
   if (named === -1) return null;
   const end = lines.indexOf("}", named);
-  return end === -1 ? null : modelLimits(parseObject(lines.slice(named + 1, end + 1).join("\n")));
+  return end === -1 ? null : modelSizes(parseObject(lines.slice(named + 1, end + 1).join("\n")));
 }
 async function arrangeOpenCode1Compaction(env, providerModel, { atTokens, prompt, focus }, read) {
   const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
@@ -32004,10 +32023,9 @@ async function arrangeOpenCode1Compaction(env, providerModel, { atTokens, prompt
   let unapplied;
   if (atTokens !== void 0) {
     const limits = await read.limits();
-    if (limits === null) unapplied = { atTokens: "opencode did not list the model's own limits, among which its threshold is set" };
+    if (limits === null) unapplied = { atTokens: LIMITS_UNKNOWN };
     const { provider, model } = splitRoute(providerModel);
-    const own = limits === null ? 0 : limits.input ?? limits.context - limits.output;
-    settings = limits === null || limits.context > 0 && atTokens >= own ? { compaction: { auto: true } } : {
+    settings = limits === null || atTokens >= limits.compactsAt ? { compaction: { auto: true } } : {
       compaction: { auto: true, reserved: 0 },
       provider: { [provider]: { models: { [model]: { limit: { context: limits.context || atTokens, output: limits.output, input: atTokens } } } } }
     };
@@ -32027,6 +32045,9 @@ async function arrangeOpenCode1Compaction(env, providerModel, { atTokens, prompt
     }
   };
 }
+function unjoined(env, { atTokens, prompt, focus }, reason) {
+  return { env, unapplied: { ...atTokens === void 0 ? {} : { atTokens: reason }, ...prompt === void 0 ? {} : { prompt: reason }, ...focus === void 0 ? {} : { focus: reason } } };
+}
 function withSettings(injected, settings) {
   const agent = object(object(settings.agent).compaction);
   const prompt = typeof agent.prompt === "string" ? agent.prompt : void 0;
@@ -32037,14 +32058,33 @@ function withSettings(injected, settings) {
 var PROMPT_PLACE = "ensemble:compaction-prompt";
 var MODEL_LISTING_MS = 1e4;
 var MODEL_LISTING_POLL_MS = 100;
+var BUFFER_SHARE = 0.15;
+var LEAST_BUFFER = 16e3;
 async function openCode2ModelLimits(ask, providerModel, cwd) {
+  const sizes = await servedModelSizes(ask, providerModel, cwd);
+  if (sizes === null) return null;
+  const known = [sizes.input ?? 0, sizes.context].filter((size) => size > 0);
+  if (known.length === 0) return { ...sizes, compactsAt: Infinity };
+  const configured = await ask(configurationRequest(cwd));
+  const entries = "failure" in configured ? null : parseList(configured.stdout);
+  if (entries === null) return null;
+  const limit = Math.min(...known);
+  return { ...sizes, compactsAt: limit - openCode2Buffer(entries, limit) };
+}
+function openCode2Buffer(entries, limit) {
+  const set = entries.map((entry) => object(object(object(entry).info).compaction).buffer).findLast((buffer2) => buffer2 !== void 0);
+  const buffer = typeof set === "string" ? Math.round(limit * Number.parseFloat(set) / 100) : set;
+  if (typeof buffer === "number" && buffer < limit) return buffer;
+  return Math.max(Math.floor(limit * BUFFER_SHARE), limit >= 2 * LEAST_BUFFER ? LEAST_BUFFER : 0);
+}
+async function servedModelSizes(ask, providerModel, cwd) {
   const { provider, model } = splitRoute(providerModel);
   const request = `/api/model?${new URLSearchParams({ "location[directory]": cwd })}`;
   for (const deadline = Date.now() + MODEL_LISTING_MS; ; ) {
     const answer = await ask(request);
     if ("failure" in answer) return null;
     const listed = list(parseObject(answer.stdout)?.data).map(object).find(({ id, providerID }) => id === model && providerID === provider);
-    if (listed !== void 0) return modelLimits(listed);
+    if (listed !== void 0) return modelSizes(listed);
     if (Date.now() >= deadline) return null;
     await new Promise((resolve) => setTimeout(resolve, MODEL_LISTING_POLL_MS));
   }
@@ -32052,23 +32092,24 @@ async function openCode2ModelLimits(ask, providerModel, cwd) {
 async function arrangeOpenCode2Compaction(env, providerModel, { atTokens, prompt, focus }, read) {
   const injected = env.OPENCODE_CONFIG_CONTENT ? await read.injected() : {};
   if (injected === null) {
-    const reason = "opencode did not show the configuration in OPENCODE_CONFIG_CONTENT, which the setting has to join";
-    return { env, unapplied: { ...atTokens === void 0 ? {} : { atTokens: reason }, ...prompt === void 0 ? {} : { prompt: reason }, ...focus === void 0 ? {} : { focus: reason } } };
+    return unjoined(env, { atTokens, prompt, focus }, "opencode did not show the configuration in OPENCODE_CONFIG_CONTENT, which the setting has to join");
   }
   let settings = {};
+  let unapplied;
   if (atTokens !== void 0) {
     const limits = await read.limits();
+    if (limits === null) unapplied = { atTokens: LIMITS_UNKNOWN };
     const { provider, model } = splitRoute(providerModel);
-    const own = Math.min(...[limits?.input, limits?.context].filter((limit) => limit !== void 0 && limit > 0));
-    settings = atTokens >= own ? { compaction: { auto: true } } : {
+    settings = limits === null || atTokens >= limits.compactsAt ? { compaction: { auto: true } } : {
       compaction: { auto: true, background: false, buffer: 0 },
       providers: { [provider]: { models: { [model]: { limit: { input: atTokens } } } } }
     };
   }
   const arranged = { ...env };
+  const told = unapplied === void 0 ? {} : { unapplied };
   if (prompt === void 0 && focus === void 0) {
     arranged.OPENCODE_CONFIG_CONTENT = resolvedConfigText(overlay(injected, settings));
-    return { env: arranged };
+    return { env: arranged, ...told };
   }
   const { directory, close } = await createOpenCodePrivateDirectory();
   try {
@@ -32080,7 +32121,7 @@ async function arrangeOpenCode2Compaction(env, providerModel, { atTokens, prompt
     );
     await writeFile12(path29.join(directory, "index.js"), instructingPlugin(joined(prompt, focus), instructed), { mode: 384 });
     arranged.OPENCODE_CONFIG_CONTENT = resolvedConfigText(overlay(injected, { ...settings, plugins: [...list(injected.plugins), directory] }));
-    return { env: arranged, instructed: () => access3(instructed).then(() => true, () => false), close };
+    return { env: arranged, ...told, instructed: () => access3(instructed).then(() => true, () => false), close };
   } catch (error) {
     await close();
     throw error;
@@ -32266,10 +32307,7 @@ var OPENCODE_1 = {
   exportArguments: (sessionId) => ["export", sessionId],
   subagentSessions: openCode1SubagentSessions,
   serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
-  async modelLimits({ providerModel, run }) {
-    const listed = await run(["models", splitRoute(providerModel).provider, "--verbose"]);
-    return "failure" in listed ? null : openCode1ModelLimits(listed.stdout, providerModel);
-  },
+  modelLimits: ({ providerModel, env, run }) => openCode1ModelLimits(providerModel, env, run),
   arrangeCompaction: (env, compaction, { providerModel, run }, limits) => arrangeOpenCode1Compaction(env, providerModel, compaction, {
     limits,
     async ownPrompt() {
@@ -32441,6 +32479,7 @@ var OpenCodeCliRunner = class {
       const inquiry = {
         providerModel,
         cwd,
+        env: launch.env,
         run: (command) => answer(command, launch.env),
         converse: async (converse) => {
           const learnt = await this.#withServer(release, cwd, options, launch.env, async (ask) => ({ learnt: await converse(ask) }));

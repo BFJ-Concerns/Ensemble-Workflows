@@ -2244,7 +2244,10 @@ await builder.close();
 
   A threshold brings compaction forward. It never puts it off past the point
   the engine keeps to by itself, which is about 90% of the model's window on
-  Codex and is set by the model's own limits on Claude and opencode. On an
+  Codex and is set by the model's own limits on Claude and opencode. On
+  opencode that point keeps a reserve free: opencode's own, or the one your
+  opencode configuration sets. Where opencode does not show the limits or the
+  reserve, the threshold is not applied, and the run says so. On an
   engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the

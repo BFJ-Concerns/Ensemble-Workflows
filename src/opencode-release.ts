@@ -46,6 +46,7 @@ export interface OpenTurnHandling {
 export interface OpenCodeInquiry {
   providerModel: string;
   cwd: string;
+  env: NodeJS.ProcessEnv;
   /** Runs one opencode command there. */
   run: (args: string[]) => Promise<OpenCodeAnswer>;
   /** What `converse` learns from a private opencode server started there, or null where none answered. */
@@ -73,7 +74,7 @@ export interface OpenCodeRelease {
   readonly openTurns?: OpenTurnHandling;
   /** The command that starts a private server on this machine alone. */
   readonly serveArguments: readonly string[];
-  /** Reads the limits the model's conversations are compacted by, or null where opencode does not tell them. */
+  /** Reads what the model's conversations are compacted by, or null where opencode does not tell it. */
   modelLimits(inquiry: OpenCodeInquiry): Promise<OpenCodeModelLimits | null>;
   /** Lays compaction settings over the environment of a launch. */
   arrangeCompaction(
@@ -93,10 +94,7 @@ export const OPENCODE_1: OpenCodeRelease = {
   exportArguments: (sessionId) => ["export", sessionId],
   subagentSessions: openCode1SubagentSessions,
   serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
-  async modelLimits({ providerModel, run }) {
-    const listed = await run(["models", splitRoute(providerModel).provider, "--verbose"]);
-    return "failure" in listed ? null : openCode1ModelLimits(listed.stdout, providerModel);
-  },
+  modelLimits: ({ providerModel, env, run }) => openCode1ModelLimits(providerModel, env, run),
   arrangeCompaction: (env, compaction, { providerModel, run }, limits) => arrangeOpenCode1Compaction(env, providerModel, compaction, {
     limits,
     async ownPrompt() {

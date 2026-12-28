@@ -370,7 +370,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     if (compaction === undefined) return launch;
     try {
       const inquiry: OpenCodeInquiry = {
-        providerModel, cwd,
+        providerModel, cwd, env: launch.env,
         run: (command) => answer(command, launch.env),
         converse: async (converse) => {
           const learnt = await this.#withServer(release, cwd, options, launch.env, async (ask) => ({ learnt: await converse(ask) }));

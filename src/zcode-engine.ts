@@ -22,7 +22,7 @@ import {
 import { isZCodeUnlistedRefusal } from "./failure-classification.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
-import { subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
+import { isTokenCount, subtractUsage, tellsMoreUsage, TokenCountReader, unreadableMark } from "./usage-summary.js";
 import {
   deliverableMessage,
   taskFileDiagnostics,
@@ -46,6 +46,8 @@ import { defaultZCodeConcurrency } from "./concurrency-defaults.js";
 
 import { judgeStrip, type PreparedStrip, type StrippableCapability } from "./capability-stripping.js";
 import { ENGINE_SUPPORT } from "./engine-capabilities.js";
+import { compactionNotMade } from "./compaction.js";
+import type { CompactionGaps } from "./compaction.js";
 import type { EngineEffortReport } from "./effort-resolution.js";
 import type {
   EngineAdapter,
@@ -177,9 +179,10 @@ export function zcodeRunArguments(options: ZCodeRunOptions): string[] {
   ];
 }
 
-/** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them. */
+/** The model listing `zcode models` prints: each model's reasoning levels, in the order zcode lists them, and its context window. */
 export class ZCodeListing {
   #levels = new Map<string, readonly string[]>();
+  #windows = new Map<string, number>();
   #failures: Map<string, string>;
 
   /**
@@ -188,11 +191,12 @@ export class ZCodeListing {
    * out). Such a provider has no models here beyond those configured by name.
    */
   constructor(
-    models: readonly { provider: string; model: string; reasoningLevels: readonly string[] }[],
+    models: readonly { provider: string; model: string; reasoningLevels: readonly string[]; contextWindow?: number }[],
     failures: ReadonlyMap<string, string>
   ) {
     for (const entry of models) {
       this.#levels.set(`${entry.provider}/${entry.model}`, entry.reasoningLevels);
+      if (entry.contextWindow !== undefined) this.#windows.set(`${entry.provider}/${entry.model}`, entry.contextWindow);
     }
     this.#failures = new Map(failures);
   }
@@ -214,6 +218,11 @@ export class ZCodeListing {
   /** The reasoning levels zcode lists for the model, or undefined where it lists no such model. */
   levels(selection: ZCodeModelSelection): readonly string[] | undefined {
     return this.#levels.get(`${selection.provider}/${selection.model}`);
+  }
+
+  /** The size of the model's context window in tokens, or null where zcode lists none. */
+  contextWindow(selection: ZCodeModelSelection): number | null {
+    return this.#windows.get(`${selection.provider}/${selection.model}`) ?? null;
   }
 
   /**
@@ -249,7 +258,8 @@ export function parseZCodeListing(stdout: string): ZCodeListing | null {
           model: entry.model,
           reasoningLevels: Array.isArray(entry.reasoningLevels)
             ? entry.reasoningLevels.filter((level): level is string => typeof level === "string")
-            : []
+            : [],
+          ...(isTokenCount(entry.contextWindow) && entry.contextWindow > 0 ? { contextWindow: entry.contextWindow } : {})
         }]
       : []
   );
@@ -304,6 +314,11 @@ export class ZCodeEngineAdapter implements EngineAdapter {
   readonly concurrency: number;
   readonly capabilities = ENGINE_SUPPORT.zcode.strip;
   readonly leanStart = ENGINE_SUPPORT.zcode.lean;
+
+  readonly compactionGaps: CompactionGaps = {
+    atTokens: "zcode sets the point at which it compacts from the model's own limits, with no setting for it; watch contextTokens and call compact()",
+    prompt: "zcode writes its summaries to instructions of its own, with no setting for them; give compact() a focus instead"
+  };
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -544,6 +559,8 @@ class ZCodeWorkerSession implements EngineWorkerSession {
   /** The level the session's first model request ran at, which every later run keeps: what is known of the model's levels can change meanwhile. */
   #level: string | undefined;
   #opened = false;
+  /** How full the session's context was at its last model request, which the runs share. */
+  readonly #occupancy: SessionOccupancy = { tokens: null };
   #lost: EngineSessionLoss | null = null;
   #abort = new AbortController();
   #settlement: Promise<unknown> | null = null;
@@ -573,6 +590,49 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     };
   }
 
+  /**
+   * Runs zcode's own `/compact` on the session, bare or with what the
+   * summary should keep. zcode ends the run as a success whether or not it
+   * compacted, so its account of the summary it kept decides (zcode 0.17.1).
+   */
+  compact(focus: string | undefined): EngineInvocation {
+    return {
+      runAttempt: async (context) => {
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("zcode");
+        const resume = this.#sessionId;
+        if (resume === null || !this.#opened) return compactionNotMade("no message has reached the zcode worker, so there is no conversation to compact");
+        const message = focus === undefined ? "/compact" : `/compact ${focus.trim()}`;
+        if (!zcodeMessageFits(message)) {
+          return compactionNotMade(`the focus is too long: zcode takes it only in one command-line argument, which Linux bounds at ${MAX_ARGUMENT_BYTES} bytes`);
+        }
+        let compacted = false;
+        const result = await this.#settle(resume, untilDispatched((dispatched) => runZCodeAttempt(this.#settings, {
+          prompt: message,
+          taskFile: null,
+          resume,
+          level: this.#level,
+          signal: this.#abort.signal,
+          context: {
+            ...context,
+            onCompacted: (compaction) => {
+              compacted = true;
+              context.onCompacted?.(compaction);
+            }
+          },
+          occupancy: this.#occupancy,
+          dispatched
+        })));
+        const { attemptFailure } = result;
+        // zcode's own words stand where a model's would.
+        const silent = { ...result, text: "", deltaText: "" };
+        if (compacted || (attemptFailure !== undefined && attemptFailure.kind !== "zcode-no-model-request")) return silent;
+        const account = attemptFailure?.message ?? `zcode ended the run without compacting the session${result.text === "" ? "" : `: ${result.text}`}`;
+        return { ...silent, attemptFailure: compactionNotMade(account).attemptFailure! };
+      }
+    };
+  }
+
   async #runTurnAttempt(
     prompt: string, schema: JsonSchema | undefined, context: EngineAttemptContext,
     turnDelivered: boolean, onPromptDelivered: (level: string) => void
@@ -582,7 +642,7 @@ class ZCodeWorkerSession implements EngineWorkerSession {
     const resume = this.#sessionId ?? undefined;
     const failure = context.previousFailure === undefined ? undefined : carriedFailure(context.previousFailure);
     const opening = !this.#opened || resume === undefined;
-    const settlement = untilDispatched(async (dispatched) => {
+    return this.#settle(resume, untilDispatched(async (dispatched) => {
       const sent: DeliverableMessage = !opening && turnDelivered && failure !== undefined
         ? { message: inSessionCorrection(failure), taskFile: null }
         : await zcodeMessage(prompt, (task) => {
@@ -598,10 +658,15 @@ class ZCodeWorkerSession implements EngineWorkerSession {
         level: this.#level,
         signal: this.#abort.signal,
         context,
+        occupancy: this.#occupancy,
         dispatched,
         onPromptDelivered
       });
-    });
+    }));
+  }
+
+  /** Follows one run on the session to its end, and learns from it which session that is and whether zcode still has it. */
+  async #settle(resume: string | undefined, settlement: Promise<ZCodeAttemptOutcome>): Promise<EngineAttemptResult> {
     this.#settlement = settlement;
     try {
       const { result, sessionId, sessionMissing } = await settlement;
@@ -699,6 +764,11 @@ export function assertZCodePromptFits(prompt: string, schema: JsonSchema | undef
   );
 }
 
+/** How many tokens a session's context held at its last model request; null where that is not known. */
+interface SessionOccupancy {
+  tokens: number | null;
+}
+
 interface ZCodeAttemptRequest {
   prompt: string;
   /** The file the turn's task went to, where it was too long for the argument. */
@@ -708,6 +778,8 @@ interface ZCodeAttemptRequest {
   level?: string | undefined;
   signal: AbortSignal;
   context: EngineAttemptContext;
+  /** What a held session's runs share of how full its context is. */
+  occupancy?: SessionOccupancy;
   /** Told as the attempt's first run starts. */
   dispatched: () => void;
   /** Told the run's reasoning level as a model first gets the prompt. */
@@ -811,7 +883,7 @@ async function runZCodeTurn(
   if (request.signal.aborted) throw new EngineShutdownError("zcode");
   const requested = requestedReasoningLevel(options) ?? request.level;
   const launch = async (reasoningLevel: string, earlier?: { stream: ZCodeStream; durationMs: number }) => {
-    const stream = new ZCodeStream(settings, context, () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
+    const stream = new ZCodeStream(settings, context, request.occupancy ?? { tokens: null }, listing.contextWindow(selection), () => request.onPromptDelivered?.(reasoningLevel), earlier?.stream);
     const run = await settings.runner.run({
       prompt: request.prompt,
       cwd: settings.cwd,
@@ -923,6 +995,9 @@ class ZCodeStream {
   readonly startedAt: number;
   #settings: ZCodeTurnSettings;
   #context: EngineAttemptContext;
+  readonly #occupancy: SessionOccupancy;
+  /** The size of the dispatched model's context window, or null where zcode lists none. */
+  #contextWindow: number | null;
   #onPromptDelivered: (() => void) | undefined;
   /** Events of the attempt's earlier runs, which its transcript keeps before this run's. */
   #earlierEvents: readonly unknown[];
@@ -936,6 +1011,8 @@ class ZCodeStream {
   /** What a `UserPromptSubmit` hook that blocked the prompt gave as its reason. */
   #blockReason: string | null = null;
   #firstTextAt: number | null = null;
+  /** The compactions already told of, by zcode's ids for them. */
+  readonly #boundaries = new Set<string>();
   /** Each completed request's usage, by its id. */
   #requests = new Map<string, TokenUsageBreakdown>();
   /** The run's own usage, from its closing result. */
@@ -954,10 +1031,13 @@ class ZCodeStream {
 
   /** `earlier` is the stream of a run the same attempt made before this one. */
   constructor(
-    settings: ZCodeTurnSettings, context: EngineAttemptContext, onPromptDelivered: (() => void) | undefined, earlier?: ZCodeStream
+    settings: ZCodeTurnSettings, context: EngineAttemptContext, occupancy: SessionOccupancy, contextWindow: number | null,
+    onPromptDelivered: (() => void) | undefined, earlier?: ZCodeStream
   ) {
     this.#settings = settings;
     this.#context = context;
+    this.#occupancy = occupancy;
+    this.#contextWindow = contextWindow;
     this.#onPromptDelivered = onPromptDelivered;
     this.startedAt = earlier?.startedAt ?? Date.now();
     this.#earlierEvents = earlier === undefined ? [] : earlier.#allEvents();
@@ -1013,10 +1093,26 @@ class ZCodeStream {
     } else if (event.type === "session.updated" && payload.querySource === "main_turn" && typeof payload.stopReason === "string") {
       this.#lastReplyFinish = payload.stopReason;
     } else if (event.type === "session.updated" && typeof payload.requestId === "string" && typeof payload.providerId === "string") {
-      this.#request(payload);
+      this.#request(payload, event.sessionId);
+    } else if (event.type === "session.updated" && typeof payload.boundaryId === "string" && event.sessionId === this.#turnSession) {
+      this.#compacted(payload.boundaryId);
     } else if (event.type === "session.updated" && payload.hookEventName === "UserPromptSubmit" && payload.outcome === "blocked") {
       this.#blockReason = stringOrNull(payload.blockReason) ?? "no reason given";
     }
+  }
+
+  /**
+   * The session kept a summary in place of what came before, which more than
+   * one event tells of. zcode's own counts of the two are estimates that
+   * leave out the system prompt, so the last request measures the old
+   * context, and the next one the new.
+   */
+  #compacted(boundaryId: string): void {
+    if (this.#boundaries.has(boundaryId)) return;
+    this.#boundaries.add(boundaryId);
+    const tokensBefore = this.#occupancy.tokens;
+    this.#occupancy.tokens = null;
+    observe(() => this.#context.onCompacted?.({ nativeSession: this.#sessionId, tokensBefore, tokensAfter: null }));
   }
 
   /**
@@ -1026,7 +1122,7 @@ class ZCodeStream {
    * the prompt: a run killed there leaves a session that never saw it, and one
    * a hook blocks still ends `finished` (zcode 0.17.1).
    */
-  #request(payload: Record<string, unknown>): void {
+  #request(payload: Record<string, unknown>, sessionId: unknown): void {
     this.#onPromptDelivered?.();
     this.#modelAsked = true;
     const model = typeof payload.modelId === "string" ? `${payload.providerId as string}/${payload.modelId}` : null;
@@ -1047,6 +1143,11 @@ class ZCodeStream {
     const usage = usageBreakdown(payload.usage);
     if (!tellsMoreUsage(usage, this.#requests.get(requestId) ?? null)) return;
     this.#requests.set(requestId, usage);
+    // Only the worker's own turn measures its context: a subagent's request, a title's or a compaction's holds something else.
+    if (sessionId === this.#turnSession && (payload.querySource ?? "main_turn") === "main_turn" && usage.unreadable === undefined && usage.totalTokens > 0) {
+      this.#occupancy.tokens = usage.totalTokens;
+      observe(() => this.#context.onContext?.({ tokens: usage.totalTokens, window: this.#contextWindow }));
+    }
     this.#report();
   }
 

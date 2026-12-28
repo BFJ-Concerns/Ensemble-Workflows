@@ -1261,8 +1261,8 @@ test("Codex agents pass only turn options that remain configurable", async () =>
   assert.deepEqual(transport.openedThreads, [{ cwd: "/fake/repo", standingInstructions: WORKER_STANDING_INSTRUCTIONS }]);
   // The liveness callback is runtime plumbing on every turn; the remaining
   // options are the configurable surface this test pins.
-  const { onFirstOutput, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
-  assert.ok(onOutput && onIdentity && onUsage);
+  const { onFirstOutput, onOutput, onIdentity, onUsage, onContext, ...turnOptions } = transport.turns[0]?.options ?? {};
+  assert.ok(onOutput && onIdentity && onUsage && onContext);
   assert.equal(typeof onFirstOutput, "function");
   assert.deepEqual(turnOptions, { timeoutMs: 1_000 });
 });
@@ -1317,8 +1317,8 @@ test("worktree isolation uses the isolated cwd and records the finished worktree
       standingInstructions: WORKER_STANDING_INSTRUCTIONS
     }
   ]);
-  const { onFirstOutput, onTranscriptEvent, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
-  assert.ok(onOutput && onIdentity && onUsage);
+  const { onFirstOutput, onTranscriptEvent, onOutput, onIdentity, onUsage, onContext, ...turnOptions } = transport.turns[0]?.options ?? {};
+  assert.ok(onOutput && onIdentity && onUsage && onContext);
   assert.equal(typeof onFirstOutput, "function");
   assert.equal(typeof onTranscriptEvent, "function");
   assert.deepEqual(turnOptions, { timeoutMs: 1_000 });

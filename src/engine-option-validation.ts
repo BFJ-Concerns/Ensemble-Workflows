@@ -13,6 +13,7 @@ import { CANONICAL_EFFORT_DOMAIN, isCanonicalEffort } from "./effort-resolution.
 import { defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { parseZCodeModel } from "./zcode-model.js";
 
+import type { CompactionSettings } from "./compaction.js";
 import type { OpenCodeModelRegistry, OpenCodeModelRegistryEntry } from "./opencode-model-registry.js";
 import type { AgentOptions, EngineName, FallbackTarget, LiteralWorkerSessionOptions } from "./types.js";
 
@@ -201,6 +202,7 @@ const WORKER_SESSION_OPTION_KEYS = Object.keys({
   strip: true,
   lean: true,
   stalenessMark: true,
+  compaction: true,
   identity: true
 } satisfies Record<keyof LiteralWorkerSessionOptions, true>);
 const WORKER_SESSION_OPTION_KEY_SET = new Set<string>(WORKER_SESSION_OPTION_KEYS);
@@ -240,7 +242,34 @@ export function assertValidWorkerSessionOptions(options: object): void {
   if (values.strip !== undefined) {
     assertValidStripOption(values.strip);
   }
+  assertValidCompactionOption(values.compaction);
   assertValidFallbackOption(values.fallback);
+}
+
+const COMPACTION_SETTING_KEYS = Object.keys({ atTokens: true, prompt: true } satisfies Record<keyof CompactionSettings, true>);
+
+function assertValidCompactionOption(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new InvalidAgentOptionValueError("compaction", value, "an object of { atTokens?, prompt? }");
+  }
+  for (const key of Object.keys(value)) {
+    if (!COMPACTION_SETTING_KEYS.includes(key)) throw new UnrecognisedAgentOptionError(`compaction.${key}`, COMPACTION_SETTING_KEYS);
+  }
+  const { atTokens, prompt } = value as Record<string, unknown>;
+  if (atTokens !== undefined && !(Number.isSafeInteger(atTokens) && (atTokens as number) > 0)) {
+    throw new InvalidAgentOptionValueError("compaction.atTokens", atTokens, "a positive whole number of tokens");
+  }
+  if (prompt !== undefined && (typeof prompt !== "string" || prompt.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("compaction.prompt", prompt, "a non-empty string");
+  }
+}
+
+/** What one compaction should keep: words for the engine, or nothing. */
+export function assertValidCompactionFocus(focus: unknown): asserts focus is string | undefined {
+  if (focus !== undefined && (typeof focus !== "string" || focus.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("focus", focus, "a non-empty string saying what the summary should keep");
+  }
 }
 
 /**

@@ -1425,6 +1425,8 @@ function agentRecord(
     prompt: "fixture prompt",
     options: { timeoutMs: null, maxAttempts: 3 },
     session: null,
+    compaction: null,
+    context: null,
     model,
     effort: null,
     fallback: null,

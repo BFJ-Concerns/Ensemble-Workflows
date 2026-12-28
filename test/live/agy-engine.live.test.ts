@@ -51,6 +51,36 @@ test("a held agy worker answers on the named model and level, remembers its firs
   }
 });
 
+// The strip is there because agy checks no skills for a compaction, and the
+// worker's guard must not take that for a turn that escaped it.
+test("a held agy worker, stripped of skills, is compacted bare and with a focus, and still knows what it was told", { skip, timeout: 300_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
+  let passed = false;
+  t.after(() => removeTestDirectory(dir, !passed));
+  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 1, workerEnvironment: machineWorkerEnvironment() });
+  t.after(() => runtime.close());
+  const explain = explainMissingCredentials(runtime);
+  const session = runtime.createWorkerSession({ engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills"] });
+  t.after(() => session.close());
+  const failure = () => JSON.stringify(runtime.lastAgentRecord()?.attempts.at(-1)?.failure);
+
+  try {
+    assert.equal(typeof await session.send("Remember the word 'cobalt'. Reply with the single word: ready. Use no tools."), "string", failure());
+    const opening = session.contextTokens;
+    assert.ok(opening !== null && opening > 0 && session.contextWindow! > opening, "agy tells how full the context is, and its window");
+    assert.equal(await session.compact(), true, failure());
+    assert.equal(session.contextTokens, null, "agy does not say what a bare compaction left");
+    assert.match(String(await session.send("Which word did I ask you to remember? Reply with it alone. Use no tools.")), /cobalt/i, failure());
+    assert.equal(await session.compact("the word to remember"), true, failure());
+    t.diagnostic(JSON.stringify({ opening, afterFocus: session.contextTokens, window: session.contextWindow }));
+    assert.ok(session.contextTokens! > 0, "with a focus it does");
+    assert.match(String(await session.send("Which word did I ask you to remember? Reply with it alone. Use no tools.")), /cobalt/i, failure());
+    passed = true;
+  } catch (error) {
+    throw explain(error);
+  }
+});
+
 // On a machine whose sign-in is in the desktop's keyring this fails unless agy
 // is started again as from a local session; on one that keeps it in agy's file
 // it shows that a run over SSH still finds it there.

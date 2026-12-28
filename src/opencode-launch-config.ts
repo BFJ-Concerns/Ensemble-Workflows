@@ -255,7 +255,7 @@ function verifyStrips(config: JsonObject, strip: readonly StrippableCapability[]
 }
 
 /** Preserve JSONC strings while removing comments and trailing commas. */
-function parseConfigContent(text: string): JsonObject | null {
+export function parseConfigContent(text: string): JsonObject | null {
   const string = /"(?:[^"\\]|\\.)*"/g.source;
   const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
   const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted?: string) => quoted ?? "");

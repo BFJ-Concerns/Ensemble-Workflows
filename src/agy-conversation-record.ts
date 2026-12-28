@@ -33,10 +33,13 @@ export interface AgyRecordedCut {
   record: string;
 }
 
-/** agy's own directory for an agy whose environment is `env`, started in `cwd`: a relative `HOME` names it from there. */
+/** A relative HOME names a directory from the worker's cwd. */
+export function agyUserHome(env: NodeJS.ProcessEnv, cwd: string): string {
+  return env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
+}
+
 export function agyHome(env: NodeJS.ProcessEnv, cwd: string): string {
-  const home = env.HOME !== undefined && env.HOME.length > 0 ? path.resolve(cwd, env.HOME) : homedir();
-  return path.join(home, ".gemini", "antigravity-cli");
+  return path.join(agyUserHome(env, cwd), ".gemini", "antigravity-cli");
 }
 
 /** The record of the session `sessionId`, which agy keeps under its home. */
@@ -89,6 +92,8 @@ export interface AgyRecordReading {
   received: boolean;
   /** The last message a model gave among those steps, or null. A notice of agy's own is not one. */
   modelMessage: string | null;
+  /** Whether agy compacted the conversation among those steps: it leaves a `CHECKPOINT` step holding the summary (agy 1.6.4). */
+  compacted: boolean;
 }
 
 /**
@@ -106,7 +111,7 @@ export async function readAgyConversationRecord(record: string, judged: number, 
   try {
     text = await readFile(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, received: false, modelMessage: null };
+    return { steps: judged, cut: null, received: false, modelMessage: null, compacted: false };
   }
   // A line still being written is left for the next read.
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
@@ -114,6 +119,7 @@ export async function readAgyConversationRecord(record: string, judged: number, 
   let cut: AgyRecordedCut | null = null;
   let copies = 0;
   let modelMessage: string | null = null;
+  let compacted = false;
   for (const [index, line] of lines.entries()) {
     if (index < judged && sent === null) continue;
     let step: unknown;
@@ -124,6 +130,7 @@ export async function readAgyConversationRecord(record: string, judged: number, 
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step as { type?: unknown; content?: unknown };
+    if (type === "CHECKPOINT" && index >= judged) compacted = true;
     if (typeof content !== "string") continue;
     if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
     if (index < judged) continue;
@@ -132,7 +139,7 @@ export async function readAgyConversationRecord(record: string, judged: number, 
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, compacted };
 }
 
 /** One model response in agy's record of a conversation. */

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { parseTranscriptText } from "../../src/claude-transcript.js";
+import { readClaudeCallTranscript, type ClaudeTranscriptReference } from "./claude-transcript-path.js";
 import { findOnlyFile } from "../integration/estate-process.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
@@ -38,7 +39,7 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
     const files = (await readdir(archive, { recursive: true })).filter(file => path.basename(file) === "agent.json");
     const records = await Promise.all(files.map(async file => JSON.parse(await readFile(path.join(archive, file), "utf8")) as {
       status: string; validated_output: unknown; session: { id: number; turn: number };
-      attempts: Array<{ failure: unknown }>; transcripts: Array<{ path: string; session_id: string }>
+      attempts: Array<{ failure: unknown }>; transcripts: Array<ClaudeTranscriptReference & { session_id: string }>
     }));
     records.sort((a, b) => a.session.turn - b.session.turn);
     assert.equal(records.length, 2);
@@ -54,7 +55,9 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
     assert.deepEqual(JSON.parse(result.stdout), { first: records[0]?.validated_output, followUp: records[1]?.validated_output });
     const reference = records[1]?.transcripts[0];
     assert.ok(reference);
-    const entries = parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8"));
+    const conversation = Buffer.concat(await Promise.all(records.map(record =>
+      readClaudeCallTranscript(archive, record.transcripts))));
+    const entries = parseTranscriptText(conversation.toString("utf8"));
     const inputs = entries.filter(entry => entry.type === "user" && typeof entry.message?.content === "string");
     assert.equal(inputs.length, 2, "no bootstrap, retry or extra turn may be submitted");
     const sent = inputs[1]?.message?.content as string;

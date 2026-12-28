@@ -214,8 +214,6 @@ export interface EngineEffortReport {
 export interface EffortDispatch {
   /** The canonical level the call, its `defaults`, or its fallback-chain entry asked for. */
   requested: CanonicalEffort;
-  /** Whether `requested` is the call's own level, taken by a fallback-chain entry that names none. */
-  inherited: boolean;
   engine: EngineName;
   /** The model as the dispatch names it — the name `engine:model` keys are spelt with — or undefined where it pins none. */
   model: string | undefined;
@@ -282,10 +280,9 @@ export interface EffortResolution {
  * on first use, so a fallback entry's engine is asked only when the chain
  * reaches it.
  *
- * Resolves null where the level is inherited, the engine knows the model
- * and names no level for it, and no bound applies: the call chose that level
- * for another model and this one has none to clamp it to, so the entry runs
- * at its model's default.
+ * Resolves null where the engine knows the model and names no level for it,
+ * and no bound applies: there is nothing to clamp the level to, so the
+ * worker runs at its model's default.
  *
  * Rejects with `EffortBoundsUnservedError` where the bounds admit no level
  * the model serves: the dispatch is refused before its worker spawns.
@@ -344,7 +341,7 @@ function settleEffort(target: EffortTarget, report: EngineEffortReport | null): 
   const upper = bounds.ceiling === null ? CANONICAL_EFFORT_DOMAIN.length - 1 : effortRank(bounds.ceiling.level);
   const bounded = Math.min(upper, Math.max(lower, effortRank(target.requested)));
   const known = servedLevels(target, report);
-  if (known === null && report !== null && target.inherited && bounds.floor === null && bounds.ceiling === null) return null;
+  if (known === null && report !== null && bounds.floor === null && bounds.ceiling === null) return null;
   const levels = known?.levels;
   const candidates = CANONICAL_EFFORT_DOMAIN.filter((level) => {
     const rank = effortRank(level);

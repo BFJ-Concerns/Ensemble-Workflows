@@ -1,4 +1,9 @@
-import { prepareOpenCode2Launch } from "./opencode-2-launch-config.js";
+import {
+  arrangeOpenCode1Compaction, arrangeOpenCode2Compaction, openCode1ModelLimits, openCode2ModelLimits, splitRoute,
+  type ArrangedCompaction, type OpenCodeAsk, type OpenCodeCompaction, type OpenCodeModelLimits
+} from "./opencode-compaction.js";
+import { prepareOpenCode2Launch, readInjectedConfig } from "./opencode-2-launch-config.js";
+import { parseObject } from "./opencode-json.js";
 import {
   prepareOpenCode1Launch, type OpenCodeAnswer, type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
@@ -37,6 +42,17 @@ export interface OpenTurnHandling {
   deleteArguments(sessionId: string): string[];
 }
 
+/** How a release is asked about the environment one launch gives it. */
+export interface OpenCodeInquiry {
+  providerModel: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Runs one opencode command there. */
+  run: (args: string[]) => Promise<OpenCodeAnswer>;
+  /** What `converse` learns from a private opencode server started there, or null where none answered. */
+  converse: <T>(converse: (ask: OpenCodeAsk) => Promise<T>) => Promise<T | null>;
+}
+
 /** How one major release of the opencode CLI is driven. */
 export interface OpenCodeRelease {
   /**
@@ -56,6 +72,16 @@ export interface OpenCodeRelease {
   subagentSessions(sessionId: string, get: (request: string) => Promise<OpenCodeAnswer>): Promise<SubagentSessions>;
   /** For a release that takes a turn left open up again; absent, a stopped turn stays stopped. */
   readonly openTurns?: OpenTurnHandling;
+  /** The command that starts a private server on this machine alone. */
+  readonly serveArguments: readonly string[];
+  /** Reads what the model's conversations are compacted by, or null where opencode does not tell it. */
+  modelLimits(inquiry: OpenCodeInquiry): Promise<OpenCodeModelLimits | null>;
+  /** Lays compaction settings over the environment of a launch. */
+  arrangeCompaction(
+    env: NodeJS.ProcessEnv, compaction: OpenCodeCompaction, inquiry: OpenCodeInquiry, limits: () => Promise<OpenCodeModelLimits | null>
+  ): Promise<ArrangedCompaction>;
+  /** Has a private server compact the session, and waits until it has. Resolves to what prevented it, or null. */
+  compactSession(sessionId: string, providerModel: string, ask: OpenCodeAsk): Promise<string | null>;
   /** Arranges the worker's stripped or lean configuration. */
   prepareLaunch(request: OpenCodeLaunchRequest): Promise<OpenCodeLaunchConfig>;
 }
@@ -67,6 +93,21 @@ export const OPENCODE_1: OpenCodeRelease = {
   ],
   exportArguments: (sessionId) => ["export", sessionId],
   subagentSessions: openCode1SubagentSessions,
+  serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"],
+  modelLimits: ({ providerModel, env, run }) => openCode1ModelLimits(providerModel, env, run),
+  arrangeCompaction: (env, compaction, { providerModel, run }, limits) => arrangeOpenCode1Compaction(env, providerModel, compaction, {
+    limits,
+    async ownPrompt() {
+      const agent = await run(["debug", "agent", "compaction"]);
+      const prompt = "failure" in agent ? undefined : parseObject(agent.stdout)?.prompt;
+      return typeof prompt === "string" ? prompt : undefined;
+    }
+  }),
+  async compactSession(sessionId, providerModel, ask) {
+    const { provider, model } = splitRoute(providerModel);
+    const answer = await ask(`/session/${sessionId}/summarize`, { body: { providerID: provider, modelID: model } });
+    return "failure" in answer ? answer.failure : null;
+  },
   prepareLaunch: prepareOpenCode1Launch
 };
 
@@ -82,9 +123,21 @@ export const OPENCODE_2: OpenCodeRelease = {
   openingArguments: ["--standalone", "session", "list"],
   runArguments: ({ providerModel, variant, sessionId }) => [
     "run", "--standalone", "--auto", "--format", "json",
-    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`, ...sessionArguments(sessionId)
+    "--model", variant === undefined ? providerModel : `${providerModel}#${variant}`,
+    ...(sessionId === undefined ? ["--archived"] : []), ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],
+  serveArguments: ["serve", "--hostname", "127.0.0.1", "--port", "0"],
+  modelLimits: ({ providerModel, cwd, converse }) => converse((ask) => openCode2ModelLimits(ask, providerModel, cwd)),
+  arrangeCompaction: (env, compaction, { providerModel, cwd, run }, limits) =>
+    arrangeOpenCode2Compaction(env, providerModel, compaction, { limits, injected: () => readInjectedConfig(cwd, run) }),
+  async compactSession(sessionId, _providerModel, ask) {
+    // The request only queues the compaction, which runs at once in a session at rest.
+    const queued = await ask(`/api/session/${sessionId}/compact`, { body: {} });
+    if ("failure" in queued) return queued.failure;
+    const settled = await ask(`/api/experimental/session/${sessionId}/wait`, { body: {} });
+    return "failure" in settled ? settled.failure : null;
+  },
   apiArguments: (request) => ["--standalone", "api", "get", request],
   readPassedOver,
   subagentSessions: openCode2SubagentSessions,

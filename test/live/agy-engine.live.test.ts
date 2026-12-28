@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { removeTestDirectory } from "../failure-evidence.js";
 import { resolveAmbientSettings } from "../../src/ambient-settings.js";
-import { CapabilityStripUnsupportedError } from "../../src/errors.js";
+import type { RuntimeAgentRecord } from "../../src/run-record.js";
 import { createRuntime } from "../../src/index.js";
 import { liveAgyModel } from "./live-models.js";
 import { explainMissingCredentials } from "./worker-credentials.js";
@@ -51,6 +51,36 @@ test("a held agy worker answers on the named model and level, remembers its firs
   }
 });
 
+// The strip is there because agy checks no skills for a compaction, and the
+// worker's guard must not take that for a turn that escaped it.
+test("a held agy worker, stripped of skills, is compacted bare and with a focus, and still knows what it was told", { skip, timeout: 300_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
+  let passed = false;
+  t.after(() => removeTestDirectory(dir, !passed));
+  const runtime = await createRuntime({ cwd: dir, defaultMaxAttempts: 1, workerEnvironment: machineWorkerEnvironment() });
+  t.after(() => runtime.close());
+  const explain = explainMissingCredentials(runtime);
+  const session = runtime.createWorkerSession({ engine: "agy", model: liveAgyModel!, effort: "low", strip: ["skills"] });
+  t.after(() => session.close());
+  const failure = () => JSON.stringify(runtime.lastAgentRecord()?.attempts.at(-1)?.failure);
+
+  try {
+    assert.equal(typeof await session.send("Remember the word 'cobalt'. Reply with the single word: ready. Use no tools."), "string", failure());
+    const opening = session.contextTokens;
+    assert.ok(opening !== null && opening > 0 && session.contextWindow! > opening, "agy tells how full the context is, and its window");
+    assert.equal(await session.compact(), true, failure());
+    assert.equal(session.contextTokens, null, "agy does not say what a bare compaction left");
+    assert.match(String(await session.send("Which word did I ask you to remember? Reply with it alone. Use no tools.")), /cobalt/i, failure());
+    assert.equal(await session.compact("the word to remember"), true, failure());
+    t.diagnostic(JSON.stringify({ opening, afterFocus: session.contextTokens, window: session.contextWindow }));
+    assert.ok(session.contextTokens! > 0, "with a focus it does");
+    assert.match(String(await session.send("Which word did I ask you to remember? Reply with it alone. Use no tools.")), /cobalt/i, failure());
+    passed = true;
+  } catch (error) {
+    throw explain(error);
+  }
+});
+
 // On a machine whose sign-in is in the desktop's keyring this fails unless agy
 // is started again as from a local session; on one that keeps it in agy's file
 // it shows that a run over SSH still finds it there.
@@ -73,19 +103,20 @@ test("an agy worker started over SSH finds the machine's sign-in", { skip, timeo
 });
 
 /**
- * The skills a refused strip names, where every one is in a place agy's
- * exclusions do not reach; null for any other failure. Refusing then is what
- * Ensemble promises, so it shows no fault, and nothing of the strip either.
+ * The skills an unhonoured strip names, where every one is in a place agy's
+ * exclusions do not reach; null for any other reason. Running without the
+ * strip then is what Ensemble promises, so it shows no fault, and nothing of
+ * the strip either.
  */
-function skillsNoStripCanHide(error: unknown): string | null {
-  if (!(error instanceof CapabilityStripUnsupportedError)) return null;
-  const listed = /^agy still lists (.+): its exclusions/.exec(error.detail)?.[1];
+function skillsNoStripCanHide(record: RuntimeAgentRecord | null): string | null {
+  const reason = record?.unhonouredOptions?.find(({ option }) => option === "strip")?.reason;
+  const listed = /^agy still lists (.+): its exclusions/.exec(reason ?? "")?.[1];
   const outOfReach = /\/\.gemini\/(?:antigravity-cli\/skills|skills|(?:.+\/)?plugins\/.+)\//;
   return listed?.split(", ").every((directory) => outOfReach.test(directory)) === true ? listed : null;
 }
 
 // One turn each, whose reply is not read: the preparation confirms the surface
-// on what agy sends a model, and refuses the call where agy no longer honours it.
+// on what agy sends a model, and the record claims no strip agy no longer honours.
 for (const strip of [["agents"], ["skills", "agents"]] as const) {
   test(`agy delivers a strip of ${strip.join(" and ")} to a worker that answers`, { skip, timeout: 120_000 }, async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), "ensemble-agy-live-"));
@@ -99,14 +130,18 @@ for (const strip of [["agents"], ["skills", "agents"]] as const) {
         engine: "agy", model: liveAgyModel!, effort: "low", strip: [...strip]
       });
       assert.equal(typeof answer, "string");
-      const enforcement = runtime.lastAgentRecord()?.strip?.enforcement;
-      for (const capability of strip) assert.equal(enforcement?.[capability]?.route, "config", capability);
+      const record = runtime.lastAgentRecord();
+      const unhideable = skillsNoStripCanHide(record);
+      if (unhideable !== null) {
+        t.skip(`this machine's agy has skills no strip can hide, so the worker ran without the strip as documented: ${unhideable}`);
+      } else {
+        for (const capability of strip) {
+          assert.equal(record?.strip?.enforcement[capability]?.route, "config", `${capability}: ${JSON.stringify(record?.unhonouredOptions)}`);
+        }
+      }
       passed = true;
     } catch (error) {
-      const unhideable = skillsNoStripCanHide(error);
-      if (unhideable === null) throw explain(error);
-      passed = true;
-      t.skip(`this machine's agy has skills no strip can hide, so the worker was refused as documented: ${unhideable}`);
+      throw explain(error);
     }
   });
 }

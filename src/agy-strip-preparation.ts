@@ -30,6 +30,8 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 /** A private directory agy loads beside the operator's own configuration (`--add-dir`), holding what a strip needs. */
 export interface AgyCustomisation {
   directory: string;
+  /** What loading it strips. */
+  strip: readonly StrippableCapability[];
   /** The agent definition the worker runs as (`--agent`); null leaves agy's default agent. */
   agent: string | null;
   /**
@@ -394,13 +396,13 @@ export interface AgyStripPreparerOptions {
  *   model to read, so a `skills.json` excludes each one by its directory
  *   name. agy's exclusions take exact names only, and do not reach skills in
  *   its CLI's own directory or in plugins: a preparation that finds any still
- *   listed refuses the worker.
+ *   listed reports the strip as not holding.
  *
  * Each strip is confirmed on what agy sends a model before any worker
  * starts. The dispatches of one working directory and strip set share its
  * directory, and each confirms a `skills` strip again. agy can only exclude
  * a skill that exists, so the directory also carries a hook that puts every
- * turn agy starts to the worker's `AgyStripGuard`; a preparation refuses
+ * turn agy starts to the worker's `AgyStripGuard`; a preparation fails
  * where agy does not stop a turn as the hook tells it to. Exclusions are
  * only ever added, so workers sharing them cannot undo each other's.
  *
@@ -464,7 +466,7 @@ export class AgyStripPreparer {
   async #make(requested: readonly StrippableCapability[], cwd: string): Promise<AgyStrip> {
     const strip: AgyStrip = {
       requested, cwd,
-      customisation: await this.#write(requested.includes("agents"), requested.includes("skills")),
+      customisation: await this.#write(requested),
       excludedSkills: requested.includes("skills") ? new Set() : null
     };
     await Promise.all([this.#confirm(strip).then(throwRefusal), ...(strip.excludedSkills === null ? [] : [this.#proveStop(strip)])]);
@@ -548,7 +550,9 @@ export class AgyStripPreparer {
     for (const name of found) excluded.add(name);
   }
 
-  async #write(withoutAgents: boolean, withoutSkills: boolean): Promise<AgyCustomisation> {
+  async #write(strip: readonly StrippableCapability[]): Promise<AgyCustomisation> {
+    const withoutAgents = strip.includes("agents");
+    const withoutSkills = strip.includes("skills");
     const directory = await mkdtemp(path.join(tmpdir(), "ensemble-agy-strip-"));
     this.#directories.push(directory);
     const name = `ensemble-${randomUUID().slice(0, 8)}`;
@@ -576,7 +580,7 @@ export class AgyStripPreparer {
     await seal(directory);
     // Exclusions are written here as skills are found.
     if (withoutSkills) await chmod(root, 0o700);
-    return { directory, agent: withoutAgents ? name : null, marker };
+    return { directory, strip, agent: withoutAgents ? name : null, marker };
   }
 }
 
@@ -616,14 +620,14 @@ function refusalOfWhatIsLeft(strip: readonly StrippableCapability[], surface: Ag
 }
 
 function unsupported(strip: readonly StrippableCapability[], detail: string): CapabilityStripUnsupportedError {
-  return new CapabilityStripUnsupportedError("agy", strip.join(", "), detail);
+  return new CapabilityStripUnsupportedError("agy", strip, detail);
 }
 
 /** What an attempt failed with where agy was seen, as one of its turns started, to offer what the strip removes. */
-function stillOffered({ capability, detail }: CapabilityStripUnsupportedError): EngineAttemptFailure {
+function stillOffered({ capabilities, detail }: CapabilityStripUnsupportedError): EngineAttemptFailure {
   return {
     kind: "agy-strip-refused",
-    message: `the ${JSON.stringify(capability)} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
+    message: `the ${capabilities.map((capability) => JSON.stringify(capability)).join(" and ")} strip stopped holding while the agy worker ran, so its turn was stopped and no answer was taken from it: ${detail}`
   };
 }
 

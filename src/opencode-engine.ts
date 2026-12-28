@@ -1,9 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { open, rm, type FileHandle } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import path from "node:path";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
+import { compactionNotMade } from "./compaction.js";
 import { providerDiagnostics } from "./provider-error.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import { isOpenCodeVariantRefusal, LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
@@ -23,11 +25,13 @@ import {
 } from "./errors.js";
 import { openCodeCommandFailure, openCodeConfigurationFault } from "./opencode-command-failure.js";
 import { OPENCODE_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
-import type { OpenCodeAnswer } from "./opencode-launch-config.js";
+import type { CompactionControl, CompactionReport, CompactionSettings } from "./compaction.js";
+import type { ArrangedCompaction, OpenCodeAsk, OpenCodeCompaction, OpenCodeModelLimits } from "./opencode-compaction.js";
+import type { OpenCodeAnswer, OpenCodeLaunchConfig } from "./opencode-launch-config.js";
 import { sweepAbandonedOpenCodeProfiles } from "./opencode-lean-profile.js";
 import { object } from "./opencode-json.js";
 import { passedOverAccount, type PassedOverReading } from "./opencode-passed-over-configuration.js";
-import { openCodeReleaseOf, type OpenCodeRelease } from "./opencode-release.js";
+import { openCodeReleaseOf, type OpenCodeInquiry, type OpenCodeRelease } from "./opencode-release.js";
 import type { SubagentSessions, SubagentUsageDiagnostic } from "./opencode-subagent-sessions.js";
 import { isTokenCount, subtractUsage, tellsMoreUsage, unreadableMark } from "./usage-summary.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS, type RetryPromiseSign } from "./retry-promises.js";
@@ -47,10 +51,12 @@ import type {
   EngineTurnOptions
 } from "./engines.js";
 import { joinMessageTexts, MessageTexts } from "./message-texts.js";
-import type { EngineTranscriptArtifact, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
+import type { ContextOccupancy, EngineTranscriptArtifact, JsonObject, RuntimeEvent, TokenUsageBreakdown, TokenUsageEvent, WorkerVariable } from "./types.js";
 
 export interface OpenCodeRunner {
   run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult>;
+  /** Has opencode compact a session, under the configuration its worker's runs are given. Optional: without it, none can be asked for. */
+  compactSession?(options: OpenCodeCompactOptions): Promise<OpenCodeCompactResult>;
   exportSession(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<OpenCodeSessionExportResult>;
   /** Reads the sessions a worker's subagents ran in, and theirs. Aborting ends the reading with what it has. */
   subagentSessions(sessionId: string, cwd: string, signal?: AbortSignal, onCommandStop?: (stop: CommandStop) => void): Promise<SubagentSessions>;
@@ -69,29 +75,58 @@ export type OpenCodeSessionExportResult =
       refusal?: SubstrateRefusedError;
     };
 
-export interface OpenCodeRunOptions {
-  prompt: string;
+/** What a worker's runs and a compaction of its session are launched with alike. */
+interface OpenCodeWorkerOptions {
   cwd: string;
   providerModel: string;
-  /** The session the run continues. Omitted, it opens one. */
-  sessionId?: string;
-  // Omitted → the run subprocess is not killed on a deadline (unbounded).
+  // Omitted → the subprocess is not killed on a deadline (unbounded).
   timeoutMs?: number;
-  variant?: string;
   strip?: readonly StrippableCapability[];
   lean?: boolean;
+  /** A held session's compaction settings. */
+  compaction?: CompactionSettings;
   /** Aborting stops the command's containment (SIGTERM, escalating to SIGKILL). */
   signal?: AbortSignal;
-  /** Called once, on the run's first stdout chunk — the earliest observable sign of worker output. */
-  onFirstData?: () => void;
-  /** Receives each stdout chunk so live accounting can advance before exit. */
-  onData?: (chunk: string) => void;
   /** Every command stop, including one followed by a thrown runner failure. */
   onCommandStop?: (stop: CommandStop) => void;
 }
 
+export interface OpenCodeCompactOptions extends OpenCodeWorkerOptions {
+  sessionId: string;
+  /** What the summary should keep. */
+  focus?: string;
+}
+
+export interface OpenCodeCompactResult extends CompactionOutcome {
+  /** What prevented the compaction, as far as opencode's answer tells. */
+  failure: string | null;
+  durationMs: number;
+  deadlineExpired: boolean;
+  /** As on a run (`OpenCodeRunResult`). */
+  turnLeftOpen?: boolean;
+}
+
+/** What became of the compaction settings a launch was given. */
+interface CompactionOutcome {
+  /** The settings that were not applied, each with the reason. */
+  compactionUnapplied?: ArrangedCompaction["unapplied"];
+  /** Whether a summary made in the launch was given the session's prompt and the focus asked for, where opencode can leave it out. */
+  compactionInstructed?: boolean;
+}
+
+export interface OpenCodeRunOptions extends OpenCodeWorkerOptions {
+  prompt: string;
+  /** The session the run continues. Omitted, it opens one. */
+  sessionId?: string;
+  variant?: string;
+  /** Called once, on the run's first stdout chunk — the earliest observable sign of worker output. */
+  onFirstData?: () => void;
+  /** Receives each stdout chunk so live accounting can advance before exit. */
+  onData?: (chunk: string) => void;
+}
+
 /** What one opencode command left: its exit, its output, and whether a harness bound stopped it. */
-export interface OpenCodeRunResult extends StreamedCommandResult {
+export interface OpenCodeRunResult extends StreamedCommandResult, CompactionOutcome {
   /** The run ended without finishing or cancelling its turn, and this release will resume the turn (`OpenTurnHandling`). */
   turnLeftOpen?: boolean;
   /**
@@ -115,6 +150,11 @@ export interface UsageEventCount {
   made: number;
 }
 
+/** How many tokens a session's context held at its last model call; null where that is not known. */
+export interface SessionOccupancy {
+  tokens: number | null;
+}
+
 /** One turn of a held worker, as a run of it needs to know the worker's session and reports on it. */
 export interface OpenCodeHeldTurn {
   /** The session to continue, or null where no run has opened one. */
@@ -123,6 +163,10 @@ export interface OpenCodeHeldTurn {
   readonly subagents: Map<string, SubagentAccount>;
   /** The worker's own, since its turns share their sessions and an event is told from the others there by its number. */
   readonly usageEvents: UsageEventCount;
+  /** How full the session's context was at its last model call. */
+  readonly occupancy: SessionOccupancy;
+  /** A compaction setting turned out not to be applied. */
+  compactionUnavailable(control: CompactionControl, reason: string): void;
   /** The run's whole prompt, given the ids of the prompts the session holds: none before there is one, null where it could not be read. */
   message(prompts: readonly string[] | null, previousFailure: PreviousAttemptFailure | undefined): string;
   /** opencode named the session the run is in. */
@@ -236,6 +280,8 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   #release: OpenCodeRelease | undefined;
   #releaseLookup: Promise<unknown> = Promise.resolve();
   #profileSweep: Promise<void> | undefined;
+  /** The limits read so far, by the model and what else decides them. */
+  readonly #modelLimits = new Map<string, OpenCodeModelLimits>();
   readonly #retryPromiseSilenceTimeoutMs: number;
 
   constructor(bin = "opencode", options: OpenCodeCliRunnerOptions = {}) {
@@ -266,16 +312,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       const release = await this.#installedRelease(cwd, options);
       if (signal?.aborted) return stoppedBeforeLaunch();
       const env = this.#env;
-      const launch = await release.prepareLaunch({
-        env,
-        strip: options.strip ?? [],
-        lean: options.lean === true,
-        providerModel,
-        cwd,
-        // Run by hand, only a command under the worker's own environment meets the same configuration.
-        run: (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined),
-        serve: (request, asked) => this.#withServer(cwd, options, asked, (get) => get(request))
-      });
+      const launch = await this.#launch(release, env, options, options.compaction);
       try {
         const result = await runStreamedCommand({
           label: "opencode run", file: this.#bin, args: release.runArguments({ providerModel, variant, cwd, sessionId: options.sessionId }),
@@ -294,6 +331,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         });
         const stopped = signal?.aborted === true || wasStopped(result);
         if (result.exitCode !== 0 && !stopped) this.#forgetRelease();
+        Object.assign(result, await compactionOutcome(launch));
         const { openTurns } = release;
         if (openTurns === undefined || result.exitCode === 0 || result.exitCode === openTurns.cancelledExitCode) return result;
         if (result.exitCode === null || stopped) return { ...result, turnLeftOpen: true };
@@ -311,6 +349,82 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       this.#forgetRelease();
       throw error;
     }
+  }
+
+  /** What a worker's command is launched with: its strip or lean start, and over that what is asked of compaction. The caller closes it. */
+  async #launch(
+    release: OpenCodeRelease, env: NodeJS.ProcessEnv, options: OpenCodeWorkerOptions, compaction: OpenCodeCompaction | undefined
+  ): Promise<CompactingLaunch> {
+    const { cwd, providerModel } = options;
+    // Run by hand, only a command under the worker's own environment meets the same configuration.
+    const answer = (command: string[], asked: NodeJS.ProcessEnv) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined);
+    const launch = await release.prepareLaunch({
+      env,
+      strip: options.strip ?? [],
+      lean: options.lean === true,
+      providerModel,
+      cwd,
+      run: answer,
+      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+    });
+    if (compaction === undefined) return launch;
+    try {
+      const inquiry: OpenCodeInquiry = {
+        providerModel, cwd, env: launch.env,
+        run: (command) => answer(command, launch.env),
+        converse: async (converse) => {
+          const learnt = await this.#withServer(release, cwd, options, launch.env, async (ask) => ({ learnt: await converse(ask) }));
+          return "failure" in learnt ? null : learnt.learnt;
+        }
+      };
+      const arranged = await release.arrangeCompaction(launch.env, compaction, inquiry, async () => {
+        const key = JSON.stringify([providerModel, cwd, options.lean === true]);
+        const limits = this.#modelLimits.get(key) ?? await release.modelLimits(inquiry);
+        if (limits !== null) this.#modelLimits.set(key, limits);
+        return limits;
+      });
+      return {
+        ...arranged,
+        close: async () => {
+          await arranged.close?.().catch(() => undefined);
+          await launch.close?.();
+        }
+      };
+    } catch (error) {
+      await launch.close?.().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  compactSession(options: OpenCodeCompactOptions): Promise<OpenCodeCompactResult> {
+    return untilDispatched(async (dispatched) => {
+      const { cwd, providerModel, sessionId, signal } = options;
+      this.#profileSweep ??= sweepAbandonedOpenCodeProfiles();
+      await this.#profileSweep;
+      const release = await this.#installedRelease(cwd, options);
+      const launch = await this.#launch(release, this.#env, options, { prompt: options.compaction?.prompt, focus: options.focus });
+      const startedAt = Date.now();
+      const expiry = options.timeoutMs === undefined ? undefined : startedAt + options.timeoutMs;
+      try {
+        const unfocused = launch.unapplied?.focus;
+        if (unfocused !== undefined) {
+          return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0, compactionUnapplied: launch.unapplied };
+        }
+        dispatched();
+        const answered = await this.#withServer(release, cwd, options, launch.env,
+          async (ask) => ({ prevented: await release.compactSession(sessionId, providerModel, ask) }), { timeoutMs: options.timeoutMs });
+        const failure = "failure" in answered ? answered.failure : answered.prevented;
+        const deadlineExpired = failure !== null && expiry !== undefined && Date.now() >= expiry;
+        return {
+          failure, deadlineExpired, durationMs: Date.now() - startedAt,
+          // The session may still hold the request, or a summary cut short.
+          ...(release.openTurns !== undefined && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered) ? { turnLeftOpen: true } : {}),
+          ...await compactionOutcome(launch)
+        };
+      } finally {
+        await launch.close?.().catch(() => undefined);
+      }
+    });
   }
 
   /**
@@ -368,7 +482,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       // The answer is in opencode's own store: neither the project's
       // configuration nor a plugin has a part in it.
       const env = { ...this.#env, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_PURE: "1" };
-      const answered = await this.#withServer(cwd, supervision, env, async (get) => {
+      const answered = await this.#withServer(release, cwd, supervision, env, async (get) => {
         read = await release.subagentSessions(sessionId, get);
         return read;
       });
@@ -468,36 +582,37 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
   }
 
   /**
-   * What `converse` learns from an opencode 1 server, started for it and ended
+   * What `converse` learns from an opencode server, started for it and ended
    * after it, or how the server failed. The server listens on this machine
    * alone, behind a password made for it that only its environment and the
    * requests carry.
    */
   async #withServer<T>(
-    cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
-    converse: (get: (request: string) => Promise<OpenCodeAnswer>) => Promise<T>
+    release: OpenCodeRelease, cwd: string, supervision: CommandSupervision, env: NodeJS.ProcessEnv,
+    converse: (ask: OpenCodeAsk) => Promise<T>, { timeoutMs }: { timeoutMs?: number | undefined } = { timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS }
   ): Promise<T | { failure: string }> {
-    const username = "ensemble";
+    // The name opencode 2 takes and no other.
+    const username = "opencode";
     const password = randomBytes(32).toString("base64url");
     const headers = { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
     const finished = new AbortController();
     const ended = new AbortController();
     let printed = "";
     let learnt: Promise<T> | undefined;
-    const args = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--mdns=false"];
+    const args = [...release.serveArguments];
     const result = await runStreamedCommand({
       label: "opencode serve", file: this.#bin, args, cwd,
       env: { ...env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
-      commands: this.#commands, timeoutMs: OPENCODE_COMMAND_TIMEOUT_MS, killGraceMs: this.#killGraceMs,
+      commands: this.#commands, timeoutMs, killGraceMs: this.#killGraceMs,
       signal: supervision.signal, finished: finished.signal, onCommandStop: supervision.onCommandStop,
       onData: (chunk) => {
         printed += chunk;
         const url = /listening on (http:\/\/\S+)\s/.exec(printed)?.[1];
         if (url === undefined || learnt !== undefined) return;
-        learnt = converse((request) => fetch(new URL(request, url), { headers, signal: ended.signal })
-          .then(async (response): Promise<OpenCodeAnswer> => response.ok
-            ? { stdout: await response.text() }
-            : { failure: `\`opencode serve\` answered ${request} with HTTP ${response.status}` })
+        learnt = converse((request, send) => askServer(new URL(request, url), headers, ended.signal, send?.body)
+          .then(({ status, body }): OpenCodeAnswer => status >= 200 && status < 300
+            ? { stdout: body }
+            : { failure: `\`opencode serve\` answered ${request} with HTTP ${status}` })
           .catch((): OpenCodeAnswer => ({ failure: `\`opencode serve\` started, but the request for ${request} got no answer` })))
           .finally(() => finished.abort());
       }
@@ -507,10 +622,37 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       await learnt?.catch(() => undefined);
     });
     if (learnt === undefined || result.deadlineExpired === true) {
-      return { failure: openCodeCommandFailure(args, result, OPENCODE_COMMAND_TIMEOUT_MS) };
+      return { failure: openCodeCommandFailure(args, result, timeoutMs ?? OPENCODE_COMMAND_TIMEOUT_MS) };
     }
     return learnt;
   }
+}
+
+type CompactingLaunch = OpenCodeLaunchConfig & Omit<ArrangedCompaction, "env" | "close">;
+
+async function compactionOutcome({ unapplied, instructed }: CompactingLaunch): Promise<CompactionOutcome> {
+  return {
+    ...(unapplied === undefined ? {} : { compactionUnapplied: unapplied }),
+    ...(instructed === undefined ? {} : { compactionInstructed: await instructed() })
+  };
+}
+
+/** One request, which waits for its answer as long as the server takes: `fetch` gives up on one that needs a model's whole reply. */
+function askServer(url: URL, headers: Record<string, string>, signal: AbortSignal, body?: JsonObject): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const asked = httpRequest(url, {
+      signal, method: body === undefined ? "GET" : "POST",
+      headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json" }) }
+    }, (response) => {
+      let text = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => { text += chunk; });
+      response.on("end", () => resolve({ status: response.statusCode ?? 0, body: text }));
+      response.on("error", reject);
+    });
+    asked.on("error", reject);
+    asked.end(body === undefined ? undefined : JSON.stringify(body));
+  });
 }
 
 /** The file a command's output goes through could not be opened or read, which is no fault of the command's. */
@@ -572,11 +714,15 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
   }
 
   runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+    return this.#tracked((onCommandStop) => this.#runAttempt(context, onCommandStop));
+  }
+
+  #tracked(attempt: (onCommandStop: (stop: CommandStop) => void) => Promise<EngineAttemptResult>): Promise<EngineAttemptResult> {
     // close() must be able to await a live attempt so cancellation is not
     // "torn down under a caller still running": track the settlement.
     const stops: CommandStop[] = [];
     const startedAt = Date.now();
-    const settlement = this.#runAttempt(context, (stop) => stops.push(stop)).then(
+    const settlement = attempt((stop) => stops.push(stop)).then(
       (result) => ({ ...result, diagnostics: { ...result.diagnostics, ...unestablishedStopDiagnostics(stops) } }),
       (error: unknown) => {
         if (error instanceof Error && stops.some((stop) => stop.attemptAccount !== null)) {
@@ -599,6 +745,111 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         this.#settlement = null;
       }
     });
+  }
+
+  /** Runs one compaction of the held worker's session as an attempt. */
+  compactSession(context: EngineAttemptContext, focus: string | undefined): Promise<EngineAttemptResult> {
+    return this.#tracked((onCommandStop) => this.#compactSession(context, focus, onCommandStop));
+  }
+
+  /**
+   * Has opencode compact the session. What the session gained by it, the
+   * summary's own spend included, is told from its exports before and after.
+   */
+  async #compactSession(
+    context: EngineAttemptContext, focus: string | undefined, onCommandStop: (stop: CommandStop) => void
+  ): Promise<EngineAttemptResult> {
+    const sessionId = this.#turn?.sessionId ?? null;
+    if (sessionId === null || this.#runner.compactSession === undefined) {
+      return compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact");
+    }
+    this.#reportedUsage = null;
+    const before = await this.#sessionBefore(sessionId, onCommandStop);
+    if ("unsent" in before) return before.unsent;
+    if (before.session === null) return compactionNotMade(`opencode's export of the session ${sessionId} could not be read, so a compaction of it would not be seen`);
+    context.onIdentity?.({ resolvedModel: this.#providerModel, resolvedEffort: null });
+    const { compaction, strip, lean, timeoutMs } = this.#options;
+    const asked = await this.#runner.compactSession({
+      sessionId, cwd: this.#cwd, providerModel: this.#providerModel, signal: this.#abortController.signal, onCommandStop,
+      ...(focus === undefined ? {} : { focus }),
+      ...(compaction === undefined ? {} : { compaction }),
+      ...(strip === undefined ? {} : { strip }),
+      ...(lean === true ? { lean } : {}),
+      ...(timeoutMs === undefined ? {} : { timeoutMs })
+    });
+    this.#noteUnappliedSettings(asked);
+    if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
+    if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
+    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
+    const added = session === null ? null : exportSince(session, before.session);
+    const usage = added === null ? { breakdown: null, cost: null } : usageFromExport(added, { breakdown: null, cost: null });
+    if (usage.breakdown !== null) {
+      const event = this.#reportUsage(sessionId, usage.breakdown, usage.cost);
+      if (event !== null) context.onUsage?.(event);
+    }
+    const exportEvent = added === null ? null : { type: "session/export", data: added };
+    if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
+    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null, focus !== undefined);
+    const result: EngineAttemptResult = {
+      text: "", resolvedModel: this.#providerModel, deltaText: "", durationMs: asked.durationMs, firstDeltaMs: null, items: {},
+      ...this.#attemptEvidence({ events: [], sessionId }, exportEvent, sessionId, usage, { events: [] }, made),
+      diagnostics: { opencode: { session_export: diagnostic } }
+    };
+    if (made) return result;
+    if (asked.deadlineExpired) {
+      throw attachFailedTurnResult(new TurnTimeoutError(`opencode did not compact the session within ${timeoutMs}ms`, {
+        kind: "turn", timeoutMs: timeoutMs ?? 0, threadId: sessionId
+      }), result);
+    }
+    const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
+    return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure! };
+  }
+
+  /** A launch can tell us which settings it dropped even when it ends without an export. */
+  #noteUnappliedSettings({ compactionUnapplied }: CompactionOutcome): void {
+    for (const [control, reason] of Object.entries(compactionUnapplied ?? {})) {
+      this.#turn?.compactionUnavailable(control as CompactionControl, reason);
+    }
+  }
+
+  /**
+   * Reports the compactions among the messages a session `added`, which only
+   * its export shows, with how full its context was at the call before each.
+   * The call after the last, where there was one, measures it since.
+   * `focused` tells that the one asked for was given a focus.
+   */
+  #noteCompactions(
+    added: OpenCodeExport | null, context: EngineAttemptContext, outcome: CompactionOutcome, occupied: number | null, focused = false
+  ): { made: boolean; failure: string | null } {
+    const turn = this.#turn;
+    if (turn === undefined) return { made: false, failure: null };
+    let made = false;
+    let failure: string | null = null;
+    let tokens = occupied;
+    for (const message of messagesOf(added)) {
+      const fields = messageFields(message);
+      const summary = compactionOf(fields);
+      if (summary === null) {
+        if ((fields.role ?? fields.type) === "assistant") tokens = occupancyOf(fields.tokens)?.tokens ?? tokens;
+      } else if (summary.error !== null) {
+        failure = summary.error;
+      } else if (summary.made) {
+        made = true;
+        context.onCompacted?.({ nativeSession: turn.sessionId, tokensBefore: tokens, tokensAfter: null, ...summary.trigger });
+        tokens = null;
+      }
+    }
+    if (made) {
+      turn.occupancy.tokens = tokens;
+      if (tokens !== null) context.onContext?.({ tokens, window: null });
+      if (outcome.compactionInstructed === false) {
+        const reason = "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins";
+        if (this.#options.compaction?.prompt !== undefined) turn.compactionUnavailable("prompt", reason);
+        if (focused) turn.compactionUnavailable("focus", reason);
+      }
+    }
+    return { made, failure };
   }
 
   async #runAttempt(context: EngineAttemptContext, onCommandStop: (stop: CommandStop) => void): Promise<EngineAttemptResult> {
@@ -639,9 +890,15 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       }
       if (streamEvents.length > previousCount) {
         reportUsage(streamSessionId ?? syntheticSessionId, usageFromStream(streamEvents));
+        const occupancy = contextFromSteps(streamEvents.slice(previousCount));
+        if (occupancy !== null) {
+          if (this.#turn !== undefined) this.#turn.occupancy.tokens = occupancy.tokens;
+          context.onContext?.(occupancy);
+        }
       }
     };
     const continued = this.#turn?.sessionId ?? null;
+    const occupied = this.#turn?.occupancy.tokens ?? null;
     const before = continued === null ? null : await this.#sessionBefore(continued, onCommandStop);
     if (before !== null && "unsent" in before) return before.unsent;
     const run = await this.#runner.run({
@@ -651,6 +908,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       ...(continued === null ? {} : { sessionId: continued }),
       ...(this.#options.strip === undefined ? {} : { strip: this.#options.strip }),
       ...(this.#options.lean === true ? { lean: true } : {}),
+      ...(this.#options.compaction === undefined ? {} : { compaction: this.#options.compaction }),
       ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
       ...(this.#options.effort !== undefined ? { variant: this.#options.effort } : {}),
       ...(context.onLiveEvidence !== undefined ? { onFirstData: context.onLiveEvidence } : {}),
@@ -658,6 +916,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       onCommandStop,
       signal: this.#abortController.signal
     });
+    this.#noteUnappliedSettings(run);
     const printed = parseRunEvents(run.stdout);
     const parsedRun = { ...printed, sessionId: printed.sessionId ?? continued };
     const sessionId = parsedRun.sessionId ?? syntheticSessionId;
@@ -773,6 +1032,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
         }
       }
     }
+    this.#noteCompactions(exportData, context, run, occupied);
     if (this.#abortController.signal.aborted) {
       // Cancellation can also land while the export subprocess runs; a
       // cancelled attempt must terminalise as a shutdown here too, never be
@@ -789,8 +1049,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     let answer: string;
     let messages: AnswerCandidate[];
     if (exportedText.length > 0) {
-      // The summary opencode 1 writes when it compacts a session is its own message.
-      messages = session.filter(({ fields }) => fields.summary !== true);
+      messages = turnMessages(session);
       answer = answerText(messages);
       const sessionText = joinMessageTexts(session.map(({ text }) => text));
       written = streamedText.startsWith(sessionText) ? streamedText : sessionText;
@@ -1330,6 +1589,23 @@ function costSince(cost: unknown, before: unknown): number | null {
   return total === null ? null : total - (numberValue(before) ?? 0);
 }
 
+/**
+ * What a message tells of a compaction, or null where it is none's: opencode
+ * 1 keeps the summary as an assistant message marked `summary`, opencode 2 as
+ * a message of its own type, which says too what set it off.
+ */
+function compactionOf(fields: Record<string, unknown>): { made: boolean; error: string | null; trigger: Pick<CompactionReport, "trigger"> } | null {
+  const own = fields.type === "compaction";
+  if (!own && !(fields.role === "assistant" && fields.summary === true)) return null;
+  const error = object(fields.error);
+  const message = [error.message, object(error.data).message, error.name].find((text) => typeof text === "string") as string | undefined;
+  return {
+    made: own ? fields.status === "completed" : fields.finish !== undefined,
+    error: fields.error === undefined ? null : message ?? "it gave no reason",
+    trigger: fields.reason === "manual" ? { trigger: "requested" } : fields.reason === "auto" ? { trigger: "automatic" } : {}
+  };
+}
+
 function assistantMessages(exportData: OpenCodeExport | null): ExportedAssistantMessage[] {
   return messagesOf(exportData).flatMap((message) => {
     const fields = messageFields(message);
@@ -1363,6 +1639,21 @@ function withStreamed(exported: ExportedAssistantMessage[], streamed: AnswerCand
     if (stored.finish === undefined || errorFromEvent(stored.fields)?.type === "aborted") stored.finish = shown.finish ?? stored.finish;
   }
   return session;
+}
+
+/**
+ * The messages the turn's answer is among. The summary opencode 1 writes when
+ * it compacts a session is its own message, and is none of them. Where it
+ * compacts once the worker has given a finished answer, it goes on to ask
+ * whether anything is left to do, and the reply to that is none either: with
+ * no compaction, the turn would have ended on the answer.
+ */
+function turnMessages(session: ExportedAssistantMessage[]): ExportedAssistantMessage[] {
+  const over = session.findIndex(({ fields }, at) => {
+    const last = fields.summary === true ? session[at - 1] : undefined;
+    return last !== undefined && last.fields.summary !== true && last.finish === "stop" && last.text.trim().length > 0;
+  });
+  return (over === -1 ? session : session.slice(0, over)).filter(({ fields }) => fields.summary !== true);
 }
 
 /**
@@ -1475,6 +1766,18 @@ function usageFromStream(events: unknown[]): OpenCodeUsage {
     }
   }
   return { breakdown: aggregateOpenCodeUsage(stepTokens), cost };
+}
+
+/** How full the worker's context was at the last model call these events tell of whole, or null where they tell of none. */
+function contextFromSteps(events: unknown[]): ContextOccupancy | null {
+  const step = events.findLast((event) => isRecord(event) && event.type === "step_finish" && isWholeTokenAccount(object(event.part).tokens));
+  return step === undefined ? null : occupancyOf(object(object(step).part).tokens);
+}
+
+/** How full a context was at the model call these tokens account for, or null where they do not tell it whole. */
+function occupancyOf(tokens: unknown): ContextOccupancy | null {
+  const usage = isWholeTokenAccount(tokens) ? aggregateOpenCodeUsage([tokens]) : null;
+  return usage === null || usage.totalTokens === 0 ? null : { tokens: usage.totalTokens, window: null };
 }
 
 /** All the worker wrote, as its export shows it; empty where it shows only blank text, which leaves the export unusable. */

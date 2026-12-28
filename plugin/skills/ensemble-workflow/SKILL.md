@@ -276,18 +276,19 @@ Every call names its engine through `engine`, or through `target` (see
 *Fallback chains and named targets*). No engine is the default: a call with
 neither throws before any worker spawns.
 
-| `engine` | Runs on | Needs | `model` | `session()` | `strip` | `lean` |
-|---|---|---|---|---|---|---|
-| `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No |
-| `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes |
-| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | Yes | Yes | Yes |
-| `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | Yes | No |
-| `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No |
+| `engine` | Runs on | Needs | `model` | `session()` | `strip` | `lean` | `effort` variants |
+|---|---|---|---|---|---|---|---|
+| `codex` | The Codex CLI | `codex`, able to reach its models | Optional | Yes | Yes | No | No |
+| `claude` | Claude Code background sessions | `claude`, able to reach its models; `tmux`; the one-time consent above | Optional | Yes | Yes | Yes | No |
+| `opencode` | The opencode CLI | `opencode`, able to reach its models; the model declared in the machine configuration | Required: a declared model | Yes | Yes | Yes | Yes |
+| `agy` | Google's Antigravity CLI | `agy`, able to reach its models | Optional | Yes | Yes | No | No |
+| `zcode` | The ZCode CLI | `zcode`, able to reach its models; it must accept a run's provider, model and reasoning level and print its model listing | Required: `provider/model` as `zcode models` lists it | Yes | Yes | No | No |
 
 All five honour the same contract: the answer text, or with a `schema` a
 value that validates against it, or `null` when the worker failed. An option
-an engine cannot honour, a "No" in the table, throws before that worker
-spawns; it is never silently ignored.
+an engine cannot honour, a "No" in the table, does not stop the call: the
+worker runs without it, a line on stderr starting `[unsupported]` says so,
+and the agent record lists it in `unhonoured_options`.
 
 Read [references/engines.md](references/engines.md) when a dispatch is
 refused or a worker behaves unexpectedly on one engine, when deciding which
@@ -388,9 +389,9 @@ A **fallback chain** is an ordered list of other targets for a call:
 `fallback: [{ engine, model, effort? }, …]` on the call or in `defaults`,
 where an entry may be `{ target, effort? }` to name a named target. The
 runtime moves the call to the next entry only on an availability failure,
-meaning the engine refused or lost the worker before it answered: an
+meaning the engine refused or lost the worker before it answered (an
 exhausted allowance, an overloaded provider, a missing sign-in, a dead
-process. A bad answer is retried where it is. `fallback: false` switches a
+process), or past an entry that cannot run at its effort. A bad answer is retried where it is. `fallback: false` switches a
 chain off, including one the machine configuration would supply.
 
 A **named target** is a name the machine configuration binds to an engine,
@@ -497,6 +498,9 @@ archive. It writes the sentinel on every ending it can handle, carrying the
 run's outcome, exit code and a tally of its workers, so the sentinel is the
 run's own account of how it ended. An uncatchable kill leaves no sentinel,
 so keep one fallback check behind the wait.
+
+The sentinel and the archive are deleted 30 days after the run ends, unless
+the machine sets another period. Copy out whatever has to last longer.
 
 A worker dispatched with `isolation: "worktree"` works in a git worktree of
 its own. Changed worktrees are kept and reported, never merged: collecting

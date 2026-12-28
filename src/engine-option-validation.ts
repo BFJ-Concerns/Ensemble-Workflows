@@ -13,20 +13,29 @@ import { CANONICAL_EFFORT_DOMAIN, isCanonicalEffort } from "./effort-resolution.
 import { defaultOpenCodeModelRegistry } from "./opencode-model-registry.js";
 import { parseZCodeModel } from "./zcode-model.js";
 
+import type { CompactionSettings } from "./compaction.js";
 import type { OpenCodeModelRegistry, OpenCodeModelRegistryEntry } from "./opencode-model-registry.js";
 import type { AgentOptions, EngineName, FallbackTarget, LiteralWorkerSessionOptions } from "./types.js";
 
 /** Node's 32-bit setTimeout ceiling: above it the platform's timer silently misbehaves. */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-/** The option-level judgement of the canonical effort vocabulary: an `effort` outside it is refused before any worker spawns. */
-export function assertCanonicalEffortSupported(effort: unknown): void {
-  if (effort !== undefined && !isCanonicalEffort(effort)) {
-    throw new InvalidAgentOptionValueError(
-      "effort",
-      effort,
-      `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")} (the canonical effort vocabulary)`
-    );
+/** What an `effort` may be, as a refusal says it. */
+const EFFORT_VALUES = `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, or a model's own name for an effort`;
+
+/** Whether an effort is a value some model could be asked for: a canonical level, or any other name but `ultra`, which Ensemble never dispatches. */
+function isEffortValue(effort: unknown): boolean {
+  return isCanonicalEffort(effort) || (typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra");
+}
+
+/**
+ * Refuses, before any worker spawns, an `effort` that is wrong on every
+ * engine. Whether the target's engine and model take the one named is learnt
+ * at dispatch, where one they do not is an option left unhonoured.
+ */
+function assertEffortValue(effort: unknown): void {
+  if (effort !== undefined && !isEffortValue(effort)) {
+    throw new InvalidAgentOptionValueError("effort", effort, EFFORT_VALUES);
   }
 }
 
@@ -135,14 +144,10 @@ export function assertValidAgentOptions(options: object): void {
   if (target !== unreadable) {
     collect(() => assertValidTargetName(target));
   }
-  // Harness-owned domain, judged before any worker spawns; opencode's
-  // effort is the registry entry's served variants, judged by its adapter.
-  // A call naming a target has no engine until the name resolves, and is
-  // judged again then.
-  const engine = read("engine", "an engine name");
-  const effort = read("effort", `one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`);
-  if (effort !== unreadable && (effort === "ultra" || (engine !== unreadable && engine !== "opencode" && target === undefined))) {
-    collect(() => assertCanonicalEffortSupported(effort));
+  read("engine", "an engine name");
+  const effort = read("effort", EFFORT_VALUES);
+  if (effort !== unreadable) {
+    collect(() => assertEffortValue(effort));
   }
   for (const key of ["timeoutMs", "maxAttempts"] as const) {
     const value = read(key, "a positive integer");
@@ -197,6 +202,7 @@ const WORKER_SESSION_OPTION_KEYS = Object.keys({
   strip: true,
   lean: true,
   stalenessMark: true,
+  compaction: true,
   identity: true
 } satisfies Record<keyof LiteralWorkerSessionOptions, true>);
 const WORKER_SESSION_OPTION_KEY_SET = new Set<string>(WORKER_SESSION_OPTION_KEYS);
@@ -217,19 +223,11 @@ export function assertValidWorkerSessionOptions(options: object): void {
   }
 
   const values = options as Record<string, unknown>;
-  if (values.effort === "ultra") assertCanonicalEffortSupported(values.effort);
   if (values.isolation !== undefined && values.isolation !== "worktree") {
     throw new InvalidAgentOptionValueError("isolation", values.isolation, 'exactly "worktree"');
   }
-  // Same canonical-effort judgement as agent(): sessions fix effort at
-  // creation, so an out-of-domain level must fail before the held worker
-  // spawns. opencode also takes a model's raw variant names, so its effort
-  // is judged against the model's registry entry, as for agent().
-  // A session naming a target is judged once the name resolves.
   assertValidTargetName(values.target);
-  if (values.engine !== "opencode" && values.target === undefined) {
-    assertCanonicalEffortSupported(values.effort);
-  }
+  assertEffortValue(values.effort);
   assertPositiveIntegerOption(values, "timeoutMs", MAX_TIMER_DELAY_MS);
   assertPositiveIntegerOption(values, "maxAttempts");
   if (values.stalenessMark !== undefined && typeof values.stalenessMark !== "boolean") {
@@ -244,7 +242,34 @@ export function assertValidWorkerSessionOptions(options: object): void {
   if (values.strip !== undefined) {
     assertValidStripOption(values.strip);
   }
+  assertValidCompactionOption(values.compaction);
   assertValidFallbackOption(values.fallback);
+}
+
+const COMPACTION_SETTING_KEYS = Object.keys({ atTokens: true, prompt: true } satisfies Record<keyof CompactionSettings, true>);
+
+function assertValidCompactionOption(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new InvalidAgentOptionValueError("compaction", value, "an object of { atTokens?, prompt? }");
+  }
+  for (const key of Object.keys(value)) {
+    if (!COMPACTION_SETTING_KEYS.includes(key)) throw new UnrecognisedAgentOptionError(`compaction.${key}`, COMPACTION_SETTING_KEYS);
+  }
+  const { atTokens, prompt } = value as Record<string, unknown>;
+  if (atTokens !== undefined && !(Number.isSafeInteger(atTokens) && (atTokens as number) > 0)) {
+    throw new InvalidAgentOptionValueError("compaction.atTokens", atTokens, "a positive whole number of tokens");
+  }
+  if (prompt !== undefined && (typeof prompt !== "string" || prompt.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("compaction.prompt", prompt, "a non-empty string");
+  }
+}
+
+/** What one compaction should keep: words for the engine, or nothing. */
+export function assertValidCompactionFocus(focus: unknown): asserts focus is string | undefined {
+  if (focus !== undefined && (typeof focus !== "string" || focus.trim().length === 0)) {
+    throw new InvalidAgentOptionValueError("focus", focus, "a non-empty string saying what the summary should keep");
+  }
 }
 
 /**
@@ -281,7 +306,7 @@ export function assertValidFallbackOption(value: unknown): asserts value is Fall
  * call site, a session, an engine's `defaults` block, or a named target's
  * binding: an array of targets, each either a full literal target naming an
  * engine and a model, or a named target, whose binding is judged where the
- * bindings are known. Effort may be canonical or a raw opencode variant.
+ * bindings are known.
  */
 export function assertValidFallbackChain(chain: unknown): asserts chain is FallbackTarget[] | undefined {
   if (chain === undefined) {
@@ -305,7 +330,9 @@ export function assertValidFallbackChain(chain: unknown): asserts chain is Fallb
         );
       }
     }
-    assertValidFallbackEffort(target.effort, target.target === undefined ? target.engine : undefined, index);
+    if (target.effort !== undefined && !isEffortValue(target.effort)) {
+      throw new FallbackTargetRejectedError(`entry ${index} effort must be ${EFFORT_VALUES}, got ${JSON.stringify(target.effort)}`);
+    }
     if (target.target !== undefined) {
       // A target beside a literal engine or model is refused where the
       // file whose binding would supply them can be named (`settleChain`).
@@ -323,15 +350,6 @@ export function assertValidFallbackChain(chain: unknown): asserts chain is Fallb
   });
 }
 
-export function assertValidFallbackEffort(effort: unknown, engine: unknown, index: number): void {
-  if (effort === undefined || isCanonicalEffort(effort)) return;
-  if ((engine === undefined || engine === "opencode") &&
-      typeof effort === "string" && effort.trim().length > 0 && effort !== "ultra") return;
-  throw new FallbackTargetRejectedError(
-    `entry ${index} effort must be one of ${CANONICAL_EFFORT_DOMAIN.join(" | ")}, got ${JSON.stringify(effort)}`
-  );
-}
-
 export function requireRegisteredOpenCodeModel(
   model: string,
   registry: OpenCodeModelRegistry = defaultOpenCodeModelRegistry
@@ -343,7 +361,7 @@ export function requireRegisteredOpenCodeModel(
   return registered;
 }
 
-/** Refuses an effort an opencode model's registry entry does not declare, naming the ones it does. */
+/** Refuses to dispatch an effort an opencode model's registry entry does not declare, naming the ones it does. */
 export function assertDeclaredOpenCodeVariant(model: OpenCodeModelRegistryEntry, effort: string): void {
   if (effort !== "ultra" && model.variants.includes(effort)) return;
   throw new InvalidAgentOptionValueError(
@@ -351,7 +369,7 @@ export function assertDeclaredOpenCodeVariant(model: OpenCodeModelRegistryEntry,
     effort,
     model.variants.length > 0
       ? `one of ${model.variants.join(" | ")} (the variants the registry declares for ${model.key})`
-      : `absent — the registry entry for ${model.key} declares no served variants`
+      : `no effort: the registry entry for ${model.key} declares no served variants`
   );
 }
 
@@ -362,25 +380,16 @@ export function validateEngineDefaults(
   openCodeModelRegistry: OpenCodeModelRegistry = defaultOpenCodeModelRegistry
 ): void {
   assertValidFallbackOption(defaults.fallback);
-  if (defaults.effort === "ultra") assertCanonicalEffortSupported(defaults.effort);
-  if (engine !== "opencode") {
-    // A bad static declaration fails before the body runs, not at the
-    // first paid dispatch — the same canonical domain agent() enforces.
-    assertCanonicalEffortSupported(defaults.effort);
-  }
+  // A bad static declaration fails before the body runs, not at the first
+  // paid dispatch.
+  assertEffortValue(defaults.effort);
   if (engine === "zcode" && defaults.model !== undefined) {
     // zcode, not Ensemble, judges whether it lists the model; the spelling
     // that names its provider is Ensemble's to read.
     parseZCodeModel(defaults.model);
   }
   if (engine === "opencode" && defaults.model !== undefined) {
-    const model = requireRegisteredOpenCodeModel(defaults.model, openCodeModelRegistry);
-    // The registry owns the variant domain; a declared effort is judged
-    // here only when the declared model names the entry to judge against —
-    // an effort defaulted without a model waits for the call that names one.
-    if (defaults.effort !== undefined && !isCanonicalEffort(defaults.effort)) {
-      assertDeclaredOpenCodeVariant(model, defaults.effort);
-    }
+    requireRegisteredOpenCodeModel(defaults.model, openCodeModelRegistry);
   }
 }
 

@@ -23,7 +23,7 @@ import type { ClaudeDispatchOptions, ClaudeSessionHandle } from "../../src/claud
 const exec = promisify(execFile);
 const idleMs = Number(process.env.ENSEMBLE_LIVE_CLAUDE_IDLE_MS ?? "1000");
 
-test("native held Claude retains its attachment and context through idle, then reports external loss", {
+test("native held Claude retains its attachment and context through idle, compacts when asked, then reports external loss", {
   skip: process.env.ENSEMBLE_LIVE !== "1" ? "ENSEMBLE_LIVE must be 1" : false,
   timeout: (Number.isFinite(idleMs) ? idleMs : 0) + 360_000
 }, async () => {
@@ -95,20 +95,24 @@ test("native held Claude retains its attachment and context through idle, then r
     const entries = parseTranscriptText(await readFile(transcript, "utf8"));
     assert.equal(entries.filter(entry => entry.type === "user" && typeof entry.message?.content === "string").length, 2,
       "the held worker acquired a bootstrap or keep-alive model turn");
+    assert.equal(await held.compact(), true);
+    assert.equal(held.contextTokens, null);
+    assert.notEqual(await held.send("next"), null, "the session did not go on from its summary");
+    assert.ok(held.contextTokens);
     // External deletion of this test's own session is distinct from close().
     await exec("claude", ["rm", handle.id], { env, timeout: 30_000 });
     await waitForCondition(async () => held.lost, "native roster loss to reach the handle between turns", 30_000, 100);
     assert.equal(await held.send("next"), null);
-    assert.equal(plane.steers, 2, "lost session was steered again");
+    assert.equal(plane.steers, 4, "lost session was steered again");
     await runtime.close();
     await writer.finish({ status: "complete", exitCode: 0, result: null });
     const manifest = JSON.parse(await readFile(path.join(writer.archiveDir, "manifest.json"), "utf8"));
-    assert.equal(manifest.session_events.length, 1);
-    const failed = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000003/agent.json"), "utf8"));
+    assert.deepEqual(manifest.session_events.map(({ event }: { event: string }) => event), ["compacted", "lost"]);
+    const failed = JSON.parse(await readFile(path.join(writer.archiveDir, "agents/000005/agent.json"), "utf8"));
     assert.equal(failed.attempts.length, 1);
     assert.equal(failed.attempts[0].failure.kind, "session-lost");
     for (const args of await attachments()) await assert.rejects(exec("tmux", ["-S", args[1]!, "has-session"]));
-    console.log(JSON.stringify({ nativeSession: handle.sessionId, idleMs, contextContinued: true, userTurns: 2, lossEvents: 1, lostAttempts: 1, attachmentsRemoved: true }));
+    console.log(JSON.stringify({ nativeSession: handle.sessionId, idleMs, contextContinued: true, userTurns: 3, compactions: 1, lossEvents: 1, lostAttempts: 1, attachmentsRemoved: true }));
   } catch (error) {
     testFailed = true;
     throw explain(error);

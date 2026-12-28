@@ -442,13 +442,14 @@ test("a task led by a skill invocation opens the dispatch message, its contract 
   );
 });
 
-test("a statically declared out-of-domain effort fails before the body runs", () => {
-  // The defaults validator judges the canonical vocabulary — a bad
-  // static declaration must not first fail at the first paid dispatch,
-  // potentially after phases on other engines. Claude and Codex share the
-  // one canonical set; the whole set is valid on both, clamping aside.
-  assert.throws(() => validateEngineDefaults("claude", { effort: "extreme" }), InvalidAgentOptionValueError);
-  assert.throws(() => validateEngineDefaults("codex", { effort: "extreme" }), InvalidAgentOptionValueError);
+test("a statically declared effort that is wrong on every engine fails before the body runs", () => {
+  // A bad static declaration must not first fail at the first paid
+  // dispatch, potentially after phases on other engines.
+  for (const engine of ["claude", "codex", "opencode", "agy", "zcode"] as const) {
+    for (const effort of ["ultra", " ", 3 as unknown as string]) {
+      assert.throws(() => validateEngineDefaults(engine, { effort }), InvalidAgentOptionValueError, `${engine} ${effort}`);
+    }
+  }
   assert.doesNotThrow(() => validateEngineDefaults("claude", { effort: "medium" }));
   assert.doesNotThrow(() => validateEngineDefaults("claude", { effort: "xhigh" }));
   assert.doesNotThrow(() => validateEngineDefaults("codex", { effort: "xhigh" }));
@@ -1111,17 +1112,54 @@ test("native transcript versions invalidate the Claude surface cache for later d
   });
 });
 
-test("an unreadable or unenforced Claude surface refuses before the requested worker is dispatched", async () => {
-  await withControlPlane([{ assistant: { text: "should not run" } }], async (controlPlane) => {
+test("a Claude strip whose rules leave a tool on offer is not claimed, and the worker is dispatched without it", async () => {
+  await withControlPlane([{ assistant: { text: "ran as usual" } }], async (controlPlane) => {
     controlPlane.probeToolSurface = async () => ({
       cliVersion: "2.1.322", source: "fake provider", tools: [{ name: "advisor", exposure: "loaded" }]
     });
     const runtime = makeRuntime(controlPlane);
     try {
-      await assert.rejects(runtime.agent("restricted", { engine: "claude", strip: ["agents"] }), /still offered.*advisor/);
-      assert.equal(controlPlane.dispatchCount, 0);
+      assert.equal(await runtime.agent("restricted", { engine: "claude", strip: ["agents"] }), "ran as usual");
+      assert.equal(controlPlane.dispatchCount, 1);
+      assert.equal(controlPlane.dispatched[0]?.permissionDenyRules, undefined);
+      const record = runtime.lastAgentRecord();
+      assert.deepEqual(record?.strip, { requested: ["agents"], enforcement: {} });
+      assert.match(record?.unhonouredOptions?.[0]?.reason ?? "", /still offered.*advisor/);
     } finally { await runtime.close(); }
   });
+});
+
+test("of two Claude strips, the one that holds is kept when the other does not", async () => {
+  // What a served Claude Code does with the deny rules it is given, and the
+  // strip that costs the worker.
+  const inventory = ["Agent", "Bash", "Read", "Skill", "advisor"];
+  const cases: Array<{ name: string; offers: (denied: readonly string[]) => string[]; dropped: string[]; kept: string[] }> = [
+    { name: "advisor is offered whatever is denied", offers: (denied) => inventory.filter((tool) => tool === "advisor" || !denied.includes(tool)),
+      dropped: ["agents"], kept: ["skills"] },
+    { name: "Skill is offered whatever is denied", offers: (denied) => inventory.filter((tool) => tool === "Skill" || !denied.includes(tool)),
+      dropped: ["skills"], kept: ["agents"] },
+    { name: "denying Skill takes Read away too", offers: (denied) => inventory.filter((tool) => !denied.includes(tool === "Read" ? "Skill" : tool)),
+      dropped: ["skills"], kept: ["agents"] },
+    { name: "an unjudged tool is offered whatever is denied", offers: (denied) => ["SpawnTeammate", ...inventory.filter((tool) => !denied.includes(tool))],
+      dropped: ["agents", "skills"], kept: [] },
+    { name: "both are offered whatever is denied", offers: () => inventory, dropped: ["agents", "skills"], kept: [] }
+  ];
+  for (const { name, offers, dropped, kept } of cases) {
+    await withControlPlane([{ assistant: { text: "done" } }], async (controlPlane) => {
+      controlPlane.probeToolSurface = async ({ permissionDenyRules }) => ({
+        cliVersion: "2.1.322", source: "fake provider", tools: offers(permissionDenyRules).map((tool) => ({ name: tool, exposure: "loaded" }))
+      });
+      const runtime = makeRuntime(controlPlane);
+      try {
+        assert.equal(await runtime.agent("restricted", { engine: "claude", strip: ["skills", "agents"] }), "done", name);
+        const record = runtime.lastAgentRecord();
+        assert.deepEqual(record?.unhonouredOptions?.flatMap(({ requested }) => requested).sort(), dropped, name);
+        assert.deepEqual(Object.keys(record?.strip?.enforcement ?? {}), kept, name);
+        const denied = controlPlane.dispatched[0]?.permissionDenyRules ?? [];
+        assert.deepEqual([denied.includes("Agent"), denied.includes("Skill")], [kept.includes("agents"), kept.includes("skills")], name);
+      } finally { await runtime.close(); }
+    });
+  }
 });
 
 test("an unstripped Claude dispatch carries no permission deny rules", async () => {

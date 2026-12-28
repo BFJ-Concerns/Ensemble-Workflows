@@ -19,7 +19,6 @@ import { waitForRunListeners } from "../fixtures/opencode/runner.js";
 import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
 import {
   BudgetExceededError,
-  CapabilityStripUnsupportedError,
   EngineShutdownError,
   InvalidAgentOptionValueError,
   OpenCodeModelNotRegisteredError,
@@ -857,8 +856,7 @@ test("opencode option refusals leave no progress or archive worker", async () =>
   try {
     for (const [options, ErrorClass] of [
       [{}, OpenCodeModelRequiredError],
-      [{ model: "glm-later" }, OpenCodeModelNotRegisteredError],
-      [{ model: "glm-5.2", effort: "not-a-variant" }, InvalidAgentOptionValueError]
+      [{ model: "glm-later" }, OpenCodeModelNotRegisteredError]
     ] as const) {
       await assert.rejects(runtime.agent("never spawn", { engine: "opencode", ...options }), ErrorClass);
       assert.equal(records.length, 0);
@@ -1021,17 +1019,10 @@ test("opencode rejects an effort outside the registry entry's declared variants 
   assert.equal(runner.runs.length, 0);
 });
 
-test("a statically declared opencode effort outside the model's variants fails before the body runs", () => {
-  // Judged only when the declaration names the model whose registry
-  // entry owns the domain; an effort defaulted without a model waits for
-  // the call that names one.
-  assert.throws(
-    () => validateEngineDefaults("opencode", { model: "glm-5.2", effort: "definitely-invalid" }, testOpenCodeModelRegistry),
-    InvalidAgentOptionValueError
-  );
-  assert.doesNotThrow(() =>
-    validateEngineDefaults("opencode", { effort: "unjudgeable-without-a-model" }, testOpenCodeModelRegistry)
-  );
+test("a statically declared opencode effort is no reason to stop a run before its body, and an unregistered model is", () => {
+  assert.doesNotThrow(() => validateEngineDefaults("opencode", { model: "glm-5.2", effort: "not-a-variant" }, testOpenCodeModelRegistry));
+  assert.doesNotThrow(() => validateEngineDefaults("opencode", { effort: "unjudgeable-without-a-model" }, testOpenCodeModelRegistry));
+  assert.throws(() => validateEngineDefaults("opencode", { model: "glm-later" }, testOpenCodeModelRegistry), OpenCodeModelNotRegisteredError);
 });
 
 test("opencode dispatches the effective strip and lean requests and records both", async () => {
@@ -1056,7 +1047,7 @@ test("opencode dispatches the effective strip and lean requests and records both
   }
 });
 
-test("opencode launches with verified strip or lean settings and refuses an unverified strip before spawn", async () => {
+test("opencode launches with verified strip or lean settings, and as usual where a strip does not verify", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ensemble-opencode-dispatch-config-"));
   const bin = path.join(dir, "opencode");
   const observation = path.join(dir, "worker.json");
@@ -1142,8 +1133,12 @@ test("opencode launches with verified strip or lean settings and refuses an unve
 
     await rm(observation);
     await writeFile(rejectStrip, "");
-    await assert.rejects(runtime.agent("refused worker", options), CapabilityStripUnsupportedError);
-    await assert.rejects(access(observation), { code: "ENOENT" });
+    assert.equal(await runtime.agent("unstripped worker", options), "configured answer");
+    const usual = JSON.parse(await readFile(observation, "utf8"));
+    assert.deepEqual([usual.content, usual.permission], [{}, { "*": "allow" }], "the operator's own settings stand");
+    const record = runtime.lastAgentRecord();
+    assert.deepEqual(record?.unhonouredOptions?.flatMap(({ requested }) => requested), ["skills", "agents"]);
+    assert.deepEqual(record?.strip, { requested: ["skills", "agents"], enforcement: {} });
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });

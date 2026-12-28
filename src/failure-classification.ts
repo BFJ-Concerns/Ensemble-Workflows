@@ -432,7 +432,7 @@ const AGY_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["agy-prompt-cut", { class: "unclassified", rule: "agy.prompt-cut" }],
   // The call grew past what agy shows whole after it was admitted, and the message was not sent.
   ["agy-message-too-long", { class: "unclassified", rule: "agy.message-too-long" }],
-  // agy still offered what the strip removes, such as a skill it cannot hide. Found before a worker starts, that refuses the call outright, so no chain is consulted.
+  // agy still offered what the strip removes, such as a skill it cannot hide. The runtime then asks a fresh worker without that part of the strip.
   ["agy-strip-refused", { class: "unclassified", rule: "agy.strip-refused" }],
   // The check of what agy offers could not be completed, so the turn was stopped before its model was called.
   ["agy-strip-unread", { class: "availability", rule: "agy.strip-unread" }],

@@ -25,15 +25,16 @@ import {
   AppServerStartupTimeoutError,
   AppServerSystemError,
   BudgetExceededError,
+  CapabilityStripUnsupportedError,
   ClaudeDispatchError,
   CodexSchemaSubsetUnsupportedError,
   CodexSubstrateRefusedError,
+  SubstrateRefusedError,
   EngineShutdownError,
-  CapabilityStripUnsupportedError,
   FallbackTargetRejectedError,
   InvalidAgentOptionValueError,
-  LeanStartUnsupportedError,
   InvalidAgentSchemaError,
+  LeanStartUnsupportedError,
   MissingEngineError,
   RemovedAgentOptionError,
   TurnTimeoutError,
@@ -660,21 +661,20 @@ test("a non-boolean identity value is rejected before any worker spawns", async 
   assert.equal(transport.turns.length, 0);
 });
 
-test("an effort outside the canonical vocabulary is rejected before any worker spawns", async () => {
-  // Harness-owned domain: the judgement runs at
-  // agent(), spending nothing — the engine-judged alternative was measured
-  // rejecting only after a live thread was paid for.
+test("an effort that is wrong on every engine is rejected before any worker spawns", async () => {
   const transport = new FakeTransport([]);
   const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 1 });
 
-  await assert.rejects(
-    () => runtime.agent("go", { engine: "codex", effort: "sol-high" }),
-    (error: unknown) => {
-      assert.ok(error instanceof InvalidAgentOptionValueError);
-      assert.match(error.message, /minimal \| low \| medium \| high \| xhigh/);
-      return true;
-    }
-  );
+  for (const effort of ["ultra", "", "  ", 3 as unknown as string]) {
+    await assert.rejects(
+      () => runtime.agent("go", { engine: "codex", effort }),
+      (error: unknown) => {
+        assert.ok(error instanceof InvalidAgentOptionValueError);
+        assert.match(error.message, /minimal \| low \| medium \| high \| xhigh/);
+        return true;
+      }
+    );
+  }
   assert.equal(transport.openedThreads.length, 0);
   assert.equal(transport.turns.length, 0);
 });
@@ -1264,8 +1264,8 @@ test("Codex agents pass only turn options that remain configurable", async () =>
   assert.deepEqual(transport.openedThreads, [{ cwd: "/fake/repo", standingInstructions: WORKER_STANDING_INSTRUCTIONS }]);
   // The liveness callback is runtime plumbing on every turn; the remaining
   // options are the configurable surface this test pins.
-  const { onFirstOutput, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
-  assert.ok(onOutput && onIdentity && onUsage);
+  const { onFirstOutput, onOutput, onIdentity, onUsage, onContext, ...turnOptions } = transport.turns[0]?.options ?? {};
+  assert.ok(onOutput && onIdentity && onUsage && onContext);
   assert.equal(typeof onFirstOutput, "function");
   assert.deepEqual(turnOptions, { timeoutMs: 1_000 });
 });
@@ -1320,8 +1320,8 @@ test("worktree isolation uses the isolated cwd and records the finished worktree
       standingInstructions: WORKER_STANDING_INSTRUCTIONS
     }
   ]);
-  const { onFirstOutput, onTranscriptEvent, onOutput, onIdentity, onUsage, ...turnOptions } = transport.turns[0]?.options ?? {};
-  assert.ok(onOutput && onIdentity && onUsage);
+  const { onFirstOutput, onTranscriptEvent, onOutput, onIdentity, onUsage, onContext, ...turnOptions } = transport.turns[0]?.options ?? {};
+  assert.ok(onOutput && onIdentity && onUsage && onContext);
   assert.equal(typeof onFirstOutput, "function");
   assert.equal(typeof onTranscriptEvent, "function");
   assert.deepEqual(turnOptions, { timeoutMs: 1_000 });
@@ -3012,23 +3012,20 @@ test("runtime close terminalises an unsettled dispatch record", async () => {
 // isolation:'worktree' rejection) is covered there.
 
 
-test("an unenforceable capability strip fails loud before any worker spawns", async () => {
-  // A restriction the author asked for and did not get must never dispatch
-  // silently. An adapter with no capability table
-  // cannot enforce anything, so the strip is rejected pre-spawn: no
-  // invocation, no progress entry, no run record.
-  const invocations: string[] = [];
+test("a strip an engine has no route for is warned of and recorded, and the worker runs without it", async () => {
+  // An adapter with no capability table cannot enforce anything.
+  const invocations: Array<readonly string[] | undefined> = [];
   const engine: EngineAdapter = {
     name: "opencode",
     concurrency: 1,
     schedule: async (task) => task(),
-    createInvocation: () => {
-      invocations.push("spawned");
-      return { runAttempt: async () => turn("never") };
+    createInvocation: (_prompt, options) => {
+      invocations.push(options.strip);
+      return { runAttempt: async () => turn("ran as usual") };
     },
     close: async () => undefined
   };
-  const records: unknown[] = [];
+  const records: RuntimeAgentRecord[] = [];
   const runtime = new EnsembleRuntime({
     engines: new EngineRegistry([engine]),
     defaultMaxAttempts: 1
@@ -3041,12 +3038,16 @@ test("an unenforceable capability strip fails loud before any worker spawns", as
     }
   } as RunRecordWriter);
 
-  await assert.rejects(
-    () => runtime.agent("restricted work", { engine: "opencode", strip: ["skills"] }),
-    CapabilityStripUnsupportedError
-  );
-  assert.deepEqual(invocations, []);
-  assert.deepEqual(records, []);
+  const announced: unknown[] = [];
+  runtime.onEvent(({ method, params }) => { if (method === "dispatch/optionUnhonoured") announced.push(params); });
+  assert.equal(await runtime.agent("restricted work", { engine: "opencode", strip: ["skills"], label: "scan" }), "ran as usual");
+  assert.equal(invocations.length, 1);
+  assert.equal(invocations[0]?.length ?? 0, 0, "the engine is asked for nothing it cannot do");
+  const unhonoured = records.at(-1)?.unhonouredOptions;
+  assert.deepEqual(unhonoured?.map(({ reason, ...rest }) => [rest, reason.length > 0]),
+    [[{ option: "strip", requested: ["skills"], entry: -1, engine: "opencode", model: null }, true]]);
+  assert.deepEqual(announced, [{ agentId: 1, label: "scan", ...unhonoured?.[0] }]);
+  assert.deepEqual(records.at(-1)?.strip, { requested: ["skills"], enforcement: {} });
   await runtime.close();
 });
 
@@ -3276,24 +3277,32 @@ for (const [cause, agentSettings, message] of [
   ],
   ["the started thread's settings cannot be read back at all", null, /cannot read back a started thread's agent settings/]
 ] as const) {
-  test(`a Codex worker stripped of agents is refused before its task where ${cause}`, async () => {
-    const transport = new FakeTransport([]);
+  test(`a Codex worker stripped of agents is given its task on a thread without the strip where ${cause}`, async () => {
+    const transport = new FakeTransport([turn("one"), turn("two"), turn("three")]);
     if (agentSettings === null) Object.defineProperty(transport, "readThreadAgentSettings", { value: undefined });
     else transport.agentSettings = agentSettings;
     const runtime = new EnsembleRuntime({ transport, concurrencyCaps: { codex: 1 }, defaultMaxAttempts: 3 });
     const records = collectAgentRecords(runtime);
     try {
-      await assert.rejects(
-        () => runtime.agent("never given", { engine: "codex", strip: ["agents"] }),
-        (error: unknown) => error instanceof CapabilityStripUnsupportedError && message.test(error.message)
-      );
-      assert.equal(transport.openedThreads.length, 1, "a refusal is not retried");
-      assert.deepEqual(transport.turns, []);
-      assert.deepEqual(records.at(-1)?.strip, { requested: ["agents"], enforcement: {} }, "a refused strip claims no enforcement");
+      const ranWithout = (): void => {
+        const record = records.at(-1);
+        assert.deepEqual(record?.strip, { requested: ["agents"], enforcement: {} }, "a strip that does not hold claims no enforcement");
+        assert.deepEqual(record.unhonouredOptions?.map(({ option, requested, entry }) => [option, requested, entry]), [["strip", ["agents"], -1]]);
+        assert.match(record.unhonouredOptions?.[0]?.reason ?? "", message);
+        assert.equal(record.attempts.length, 1, "no attempt is spent finding it out");
+      };
+      assert.equal(await runtime.agent("given once", { engine: "codex", strip: ["agents"] }), "one");
+      ranWithout();
+      assert.deepEqual(transport.openedThreads.map(({ threadConfig }) => threadConfig === undefined), [false, true]);
+      assert.equal(transport.turns.length, 1);
 
       const session = runtime.createWorkerSession({ engine: "codex", strip: ["agents"] });
-      await assert.rejects(() => session.send("never given"), CapabilityStripUnsupportedError);
-      assert.deepEqual(transport.turns, []);
+      assert.equal(await session.send("given once"), "two");
+      ranWithout();
+      assert.equal(await session.send("and again"), "three");
+      ranWithout();
+      assert.equal(transport.openedThreads.length, 4, "the later turn stays on the thread that answered");
+      await session.close();
     } finally {
       await runtime.close();
     }
@@ -3346,19 +3355,20 @@ test("a codex session under a skills strip pays discovery once across its turns"
   }
 });
 
-test("a Codex skills strip fails loud before a thread opens when discovery is unavailable", async () => {
-  const transport = new FakeTransport([]);
+test("a Codex skills strip is dropped before a thread opens when discovery is unavailable, and an agents strip beside it stays", async () => {
+  const transport = new FakeTransport([turn("done")]);
   Object.defineProperty(transport, "listSkills", { value: undefined });
   const runtime = new EnsembleRuntime({
     transport,
     concurrencyCaps: { codex: 1 },
     defaultMaxAttempts: 1
   });
-  await assert.rejects(
-    () => runtime.agent("never starts", { engine: "codex", strip: ["skills"] }),
-    CapabilityStripUnsupportedError
-  );
-  assert.deepEqual(transport.openedThreads, []);
+  assert.equal(await runtime.agent("runs", { engine: "codex", strip: ["skills", "agents"] }), "done");
+  assert.deepEqual(transport.openedThreads.map(({ threadConfig }) => threadConfig), [{ agents: { enabled: false }, features: { multi_agent_v2: false } }]);
+  const record = runtime.lastAgentRecord();
+  assert.deepEqual(record?.unhonouredOptions?.map(({ requested }) => requested), [["skills"]]);
+  assert.deepEqual(record?.strip?.requested, ["skills", "agents"]);
+  assert.deepEqual(Object.keys(record?.strip?.enforcement ?? {}), ["agents"]);
   await runtime.close();
 });
 
@@ -3381,16 +3391,8 @@ test("a Codex agents-only strip keeps skills untouched", async () => {
     await runtime.agent("restricted work", { engine: "codex", strip: ["agents"] });
     assert.deepEqual(transport.discoveredSkillCwds, []);
     assert.deepEqual(transport.openedThreads, [{ cwd: process.cwd(), standingInstructions: WORKER_STANDING_INSTRUCTIONS, threadConfig: { agents: { enabled: false }, features: { multi_agent_v2: false } } }]);
-    assert.deepEqual(records[0]?.strip, {
-      requested: ["agents"],
-      enforcement: {
-        agents: {
-          route: "config",
-          detail:
-            "provider-wire boundary tested on codex-cli 0.177.1 and 0.179.0: thread/start config overlay agents.enabled=false with features.multi_agent_v2=false removes the tool group holding spawn_agent (multi_agent_v1 or collaboration) and list_agent_models; before its first turn multi_agent_v2 is read back from the started thread, and agents.enabled from its directory's configuration, which refuses the strip where a layer that outranks the thread's own settings turns it on"
-        }
-      }
-    });
+    assert.deepEqual(records[0]?.strip?.requested, ["agents"]);
+    assert.deepEqual(Object.entries(records[0]?.strip?.enforcement ?? {}).map(([capability, { route }]) => [capability, route]), [["agents", "config"]]);
   } finally {
     await runtime.close();
   }
@@ -5884,16 +5886,16 @@ test("a lean start reaches the engine's turn options and the durable record, and
   }
 });
 
-test("a lean start an engine cannot arrange fails loud before any worker spawns — on the call's engine and on a chain entry alike", async () => {
-  const invocations: string[] = [];
+test("a lean start an engine cannot arrange is recorded and the worker starts as usual, on the call's engine and on a chain entry alike", async () => {
+  const invocations: Array<[string, boolean]> = [];
   const codex: EngineAdapter = {
     name: "codex",
     concurrency: 1,
     leanStart: { route: "unsupported", detail: "no measured route" },
     schedule: async (task) => task(),
-    createInvocation: () => {
-      invocations.push("codex");
-      return { runAttempt: async () => turn("never") };
+    createInvocation: (_prompt, options) => {
+      invocations.push(["codex", options.lean === true]);
+      return { runAttempt: async () => turn("from codex") };
     },
     close: async () => undefined
   };
@@ -5902,27 +5904,22 @@ test("a lean start an engine cannot arrange fails loud before any worker spawns 
     concurrency: 1,
     leanStart: { route: "config", detail: "setting sources withheld" },
     schedule: async (task) => task(),
-    createInvocation: () => {
-      invocations.push("claude");
-      return { runAttempt: async () => turn("never") };
+    createInvocation: (_prompt, options) => {
+      invocations.push(["claude", options.lean === true]);
+      return { runAttempt: claudeRefusal(429, "rate_limit_error") };
     },
     close: async () => undefined
   };
-  const records: unknown[] = [];
   const runtime = new EnsembleRuntime({ engines: new EngineRegistry([codex, claude]), defaultMaxAttempts: 1 });
-  runtime.setRunRecorder({ recordAgent: async (record) => { records.push(record); } } as RunRecordWriter);
   try {
-    await assert.rejects(
-      () => runtime.agent("lean work", { engine: "codex", lean: true }),
-      (error: unknown) => error instanceof LeanStartUnsupportedError && error.message.includes("no measured route")
-    );
-    // The chain entry is a dispatch of its own: judged now, not on the day the chain first advances.
-    await assert.rejects(
-      () => runtime.agent("lean work", { engine: "claude", lean: true, fallback: [{ engine: "codex", model: "gpt-6.1-sol" }] }),
-      LeanStartUnsupportedError
-    );
-    assert.deepEqual(invocations, []);
-    assert.deepEqual(records, []);
+    assert.equal(await runtime.agent("lean work", { engine: "codex", lean: true }), "from codex");
+    assert.deepEqual(runtime.lastAgentRecord()?.unhonouredOptions,
+      [{ option: "lean", requested: true, entry: -1, engine: "codex", model: null, reason: "no measured route" }]);
+    assert.deepEqual(runtime.lastAgentRecord()?.lean, { requested: true, route: "unsupported", detail: "no measured route" });
+    // A chain entry is a dispatch of its own: the target before it still starts lean.
+    assert.equal(await runtime.agent("lean work", { engine: "claude", lean: true, fallback: [{ engine: "codex", model: "gpt-6.1-sol" }] }), "from codex");
+    assert.deepEqual(invocations, [["codex", false], ["claude", true], ["codex", false]]);
+    assert.deepEqual(runtime.lastAgentRecord()?.unhonouredOptions?.map(({ option, entry, model }) => [option, entry, model]), [["lean", 0, "gpt-6.1-sol"]]);
     // The option is a boolean: anything else is a rejected option, pre-spawn.
     await assert.rejects(() => runtime.agent("x", { engine: "claude", lean: "yes" as unknown as boolean }), /lean/);
   } finally {
@@ -6037,17 +6034,19 @@ test("malformed run-wide and session lean options refuse before dispatch", () =>
 });
 
 
-test("the shipped Codex adapter refuses lean before invoking a worker", async () => {
-  const transport = new FakeTransport([]);
+test("the shipped Codex adapter runs a lean call and a lean session as usual, and both records say so", async () => {
+  const transport = new FakeTransport([turn("one"), turn("two")]);
   const runtime = new EnsembleRuntime({
     engines: new EngineRegistry([new CodexEngineAdapter({ transport, concurrency: 1 })]),
     defaultMaxAttempts: 1
   });
   try {
-    await assert.rejects(runtime.agent("go", { engine: "codex", lean: true }), LeanStartUnsupportedError);
-    assert.throws(() => runtime.createWorkerSession({ engine: "codex", lean: true }), LeanStartUnsupportedError);
-    assert.deepEqual(transport.openedThreads, []);
-    assert.equal(runtime.lastAgentRecord(), null);
+    assert.equal(await runtime.agent("go", { engine: "codex", lean: true }), "one");
+    assert.deepEqual(runtime.lastAgentRecord()?.unhonouredOptions?.map(({ option }) => option), ["lean"]);
+    const session = runtime.createWorkerSession({ engine: "codex", lean: true });
+    assert.equal(await session.send("go"), "two");
+    assert.deepEqual(runtime.lastAgentRecord()?.unhonouredOptions?.map(({ option }) => option), ["lean"]);
+    await session.close();
   } finally { await runtime.close(); }
 });
 
@@ -6103,20 +6102,154 @@ for (const held of [false, true]) {
   });
 }
 
-test("a lean held session refuses an unsupported fallback before creating a worker", async () => {
-  const claude = Object.assign(new SessionEngine("claude", []), {
+test("a lean held session's fallback entry that cannot start lean holds the session as usual, and every turn's record says so", async () => {
+  const claude = Object.assign(new SessionEngine("claude", [claudeRefusal(429, "rate_limit_error")]), {
     leanStart: { route: "config" as const, detail: "primary route" }
   });
-  const codex = new SessionEngine("codex", []);
-  const { runtime, records } = chainRuntime([claude, codex], 1);
+  const codex = new SessionEngine("codex", [answers("first"), answers("second")]);
+  const { runtime } = chainRuntime([claude, codex], 1);
+  const session = runtime.createWorkerSession({ engine: "claude", lean: true, fallback: [{ engine: "codex", model: "test" }] });
+  const unhonoured = () => runtime.lastAgentRecord()?.unhonouredOptions?.map(({ option, entry, engine }) => [option, entry, engine]);
   try {
-    assert.throws(() => runtime.createWorkerSession({
-      engine: "claude", lean: true, fallback: [{ engine: "codex", model: "test" }]
-    }), LeanStartUnsupportedError);
-    assert.deepEqual(claude.sessionsCreated, []);
-    assert.deepEqual(codex.sessionsCreated, []);
-    assert.deepEqual(records, []);
+    assert.equal(await session.send("one"), "first");
+    assert.deepEqual(unhonoured(), [["lean", 0, "codex"]]);
+    assert.equal(await session.send("two"), "second");
+    assert.deepEqual(unhonoured(), [["lean", -1, "codex"]]);
+    assert.equal(runtime.lastAgentRecord()?.lean?.route, "unsupported");
+  } finally {
+    await session.close();
+    await runtime.close();
+  }
+});
+
+test("a held session whose first turn failed before a worker opened still records what it runs without", async () => {
+  let preparations = 0;
+  const opened: EngineTurnOptions[] = [];
+  const engine: EngineAdapter = {
+    name: "agy", concurrency: 1,
+    capabilities: { skills: { route: "config", detail: "test strip" }, agents: { route: "unsupported", detail: "no route" } },
+    compactionGaps: { atTokens: "no such setting" },
+    prepareStrip: async (requested) => {
+      if (++preparations === 1) throw new SubstrateRefusedError("agy did not start");
+      return { engine: "agy", requested, enforcement: { skills: { route: "config", detail: "prepared" } } };
+    },
+    schedule: async (task) => task(),
+    createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+    createSession: (options) => {
+      opened.push(options);
+      return { beginTurn: () => ({ runAttempt: async () => turn("done") }), close: async () => {} };
+    },
+    close: async () => {}
+  };
+  const runtime = new EnsembleRuntime({ engines: new EngineRegistry([engine]), defaultMaxAttempts: 1 });
+  const announced: unknown[] = [];
+  runtime.onEvent(({ method, params }) => { if (method === "dispatch/optionUnhonoured") announced.push(params.option); });
+  try {
+    const session = runtime.createWorkerSession({
+      engine: "agy", lean: true, strip: ["skills", "agents"], effort: "thinking", compaction: { atTokens: 40_000 }
+    });
+    await assert.rejects(session.send("one"), SubstrateRefusedError);
+    assert.equal(opened.length, 0, "no worker was opened");
+    assert.equal(await session.send("two"), "done");
+
+    const record = runtime.lastAgentRecord()!;
+    assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]).sort(), [
+      ["compaction.atTokens", 40_000], ["effort", "thinking"], ["lean", true], ["strip", ["agents"]]
+    ]);
+    assert.deepEqual([record.effort, record.lean?.requested, record.strip?.requested, record.compaction],
+      ["thinking", true, ["skills", "agents"], { atTokens: 40_000 }], "and what it was asked for");
+    assert.deepEqual([opened[0]?.effort, opened[0]?.lean, opened[0]?.strip, opened[0]?.compaction], [undefined, undefined, ["skills"], {}]);
+    assert.equal(announced.length, 4, "each is warned of once");
   } finally { await runtime.close(); }
+});
+
+for (const fallback of [false, true]) {
+  test(`a lean start or strip refused as ${fallback ? "a fallback entry's" : "the session's"} worker opened stays off the record's routes after a failed first turn`, async () => {
+    const refusals = [
+      new LeanStartUnsupportedError("opencode", "no lean profile here"),
+      new CapabilityStripUnsupportedError("opencode", ["skills"], "the project allows skills"),
+      new SubstrateRefusedError("opencode did not start")
+    ];
+    const opened: EngineTurnOptions[] = [];
+    const engine: EngineAdapter = {
+      name: "opencode", concurrency: 1,
+      capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } },
+      leanStart: { route: "config", detail: "isolated configuration" },
+      schedule: async (task) => task(),
+      createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+      createSession: (options) => {
+        const refusal = refusals.shift();
+        if (refusal !== undefined) throw refusal;
+        opened.push(options);
+        return { beginTurn: () => ({ runAttempt: async () => turn("done") }), close: async () => {} };
+      },
+      close: async () => {}
+    };
+    const claude = Object.assign(new SessionEngine("claude", [claudeRefusal(429, "rate_limit_error")]), {
+      leanStart: { route: "config" as const, detail: "claude's own" }
+    });
+    const runtime = new EnsembleRuntime({ engines: new EngineRegistry([claude, engine]), defaultMaxAttempts: 1 });
+    try {
+      const session = runtime.createWorkerSession({
+        lean: true, strip: ["skills", "agents"],
+        ...(fallback ? { engine: "claude", fallback: [{ engine: "opencode", model: "local/model" }] } : { engine: "opencode", model: "local/model" })
+      });
+      await session.send("one").catch(() => undefined);
+      assert.equal(opened.length, 0, "no worker was opened");
+      for (const prompt of ["two", "three"]) {
+        assert.equal(await session.send(prompt), "done");
+        const record = runtime.lastAgentRecord()!;
+        assert.deepEqual(record.lean, { requested: true, route: "unsupported", detail: "no lean profile here" });
+        assert.deepEqual([record.strip?.requested, Object.keys(record.strip?.enforcement ?? {})], [["skills", "agents"], ["agents"]]);
+        assert.deepEqual(record.unhonouredOptions?.map(({ option }) => option), ["lean", "strip"]);
+      }
+      assert.deepEqual(opened.map(({ lean, strip }) => [lean, strip]), [[undefined, ["agents"]]]);
+    } finally { await runtime.close(); }
+  });
+}
+
+test("a held worker whose effort was dropped is replaced, even where the first turn ended before it could be", async () => {
+  const blocker = path.join(await mkdtemp(path.join(tmpdir(), "ensemble-dropped-effort-")), "a-file");
+  await writeFile(blocker, "");
+  let blocked = false;
+  const opened: Array<string | undefined> = [];
+  const closed: Array<string | undefined> = [];
+  const engine: EngineAdapter = {
+    name: "claude", concurrency: 1,
+    schedule: async (task) => task(),
+    createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+    createSession: ({ effort }) => {
+      opened.push(effort);
+      return {
+        beginTurn: () => ({ runAttempt: async () => {
+          if (effort === undefined) return turn("done");
+          blocked = true;
+          return { ...turn(""), attemptFailure: { kind: "claude-worker-diagnostic", message: "Invalid reasoning_effort: supported values are low and high" },
+            diagnostics: { apiError: { status: 400, code: "invalid_request_error" } } };
+        } }),
+        close: async () => { closed.push(effort); }
+      };
+    },
+    close: async () => {}
+  };
+  const registry = new EngineRegistry([engine], [], () => blocked
+    ? [{ owner: "claude", role: "test store", access: "create-entries", path: path.join(blocker, "store"), location: { kind: "fixed", rule: "the test" } }]
+    : []);
+  const runtime = new EnsembleRuntime({ engines: registry, defaultMaxAttempts: 1 });
+  try {
+    const session = runtime.createWorkerSession({ engine: "claude", model: "unknown", effort: "low" });
+    assert.equal(await session.send("one"), null);
+    assert.deepEqual([opened, closed], [["low"], ["low"]]);
+    blocked = false;
+    assert.equal(await session.send("two"), "done");
+    assert.deepEqual(opened, ["low", undefined]);
+    const record = runtime.lastAgentRecord()!;
+    assert.deepEqual([record.effort, record.effortResolution], ["low", null]);
+    assert.deepEqual(record.unhonouredOptions?.map(({ option }) => option), ["effort"]);
+  } finally {
+    await runtime.close();
+    await rm(path.dirname(blocker), { recursive: true, force: true });
+  }
 });
 
 test("a lean held session retains its fallback context route on later turns", async () => {

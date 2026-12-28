@@ -1,3 +1,4 @@
+import type { CompactionSettings } from "./compaction.js";
 import type { EffortPolicy } from "./effort-resolution.js";
 import type { WorkerScopeGrouping } from "./worker-scopes.js";
 import type { DischargedEnforcement, StrippableCapability } from "./capability-stripping.js";
@@ -71,10 +72,12 @@ export interface AgentOptions {
   model?: string;
   /**
    * Canonical effort level — `none | minimal | low | medium | high | xhigh | max` —
-   * validated pre-spawn as a harness-owned domain and converted to the
-   * engine's native form, clamping to the nearest level the engine
-   * offers; the resolved native value lands in the run record. opencode
-   * also accepts a raw variant the registry entry declares.
+   * converted to the engine's native form, clamping to the nearest level
+   * the engine offers; the resolved native value lands in the run record.
+   * opencode also takes a raw variant the registry entry declares. Where
+   * the engine or model takes no such effort, the worker runs at the
+   * model's default, warned of and recorded as unhonoured. `ultra`, a
+   * blank string and a non-string are refused before any worker spawns.
    */
   effort?: string;
   /**
@@ -102,9 +105,10 @@ export interface AgentOptions {
   /**
    * Named tool-surface capabilities to strip from this worker, enforced
    * through the engine's own configuration surface. United with the
-   * run-wide strip list; an engine that cannot enforce a requested strip
-   * fails loud before the worker spawns. Opt-in: an unstripped worker
-   * keeps its engine's default tool surface.
+   * run-wide strip list. What an engine cannot strip the worker keeps, with
+   * a warning on stderr and an entry in the record's `unhonoured_options`
+   * (`ENGINE_SUPPORT` says what each engine supports). Opt-in: an unstripped
+   * worker keeps its engine's default tool surface.
    */
   strip?: StrippableCapability[];
   /**
@@ -112,8 +116,9 @@ export interface AgentOptions {
    * interactive context — user-level rules and instructions, the skill
    * listing, the MCP tool set an interactive session would load — keeping
    * its reach and its engine's built-in tool surface. Combined with the
-   * run-wide `lean`; an engine that cannot arrange it fails loud before the
-   * worker spawns. A worker nobody asked to be lean is unchanged.
+   * run-wide `lean`; on an engine that cannot arrange it the worker starts
+   * as usual, warned of and recorded as an unenforced strip is. A worker
+   * nobody asked to be lean is unchanged.
    */
   lean?: boolean;
 }
@@ -184,6 +189,12 @@ export interface WorkerSessionCallOptions {
    * information only — it never blocks or reroutes a send.
    */
   stalenessMark?: boolean;
+  /**
+   * How the engine's own automatic compaction runs for the session. An
+   * engine that cannot apply a setting runs the session without it: the run
+   * says so on stderr and in its record.
+   */
+  compaction?: CompactionSettings;
 }
 
 /**
@@ -446,10 +457,19 @@ export interface TokenUsageEvent {
   subagent?: { model: string | null };
 }
 
+/** How full a worker's context was at its engine's latest report of one model request. */
+export interface ContextOccupancy {
+  tokens: number;
+  /** The size of the context window, null where the engine does not tell it. */
+  window: number | null;
+}
+
 /** An attempt's transcript where the engine keeps it: the first `bytes` bytes of its file, which may since have grown. */
 export interface TranscriptExtent {
   path: string;
   bytes: number;
+  /** Digest at the time of the read, to distinguish an append from a rewritten session. */
+  sha256?: string;
 }
 
 /**
@@ -633,6 +653,18 @@ export interface ThreadStartOptions {
    * worker keeps the machine's own default tool surface.
    */
   threadConfig?: Record<string, unknown>;
+  /** Called as the thread opens with the model provider Codex says it runs on, where it says. */
+  onModelProvider?: (provider: string) => void;
+}
+
+/** The model provider a Codex thread runs on, as Codex's configuration has it. */
+export interface CodexModelProvider {
+  id: string;
+  /** Null for a provider built into Codex, which its configuration does not name. */
+  name: string | null;
+  baseUrl: string | null;
+  /** The provider's declared `remote_compaction` capability, null where it declares none. */
+  remoteCompaction: string | null;
 }
 
 export interface CodexModelListing {
@@ -670,10 +702,15 @@ export interface RuntimeTransport {
   /**
    * What the app-server reports of the settings that decide whether a
    * started thread has agent tools. Asked of each thread stripped of agents
-   * before its first turn; a transport without it refuses that strip.
+   * before its first turn; without it that strip cannot be
+   * enforced.
    */
   readThreadAgentSettings?(threadId: string, cwd?: string): Promise<CodexThreadAgentSettings>;
   openThread(options: ThreadStartOptions): Promise<string>;
+  /** What Codex's configuration, as it stands in `cwd`, says of the model provider `id`. */
+  readModelProvider?(id: string, cwd?: string): Promise<CodexModelProvider>;
   runTurn(threadId: string, prompt: string, options: TurnStartOptions): Promise<TurnResult>;
+  /** Compacts a thread's conversation, which Codex runs as a turn of its own. */
+  compactThread?(threadId: string, options: TurnStartOptions): Promise<TurnResult>;
   close(): Promise<void>;
 }

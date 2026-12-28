@@ -1979,7 +1979,9 @@ resets the count. opencode 1 says nothing while it retries, so neither bound
 applies to it: set `timeoutMs` where such a wait must end.
 
 The Codex app-server can report an error with `willRetry: true`, promising to
-retry the turn itself. Turn progress
+retry the turn itself. Thread activity such as a tool server finishing startup
+leaves both the retry deadline and the first output deadline in force. Output
+from the active turn, including a tool request, ends the wait. Turn progress
 (`turn/started`, a turn diff or plan update, or an `item/*` notification other
 than `item/mcpToolCall/progress`) resets the count of such promises. A sixth
 consecutive promise without progress ends the turn as a retryable failure,

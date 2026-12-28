@@ -28142,7 +28142,7 @@ ${standing}`;
         receivedAt: Date.now()
       });
       const requestParams = asJsonObject(parsed.params);
-      if (requestParams !== null) {
+      if (requestParams !== null && turnIdFromParams(requestParams) !== void 0) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== void 0) {
           this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -28263,21 +28263,19 @@ ${standing}`;
       return;
     }
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
-    if (speaksForTurn) {
+    if (speaksForTurn && isOutputBearingTurnFrame(method, turnId)) {
       this.#disarmRetryPromiseSilenceDeadline(turn);
-      if (isOutputBearingTurnFrame(method)) {
-        this.#disarmFirstOutputDeadline(turn);
-        this.#noteTurnFirstOutput(turn);
-        try {
-          turn.progress.onOutput?.();
-        } catch {
-        }
+      this.#disarmFirstOutputDeadline(turn);
+      this.#noteTurnFirstOutput(turn);
+      try {
+        turn.progress.onOutput?.();
+      } catch {
       }
     }
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
-    if (isTurnProgressNotification(method)) {
+    if (speaksForTurn && isTurnProgressNotification(method)) {
       turn.consecutiveRetryPromises = 0;
     }
     if (method === "turn/started") {
@@ -28406,9 +28404,8 @@ ${standing}`;
    * identity has already matched; a frame naming a different turn (a
    * straggler from an abandoned turn on a recycled thread) must neither
    * disarm the live turn's deadline, settle it, nor stamp its served model.
-   * Frames carrying no turn identity are thread-scoped and count: ephemeral
-   * threads run one turn, so the thread speaking is the turn's server
-   * speaking.
+   * Some turn events omit the id. The method still has to establish
+   * turn activity before a frame can disarm a deadline.
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
@@ -28976,8 +28973,8 @@ function recordsPromptOf(turn, params) {
   const item = asJsonObject(params.item);
   return turn.promptId !== void 0 && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
-function isOutputBearingTurnFrame(method) {
-  return method !== "turn/started";
+function isOutputBearingTurnFrame(method, turnId) {
+  return method.startsWith("item/") || method === "turn/diff/updated" || method === "turn/plan/updated" || method === "turn/completed" || method === "error" || turnId !== void 0 && (method === "thread/tokenUsage/updated" || method === "model/rerouted");
 }
 function turnIdFromParams(params) {
   if (typeof params.turnId === "string") {

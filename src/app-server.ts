@@ -1089,7 +1089,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       // even though it is answered here and never reaches
       // #handleNotification, where disarming otherwise lives.
       const requestParams = asJsonObject(parsed.params);
-      if (requestParams !== null) {
+      if (requestParams !== null && turnIdFromParams(requestParams) !== undefined) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== undefined) {
           this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -1238,23 +1238,17 @@ export class CodexAppServerTransport implements RuntimeTransport {
     // served-model stamp and the text its attempt answers with or keeps ask
     // for an exact match through `speaksForTurn`.
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
-    if (speaksForTurn) {
+    if (speaksForTurn && isOutputBearingTurnFrame(method, turnId)) {
       this.#disarmRetryPromiseSilenceDeadline(turn);
-      // `turn/started` only acknowledges acceptance. Every later correlated
-      // server notification is output from the live turn — streamed text,
-      // tool work, usage, routing, status, or a terminal item — and proves
-      // it is no longer silently stuck before producing anything.
-      if (isOutputBearingTurnFrame(method)) {
-        this.#disarmFirstOutputDeadline(turn);
-        this.#noteTurnFirstOutput(turn);
-        try { turn.progress.onOutput?.(); } catch { /* Observability cannot fail a turn. */ }
-      }
+      this.#disarmFirstOutputDeadline(turn);
+      this.#noteTurnFirstOutput(turn);
+      try { turn.progress.onOutput?.(); } catch { /* Observability cannot fail a turn. */ }
     }
 
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
-    if (isTurnProgressNotification(method)) {
+    if (speaksForTurn && isTurnProgressNotification(method)) {
       turn.consecutiveRetryPromises = 0;
     }
 
@@ -1405,9 +1399,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * identity has already matched; a frame naming a different turn (a
    * straggler from an abandoned turn on a recycled thread) must neither
    * disarm the live turn's deadline, settle it, nor stamp its served model.
-   * Frames carrying no turn identity are thread-scoped and count: ephemeral
-   * threads run one turn, so the thread speaking is the turn's server
-   * speaking.
+   * Some turn events omit the id. The method still has to establish
+   * turn activity before a frame can disarm a deadline.
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
@@ -2097,14 +2090,12 @@ function recordsPromptOf(turn: TurnState, params: JsonObject): boolean {
   return turn.promptId !== undefined && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
 
-/**
- * `turn/started` establishes a turn but does not show it doing useful work;
- * retaining the first-output deadline through that acknowledgement catches a
- * turn that accepts and then stalls. Any subsequent correlated server frame
- * is observable output and therefore disarms that deadline.
- */
-function isOutputBearingTurnFrame(method: string): boolean {
-  return method !== "turn/started";
+/** Thread housekeeping (including MCP startup) can continue while the turn is stuck. */
+function isOutputBearingTurnFrame(method: string, turnId: string | undefined): boolean {
+  return method.startsWith("item/") ||
+    method === "turn/diff/updated" || method === "turn/plan/updated" ||
+    method === "turn/completed" || method === "error" ||
+    (turnId !== undefined && (method === "thread/tokenUsage/updated" || method === "model/rerouted"));
 }
 
 /**

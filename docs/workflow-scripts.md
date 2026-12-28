@@ -2104,10 +2104,13 @@ either. `SSH_AUTH_SOCK` is always passed on.
   shapes the retry's message without being added to the earlier attempt's
   record. Each retry's message is judged on its own. Where
   the record is absent or unreadable, the turn's answer stands.
-- **What agy leaves behind:** each session leaves its conversation database
-  under `~/.gemini/antigravity-cli/conversations/` and each process a
-  presence lock, which agy itself never removes. The sessions that confirm
-  a strip leave the same.
+- **What agy leaves behind:** agy creates a conversation database under
+  `~/.gemini/antigravity-cli/conversations/`, even for a session that only
+  lists models or checks a strip. Ensemble removes the conversation from
+  history once the worker has stopped and any run record has captured all
+  its turns. A failed transcript write leaves the conversation in place.
+  Ensemble warns on stderr if it cannot confirm ownership or removal.
+  Each process also leaves a presence lock, which agy never removes.
 
 ### Budgets
 

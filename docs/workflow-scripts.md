@@ -2248,7 +2248,7 @@ await builder.close();
   opencode that point keeps a reserve free: opencode's own, or the one your
   opencode configuration sets. Where opencode does not show the limits or the
   reserve, the run says so and leaves the threshold off for the rest of
-  that session. On an
+  that session, even if the turn that tried to read them fails. On an
   engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the

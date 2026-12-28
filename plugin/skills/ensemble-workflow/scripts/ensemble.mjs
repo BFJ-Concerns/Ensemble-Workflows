@@ -32578,7 +32578,9 @@ var OpenCodeCliRunner = class {
       const expiry = options.timeoutMs === void 0 ? void 0 : startedAt + options.timeoutMs;
       try {
         const unfocused = launch.unapplied?.focus;
-        if (unfocused !== void 0) return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0 };
+        if (unfocused !== void 0) {
+          return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0, compactionUnapplied: launch.unapplied };
+        }
         dispatched();
         const answered = await this.#withServer(
           release,
@@ -32918,6 +32920,7 @@ var OpenCodeEngineInvocation = class {
       ...lean === true ? { lean } : {},
       ...timeoutMs === void 0 ? {} : { timeoutMs }
     });
+    this.#noteUnappliedSettings(asked);
     if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
     const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
@@ -32952,6 +32955,12 @@ var OpenCodeEngineInvocation = class {
     const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
     return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure };
   }
+  /** A launch can tell us which settings it dropped even when it ends without an export. */
+  #noteUnappliedSettings({ compactionUnapplied }) {
+    for (const [control, reason] of Object.entries(compactionUnapplied ?? {})) {
+      this.#turn?.compactionUnavailable(control, reason);
+    }
+  }
   /**
    * Reports the compactions among the messages a session `added`, which only
    * its export shows, with how full its context was at the call before each.
@@ -32961,7 +32970,6 @@ var OpenCodeEngineInvocation = class {
   #noteCompactions(added, context, outcome, occupied, focused = false) {
     const turn = this.#turn;
     if (turn === void 0) return { made: false, failure: null };
-    for (const [control, reason] of Object.entries(outcome.compactionUnapplied ?? {})) turn.compactionUnavailable(control, reason);
     let made = false;
     let failure = null;
     let tokens = occupied;
@@ -33053,6 +33061,7 @@ var OpenCodeEngineInvocation = class {
       onCommandStop,
       signal: this.#abortController.signal
     });
+    this.#noteUnappliedSettings(run);
     const printed = parseRunEvents(run.stdout);
     const parsedRun = { ...printed, sessionId: printed.sessionId ?? continued };
     const sessionId = parsedRun.sessionId ?? syntheticSessionId;

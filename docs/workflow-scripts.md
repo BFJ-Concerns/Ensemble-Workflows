@@ -1701,6 +1701,10 @@ narrow the work), or the Codex transport's request deadline (where raising
 
 ### Stopped opencode 2 workers
 
+Ensemble creates opencode 2 sessions with `--archived` so they stay out of
+interactive history. They remain available by ID for later turns and export.
+The `session list` command below includes archived sessions.
+
 opencode 2 keeps a mark on a session whose turn was cut off, and its
 background service resumes every marked session when it next starts: it tells
 the model to carry on, and the model can run commands again. A worker Ensemble
@@ -1708,7 +1712,7 @@ stops must not come back that way. So a stop first sends SIGTERM to
 `opencode run` alone and gives it up to five seconds to cancel its turn and
 its subagents' turns, which clears the mark; the stop described under
 [Retries](#retries) then ends whatever is left. The cancelled session stays
-in opencode's own list.
+in opencode's archive.
 
 If opencode does not cancel in that time, or its process was killed from
 outside, Ensemble deletes the session from opencode's store, subagents'
@@ -1728,8 +1732,7 @@ turn open, since the next turn continues it. Ensemble deletes that session
 when the worker closes, and only then: a background service that starts while
 the worker is idle can resume the open turn. If the deletion fails, stderr
 names the session and the command that clears it. A held worker whose every
-turn ended cleanly leaves its session in opencode's list, as a one-shot worker
-does.
+turn ended cleanly leaves its session archived, as a one-shot worker does.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its

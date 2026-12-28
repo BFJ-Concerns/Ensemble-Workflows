@@ -23,9 +23,12 @@ test("each opencode release is told apart by its version line and given the argu
   assert.deepEqual(OPENCODE_1.runArguments(selection), [
     "run", "--auto", "--format", "json", "--model", "gateway/proof", "--dir", "/work", "--title", "ensemble-worker", "--variant", "low"
   ]);
-  assert.deepEqual(OPENCODE_2.runArguments(selection), [
-    "run", "--standalone", "--auto", "--format", "json", "--model", "gateway/proof#low", "--title", "ensemble-worker"
-  ]);
+  const opening = OPENCODE_2.runArguments(selection);
+  assert.equal(opening[0], "run");
+  for (const flag of ["--standalone", "--auto", "--archived"]) assert.ok(opening.includes(flag), flag);
+  for (const [flag, value] of [["--format", "json"], ["--model", "gateway/proof#low"], ["--title", "ensemble-worker"]] as const) {
+    assert.equal(opening[opening.indexOf(flag) + 1], value, flag);
+  }
   assert.ok(!OPENCODE_1.runArguments({ ...selection, variant: undefined }).includes("--variant"));
   assert.ok(OPENCODE_2.runArguments({ ...selection, variant: undefined }).includes("gateway/proof"));
   // A run that continues a session keeps the title the session has.

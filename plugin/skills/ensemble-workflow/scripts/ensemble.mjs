@@ -32337,6 +32337,7 @@ var OPENCODE_2 = {
     "json",
     "--model",
     variant === void 0 ? providerModel : `${providerModel}#${variant}`,
+    ...sessionId === void 0 ? ["--archived"] : [],
     ...sessionArguments(sessionId)
   ],
   exportArguments: (sessionId) => ["--standalone", "session", "export", sessionId],

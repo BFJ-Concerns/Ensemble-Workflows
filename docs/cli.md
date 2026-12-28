@@ -314,6 +314,10 @@ Logs and diagnostics go to stderr. These lines are written there:
   — a session's engine found its worker gone for good, reported when the
   engine observes it; `during turn <n>` replaces the idle clause when a turn
   was running. See [lost workers](workflow-scripts.md#multi-turn-sessions).
+- `[<engine>] session <id> (<label>): <what is not done>: <reason>; the session carries on`
+  — a script asked for a compaction setting, a compaction or a focus that the
+  session's engine cannot give. Each is said once a session. See
+  [compaction](workflow-scripts.md#multi-turn-sessions).
 - `[opencode] opencode session <id>: … could not be deleted: <reason>. …`
   — a held opencode 2 worker closed with a turn left open in its session, and
   Ensemble could not delete the session. The line ends with the command that

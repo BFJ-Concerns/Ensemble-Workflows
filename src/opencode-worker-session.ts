@@ -1,14 +1,16 @@
+import { compactionNotMade } from "./compaction.js";
 import { EngineShutdownError } from "./errors.js";
 import {
   OpenCodeEngineInvocation, openTurnAccount,
-  type OpenCodeEngineInvocationOptions, type OpenCodeHeldTurn, type OpenCodeRunner, type SubagentAccount, type UsageEventCount
+  type OpenCodeEngineInvocationOptions, type OpenCodeHeldTurn, type OpenCodeRunner, type SessionOccupancy, type SubagentAccount, type UsageEventCount
 } from "./opencode-engine.js";
 import { inSessionCorrection, laterTurnPrompt, openingPrompt, previousFailureNotice } from "./worker-instructions.js";
 
 import type {
-  EngineAttemptContext, EngineAttemptResult, EngineInvocation, EngineSessionLoss, EngineSessionObserver,
+  EngineAttemptResult, EngineInvocation, EngineSessionLoss, EngineSessionObserver,
   EngineSessionTurn, EngineTurnOptions, EngineWorkerSession, PreviousAttemptFailure
 } from "./engines.js";
+import type { CompactionControl } from "./compaction.js";
 import type { JsonSchema, RuntimeEvent } from "./types.js";
 
 export interface OpenCodeWorkerSessionOptions {
@@ -34,6 +36,7 @@ interface HeldState {
   lost: EngineSessionLoss | null;
   readonly subagents: Map<string, SubagentAccount>;
   readonly usageEvents: UsageEventCount;
+  readonly occupancy: SessionOccupancy;
 }
 
 /**
@@ -49,21 +52,51 @@ interface HeldState {
 export class OpenCodeWorkerSession implements EngineWorkerSession {
   readonly #settings: OpenCodeWorkerSessionOptions;
   readonly #state: HeldState = {
-    sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 }
+    sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 },
+    occupancy: { tokens: null }
   };
+  /** Options still in force for subsequent launches on this session. */
+  #options: EngineTurnOptions;
   #current: OpenCodeEngineInvocation | null = null;
   #closing: Promise<void> | null = null;
 
   constructor(settings: OpenCodeWorkerSessionOptions) {
     this.#settings = settings;
+    this.#options = settings.options;
   }
 
   beginTurn(prompt: string, { schema }: EngineSessionTurn): EngineInvocation {
-    const turn = new HeldTurn(this.#state, prompt, schema, (loss) => this.#noteLost(loss));
-    return { runAttempt: (context) => this.#runAttempt(turn, context) };
+    const turn = this.#turn(prompt, schema);
+    return { runAttempt: (context) => this.#runAttempt(turn, (invocation) => invocation.runAttempt(context)) };
   }
 
-  async #runAttempt(turn: HeldTurn, context: EngineAttemptContext): Promise<EngineAttemptResult> {
+  /** opencode compacts a session at a request to its server, and by no command of its own. */
+  compact(focus: string | undefined): EngineInvocation {
+    const turn = this.#turn("", undefined);
+    return {
+      runAttempt: async (context) => this.#state.lost === null && !this.#state.opened
+        ? compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact")
+        : this.#runAttempt(turn, (invocation) => invocation.compactSession(context, focus))
+    };
+  }
+
+  #turn(prompt: string, schema: JsonSchema | undefined): HeldTurn {
+    return new HeldTurn(this.#state, prompt, schema, {
+      lost: (loss) => this.#noteLost(loss),
+      compactionUnavailable: (control, reason) => {
+        // Limits may become readable later, but the run has recorded this
+        // threshold as unavailable for the session. Keep any prompt intact.
+        if (control === "atTokens") {
+          const { compaction, ...options } = this.#options;
+          this.#options = compaction?.prompt === undefined ? options : { ...options, compaction: { prompt: compaction.prompt } };
+        }
+        try { this.#settings.observer.onCompactionUnavailable?.(control, reason); }
+        catch { /* Observability cannot fail a turn. */ }
+      }
+    });
+  }
+
+  async #runAttempt(turn: HeldTurn, attempt: (invocation: OpenCodeEngineInvocation) => Promise<EngineAttemptResult>): Promise<EngineAttemptResult> {
     if (this.#state.lost !== null) {
       return {
         text: "", deltaText: "", durationMs: null, firstDeltaMs: null, items: {}, tokenUsageEvents: [],
@@ -71,13 +104,13 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
       };
     }
     if (this.#closing !== null) throw new EngineShutdownError("opencode");
-    const { cwd, providerModel, modelKey, options, runner, onEvent } = this.#settings;
+    const { cwd, providerModel, modelKey, runner, onEvent } = this.#settings;
     const invocation = new OpenCodeEngineInvocation({
-      turn, cwd, providerModel, modelKey, options, runner, ...(onEvent === undefined ? {} : { onEvent })
+      turn, cwd, providerModel, modelKey, options: this.#options, runner, ...(onEvent === undefined ? {} : { onEvent })
     } satisfies OpenCodeEngineInvocationOptions);
     this.#current = invocation;
     try {
-      return await invocation.runAttempt(context);
+      return await attempt(invocation);
     } finally {
       this.#current = null;
     }
@@ -116,22 +149,28 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
   }
 }
 
+/** What a turn tells of the session it is on. */
+interface SessionReports {
+  lost(loss: EngineSessionLoss): void;
+  compactionUnavailable(control: CompactionControl, reason: string): void;
+}
+
 /** One turn of a held worker, across its attempts. */
 class HeldTurn implements OpenCodeHeldTurn {
   readonly #state: HeldState;
   readonly #prompt: string;
   readonly #schema: JsonSchema | undefined;
-  readonly #onLost: (loss: EngineSessionLoss) => void;
+  readonly #report: SessionReports;
   /** The prompts the session held as the turn began; null where they could not be read, undefined before the first attempt. */
   #heldBefore: ReadonlySet<string> | null | undefined;
   /** A run of this turn has been seen at work. */
   #seenAtWork = false;
 
-  constructor(state: HeldState, prompt: string, schema: JsonSchema | undefined, onLost: (loss: EngineSessionLoss) => void) {
+  constructor(state: HeldState, prompt: string, schema: JsonSchema | undefined, report: SessionReports) {
     this.#state = state;
     this.#prompt = prompt;
     this.#schema = schema;
-    this.#onLost = onLost;
+    this.#report = report;
   }
 
   get sessionId(): string | null {
@@ -144,6 +183,14 @@ class HeldTurn implements OpenCodeHeldTurn {
 
   get usageEvents(): UsageEventCount {
     return this.#state.usageEvents;
+  }
+
+  get occupancy(): SessionOccupancy {
+    return this.#state.occupancy;
+  }
+
+  compactionUnavailable(control: CompactionControl, reason: string): void {
+    this.#report.compactionUnavailable(control, reason);
   }
 
   /**
@@ -178,6 +225,6 @@ class HeldTurn implements OpenCodeHeldTurn {
   }
 
   lost(reason: string): void {
-    this.#onLost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
+    this.#report.lost({ nativeSession: this.#state.sessionId, reason, observedAt: Date.now() });
   }
 }

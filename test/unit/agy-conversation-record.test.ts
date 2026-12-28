@@ -36,7 +36,7 @@ test("a read judges only the steps past those already judged, and leaves a line 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const record = path.join(dir, "transcript_full.jsonl");
 
-  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null, received: false, modelMessage: null }, "an absent record shows nothing");
+  assert.deepEqual(await readAgyConversationRecord(record, 0), { steps: 0, cut: null, received: false, modelMessage: null, compacted: false }, "an absent record shows nothing");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE).slice(0, 40));
   const first = await readAgyConversationRecord(record, 0);
@@ -45,7 +45,12 @@ test("a read judges only the steps past those already judged, and leaves a line 
   assert.equal(first.modelMessage, "ok");
 
   await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE) + "not json\n");
-  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, received: false, modelMessage: null }, "an earlier turn's message is not this one's");
+  assert.deepEqual(await readAgyConversationRecord(record, 2), { steps: 4, cut: null, received: false, modelMessage: null, compacted: false }, "an earlier turn's message is not this one's");
+
+  await writeFile(record, step("USER_INPUT", WHOLE) + step("CHECKPOINT", "A summary.") + step("USER_INPUT", WHOLE));
+  assert.equal((await readAgyConversationRecord(record, 0)).compacted, true, "agy records a compaction as a checkpoint");
+  assert.equal((await readAgyConversationRecord(record, 2)).compacted, false, "an earlier turn's compaction is not this one's");
+  await writeFile(record, step("USER_INPUT", CUT) + step("PLANNER_RESPONSE", "ok") + step("USER_INPUT", WHOLE) + "not json\n");
 
   const received = async (text: string, sends = 1): Promise<boolean> => (await readAgyConversationRecord(record, 2, { text, sends })).received;
   const whole = "Quote this: \n<truncated 5 bytes>\n and explain it.";

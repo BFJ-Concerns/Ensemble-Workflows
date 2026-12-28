@@ -27,6 +27,7 @@ import {
 } from "./errors.js";
 import {
   apiErrorSince,
+  commandOutput,
   effortSince,
   endsInSyntheticReply,
   finalAssistantText,
@@ -43,8 +44,10 @@ import {
   TranscriptDigest
 } from "./claude-transcript.js";
 import { ClaudeTranscriptFollower } from "./claude-transcript-follower.js";
+import { claudePromptGap } from "./claude-compaction.js";
 import { cleanedPromptAccount } from "./claude-prompt-cleaning.js";
 import { isPreparedClaudeStrip } from "./claude-tool-surface.js";
+import { compactionNotMade } from "./compaction.js";
 import { CLAUDE_TRANSCRIPT } from "./live-transcript.js";
 import { subtractUsage } from "./usage-summary.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
@@ -315,6 +318,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending: PendingSubmission | null = null;
+  /** A submitted /compact can outlive the attempt that typed it. */
+  #pendingCompaction: number | null = null;
   /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused: Submission | null = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
@@ -348,6 +353,10 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #namePrefix: string;
 
   #handle: ClaudeSessionHandle | null = null;
+  /** How many of the session's compactions have been reported. */
+  #compactionsReported = 0;
+  /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
+  #unprovenCompactionPrompt = false;
   /** Follows the transcript of the session `#handle` names. */
   #follower = new ClaudeTranscriptFollower();
   #resolvedModel: string | null = null;
@@ -405,10 +414,24 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     };
   }
 
+  /**
+   * Types Claude Code's own `/compact` into the held session, bare or with
+   * what the summary should keep. The transcript shows whether it compacted.
+   */
+  compact(focus: string | undefined): EngineInvocation {
+    return {
+      runAttempt: (context) => this.#tracked(this.#runCompaction(context, focus))
+    };
+  }
+
   runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+    return this.#tracked(this.#runAttempt(context));
+  }
+
+  #tracked(attempt: Promise<EngineAttemptResult>): Promise<EngineAttemptResult> {
     // close() must be able to await a live attempt so cancellation is not
     // "torn down under a caller still running": track the settlement.
-    const settlement = this.#runAttempt(context).then((result) => this.#withObservedIdentity(result));
+    const settlement = attempt.then((result) => this.#withObservedIdentity(result));
     this.#settlement = settlement;
     return settlement.finally(() => {
       if (this.#usageAtSettlement !== null) {
@@ -429,33 +452,25 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     };
   }
 
-  async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
-    this.#assertOpen();
-    if (this.#lost !== null) return this.#lostResult();
+  #beginAttempt(): void {
     this.#reportedUsage = null;
     this.#usageAtSettlement = null;
     this.#waits = [];
     this.#nudges = 0;
     this.#queued = [];
+  }
+
+  async #runAttempt(context: EngineAttemptContext): Promise<EngineAttemptResult> {
+    this.#assertOpen();
+    if (this.#lost !== null) return this.#lostResult();
+    this.#beginAttempt();
     // An existing held session has no evidence window for this attempt
     // until it starts collecting a pending turn or reads a new input mark.
     let fromIndex: number | null = this.#multiTurn && this.#handle !== null ? null : 0;
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
-        // A send can beat the watch to a disappearance. Confirm the same
-        // three successful absences before touching the valve or transcript.
-        for (let misses = 0; misses < CLAUDE_ROSTER_ABSENCE_BOUND; misses++) {
-          const status = await this.#controlPlane.poll(this.#handle);
-          this.#assertOpen();
-          if (this.#lost !== null) return this.#lostResult();
-          if (status.present) break;
-          if (misses === CLAUDE_ROSTER_ABSENCE_BOUND - 1) {
-            this.#noteLost({ nativeSession: this.#handle.sessionId,
-              reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
-            return this.#lostResult();
-          }
-          await this.#pollDelay();
-        }
+        if (await this.#foundGone(this.#handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(this.#handle, this.#pendingCompaction, context);
       }
       const previousFailure = context.previousFailure;
 
@@ -629,6 +644,105 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     await this.#closePromise;
   }
 
+  /**
+   * Whether the held worker is gone. A send can beat the watch to a
+   * disappearance, so the same three successful absences are confirmed
+   * before the valve or the transcript is touched.
+   */
+  async #foundGone(handle: ClaudeSessionHandle): Promise<boolean> {
+    for (let misses = 1; ; misses += 1) {
+      const status = await this.#controlPlane.poll(handle);
+      this.#assertOpen();
+      if (this.#lost !== null) return true;
+      if (status.present) return false;
+      if (misses === CLAUDE_ROSTER_ABSENCE_BOUND) {
+        this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
+        return true;
+      }
+      await this.#pollDelay();
+    }
+  }
+
+  async #runCompaction(context: EngineAttemptContext, focus: string | undefined): Promise<EngineAttemptResult> {
+    this.#assertOpen();
+    if (this.#lost !== null) return this.#lostResult();
+    this.#beginAttempt();
+    const handle = this.#handle;
+    if (handle === null || !this.#nativeLifeObserved) {
+      return compactionNotMade("no message has reached the claude worker, so there is no conversation to compact");
+    }
+    let mark: number | null = null;
+    try {
+      if (this.#pending === null) {
+        if (await this.#foundGone(handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(handle, this.#pendingCompaction, context);
+      } else {
+        // An earlier turn settled without this message's reply. That turn is
+        // over, so all the message still owes is that the session finish with it.
+        this.#pending = { ...this.#pending, answersTurn: false };
+        await this.#accountForPending(handle, this.#pending, context).catch((error: unknown) => {
+          if (!(error instanceof ClaudeDeliveryError) || this.#pending !== null) throw error;
+        });
+      }
+      this.#refused = null;
+      this.#requireValve(await this.#controlPlane.tmuxAvailable());
+      const before = await this.#readTranscript(handle, context);
+      this.#reportUsage(handle, before.digest, context);
+      mark = before.digest.rows.length;
+      this.#collectFrom(mark);
+      const typed = await this.#controlPlane.steer(handle, focus === undefined ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
+      if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
+      this.#pendingCompaction = mark;
+      const { transcript, notMade } = await this.#followCompaction(handle, mark, context);
+      const result: EngineAttemptResult = { ...this.#collectedResult(handle, transcript, ""), text: "" };
+      return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure! };
+    } catch (error) {
+      const evidence = error instanceof Error && mark !== null ? await this.#tryFailureEvidence(mark, error) : null;
+      if (error instanceof EngineShutdownError) {
+        attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
+        throw error;
+      }
+      if (this.#lost !== null) return this.#lostResult(evidence, mark ?? 0);
+      if (error instanceof ClaudeWorkerError) return failedTurnResult(error, evidence, this.#failureUsageEvent(evidence));
+      throw error;
+    }
+  }
+
+  /**
+   * Follows a `/compact` typed at `mark` until its command has printed how
+   * it ended, which it does whether or not it compacted, or the session has
+   * come to rest without a word of it. `notMade` says why nothing was.
+   */
+  async #followCompaction(
+    handle: ClaudeSessionHandle, mark: number, observers: AttemptObservers
+  ): Promise<{ transcript: FollowedTranscript; notMade: string | null }> {
+    const deadline = Date.now() + (this.#options.timeoutMs ?? Infinity);
+    let absences = 0;
+    let restingPolls = 0;
+    for (;;) {
+      this.#assertOpen();
+      const status = await this.#controlPlane.poll(handle);
+      this.#assertOpen();
+      const transcript = await this.#readTranscript(handle, observers);
+      this.#reportUsage(handle, transcript.digest, observers);
+      const made = transcript.digest.compactions.some(({ row }) => row >= mark);
+      const printed = commandOutput(transcript.digest.rows, mark);
+      restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
+      if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
+        this.#pendingCompaction = null;
+        return { transcript, notMade: made ? null
+          : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
+      }
+      absences = status.present ? 0 : absences + 1;
+      if (absences >= CLAUDE_ROSTER_ABSENCE_BOUND) {
+        this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
+        throw new ClaudeWorkerLostError("worker left the roster before completing");
+      }
+      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
+      await this.#pollDelay();
+    }
+  }
+
   #noteLost(loss: EngineSessionLoss): void {
     if (!this.#multiTurn || !this.#nativeLifeObserved || this.#closed || this.#lost !== null) return;
     this.#lost = loss;
@@ -671,6 +785,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       ...(this.#multiTurn ? { keepAlive: true, lossReady: () => this.#nativeLifeObserved,
         onLost: (loss: EngineSessionLoss) => this.#noteLost(loss) } : {}),
       ...stripSettings,
+      ...this.#dispatchedCompaction(),
       ...(this.#options.lean === true ? { lean: true } : {})
     });
     this.#handle = handle;
@@ -686,6 +801,22 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
     const transcript = await this.#runToCompletion(handle, 0, observers, opening);
     return this.#buildResult(handle, transcript, 0);
+  }
+
+  /** The compaction settings the session is dispatched with. A prompt Claude Code would not use is said to be unavailable and left out. */
+  #dispatchedCompaction(): Pick<ClaudeDispatchOptions, "compaction"> {
+    const { compaction, lean } = this.#options;
+    if (compaction === undefined) return {};
+    const gap = compaction.prompt === undefined ? null : claudePromptGap(compaction.prompt, lean === true);
+    this.#unprovenCompactionPrompt = compaction.prompt !== undefined && gap === null;
+    if (gap === null) return { compaction };
+    this.#noteCompactionPromptUnused(gap);
+    return compaction.atTokens === undefined ? {} : { compaction: { atTokens: compaction.atTokens } };
+  }
+
+  #noteCompactionPromptUnused(reason: string): void {
+    try { this.#sessionObserver?.onCompactionUnavailable?.("prompt", reason); }
+    catch { /* Observability cannot fail a turn. */ }
   }
 
   /**
@@ -1499,7 +1630,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       : new ClaudeDeliveryError(`${message}; launch cleanup remains unconfirmed: ${handle.launchFailure.message}`);
   }
 
-  #buildResult(handle: ClaudeSessionHandle, { digest, content }: FollowedTranscript, collectionMark: number): TurnResult {
+  #buildResult(handle: ClaudeSessionHandle, transcript: FollowedTranscript, collectionMark: number): TurnResult {
+    const { digest } = transcript;
     const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(digest);
     const text = finalAssistantText(replies, fromIndex) ?? "";
@@ -1518,13 +1650,20 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     // served model — evidence, never the dispatched flag, so a clamped or
     // silently defaulted dispatch is visible in the record as what ran.
     const resolvedEffort = effortSince(replies, fromIndex);
+    return {
+      ...this.#collectedResult(handle, transcript, text, transcriptPartial(digest, replies, fromIndex)),
+      ...(resolvedModel !== null ? { resolvedModel } : {}),
+      ...(resolvedEffort !== null ? { resolvedEffort } : {})
+    };
+  }
+
+  /** What an attempt that ran to its end leaves: its text, its spend and the transcript. */
+  #collectedResult(handle: ClaudeSessionHandle, { digest, content }: FollowedTranscript, text: string, partial = false): TurnResult {
     const usage = this.#unaccountedUsage(handle, digest);
     this.#reportUsage(handle, digest);
     const usageEvent = this.#usageEvent(handle, usage, usage);
     return {
       text,
-      ...(resolvedModel !== null ? { resolvedModel } : {}),
-      ...(resolvedEffort !== null ? { resolvedEffort } : {}),
       ...(this.#waits.length > 0 ? { backgroundWaits: this.#waits.map((wait) => ({ ...wait })) } : {}),
       deltaText: text,
       durationMs: null,
@@ -1539,7 +1678,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
           source: CLAUDE_TRANSCRIPT.source,
           sessionId: handle.sessionId,
           content,
-          ...(transcriptPartial(digest, replies, fromIndex) ? { partial: true } : {})
+          ...(partial ? { partial: true } : {})
         }
       ]
     };
@@ -1652,6 +1791,18 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle: ClaudeSessionHandle, digest: TranscriptDigest, observers?: AttemptObservers): void {
+    const { contextTokens, compactions } = digest;
+    if (observers !== undefined) {
+      for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
+        this.#judgeCompactionPrompt(handle);
+        try { observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...(trigger === undefined ? {} : { trigger }) }); }
+        catch { /* Observability cannot fail a turn. */ }
+      }
+      this.#compactionsReported = compactions.length;
+    }
+    if (contextTokens !== null) {
+      try { observers?.onContext?.({ tokens: contextTokens, window: null }); } catch { /* Observability cannot fail a turn. */ }
+    }
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === undefined) {
@@ -1667,6 +1818,19 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       method: "thread/tokenUsage/updated",
       params: event.raw,
       receivedAt: Date.now()
+    });
+  }
+
+  /**
+   * Finds out, at the session's first compaction, whether its prompt went
+   * into it. Claude Code runs no hook where the operator's or the
+   * organisation's settings turn hooks off, and says nothing of it.
+   */
+  #judgeCompactionPrompt(handle: ClaudeSessionHandle): void {
+    if (!this.#unprovenCompactionPrompt) return;
+    this.#unprovenCompactionPrompt = false;
+    void (this.#controlPlane.compactionPromptRead?.(handle) ?? Promise.resolve(false)).then((read) => {
+      if (!read) this.#noteCompactionPromptUnused("Claude Code compacted the session without running the hook that hands it over, as it does where its settings turn hooks off");
     });
   }
 
@@ -1697,6 +1861,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const handle = this.#handle;
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
+    this.#compactionsReported = 0;
+    this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     // A stopped session runs nothing, so nothing submitted to it is pending,
     // and the turn's prompt is in no session: the next launch submits it anew.
@@ -1803,6 +1969,9 @@ function turnMessageAfter(turnMessage: string, failure: PreviousAttemptFailure |
   const notice = previousFailureNotice(failure);
   return { message: notice === null ? turnMessage : `${turnMessage}\n\n${notice}`, turnMessage };
 }
+
+/** Claude Code's own command that compacts a session. Text after it is what the summary should keep. */
+const COMPACT_COMMAND = "/compact";
 
 /**
  * The nudge to a blocked worker the valve reached without closing anything:
@@ -1919,7 +2088,7 @@ interface FailureEvidence {
 }
 
 /** The per-attempt observers the runtime hands an attempt (`EngineAttemptContext`'s callbacks). */
-type AttemptObservers = Pick<EngineAttemptContext, "onLiveEvidence" | "onWaiting" | "onTranscriptPath" | "onOutput" | "onIdentity" | "onUsage">;
+type AttemptObservers = Pick<EngineAttemptContext, "onLiveEvidence" | "onWaiting" | "onTranscriptPath" | "onOutput" | "onIdentity" | "onUsage" | "onContext" | "onCompacted">;
 
 
 function claudeAttemptFailure(error: ClaudeWorkerError | WhitespaceStreamError): EngineAttemptFailure {

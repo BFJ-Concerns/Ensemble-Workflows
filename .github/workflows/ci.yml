@@ -12,7 +12,7 @@ on:
   workflow_call:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'release-check/*']
 
 permissions:
   contents: read

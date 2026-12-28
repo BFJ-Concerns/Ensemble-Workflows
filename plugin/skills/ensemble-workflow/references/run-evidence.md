@@ -9,8 +9,8 @@ A run leaves three kinds of file:
 | File | Lifetime | Use |
 |---|---|---|
 | Live status file | While the run is active | See what the run is doing now |
-| Completion sentinel | Permanent | Learn that the run ended, and how |
-| Archive (the durable run record) | Permanent; on by default | Explain or audit the run afterwards |
+| Completion sentinel | 30 days after the run ends, unless the machine sets another period | Learn that the run ended, and how |
+| Archive (the durable run record) | The same as the sentinel; on by default | Explain or audit the run afterwards |
 
 ## Starting a long run
 
@@ -152,6 +152,12 @@ startup: `runs/cwd/<namespace>/<run-uuid>/` under the data home,
 written as the run goes, so a run that died still leaves a usable partial
 archive.
 
+A later run deletes that directory, sentinel included, when its period is
+up. Copy out of it anything that has to last longer, such as evidence a
+report cites by path. *When records expire* in
+[machine-configuration.md](machine-configuration.md) has the setting, and
+what a `[run-record-expiry]` line on stderr means.
+
 | File | Holds |
 |---|---|
 | `manifest.json` | The run: status, error, settings in force, tallies, events, cost roll-up, integrity table |
@@ -169,7 +175,7 @@ In `manifest.json`, to answer questions about the run as a whole:
 | Where did dispatches go? | `dispatch_remap`, `dispatch_remap_unmatched`, `named_targets`, `machine_fallback`, `single_family` |
 | What limits applied? | `concurrency`, `budget_ceilings` and `run_timeout_ms`, each with the layer that set it; `effort`, the machine's bounds |
 | What was decided, and by whom? | `hold_events` |
-| Was a session lost? | `session_events` |
+| Was a session lost or compacted, or a compaction setting not applied? | `session_events` |
 | What did it cost? | `cost_rollup`: usage per engine and per served model, never summed across engines |
 
 A manifest still reading `in-progress` may belong to a dead run. Its

@@ -170,6 +170,38 @@ test("live token usage exposes last deltas and cumulative totals across turns", 
   });
 });
 
+// A threshold below what any Codex worker starts with is passed by the first
+// turn, so the second opens with a compaction whatever the model is.
+test("a live held Codex session compacts itself past its threshold and when asked, and still knows what it was told", liveOptions, async (t) => {
+  await withRun(t.signal, async ({ run, recordStore }) => {
+    const result = await run(`
+      const worker = session({ engine: "codex", ${liveCodexScriptOptions()} label: "compacted", maxAttempts: 1, compaction: { atTokens: 1000 } });
+      await worker.send("Remember the word 'cobalt'. Reply with the single word: ready. Use no tools.");
+      const opening = worker.contextTokens;
+      const first = await worker.send("Which word did I ask you to remember? Reply with it alone. Use no tools.");
+      const compacted = await worker.compact();
+      const left = worker.contextTokens;
+      const second = await worker.send("Which word did I ask you to remember? Reply with it alone. Use no tools.");
+      return { opening, first, compacted, left, second, window: worker.contextWindow };
+    `);
+    assert.equal(result.code, 0, result.stderr);
+    const returned = JSON.parse(result.stdout) as { opening: number; first: string; compacted: boolean; left: number; second: string; window: number };
+    const [agent] = (await archivedAgents(recordStore)).filter(({ label }) => label === "compacted");
+    const { session_events: events } = JSON.parse(await readFile(path.join(agent!.archiveDirectory, "manifest.json"), "utf8")) as {
+      session_events: { event: string; trigger?: string; turn_in_flight: number }[];
+    };
+    const compactions = events.filter(({ event }) => event === "compacted");
+    assertEach([
+      ["the word outlives the automatic compaction", () => assert.match(returned.first, /cobalt/i)],
+      ["the word outlives the requested one", () => assert.match(returned.second, /cobalt/i)],
+      ["compact() says it compacted", () => assert.equal(returned.compacted, true)],
+      ["the context is told within its window", () => assert.ok(returned.opening > 1000 && returned.left > 0 && returned.window > returned.opening, result.stdout)],
+      ["Codex compacted by itself in the second turn", () => assert.ok(compactions.some((event) => event.trigger === "automatic" && event.turn_in_flight === 2), JSON.stringify(events))],
+      ["and as asked in the third", () => assert.ok(compactions.some((event) => event.trigger === "requested" && event.turn_in_flight === 3), JSON.stringify(events))]
+    ]);
+  });
+});
+
 test("live budget blocks the next agent after the ceiling is reached", liveOptions, async (t) => {
   await withRun(t.signal, async ({ run }) => {
     const result = await run(

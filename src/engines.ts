@@ -41,6 +41,9 @@ import {
   defaultOpenCodeConcurrency
 } from "./concurrency-defaults.js";
 
+import { unusedCompactionPrompt } from "./codex-compaction-prompt.js";
+import { compactionNotMade } from "./compaction.js";
+import type { CompactionControl, CompactionGaps, CompactionSettings } from "./compaction.js";
 import type { LeanStartSupport } from "./lean-start.js";
 import type { EngineCapabilityTable, PreparedStrip, StrippableCapability } from "./capability-stripping.js";
 import type { ClaudeControlPlane } from "./claude-control-plane.js";
@@ -58,7 +61,8 @@ import type {
   JsonSchema,
   RuntimeEvent,
   RuntimeTransport,
-  TurnResult
+  TurnResult,
+  TurnStartOptions
 } from "./types.js";
 
 export interface EngineTurnOptions {
@@ -86,6 +90,8 @@ export interface EngineTurnOptions {
   preparedStrip?: PreparedStrip;
   /** Start without the operator's interactive context, using this adapter's declared route. */
   lean?: boolean;
+  /** A held session's compaction settings, of which the adapter applies those its `compactionGaps` leaves out. */
+  compaction?: CompactionSettings;
 }
 
 /** What a strip preparation is judged against: the dispatch's resolved inputs that can change the tool surface. */
@@ -112,6 +118,9 @@ export interface StripPreparationContext {
  * under its error's class name, and this kind has one name on every engine.
  * A one-shot invocation never returns it: its lost worker is replaced by
  * redispatch, so that loss retries like any other failure.
+ *
+ * `compaction-not-made` is shared too: a compaction the script asked for
+ * ended without the engine showing that it compacted anything.
  */
 export interface EngineAttemptFailure {
   kind:
@@ -121,6 +130,7 @@ export interface EngineAttemptFailure {
     | "WhitespaceStreamError"
     | "ClaudeHeldWhitespaceStreamError"
     | "session-lost"
+    | "compaction-not-made"
     | "claude-worker-error"
     | "claude-worker-lost"
     | "claude-poll-timeout"
@@ -242,6 +252,15 @@ export interface EngineSessionTurn {
  */
 export interface EngineWorkerSession {
   beginTurn(prompt: string, turn: EngineSessionTurn): EngineInvocation;
+  /**
+   * Returns the invocation that compacts the session's conversation, keeping
+   * what `focus` names. Run as a turn, under the session's own deadline, but
+   * attempted once. It returns a result with no text, or a
+   * `compaction-not-made` failure where the engine did not show a compaction.
+   * Called only where the adapter's `compactionGaps` leaves out `request`,
+   * and given a `focus` only where they leave out that too.
+   */
+  compact?(focus: string | undefined): EngineInvocation;
   close(): Promise<void>;
 }
 
@@ -281,6 +300,12 @@ export interface EngineSessionObserver {
    * watch.
    */
   onLost(loss: EngineSessionLoss): void;
+  /**
+   * The held worker, once started, turned out not to apply a compaction
+   * setting the engine's `compactionGaps` leaves out. Reporting, as `onLost`
+   * is.
+   */
+  onCompactionUnavailable?(control: CompactionControl, reason: string): void;
 }
 
 export interface EngineAdapter {
@@ -295,6 +320,12 @@ export interface EngineAdapter {
   readonly capabilities?: EngineCapabilityTable;
   /** Absent means a lean start cannot be arranged; requests refuse pre-spawn. */
   readonly leanStart?: LeanStartSupport;
+  /**
+   * What this engine cannot do about compacting a held session, each with its
+   * reason. Absent means it can do none of it. Nothing here refuses a session:
+   * the runtime says what is not applied, and carries on.
+   */
+  readonly compactionGaps?: CompactionGaps;
   /**
    * Settle one dispatch's strip against what is live, for an engine whose
    * declared table says only that a route exists. Optional: an adapter
@@ -535,6 +566,10 @@ export class CodexEngineAdapter implements EngineAdapter {
     detail: "no supported per-thread route withholds Codex user instructions, skills and MCP servers"
   };
 
+  readonly compactionGaps: CompactionGaps = {
+    focus: "Codex takes no instructions with a compaction it is asked for; the session's compaction prompt, set as it is created, is the one it uses"
+  };
+
   #transport: RuntimeTransport;
   #scheduler: Scheduler;
   #sessions = new Set<CodexWorkerSession>();
@@ -657,16 +692,53 @@ class CodexWorkerSession implements EngineWorkerSession {
     const message = promptRecorded && context.previousFailure !== undefined
       ? inSessionCorrection(context.previousFailure)
       : promptWithFailureFeedback(prompt, context.previousFailure);
+    return this.#onHeldThread(() => this.#transport.runTurn(threadId, message, {
+      onPromptRecorded,
+      ...(schema !== undefined ? { schema: normaliseForCodexOutputSchema(schema) } : {}),
+      ...(this.#options.model !== undefined ? { model: this.#options.model } : {}),
+      ...this.#turnOptions(context)
+    }));
+  }
+
+  compact(): EngineInvocation {
+    return {
+      runAttempt: async (context) => {
+        if (this.#lost !== null) return this.#lostResult();
+        if (this.#closed) throw new EngineShutdownError("codex");
+        const threadId = this.#threadId;
+        if (threadId === null || this.#transport.compactThread === undefined) {
+          return compactionNotMade(threadId === null
+            ? "the session's Codex thread was never opened, so there is no conversation to compact"
+            : "the run's Codex transport cannot ask for a compaction");
+        }
+        let compacted = false;
+        const result = await this.#onHeldThread(() => this.#transport.compactThread!(threadId, this.#turnOptions({
+          ...context,
+          onCompacted: (compaction) => {
+            compacted = true;
+            context.onCompacted?.(compaction);
+          }
+        })));
+        if (compacted || result.attemptFailure !== undefined) return result;
+        return { ...result, attemptFailure: compactionNotMade("Codex ended the compaction without reporting the context compacted").attemptFailure! };
+      }
+    };
+  }
+
+  /** What every turn on the thread runs with, whatever began it. */
+  #turnOptions(context: EngineAttemptContext): TurnStartOptions & TurnProgressObserver {
+    return {
+      ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
+      ...codexProgressObservers(context),
+      ...(context.onTranscriptEvent !== undefined ? { onTranscriptEvent: context.onTranscriptEvent } : {}),
+      ...(context.onTranscriptPath !== undefined ? { onTranscriptPath: context.onTranscriptPath } : {})
+    };
+  }
+
+  /** Runs a turn on the thread, and settles one the app-server's death ended as the session's loss. */
+  async #onHeldThread(run: () => Promise<TurnResult>): Promise<EngineAttemptResult> {
     try {
-      return await this.#transport.runTurn(threadId, message, {
-        onPromptRecorded,
-        ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
-        ...(schema !== undefined ? { schema: normaliseForCodexOutputSchema(schema) } : {}),
-        ...(this.#options.model !== undefined ? { model: this.#options.model } : {}),
-        ...codexProgressObservers(context),
-        ...(context.onTranscriptEvent !== undefined ? { onTranscriptEvent: context.onTranscriptEvent } : {}),
-        ...(context.onTranscriptPath !== undefined ? { onTranscriptPath: context.onTranscriptPath } : {})
-      });
+      return await run();
     } catch (error) {
       if (!this.#closed && error instanceof AppServerExitedError) {
         this.#transportFailure ??= error;
@@ -711,7 +783,11 @@ class CodexWorkerSession implements EngineWorkerSession {
     }
     this.#opening ??= (async () => {
       try {
-        const threadId = await openCodexThread(this.#transport, this.#options, this.#options.cwd);
+        const prompted = this.#options.compaction?.prompt !== undefined;
+        let provider: string | null = null;
+        const threadId = await openCodexThread(this.#transport, this.#options, this.#options.cwd,
+          prompted ? (id) => { provider = id; } : undefined);
+        if (prompted) await this.#judgeCompactionPrompt(provider);
         this.#threadId = threadId;
         if (this.#transportFailure !== undefined) this.#noteLost(this.#transportFailure);
         return threadId;
@@ -722,6 +798,22 @@ class CodexWorkerSession implements EngineWorkerSession {
     return this.#opening;
   }
 
+  /**
+   * Says where the session's compaction prompt goes unused on the provider
+   * its thread opened on. Read once the thread is open, as Codex takes a
+   * project's configuration only then.
+   */
+  async #judgeCompactionPrompt(id: string | null): Promise<void> {
+    try {
+      const provider = id === null ? null : await this.#transport.readModelProvider?.(id, this.#options.cwd) ?? null;
+      const unused = unusedCompactionPrompt(provider);
+      if (unused !== null) this.#observer?.onCompactionUnavailable?.("prompt", unused);
+    } catch (error) {
+      this.#observer?.onCompactionUnavailable?.("prompt",
+        `whether Codex uses the prompt is not known, as its configuration could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async close(): Promise<void> {
     // An app-server thread needs no per-thread teardown: it is server-side
     // state that dies with the shared transport, which the adapter owns.
@@ -730,6 +822,15 @@ class CodexWorkerSession implements EngineWorkerSession {
     this.#unsubscribe?.();
     this.#onClose(this);
   }
+}
+
+/** The compaction settings as Codex's own configuration names them. */
+function codexCompactionOverlay({ atTokens, prompt }: CompactionSettings = {}): Record<string, unknown> {
+  return {
+    // An operator's own scope can have the limit count only what follows the thread's opening context.
+    ...(atTokens !== undefined ? { model_auto_compact_token_limit: atTokens, model_auto_compact_token_limit_scope: "total" } : {}),
+    ...(prompt !== undefined ? { compact_prompt: prompt } : {})
+  };
 }
 
 interface CodexEngineInvocationOptions {
@@ -783,7 +884,9 @@ function codexProgressObservers(context: EngineAttemptContext): TurnProgressObse
     ...(context.onLiveEvidence !== undefined ? { onFirstOutput: context.onLiveEvidence } : {}),
     ...(context.onOutput !== undefined ? { onOutput: context.onOutput } : {}),
     ...(context.onIdentity !== undefined ? { onIdentity: context.onIdentity } : {}),
-    ...(context.onUsage !== undefined ? { onUsage: context.onUsage } : {})
+    ...(context.onUsage !== undefined ? { onUsage: context.onUsage } : {}),
+    ...(context.onContext !== undefined ? { onContext: context.onContext } : {}),
+    ...(context.onCompacted !== undefined ? { onCompacted: context.onCompacted } : {})
   };
 }
 
@@ -824,6 +927,9 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     route: "config",
     detail: "claude --bg --safe-mode disables custom instructions (including project instructions), installed skills, plugins, hooks and configured MCP servers; native tools and skills, authentication, permissions and per-dispatch settings remain enabled"
   };
+
+  /** Claude Code takes all of it, though from a session's own start it can turn out not to run the hook its prompt goes through. */
+  readonly compactionGaps: CompactionGaps = {};
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -951,6 +1057,9 @@ export class OpenCodeEngineAdapter implements EngineAdapter {
     route: "config",
     detail: "isolated opencode configuration with provider settings and permissions"
   };
+
+  /** opencode takes all of it, on either release. */
+  readonly compactionGaps: CompactionGaps = {};
 
   #scheduler: Scheduler;
   #cwd: string;
@@ -1213,26 +1322,31 @@ export async function createDefaultEngineRegistry(
  */
 function openCodexThread(
   transport: RuntimeTransport,
-  options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
-  cwd: string | undefined
+  options: CodexThreadOptions,
+  cwd: string | undefined,
+  onModelProvider?: (provider: string) => void
 ): Promise<string> {
   // No turn is sent here, so whatever fails, nothing was spent.
-  return untilDispatched(() => startCodexThread(transport, options, cwd));
+  return untilDispatched(() => startCodexThread(transport, options, cwd, onModelProvider));
 }
+
+type CodexThreadOptions = Pick<EngineTurnOptions, "strip" | "model" | "effort" | "compaction">;
 
 async function startCodexThread(
   transport: RuntimeTransport,
-  options: Pick<EngineTurnOptions, "strip" | "model" | "effort">,
-  cwd: string | undefined
+  options: CodexThreadOptions,
+  cwd: string | undefined,
+  onModelProvider: ((provider: string) => void) | undefined
 ): Promise<string> {
   try {
-    const threadConfig = await codexStripOverlay(options.strip, transport, cwd);
+    const threadConfig = { ...codexCompactionOverlay(options.compaction), ...await codexStripOverlay(options.strip, transport, cwd) };
     const threadId = await transport.openThread({
       standingInstructions: WORKER_STANDING_INSTRUCTIONS,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.effort !== undefined ? { effort: options.effort } : {}),
-      ...(threadConfig !== undefined ? { threadConfig } : {})
+      ...(Object.keys(threadConfig).length > 0 ? { threadConfig } : {}),
+      ...(onModelProvider !== undefined ? { onModelProvider } : {})
     });
     await requireAgentToolsWithheld(options.strip, transport, threadId, cwd);
     return threadId;

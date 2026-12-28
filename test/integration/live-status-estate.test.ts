@@ -57,12 +57,14 @@ for (const gate of ["engine-cap", "agent-ceiling"] as const) {
     const owners = [[1, 1], [2, 1], [2, 2], [3, 1], [4, 1], [5, 1]];
     const answers = ["first", "invalid JSON", '{"answer":"yes"}', "", "held first", "held second"];
     const usage = { cachedInputTokens: 0, inputTokens: 5, outputTokens: 2, totalTokens: 7 };
+    // Codex counts a thread's total on through its turns, and the last answer is the held thread's second.
+    const total = (index: number) => (index < 5 ? usage : { cachedInputTokens: 0, inputTokens: 10, outputTokens: 4, totalTokens: 14 });
     const notifications = owners.map(([id, attempt], index) => [
       ...(answers[index] === "" ? [] : [
         { method: "item/agentMessage/delta", params: { itemId: "message", delta: answers[index]!.slice(0, 2) }, afterFirstDeltaControl: `${id}:attempt:${attempt}` },
         { method: "item/agentMessage/delta", params: { itemId: "message", delta: answers[index]!.slice(2) }, afterFirstDeltaControl: `${id}:${attempt}:evidence` }
       ]),
-      { method: "thread/tokenUsage/updated", params: { tokenUsage: { last: usage, total: usage } },
+      { method: "thread/tokenUsage/updated", params: { tokenUsage: { last: usage, total: total(index) } },
         allowMalformed: "the generated Codex notification schema omits the runtime's established token-usage event", afterFirstDeltaControl: answers[index] === "" ? `${id}:running` : `${id}:${attempt}:growth` },
       { method: "turn/completed", params: { turn: { id: `turn-${index + 1}`, items: [], status: "completed" } } }
     ]);

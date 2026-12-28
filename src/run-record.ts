@@ -7,8 +7,10 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
+import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
 import type {
   BackgroundTaskWait,
+  ContextOccupancy,
   EngineName,
   EngineTranscriptArtifact,
   FallbackTarget,
@@ -492,7 +494,29 @@ export interface RuntimeAgentRecord {
    * from the archive alone — each turn's prompt, attempts, and usage are
    * this record's own fields, exactly as for a one-shot call.
    */
-  session: { id: number; turn: number } | null;
+  session: {
+    id: number;
+    turn: number;
+    /**
+     * Set where the turn compacted the session's conversation in place of
+     * sending it anything: what the script asked the summary to keep, null
+     * where it asked nothing. `prompt` is then those same words, or empty.
+     */
+    compaction?: { focus: string | null };
+  } | null;
+  /**
+   * The session's compaction settings as the script gave them, beside those
+   * the engine is not applying and why. Null where the session set none, and
+   * for a one-shot call.
+   */
+  compaction: SessionCompaction | null;
+  /**
+   * How full the worker's context was when its engine last told, during this
+   * call or turn: `window` is null where the engine does not tell its size,
+   * and the whole is null where it told nothing, or where a compaction left
+   * the size unknown.
+   */
+  context: ContextOccupancy | null;
   /**
    * What the engine's capture path observed for this turn. Null means this
    * engine has no capture-state observation, never that a capture was lost.
@@ -774,9 +798,12 @@ interface HoldEventEntry {
  * The session lifecycle vocabulary. `lost`: the session's engine established
  * that its held worker is gone for good while the session was still open
  * (`EngineSessionObserver.onLost`). A session the script closed, or the
- * run's ending closed, records nothing.
+ * run's ending closed, records nothing. `compacted`: the engine replaced
+ * the held conversation with a summary, by itself or as the script asked.
+ * `compaction-unavailable`: something the script asked of compaction is not
+ * done for the session, which carries on without it.
  */
-type SessionEventKind = "lost";
+type SessionEventKind = "lost" | "compacted" | "compaction-unavailable";
 
 interface SessionEventEntry {
   /** The run-scoped session ordinal: `session.id` on each of its turns' agent records. */
@@ -795,14 +822,30 @@ interface SessionEventEntry {
   turn_in_flight: number | null;
   /** The engine's account of the event, in its own words. */
   reason: string;
+  /** On `compacted`: whether the script asked for it or the engine chose to. */
+  trigger?: CompactionTrigger;
+  /** On `compacted`: how full the context was before it and after, each null where the engine did not tell. */
+  tokens_before?: number | null;
+  tokens_after?: number | null;
+  /** On `compaction-unavailable`: what is not done. */
+  setting?: string;
   at: string;
 }
 
+
+/** The parts of compaction a script can ask for, as the record names them. */
+const COMPACTION_CONTROL_NAMES: Record<CompactionControl, string> = { atTokens: "at_tokens", prompt: "prompt", request: "request", focus: "focus" };
+
 /** One session lifecycle event, as the runtime hands it to `recordSessionEvent`. */
-export interface SessionEventRecord {
+export type SessionEventRecord = SessionEventFields & (
+  | { event: "lost" }
+  | { event: "compacted"; trigger: CompactionTrigger; tokensBefore: number | null; tokensAfter: number | null }
+  | { event: "compaction-unavailable"; control: CompactionControl }
+);
+
+interface SessionEventFields {
   sessionId: number;
   engine: EngineName;
-  event: SessionEventKind;
   nativeSession: string | null;
   turnsSettled: number;
   turnInFlight: number | null;
@@ -1167,6 +1210,8 @@ export class RunRecordWriter {
       turns_settled: event.turnsSettled,
       turn_in_flight: event.turnInFlight,
       reason: event.reason,
+      ...(event.event === "compacted" ? { trigger: event.trigger, tokens_before: event.tokensBefore, tokens_after: event.tokensAfter } : {}),
+      ...(event.event === "compaction-unavailable" ? { setting: COMPACTION_CONTROL_NAMES[event.control] } : {}),
       at: new Date(event.observedAt).toISOString()
     };
     await this.#serialise(async () => {
@@ -1486,6 +1531,12 @@ export class RunRecordWriter {
       strip: record.strip,
       lean: record.lean,
       session: record.session,
+      compaction: record.compaction === null ? null : {
+        at_tokens: record.compaction.settings.atTokens ?? null,
+        prompt: record.compaction.settings.prompt ?? null,
+        unavailable: Object.entries(record.compaction.unavailable).map(([control, reason]) => ({ setting: COMPACTION_CONTROL_NAMES[control as CompactionControl], reason }))
+      },
+      context: record.context,
       transcript_capture: record.transcriptCapture,
       parse_route: record.parseRoute,
       decode_failure:
@@ -1931,80 +1982,97 @@ export async function reapAbandonedRuns(options: ReapAbandonedRunsOptions): Prom
       continue;
     }
     try {
-      const manifestPath = path.join(options.namespaceDir, entry.name, MANIFEST_PATH);
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        status?: unknown;
-        owner?: unknown;
-      };
-      if (manifest.status !== "in-progress") {
-        continue;
+      const runDir = path.join(options.namespaceDir, entry.name);
+      if (await abandonDeadRun(runDir, { procDir, host, observer: options.observer })) {
+        reaped.push(entry.name);
       }
-      const reason = await judgeOwnerGone(manifest.owner, procDir, host);
-      if (reason === null) {
-        continue;
-      }
-      // Judge first, then rewrite a FRESH read — never the snapshot the
-      // judgement was made from, which may predate the owner's own final
-      // flush. For an owner-bearing manifest this ordering closes the race
-      // outright: the owner was observed dead before this read, so every
-      // write that process ever made is visible here, and a finish() that
-      // landed shows terminal below and is skipped. For a no-owner
-      // manifest no such ordering exists — a residual window between this
-      // read and the rename remains, confined to a pre-owner-recording
-      // writer still running mid-upgrade, accepted as transition-era cost.
-      const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
-        schema_version?: unknown;
-        status?: unknown;
-        abandonment?: AbandonmentRecord;
-        cost_rollup?: CostRollup;
-        files?: FileEntry[];
-        integrity?: { manifest_sha256?: string | null } | null;
-      };
-      if (fresh.status !== "in-progress") {
-        continue;
-      }
-      const abandonment: AbandonmentRecord = {
-        observed_at: new Date().toISOString(),
-        reason,
-        observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
-      };
-      // Agent records first, manifest last: the manifest's files table
-      // carries each agent.json's size and digest from the dead writer's
-      // own tracking, so the one manifest write below must also carry the
-      // rewritten records' refreshed entries or a reaped archive stops
-      // verifying. A reaper dying between the two writes leaves the
-      // manifest `in-progress` and the next sweep re-runs both —
-      // resolution is idempotent (already-abandoned attempts are not added twice).
-      const rewritten = await resolveAbandonedAgentRecords(path.join(options.namespaceDir, entry.name), abandonment);
-      if (Array.isArray(fresh.files)) {
-        const files = new Map(fresh.files.map((file) => [file.path, file]));
-        for (const [relativePath, update] of rewritten) {
-          files.set(relativePath, { path: relativePath, ...update });
-        }
-        fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
-      }
-      if (fresh.schema_version === SCHEMA_VERSION) {
-        const rollup = await abandonedCostRollup(path.join(options.namespaceDir, entry.name));
-        if (rollup !== null) fresh.cost_rollup = rollup;
-      }
-      fresh.status = "abandoned";
-      fresh.abandonment = abandonment;
-      // The reaper changes an attested manifest itself, so renew its
-      // self-attestation just as the writer does: null its field, hash the
-      // canonical form, then let the standalone helper atomically replace it.
-      // Pre-attestation manifests have no self-digest to renew, but remain
-      // eligible for the established reap route.
-      if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
-        fresh.integrity.manifest_sha256 = null;
-        fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
-      }
-      await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
-      reaped.push(entry.name);
     } catch {
       // One unreadable or unwritable sibling must not end the sweep.
     }
   }
   return reaped;
+}
+
+/**
+ * Rewrites one run's `in-progress` manifest, and the agent records it left
+ * unsettled, to `abandoned` where its owner is provably gone, by the rules
+ * `reapAbandonedRuns` states. False, with nothing written, for a run already
+ * settled or possibly live. Rejects where the run's files cannot be read or
+ * written.
+ */
+export async function abandonDeadRun(
+  runDir: string,
+  options: { procDir: string; host: string; observer: ReapAbandonedRunsOptions["observer"] }
+): Promise<boolean> {
+  const manifestPath = path.join(runDir, MANIFEST_PATH);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    status?: unknown;
+    owner?: unknown;
+  };
+  if (manifest.status !== "in-progress") {
+    return false;
+  }
+  const reason = await judgeOwnerGone(manifest.owner, options.procDir, options.host);
+  if (reason === null) {
+    return false;
+  }
+  // Judge first, then rewrite a FRESH read — never the snapshot the
+  // judgement was made from, which may predate the owner's own final
+  // flush. For an owner-bearing manifest this ordering closes the race
+  // outright: the owner was observed dead before this read, so every
+  // write that process ever made is visible here, and a finish() that
+  // landed shows terminal below and is skipped. For a no-owner
+  // manifest no such ordering exists — a residual window between this
+  // read and the rename remains, confined to a pre-owner-recording
+  // writer still running mid-upgrade, accepted as transition-era cost.
+  const fresh = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    schema_version?: unknown;
+    status?: unknown;
+    abandonment?: AbandonmentRecord;
+    cost_rollup?: CostRollup;
+    files?: FileEntry[];
+    integrity?: { manifest_sha256?: string | null } | null;
+  };
+  if (fresh.status !== "in-progress") {
+    return false;
+  }
+  const abandonment: AbandonmentRecord = {
+    observed_at: new Date().toISOString(),
+    reason,
+    observed_by: { pid: options.observer.pid, run_uuid: options.observer.runUuid }
+  };
+  // Agent records first, manifest last: the manifest's files table
+  // carries each agent.json's size and digest from the dead writer's
+  // own tracking, so the one manifest write below must also carry the
+  // rewritten records' refreshed entries or a reaped archive stops
+  // verifying. A reaper dying between the two writes leaves the
+  // manifest `in-progress` and the next sweep re-runs both —
+  // resolution is idempotent (already-abandoned attempts are not added twice).
+  const rewritten = await resolveAbandonedAgentRecords(runDir, abandonment);
+  if (Array.isArray(fresh.files)) {
+    const files = new Map(fresh.files.map((file) => [file.path, file]));
+    for (const [relativePath, update] of rewritten) {
+      files.set(relativePath, { path: relativePath, ...update });
+    }
+    fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
+  }
+  if (fresh.schema_version === SCHEMA_VERSION) {
+    const rollup = await abandonedCostRollup(runDir);
+    if (rollup !== null) fresh.cost_rollup = rollup;
+  }
+  fresh.status = "abandoned";
+  fresh.abandonment = abandonment;
+  // The reaper changes an attested manifest itself, so renew its
+  // self-attestation just as the writer does: null its field, hash the
+  // canonical form, then let the standalone helper atomically replace it.
+  // Pre-attestation manifests have no self-digest to renew, but remain
+  // eligible for the established reap route.
+  if (fresh.integrity !== undefined && fresh.integrity !== null && typeof fresh.integrity.manifest_sha256 === "string") {
+    fresh.integrity.manifest_sha256 = null;
+    fresh.integrity.manifest_sha256 = sha256(canonicalJson(fresh));
+  }
+  await writeStandaloneText(manifestPath, `${canonicalJson(fresh)}\n`);
+  return true;
 }
 
 /**

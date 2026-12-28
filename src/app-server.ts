@@ -27,7 +27,10 @@ import type { AppServerDiagnostic, WorkerExitStatus } from "./errors.js";
 import { CODEX_TRANSCRIPT, transcriptContent } from "./live-transcript.js";
 import { DEFAULT_RETRY_PROMISE_SILENCE_TIMEOUT_MS } from "./retry-promises.js";
 
+import type { CompactionReport } from "./compaction.js";
 import type {
+  CodexModelProvider,
+  ContextOccupancy,
   JsonObject,
   RuntimeEvent,
   RuntimeTransport,
@@ -41,6 +44,7 @@ import type {
 } from "./types.js";
 import { readBoundedLines } from "./bounded-line-reader.js";
 import { tokenUsageEventFromParams } from "./budget.js";
+import { isTokenCount } from "./usage-summary.js";
 import { launchEnvironment } from "./engine-environment.js";
 import { MessageTexts } from "./message-texts.js";
 import { WhitespaceStream } from "./whitespace-stream.js";
@@ -74,6 +78,10 @@ export interface TurnProgressObserver {
   onOutput?: () => void;
   onIdentity?: (identity: { resolvedModel: string | null; resolvedEffort: string | null }) => void;
   onUsage?: (event: TokenUsageEvent) => void;
+  /** How full the worker's context is, each time its engine tells; null where it is known to have changed and not by how much. */
+  onContext?: (occupancy: ContextOccupancy | null) => void;
+  /** The engine compacted the worker's conversation, by itself or as asked. */
+  onCompacted?: (compaction: CompactionReport) => void;
 }
 
 /** One server notification about a thread's turn, with when it arrived. */
@@ -81,6 +89,16 @@ interface TurnFrame {
   method: string;
   params: JsonObject;
   receivedAt: number;
+  /** A usage report that tells of no spend (`#tellsSpend`). */
+  spendless?: boolean;
+}
+
+/** A compaction can outlive its caller. Keep its session observer until the turn ends. */
+interface PendingCompaction {
+  turnId: string | undefined;
+  tokensBeforeCompaction: number | null;
+  onCompacted: TurnProgressObserver["onCompacted"];
+  resume?: () => void;
 }
 
 interface TurnState {
@@ -89,8 +107,10 @@ interface TurnState {
   threadId: string;
   /** Learned from turn/start, the item recording the turn's own prompt, or the first turn-correlated inbound frame. */
   turnId: string | undefined;
-  /** What the app-server has said to this turn's `turn/start`: nothing yet, that it started, or that it did not. */
-  start: "unanswered" | "accepted" | "refused";
+  /** Waiting to submit, waiting for the start reply, or what the app-server answered. */
+  start: "waiting" | "unanswered" | "accepted" | "refused";
+  /** A compact request has no prompt or start reply naming its turn. */
+  compaction?: PendingCompaction;
   /** Frames that may be this turn's or an unnamed earlier turn's, kept until this turn is named (`#ownerUndecided`). */
   undecided: TurnFrame[];
   startedAt: number;
@@ -109,6 +129,8 @@ interface TurnState {
   written: MessageTexts;
   itemText?: string;
   items: Map<string, number>;
+  /** How full the context was as the compaction under way began. */
+  tokensBeforeCompaction: number | null;
   tokenUsageEvents: TokenUsageEvent[];
   consecutiveRetryPromises: number;
   retryPromiseSilenceDeadline: NodeJS.Timeout | undefined;
@@ -259,6 +281,16 @@ export class LazyCodexAppServerTransport implements RuntimeTransport {
     return transport.runTurn(threadId, prompt, options);
   }
 
+  async readModelProvider(id: string, cwd?: string): Promise<CodexModelProvider> {
+    const transport = await this.#transport();
+    return transport.readModelProvider(id, cwd);
+  }
+
+  async compactThread(threadId: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    const transport = await this.#transport();
+    return transport.compactThread(threadId, options);
+  }
+
   async close(): Promise<void> {
     // Latch: teardown is terminal. A straggler reaching the substrate after
     // close must fail, not spawn a fresh app-server nothing will ever stop.
@@ -331,8 +363,12 @@ export class CodexAppServerTransport implements RuntimeTransport {
    * served under it.
    */
   readonly #threadIdentity = new Map<string, Pick<ThreadTranscript, "resolvedModel" | "resolvedEffort">>();
+  /** Each thread's cumulative spend and the size of its context, as Codex last told them. */
+  readonly #threadUsage = new Map<string, { total: number; context: ContextOccupancy | null }>();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = new Set<string>();
+  /** Timed-out compactions still occupying their threads. */
+  #pendingCompactions = new Map<string, PendingCompaction>();
   /**
    * Each thread's turns given up while their `turn/start` was unanswered.
    * Codex may be running one, under an id nothing has said yet, so until a
@@ -481,6 +517,8 @@ export class CodexAppServerTransport implements RuntimeTransport {
         resolvedEffort: typeof resolvedEffort === "string" && resolvedEffort.length > 0 ? resolvedEffort : null
       };
       this.#threadIdentity.set(threadId, identity);
+      const provider = resultObject?.modelProvider;
+      if (typeof provider === "string") options.onModelProvider?.(provider);
       this.#transcripts.set(threadId, {
         ...identity,
         events: [
@@ -535,6 +573,18 @@ export class CodexAppServerTransport implements RuntimeTransport {
       instructions: typeof instructions === "string" && instructions.trim().length > 0 ? instructions : null,
       projectLeftOut: Array.isArray(layers) && layers.map(asJsonObject).some((layer) =>
         asJsonObject(layer?.name)?.type === "project" && typeof layer?.disabledReason === "string")
+    };
+  }
+
+  async readModelProvider(id: string, cwd = this.cwd): Promise<CodexModelProvider> {
+    const { config } = await this.#readConfiguration({ cwd });
+    const provider = asJsonObject(asJsonObject(config.model_providers)?.[id]);
+    const told = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+    return {
+      id,
+      name: told(provider?.name),
+      baseUrl: told(provider?.base_url),
+      remoteCompaction: told(asJsonObject(provider?.capabilities)?.remote_compaction)
     };
   }
 
@@ -740,7 +790,34 @@ export class CodexAppServerTransport implements RuntimeTransport {
     return [...names].sort();
   }
 
-  async runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+  runTurn(threadId: string, prompt: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    return this.#runThreadTurn(threadId, options, "turn/start", (promptId) => ({
+      threadId,
+      input: [{ type: "text", text: prompt }],
+      sandboxPolicy: { type: "dangerFullAccess" },
+      ...(options.schema !== undefined ? { outputSchema: options.schema } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(promptId !== undefined ? { clientUserMessageId: promptId } : {})
+    }));
+  }
+
+  /**
+   * Codex answers this request with nothing and then runs the compaction as
+   * a turn: `turn/started` names it, a `contextCompaction` item is the work,
+   * and it ends, fails and is interrupted as any turn does (codex-cli
+   * 0.177.1).
+   */
+  compactThread(threadId: string, options: TurnStartOptions & TurnProgressObserver): Promise<TurnResult> {
+    return this.#runThreadTurn(threadId, options, "thread/compact/start", () => ({ threadId }));
+  }
+
+  /** Runs one turn on a thread, begun by the request `method` with the parameters `begin` gives. */
+  async #runThreadTurn(
+    threadId: string,
+    options: TurnStartOptions & TurnProgressObserver,
+    method: "turn/start" | "thread/compact/start",
+    begin: (promptId: string | undefined) => JsonObject
+  ): Promise<TurnResult> {
     // A held Codex session reuses its thread, but each runtime turn writes a
     // separate agent record. #completeTurn prunes the previous turn's buffer,
     // so register a fresh capture before a follow-up turn begins rather than
@@ -770,28 +847,29 @@ export class CodexAppServerTransport implements RuntimeTransport {
     state.promise.catch(() => undefined);
 
     try {
-      const params: JsonObject = {
-        threadId,
-        input: [{ type: "text", text: prompt }],
-        sandboxPolicy: { type: "dangerFullAccess" }
-      };
-      if (options.schema !== undefined) {
-        params.outputSchema = options.schema;
+      const pending = this.#pendingCompactions.get(threadId);
+      if (pending !== undefined) {
+        // This turn's own deadlines and shutdown still bound the wait.
+        state.start = "waiting";
+        try {
+          await Promise.race([state.promise, new Promise<void>((resolve) => { pending.resume = resolve; })]);
+        } finally {
+          delete pending.resume;
+        }
+        if (this.#turns.get(threadId) !== state) return await state.promise;
+        state.start = "unanswered";
       }
-      if (options.model !== undefined) {
-        params.model = options.model;
+      if (method === "thread/compact/start") {
+        state.compaction = { turnId: undefined, tokensBeforeCompaction: null, onCompacted: options.onCompacted };
       }
-      if (state.promptId !== undefined) {
-        params.clientUserMessageId = state.promptId;
-      }
-
+      const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
-        method: "turn/start",
+        method,
         params,
         recordedAt: new Date().toISOString()
       });
-      await this.#request("turn/start", params, this.#requestTimeoutMs, (answer) =>
+      await this.#request(method, params, this.#requestTimeoutMs, (answer) =>
         this.#turnStartAnswered(threadId, state, answer));
       return await state.promise;
     } catch (error) {
@@ -822,6 +900,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       this.#failAll(new AppServerExitedError("codex app-server closed"));
     }
     this.#threadIdentity.clear();
+    this.#threadUsage.clear();
     this.#transcripts.clear();
 
     // A failed pipe can terminalise the transport while its child is still
@@ -1064,10 +1143,34 @@ export class CodexAppServerTransport implements RuntimeTransport {
   }
 
   #handleNotification(method: string, params: JsonObject): void {
-    this.#onEvent?.({ method, params, receivedAt: Date.now() });
+    const usage = method === "thread/tokenUsage/updated" ? tokenUsageEventFromParams(params) : null;
+    const spendless = usage !== null && !this.#noteThreadUsage(usage);
+    // Told apart by name, so nothing that sums the usage events counts it.
+    this.#onEvent?.({ method: spendless ? "thread/contextUsage/updated" : method, params, receivedAt: Date.now() });
 
     const threadId = params.threadId;
     if (typeof threadId !== "string") {
+      return;
+    }
+
+    const pending = this.#pendingCompactions.get(threadId);
+    if (pending !== undefined) {
+      const ended = method === "turn/completed" || isSystemErrorStatus(method, params) ||
+        (method === "error" && params.willRetry !== true);
+      const id = turnIdFromParams(params);
+      if (id !== undefined) {
+        if (pending.turnId === undefined && !this.#settledTurnIds.has(id)) {
+          pending.turnId = id;
+          this.#rememberSettledTurn(id);
+          if (!ended) this.#interruptTurn(threadId, id);
+        }
+        if (pending.turnId !== id) return;
+      }
+      if (ended) this.#releaseCompaction(threadId, pending);
+      else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
+        if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+        if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
+      }
       return;
     }
 
@@ -1085,13 +1188,32 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (turnId !== undefined && this.#unnamedTurns.has(threadId)) this.#stopGivenUpTurn(threadId, turnId);
       return;
     }
-    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now() });
+    this.#applyToTurn(threadId, turn, { method, params, receivedAt: Date.now(), spendless });
+  }
+
+  /**
+   * Keeps what a usage report says of its thread, and returns whether it tells
+   * of spend. Around a compaction Codex repeats the last request's usage, and
+   * then gives its own estimate of what the compacted context holds, in reports
+   * that leave the thread's cumulative total where it was (codex-cli 0.177.1).
+   * Those say how full the context is and nothing of what was spent.
+   */
+  #noteThreadUsage({ threadId, last, total, raw }: TokenUsageEvent): boolean {
+    const before = this.#threadUsage.get(threadId);
+    const window = asJsonObject(raw.tokenUsage)?.modelContextWindow;
+    this.#threadUsage.set(threadId, {
+      total: total.unreadable === undefined ? total.totalTokens : before?.total ?? 0,
+      context: last.unreadable === undefined
+        ? { tokens: last.totalTokens, window: isTokenCount(window) ? window : null }
+        : before?.context ?? null
+    });
+    return total.unreadable !== undefined || total.totalTokens !== (before?.total ?? 0);
   }
 
   #applyToTurn(threadId: string, turn: TurnState, frame: TurnFrame): void {
     // Codex runs no turn for a request it refused, so what it says of one is
     // an earlier turn's, however soon after the refusal it is read.
-    if (turn.start === "refused") return;
+    if (turn.start === "waiting" || turn.start === "refused") return;
     const { method, params, receivedAt: now } = frame;
     const turnId = turnIdFromParams(params);
     if (turn.turnId === undefined && turnId !== undefined && recordsPromptOf(turn, params)) {
@@ -1160,6 +1282,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
       const item = asJsonObject(params.item);
       const itemType = itemTypeFromItem(item);
       turn.items.set(itemType, (turn.items.get(itemType) ?? 0) + 1);
+      if (itemType === "contextCompaction") {
+        turn.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+      }
       return;
     }
 
@@ -1187,6 +1312,9 @@ export class CodexAppServerTransport implements RuntimeTransport {
           turn.whitespace.observeText(item.text);
         }
       }
+      if (itemType === "contextCompaction") {
+        this.#reportCompaction(threadId, turn.tokensBeforeCompaction, turn.progress.onCompacted);
+      }
       // Codex emits the prompt as a userMessage item once it has written it
       // to the thread's history, whatever then becomes of the turn.
       if (recordsPromptOf(turn, params)) {
@@ -1197,18 +1325,19 @@ export class CodexAppServerTransport implements RuntimeTransport {
 
     if (method === "thread/tokenUsage/updated") {
       const event = tokenUsageEventFromParams(params);
-      if (event !== null) {
+      const context = this.#threadUsage.get(threadId)?.context ?? null;
+      if (context !== null) {
+        try { turn.progress.onContext?.(context); } catch { /* Observability cannot fail a turn. */ }
+      }
+      if (event !== null && frame.spendless !== true) {
         turn.tokenUsageEvents.push(event);
         try { turn.progress.onUsage?.(event); } catch { /* Observability cannot fail a turn. */ }
       }
       return;
     }
 
-    if (method === "thread/status/changed") {
-      const status = asJsonObject(params.status);
-      if (status?.type === "systemError") {
-        this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
-      }
+    if (isSystemErrorStatus(method, params)) {
+      if (speaksForTurn) this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
       return;
     }
 
@@ -1267,7 +1396,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
         this.#armRetryPromiseSilenceDeadline(threadId, turn, params);
         return;
       }
-      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params));
+      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params), { over: turn.compaction !== undefined });
     }
   }
 
@@ -1359,6 +1488,14 @@ export class CodexAppServerTransport implements RuntimeTransport {
       if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
       return;
     }
+    if (turn.compaction !== undefined && this.#pendingCompactions.get(threadId) === turn.compaction) {
+      if (turn.start === "refused") this.#releaseCompaction(threadId, turn.compaction);
+      else if (turnId !== undefined && turn.compaction.turnId === undefined) {
+        turn.compaction.turnId = turnId;
+        this.#stopGivenUpTurn(threadId, turnId);
+      }
+      return;
+    }
     const unnamed = this.#unnamedTurns.get(threadId);
     if (unnamed?.delete(turn) !== true) return;
     if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
@@ -1366,6 +1503,17 @@ export class CodexAppServerTransport implements RuntimeTransport {
     // With no unnamed turn left, the frames held for the live turn can be judged.
     const live = this.#turns.get(threadId);
     if (live !== undefined && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, undefined);
+  }
+
+  #reportCompaction(threadId: string, tokensBefore: number | null, report: TurnProgressObserver["onCompacted"]): void {
+    const tokensAfter = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+    try { report?.({ nativeSession: threadId, tokensBefore, tokensAfter }); } catch { /* Observability cannot fail a turn. */ }
+  }
+
+  /** A refusal, terminal failure or completion frees the thread. */
+  #releaseCompaction(threadId: string, pending: PendingCompaction): void {
+    this.#pendingCompactions.delete(threadId);
+    pending.resume?.();
   }
 
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
@@ -1398,7 +1546,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       return undefined;
     }
     const turn = this.#turns.get(threadId);
-    if (turn === undefined || !this.#correlatesWithTurn(turn, params)) {
+    if (turn === undefined || turn.start === "waiting" || !this.#correlatesWithTurn(turn, params)) {
       return undefined;
     }
     return turn;
@@ -1547,11 +1695,18 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (over) {
+    // A systemError ends the turn immediately, even if the caller's deadline
+    // expires while we wait for Codex to supply the diagnostic.
+    if (over || (turn.compaction !== undefined && turn.systemErrorDiagnosticFallback !== undefined)) {
       // Nothing is left running to stop.
+    } else if (turn.start !== "refused" && turn.compaction !== undefined) {
+      turn.compaction.turnId = turn.turnId;
+      turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
+      this.#pendingCompactions.set(threadId, turn.compaction);
+      this.#interruptTurn(threadId, turn.turnId ?? "");
     } else if (turn.turnId !== undefined) {
       this.#interruptTurn(threadId, turn.turnId);
-    } else if (turn.start !== "refused") {
+    } else if (turn.start !== "refused" && turn.start !== "waiting") {
       // Codex may be running this turn under an id it has not told us.
       if (turn.start === "unanswered") {
         this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? new Set<TurnState>()).add(turn));
@@ -1666,6 +1821,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
       deltaTexts: new MessageTexts(),
       written: new MessageTexts(),
       items: new Map<string, number>(),
+      tokensBeforeCompaction: null,
       tokenUsageEvents: [],
       consecutiveRetryPromises: 0,
       retryPromiseSilenceDeadline: undefined,
@@ -1765,6 +1921,7 @@ export class CodexAppServerTransport implements RuntimeTransport {
     this.#turns.clear();
     this.#transcripts.clear();
     this.#unnamedTurns.clear();
+    this.#pendingCompactions.clear();
     this.#lateAnswers.clear();
   }
 }
@@ -1928,6 +2085,10 @@ function isTurnProgressNotification(method: string): boolean {
     // promise/heartbeat alternation defeat the consecutive-promise bound.
     (method.startsWith("item/") && method !== "item/mcpToolCall/progress")
   );
+}
+
+function isSystemErrorStatus(method: string, params: JsonObject): boolean {
+  return method === "thread/status/changed" && asJsonObject(params.status)?.type === "systemError";
 }
 
 /** Whether a frame is the item by which Codex records this turn's prompt, known by the id the prompt was sent under. */

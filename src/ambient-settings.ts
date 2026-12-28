@@ -31,6 +31,10 @@ export const CONFIG_SCHEMA_VERSION = 1;
 export const AGENT_CEILING_ENV = "ENSEMBLE_AGENT_CEILING";
 export const RUN_RECORD_ENV = "ENSEMBLE_RUN_RECORD";
 export const RUN_RECORD_DIR_ENV = "ENSEMBLE_RUN_RECORD_DIR";
+export const RUN_RECORD_RETENTION_ENV = "ENSEMBLE_RUN_RECORD_RETENTION_DAYS";
+export const DEFAULT_RUN_RECORD_RETENTION_DAYS = 30;
+/** The word that turns expiry off, in the variable and in the file alike. */
+const RETENTION_OFF = "off";
 export const DISPATCH_REMAP_ENV = "ENSEMBLE_DISPATCH_REMAP";
 /**
  * The invoking session's opaque identity. This is deliberately not an ambient
@@ -56,6 +60,7 @@ const RUN_SCOPED_ENVIRONMENT_VARIABLES: ReadonlySet<string> = new Set([
   AGENT_CEILING_ENV,
   RUN_RECORD_ENV,
   RUN_RECORD_DIR_ENV,
+  RUN_RECORD_RETENTION_ENV,
   CALLER_IDENTITY_ENV,
   DISPATCH_REMAP_ENV,
   "ENSEMBLE_STATUS",
@@ -97,6 +102,12 @@ export interface AmbientSettings {
    * supervision surface, not archive.
    */
   runRecordStoreDir: Resolved<string>;
+  /**
+   * Days a finished run's directory is kept in the store after its last
+   * write, or null to keep every one. Like the store's directory, it holds
+   * whether or not this run records.
+   */
+  runRecordRetentionDays: Resolved<number | null>;
   statusDir: Resolved<string | null>;
   /**
    * Per-engine environment variables to inject into dispatched workers.
@@ -164,6 +175,7 @@ interface MachineConfig {
   run_record?: {
     enabled?: boolean;
     dir?: string;
+    retention_days?: number | typeof RETENTION_OFF;
   };
   status?: {
     enabled?: boolean;
@@ -252,6 +264,7 @@ export function resolveAmbientSettings(input: {
     ) as Record<EngineName, Resolved<number>>,
     runRecordDir: resolveRunRecord(config, input.env),
     runRecordStoreDir: resolveRunRecordStoreDir(config, input.env),
+    runRecordRetentionDays: resolveRunRecordRetention(config, input.env),
     statusDir: resolveStatus(config, input.env, input.cwd, configFile),
     workerEnvironment: config?.worker_environment ?? {},
     openCodeModels: openCodeModelEntries(config?.opencode_models),
@@ -322,7 +335,7 @@ function readMachineConfig(configFile: string): MachineConfig | null {
   }
   validateOptionalPositiveInteger(parsed, "agent_ceiling", configFile);
   validateSection(parsed, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
-  validateSection(parsed, "run_record", ["enabled", "dir"], configFile, validateRunSetting);
+  validateSection(parsed, "run_record", ["enabled", "dir", "retention_days"], configFile, validateRunSetting);
   validateSection(parsed, "status", ["enabled", "dir"], configFile, validateRunSetting);
   validateWorkerEnvironment(parsed, configFile);
   validateOpenCodeModels(parsed, configFile);
@@ -377,6 +390,9 @@ function validateRunSetting(
   }
   if (key === "dir" && (typeof value !== "string" || value.trim().length === 0)) {
     throw fileValueError(configFile, qualified, "must be a non-empty string");
+  }
+  if (key === "retention_days" && value !== RETENTION_OFF && !(Number.isSafeInteger(value) && (value as number) >= 1)) {
+    throw fileValueError(configFile, qualified, `must be a whole number of days of at least 1, or "${RETENTION_OFF}" to keep every record`);
   }
 }
 
@@ -753,6 +769,27 @@ function resolveRunRecordStoreDir(
     config?.run_record?.dir,
     path.join(dataHome(env), "ensemble")
   );
+}
+
+function resolveRunRecordRetention(config: MachineConfig | null, env: NodeJS.ProcessEnv): Resolved<number | null> {
+  const written = env[RUN_RECORD_RETENTION_ENV];
+  if (written !== undefined) {
+    if (written.trim().toLowerCase() === RETENTION_OFF) {
+      return { value: null, layer: "env" };
+    }
+    const days = /^\d+$/.test(written.trim()) ? Number(written) : 0;
+    if (!Number.isSafeInteger(days) || days < 1) {
+      throw new AmbientConfigError(
+        `Invalid value for ${RUN_RECORD_RETENTION_ENV}: expected a whole number of days of at least 1, or ${RETENTION_OFF} to keep every record; got ${JSON.stringify(written)}`
+      );
+    }
+    return { value: days, layer: "env" };
+  }
+  const declared = config?.run_record?.retention_days;
+  if (declared !== undefined) {
+    return { value: declared === RETENTION_OFF ? null : declared, layer: "config-file" };
+  }
+  return { value: DEFAULT_RUN_RECORD_RETENTION_DAYS, layer: "default" };
 }
 
 function resolveStatus(

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
@@ -14,8 +16,8 @@ import { heldBytes } from "../held-memory.js";
 import { waitForCondition } from "../wait-for-condition.js";
 import type { ClaudeSessionHandle } from "../../src/claude-control-plane.js";
 import type { EngineSessionLoss } from "../../src/engines.js";
-import type { RuntimeAgentRecord } from "../../src/run-record.js";
-import type { RuntimeEvent } from "../../src/types.js";
+import type { RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
+import type { RuntimeEvent, WorkerSessionOptions } from "../../src/types.js";
 
 /** Real roster/watch/attachment ownership over controlled executable endpoints. */
 async function fixture(watchMs = 60_000, multiple = false) {
@@ -35,6 +37,7 @@ async function fixture(watchMs = 60_000, multiple = false) {
     const names=async()=>JSON.parse(await readFile(mode+'.names','utf8'));
     const save=async values=>{await writeFile(mode+'.names-next',JSON.stringify(values));await rename(mode+'.names-next',mode+'.names');};
     if(process.argv[2]==='--bg') {
+      await writeFile(mode+'.dispatch',JSON.stringify(process.argv.slice(3)));
       const name=process.argv[process.argv.indexOf('--name')+1];
       if(multiple) await save([...(await names()),name]); else await writeFile(mode+'.name',name);
       for await(const chunk of process.stdin) void chunk;
@@ -71,10 +74,17 @@ async function fixture(watchMs = 60_000, multiple = false) {
     pending = false;
     /** Rows the worker's work leaves in its transcript before each answer. */
     work = "";
+    /** The rows a typed message leaves in the transcript, in place of the message and an answer, where it gives any. */
+    rowsFor: ((message: string) => Promise<object[] | undefined>) | undefined;
     handle: ClaudeSessionHandle | undefined;
     override async steer(handle: ClaudeSessionHandle, message: string) {
       this.handle = handle;
       this.steers++;
+      const rows = await this.rowsFor?.(message);
+      if (rows !== undefined) {
+        await appendFile(transcript, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+        return { submitted: true as const };
+      }
       await appendFile(transcript, JSON.stringify({ type: "user", message: { content: message } }) + "\n" + this.work);
       if (!this.pending) await appendFile(transcript, JSON.stringify({ type: "assistant", message: {
         model: "claude-fixture", content: [{ type: "text", text: "done" }], stop_reason: "end_turn"
@@ -468,4 +478,202 @@ test("following a held Claude worker reads what its transcript gained, not the h
     assert.equal(await answer, "short answer");
     assert.ok(parsed < history / 10, `a short turn after ${history} bytes of history parsed ${parsed} characters`);
   } finally { await runtime.close(); await f.dispose(); }
+});
+
+/** The settings file the worker was dispatched with, as Claude Code reads it. */
+async function dispatchedSettings(mode: string): Promise<{
+  env: Record<string, string>; autoCompactEnabled?: boolean; hooks?: { PreCompact: Array<{ hooks: Array<{ type: string; command: string }> }> };
+}> {
+  const args = JSON.parse(await readFile(mode + ".dispatch", "utf8")) as string[];
+  return JSON.parse(await readFile(args[args.indexOf("--settings") + 1]!, "utf8"));
+}
+
+/** What the settings' `PreCompact` hooks add to a summary's instructions. */
+async function hookOutput(settings: Awaited<ReturnType<typeof dispatchedSettings>>): Promise<string> {
+  const printed = await Promise.all((settings.hooks?.PreCompact ?? []).flatMap(({ hooks }) => hooks)
+    .map(({ command }) => promisify(execFile)("/bin/sh", ["-c", command])));
+  return printed.map(({ stdout }) => stdout).join("");
+}
+
+/** Where Claude Code 2.1.358 compacts under a settings file's variables, for a model whose own window holds `modelWindow` tokens. */
+function compactsAt({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: size, CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: percentage }: Record<string, string>, modelWindow: number): number {
+  const usable = Math.min(modelWindow, Math.max(100_000, Number(size))) - 20_000;
+  return Math.min(usable - 13_000, Math.floor(usable * Number(percentage) / 100));
+}
+
+const reply = (id: string, text: string, tokens: number): object => ({ type: "assistant", message: {
+  id, model: "claude-fixture", content: [{ type: "text", text }], stop_reason: "end_turn",
+  usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: tokens - 15, cache_creation_input_tokens: 0 }
+} });
+const boundary = (trigger: "manual" | "auto", preTokens: number): object[] => [
+  { type: "system", subtype: "compact_boundary", content: "Conversation compacted", compactMetadata: { trigger, preTokens, postTokens: 5_000 } },
+  { type: "user", isCompactSummary: true, message: { role: "user", content: "This session is being continued from a previous conversation." } }
+];
+const printed = (stream: "stdout" | "stderr", text: string): object =>
+  ({ type: "system", subtype: "local_command", content: `<local-command-${stream}>${text}</local-command-${stream}>` });
+
+/** A held Claude worker over the fixture, and what its run records. */
+async function heldForCompaction(session: Partial<WorkerSessionOptions>, body: (worker: {
+  f: Awaited<ReturnType<typeof fixture>>; held: ReturnType<EnsembleRuntime["createWorkerSession"]>;
+  records: RuntimeAgentRecord[]; sessionEvents: SessionEventRecord[];
+}) => Promise<void>): Promise<void> {
+  const f = await fixture();
+  const runtime = new EnsembleRuntime({ defaultMaxAttempts: 1, engines: new EngineRegistry([new ClaudeEngineAdapter({ controlPlane: f.plane, config: { pollIntervalMs: 1 } })]) });
+  const records: RuntimeAgentRecord[] = [];
+  const sessionEvents: SessionEventRecord[] = [];
+  runtime.setRunRecorder({
+    recordAttemptStart: async () => {}, recordAttemptEnd: async () => {},
+    recordAgent: async (record: RuntimeAgentRecord) => { if (record.status !== "in-progress") records.push(structuredClone(record)); },
+    recordSessionEvent: async (event: SessionEventRecord) => { sessionEvents.push(event); }
+  } as unknown as RunRecordWriter);
+  try {
+    await body({ f, records, sessionEvents, held: runtime.createWorkerSession({ engine: "claude", ...session } as WorkerSessionOptions) });
+  } finally { await runtime.close(); await f.dispose(); }
+}
+
+const compactions = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compacted" ? [[event.trigger, event.tokensBefore, event.tokensAfter]] : []);
+const unavailable = (events: SessionEventRecord[]) => events.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason]] : []);
+
+test("a held Claude session compacts when asked, to the focus it is given, and says why when Claude Code does not", async () => {
+  await heldForCompaction({}, async ({ f, held, records, sessionEvents }) => {
+    assert.equal(await held.compact(), false);
+    assert.equal(f.plane.steers, 0, "there is no conversation yet, so no worker is started for it");
+    const typed: string[] = [];
+    f.plane.rowsFor = async (message) => {
+      typed.push(message);
+      if (message.startsWith("/compact")) {
+        return typed.length < 4 ? [...boundary("manual", 41_000), printed("stdout", "\u001b[2mCompacted\u001b[22m")]
+          : [printed("stderr", "Compaction blocked by PreCompact hook: not now")];
+      }
+      return [{ type: "user", message: { content: message } }, reply(`msg-${typed.length}`, `answer ${typed.length}`, 40_000 + typed.length)];
+    };
+    assert.equal(await held.send("one"), "answer 1");
+    assert.equal(held.contextTokens, 40_001);
+    assert.equal(await held.compact("the plan\nand the open questions"), true);
+    assert.equal(typed[1], "/compact the plan\nand the open questions");
+    assert.equal(held.contextTokens, null, "no call has measured what the summary left");
+    assert.equal(await held.send("two"), "answer 3");
+    assert.equal(held.contextTokens, 40_003);
+    assert.equal(await held.compact(), false);
+    assert.equal(typed[3], "/compact");
+    assert.equal(held.contextTokens, 40_003);
+    assert.equal(await held.send("three"), "answer 5");
+    assert.deepEqual(compactions(sessionEvents), [["requested", 41_000, null]]);
+    assert.deepEqual(records.map(({ attempts }) => attempts.map(({ failure }) => failure?.message ?? null)), [
+      [null], [null], [null],
+      ["Claude Code did not compact the session: Compaction blocked by PreCompact hook: not now"], [null]
+    ]);
+  });
+});
+
+test("a timed-out Claude compaction finishes before another command or message can reach the worker", async () => {
+  await heldForCompaction({ timeoutMs: 300 }, async ({ f, held, sessionEvents }) => {
+    assert.equal(await held.send("one"), "done");
+    const poll = f.plane.poll.bind(f.plane);
+    let busy = false;
+    f.plane.poll = async (handle) => busy ? { present: true, status: "busy", state: "working" } : poll(handle);
+    f.plane.rowsFor = async () => { busy = true; return []; };
+    assert.equal(await held.compact("first"), false);
+    assert.equal(await held.send("too soon"), null);
+    assert.equal(await held.compact("too soon"), false);
+    assert.equal(f.plane.steers, 2, "only the opening and the first command reached the worker");
+
+    const late = [...boundary("manual", 42_000), printed("stdout", "Compacted")];
+    await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+    busy = false;
+    f.plane.rowsFor = async () => [printed("stderr", "Nothing left to compact")];
+    assert.equal(await held.compact("again"), false);
+    assert.equal(f.plane.steers, 3);
+    assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
+    f.plane.rowsFor = undefined;
+    assert.equal(await held.send("two"), "done");
+  });
+});
+
+test("a held Claude session is lost, not left waiting, when its worker goes before or during a compaction", async () => {
+  for (const during of [false, true]) {
+    await heldForCompaction({}, async ({ f, held, records }) => {
+      assert.equal(await held.send("one"), "done");
+      f.plane.rowsFor = async () => { await writeFile(f.mode, "absent"); return []; };
+      if (!during) await writeFile(f.mode, "absent");
+      assert.equal(await held.compact(), false);
+      assert.equal(held.lost, true);
+      assert.equal(f.plane.steers, during ? 2 : 1);
+      assert.equal(records.at(-1)?.attempts.at(-1)?.failure?.kind, "session-lost");
+    });
+  }
+});
+
+test("a compaction Claude Code makes by itself is recorded against its turn, whose answer and occupancy are those after it", async () => {
+  await heldForCompaction({}, async ({ f, held, sessionEvents }) => {
+    f.plane.rowsFor = async (message) => [
+      { type: "user", message: { content: message } }, reply("msg-1", "looking", 90_000), ...boundary("auto", 91_000), reply("msg-2", "found it", 12_000)
+    ];
+    assert.equal(await held.send("one"), "found it");
+    assert.equal(held.contextTokens, 12_000);
+    assert.deepEqual(compactions(sessionEvents), [["automatic", 91_000, null]]);
+  });
+});
+
+test("a held Claude session's compaction threshold holds at any size, and is not switched off by the operator's own settings", async () => {
+  for (const atTokens of [20_000, 67_000, 67_001, 80_000, 150_000]) {
+    await heldForCompaction({ compaction: { atTokens } }, async ({ f, held, sessionEvents }) => {
+      assert.equal(await held.send("one"), "done");
+      const settings = await dispatchedSettings(f.mode);
+      assert.ok(Math.abs(compactsAt(settings.env, 200_000) - atTokens) <= 1, `${atTokens}: ${JSON.stringify(settings.env)}`);
+      assert.deepEqual([settings.autoCompactEnabled, settings.env.DISABLE_AUTO_COMPACT, settings.env.DISABLE_COMPACT], [true, "0", "0"]);
+      assert.equal(settings.hooks, undefined);
+      assert.deepEqual(sessionEvents, []);
+    });
+  }
+  await heldForCompaction({}, async ({ f, held }) => {
+    await held.send("one");
+    const { env, autoCompactEnabled } = await dispatchedSettings(f.mode);
+    assert.deepEqual([autoCompactEnabled, env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, env.DISABLE_AUTO_COMPACT], [undefined, undefined, undefined],
+      "a session that sets nothing leaves the operator's own compaction as it is");
+  });
+});
+
+test("a held Claude session's compaction prompt reaches its summaries whole, and one that does not is reported", async () => {
+  const prompt = "Keep the plan's 'open' questions, $HOME and `ls`.\n- and every \"file\" changed";
+  /** Has the worker's Claude Code compact when asked, running its hooks or, as where its settings turn them off, not. */
+  const compacting = (f: Awaited<ReturnType<typeof fixture>>, hooksRun: boolean): string[] => {
+    const given: string[] = [];
+    f.plane.rowsFor = async (message) => {
+      if (message !== "/compact") return undefined;
+      if (hooksRun) given.push(await hookOutput(await dispatchedSettings(f.mode)));
+      return [...boundary("manual", 30_000), printed("stdout", "Compacted")];
+    };
+    return given;
+  };
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+    await held.send("one");
+    const given = compacting(f, true);
+    assert.equal(await held.compact(), true);
+    assert.deepEqual(given, [prompt]);
+    await held.send("two");
+    assert.deepEqual(unavailable(sessionEvents), []);
+  });
+  await heldForCompaction({ compaction: { prompt } }, async ({ f, held, sessionEvents }) => {
+    await held.send("one");
+    compacting(f, false);
+    assert.equal(await held.compact(), true, "the compaction was made, to Claude Code's own instructions");
+    assert.equal(await held.compact(), true);
+    await held.send("two");
+    assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
+    assert.match(unavailable(sessionEvents)[0]![1]!, /without running the hook/);
+  });
+  for (const [session, reason] of [
+    [{ lean: true, compaction: { prompt, atTokens: 50_000 } }, /a lean worker's Claude Code runs no hooks/],
+    [{ compaction: { prompt: "x".repeat(10_001), atTokens: 50_000 } }, /reads 10000 characters, and this prompt has 10001/]
+  ] as const) {
+    await heldForCompaction(session, async ({ f, held, sessionEvents }) => {
+      assert.equal(await held.send("one"), "done");
+      const settings = await dispatchedSettings(f.mode);
+      assert.equal(settings.hooks, undefined);
+      assert.ok(Math.abs(compactsAt(settings.env, 200_000) - 50_000) <= 1, "the threshold is applied without it");
+      assert.deepEqual(unavailable(sessionEvents).map(([control]) => control), ["prompt"]);
+      assert.match(unavailable(sessionEvents)[0]![1]!, reason);
+    });
+  }
 });

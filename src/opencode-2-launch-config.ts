@@ -1,11 +1,12 @@
 import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError } from "./errors.js";
-import { isObject, list, object, parseList } from "./opencode-json.js";
+import { isObject, list, object, overlay, parseList } from "./opencode-json.js";
 import {
   openCodeAnswerText, permissionPatternCovers, refuseOpenCodeLaunch, requireListedModel,
   type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
 import { createOpenCodeLeanProfile, resolvedConfigText } from "./opencode-lean-profile.js";
+import type { OpenCodeAnswer } from "./opencode-launch-config.js";
 import { configurationRequest, readPassedOver } from "./opencode-passed-over-configuration.js";
 import type { JsonObject } from "./types.js";
 
@@ -147,6 +148,13 @@ function ownConfigs(documents: JsonObject[]): JsonObject[] {
   return documents.filter((entry) => entry.integrationID === undefined).map((entry) => object(entry.info));
 }
 
+/** The configuration `env` gives in OPENCODE_CONFIG_CONTENT, as opencode 2 resolves it whichever release's form it is in; null where it cannot be read. */
+export async function readInjectedConfig(cwd: string, answer: (args: string[]) => Promise<OpenCodeAnswer>): Promise<JsonObject | null> {
+  const read = await answer(["--standalone", "api", "get", configurationRequest(cwd)]);
+  const entries = "failure" in read ? null : parseList(read.stdout);
+  return entries === null ? null : injectedConfig(entries.filter(isObject).filter((entry) => entry.type === "document"));
+}
+
 /** The configuration given in OPENCODE_CONFIG_CONTENT, the one document opencode reads from no file. */
 function injectedConfig(documents: JsonObject[]): JsonObject {
   return object(documents.find((entry) => entry.path === undefined && entry.integrationID === undefined)?.info);
@@ -163,28 +171,6 @@ function disabledAgents(configs: JsonObject[], resolved: ResolvedAgent[]): JsonO
 /** Lay each document's providers over the earlier ones', as opencode does. */
 function mergeProviders(documents: JsonObject[]): JsonObject {
   return documents.reduce((merged, providers) => overlay(merged, providers), {});
-}
-
-function overlay(base: JsonObject, over: JsonObject): JsonObject {
-  const merged = { ...base };
-  for (const [key, value] of Object.entries(over)) {
-    const existing = merged[key];
-    merged[key] = isObject(existing) && isObject(value) ? overlay(existing, value)
-      // A provider or a model can bear the name too.
-      : key === "variants" && Array.isArray(value) ? overlayVariants(list(existing), list(value)) : value;
-  }
-  return merged;
-}
-
-/** A model's variants are a list whose entries opencode matches by id. */
-function overlayVariants(base: unknown[], over: unknown[]): unknown[] {
-  const merged = [...base];
-  for (const variant of over.filter(isObject)) {
-    const index = merged.findIndex((entry) => object(entry).id === variant.id);
-    if (index < 0) merged.push(variant);
-    else merged[index] = overlay(object(merged[index]), variant);
-  }
-  return merged;
 }
 
 function carriesContext(config: JsonObject): boolean {

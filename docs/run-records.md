@@ -5,8 +5,8 @@ A run can leave three kinds of file behind or alongside it:
 | Artefact | Lifetime | Purpose |
 |---|---|---|
 | Live status file (`ensemble.<run-uuid>.local.json`) | From the run's start until its completion sentinel is written; removed after that write | Watch what a run is doing right now |
-| Completion sentinel (`completion-sentinel.json`) | Permanent | Learn that a run has ended, and how |
-| Durable run record (the archive) | Permanent; on by default | Audit or evaluate a run after the fact |
+| Completion sentinel (`completion-sentinel.json`) | Kept for 30 days after the run by default | Learn that a run has ended, and how |
+| Durable run record (the archive) | Kept for 30 days after the run by default; on by default | Audit or evaluate a run after the fact |
 
 The live status file defaults to an automatically created status directory
 in the Ensemble data home. The CLI announces the exact file path on stderr
@@ -440,10 +440,10 @@ that had already failed keeps what ended it in `error`.
 
 ## Durable run record
 
-By default every run writes a permanent archive of what happened. It is
+By default every run writes an archive of what happened. It is
 separate from the live status file: the status file is removed when the run
 ends, while the archive is kept for audit and for tools that evaluate runs
-afterwards.
+afterwards, until it [expires](#how-records-expire).
 
 Archives are stored under:
 
@@ -499,6 +499,34 @@ have sealed `complete` seals `incomplete` instead. The run's own outcome is
 unaffected: `result.json` still says how the run ended, because how the run
 ended and whether its archive survived are separate questions.
 
+### How records expire
+
+A finished run's directory, with its archive and its completion sentinel, is
+removed once nothing has been written to it for the retention period: 30 days
+unless [configured otherwise](configuration.md#run-record-retention). The
+clock is the modification time of the run's directory, which its last write
+sets: the sentinel for a run that ended, or the `abandoned` rewrite for a
+[run that died](#runs-that-die). A dead run's record is therefore kept for the
+whole period after a later run first found it dead, however long the run had
+been quiet before. A tool that must keep a record should copy it
+out of the store within that time.
+
+A run counts as finished when its directory has a completion sentinel or its
+manifest has a terminal `status`. Clearing the store also looks at each
+manifest still `in-progress` after nothing has been written beside it for the
+period. Where its `owner` shows a dead run, or it has no `owner` block, as only
+versions that recorded none leave it, it is rewritten as `abandoned` and its
+period starts then.
+
+Every other directory is kept whatever its age: a run that is still going or
+waiting on a hold, one recorded on another host, and one with nothing in it
+that shows it ended.
+
+A directory is moved to `$STORE/runs/.expired/` before it is deleted, so a
+reader finds a record whole or not at all. Whatever an interrupted removal
+leaves there is deleted by a later run. A namespace directory goes with its
+last record.
+
 ### Integrity
 
 Every manifest write ends with a self-digest: `integrity.manifest_sha256` is
@@ -538,7 +566,8 @@ start. A reader decides liveness from it, in this order:
    filesystem on the reader's side — is undecidable, never assumed live or
    dead.
 
-The next run that starts in the same namespace applies the same rule and
+The next run that starts in the same namespace applies the same rule, as does
+any run [clearing the store](#how-records-expire) of old records, and
 rewrites a provably dead run's manifest to `status: "abandoned"`, with an
 `abandonment` block saying what was observed, when, and by which run. It also
 flips that run's agent records that are still `in-progress` to `"abandoned"`
@@ -681,16 +710,29 @@ families; their versions are listed in [Schema versions](#schema-versions).
 - `session_events`: what happened to the run's multi-turn workers outside
   any one turn's own outcome, in event order. Each entry is written when the
   event is observed, between turns included, and no settled turn's agent
-  record is changed by it. The one `event` is `"lost"`: the session's engine
-  found its worker gone for good while the session was still open; a session
-  the script or the run's ending closed records nothing. Each entry carries
+  record is changed by it. `event` is one of:
+  - `"lost"`: the session's engine found its worker gone for good while the
+    session was still open; a session the script or the run's ending closed
+    records nothing.
+  - `"compacted"`: the engine replaced the held conversation with a summary.
+    The entry adds `trigger` (`"requested"` by `handle.compact()`, or
+    `"automatic"`), and `tokens_before` and `tokens_after`, how full the
+    context was on each side of it, each `null` where the engine did not
+    tell.
+  - `"compaction-unavailable"`: something the script asked of compaction is
+    not done for this session, which carries on without it. The entry adds
+    `setting`: `"at_tokens"`, `"prompt"`, `"request"` (`handle.compact()`
+    itself) or `"focus"`. Each is recorded once a session, and again for the
+    next engine after a fallback step.
+
+  Every entry carries
   `session_id` (the `session.id` on that session's agent records), `engine`,
   `event`, `native_session` (the engine's own id for the worker, as the
   session's transcripts carry it in `session_id` on Claude and `thread_id`
   on Codex, or `null`), `turns_settled` (how many of the session's turns had
   settled), `turn_in_flight` (the turn then running, or `null` when the
-  session was idle), `reason` (the engine's account), and `at`. The field
-  is an array, empty when no session loss was observed.
+  session was idle), `reason` (why it happened), and `at`. The field is an
+  array, empty when nothing of the kind was observed.
 - `tallies`: `name -> number`, the counts the script recorded with `tally()`,
   stored verbatim (last write per name wins) and written as each is recorded,
   so a count recorded before the run ended is in the archive whether or not
@@ -1016,7 +1058,18 @@ The fields present throughout a record's lifetime are:
   the dispatching engine's route, or `null` when no lean start was requested.
   A missing `lean` field means the context mode is unrecorded.
 - `session`: the held session's run-scoped id and this record's turn number,
-  or `null` for a one-shot call.
+  or `null` for a one-shot call. A turn that was a `handle.compact()` also
+  carries `compaction: { focus }`, the focus it was given or `null`; its
+  `prompt` is then that focus, or empty, and its `validated_output` is `null`
+  whether or not it succeeded.
+- `compaction`: the session's compaction settings, as
+  `{ at_tokens, prompt, unavailable }`, or `null` where the session set none.
+  `unavailable` lists those the engine is not applying, each as
+  `{ setting, reason }`.
+- `context`: how full the worker's context was when its engine last told
+  during the call or turn, as `{ tokens, window }`. `window` is `null` where
+  the engine does not tell its size. The whole is `null` where the engine told
+  nothing, and after a compaction whose result it did not size.
 - `transcript_capture`: what the engine's capture path observed for this turn —
   `"retained"`, `"lost"`, or `null` when the engine does not report capture.
 - `parse_route`: how a schema agent's value was found — `"direct"`,
@@ -1484,7 +1537,7 @@ the disjoint summary vocabulary above.
 
 | Engine | `last` and `total` in the archived event | `raw` shape and native mapping |
 |---|---|---|
-| Codex | `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
+| Codex | Notifications that leave the thread's cumulative total where it was, as Codex sends around a compaction, tell how full the context is and are not listed. `last` is the usage increment reported by the notification; `total` is cumulative across the thread, including earlier turns of a held session. There can be several notifications in one attempt. | The `thread/tokenUsage/updated` parameters: `{ threadId, turnId, tokenUsage: { last, total, … }, … }`. Breakdown names match the fields above; input includes cached input, and output includes reasoning when reported. |
 | Claude | A settled attempt normally has one derived event with `last` equal to `total`: usage across that attempt's API calls, excluding usage already accounted for by earlier attempts or held-session turns. If only live observations survive a failed attempt, there can instead be several incremental `last` values with attempt-cumulative `total`. | `{ threadId, turnId, tokenUsage: { last, total } }`. `threadId` is the Claude session id; `turnId` is synthetic (`<session-id>:claude-<counter>`). The transcript's `input_tokens` and `output_tokens` become `inputTokens` and `outputTokens`; `cache_read_input_tokens + cache_creation_input_tokens` becomes `cachedInputTokens`, with creation also in `cacheCreationInputTokens`. `totalTokens` sums input, combined cache and output. No reasoning split is reported. |
 | opencode | At most one derived event for the worker's own session, and one for each of its subagents' sessions that spent anything, each with `last` equal to `total`. A subagent's event also carries `subagent: { model }`, the `provider/model` its session ran on, or `null` where opencode did not name it. These are attempt totals, not cumulative session totals: a held worker's later turn counts only what it spent itself, and so does a subagent it puts to work again. | `{ threadId, turnId, model, providerModel, tokenUsage: { last, total }, cost }`. `model` is the configured registry key; `providerModel` is its provider route; on a subagent's event `model` is `null` and `providerModel` is the subagent's own; `cost` is the reported figure or `null`. `threadId` is the session id (a synthetic id if missing); `turnId` is synthetic (`<session-id>:opencode-<counter>`, the counter running on through a held worker's turns and attempts). Native `input`, `output`, `reasoning` and `cache.read`/`cache.write` map to the corresponding breakdown fields, with cache reads and writes combined. Input, cache, output and reasoning are disjoint. |
 | agy | One event per `session/prompt` reply that reports usage: at most one per turn, or one more for each blank message that took up a turn held back by a `skills` strip. `last` is the usage from that reply, and `total` sums those replies across the worker's session. Any automatic follow-up after the reply supplies context occupancy updates only. | `{ threadId, turnId, model, tokenUsage: { last, total }, usage }`. `threadId` is the agy session id; `turnId` is synthetic (`<session-id>:agy-<counter>`); `model` is the model the session ran on; `usage` is agy's own counts. `inputTokens` and `outputTokens` map across, `thoughtTokens` becomes `reasoningOutputTokens` (within output), `cachedReadTokens + cachedWriteTokens` becomes `cachedInputTokens` (beside input), with the writes also in `cacheCreationInputTokens`; `totalTokens` is agy's own. |

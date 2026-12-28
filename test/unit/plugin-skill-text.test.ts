@@ -49,7 +49,7 @@ const agentOptions = Object.keys({
 const sessionOptions = Object.keys({
   engine: true, target: true, model: true, effort: true, fallback: true, cwd: true,
   isolation: true, timeoutMs: true, maxAttempts: true, label: true, phase: true,
-  strip: true, lean: true, identity: true, stalenessMark: true
+  strip: true, lean: true, identity: true, stalenessMark: true, compaction: true
 } satisfies Record<keyof LiteralWorkerSessionOptions, true>);
 const hooks = Object.keys({
   agent: true, session: true, hold: true, workflow: true, parallel: true, pipeline: true, phase: true,

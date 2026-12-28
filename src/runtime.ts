@@ -25,11 +25,14 @@ import type { NamedTargetResolution, NamedTargets, SettledChainEntry } from "./n
 
 import type { DischargedEnforcement, PreparedStrip } from "./capability-stripping.js";
 import type { FallbackEntryLeftOut, FallbackSource, MachineFallback, SelectedFallback } from "./fallback-source.js";
+import { compactionGap } from "./compaction.js";
+import type { CompactionControl, CompactionTrigger, SessionCompaction } from "./compaction.js";
 import { harnessVersion } from "./harness-version.js";
 import {
   assertCanonicalEffortSupported,
   assertDeclaredOpenCodeVariant,
   assertValidAgentOptions,
+  assertValidCompactionFocus,
   assertValidSessionTurnOptions,
   assertValidWorkerSessionOptions,
   snapshotAgentCwd,
@@ -92,6 +95,7 @@ import type {
   AgentOptions,
   AgentRequest,
   Budget,
+  ContextOccupancy,
   DispatchLookup,
   DispatchTarget,
   EngineBudgetCeilings,
@@ -515,6 +519,31 @@ interface WorkerSessionState {
   closed: boolean;
   /** The engine's report that the held worker is gone (`EngineSessionObserver.onLost`); null while none has arrived. */
   lost: EngineSessionLoss | null;
+  /** The script's compaction settings, judged against the engine holding the session; null where it gave none. */
+  compaction: SessionCompaction | null;
+  /** What this engine session has been found unable to do about compaction, each said once. */
+  compactionRefusals: Set<CompactionControl>;
+  /** How full the held worker's context was when its engine last told; null while that is not known. */
+  context: ContextOccupancy | null;
+  /** The last context window the engine told of, which outlasts a compaction that leaves the size unknown. */
+  contextWindow: number | null;
+}
+
+/** One dispatch on a held session: a message sent to its worker, or a compaction of what the worker holds. */
+interface SessionDispatch {
+  prompt: string;
+  schema?: JsonSchema;
+  /** Set where the dispatch is a compaction, with what its summary should keep. */
+  compaction?: { focus: string | null };
+  /** The bound, where it is not the session's own. */
+  maxAttempts?: number;
+  run: (
+    record: RuntimeAgentRecord,
+    target: ChainTarget,
+    engine: EngineAdapter,
+    ledger: AttemptLedger,
+    chainRemains: boolean
+  ) => Promise<AgentExecutionOutcome>;
 }
 
 /**
@@ -529,17 +558,20 @@ export class WorkerSession<Identified extends boolean = false> {
   #state: WorkerSessionState;
   #now: () => number;
   #sendTurn: (prompt: string, turn: SessionTurnOptions) => Promise<unknown>;
+  #compact: (focus: string | undefined) => Promise<boolean>;
   #close: () => Promise<void>;
 
   constructor(options: {
     state: WorkerSessionState;
     now: () => number;
     sendTurn: (prompt: string, turn: SessionTurnOptions) => Promise<unknown>;
+    compact: (focus: string | undefined) => Promise<boolean>;
     close: () => Promise<void>;
   }) {
     this.#state = options.state;
     this.#now = options.now;
     this.#sendTurn = options.sendTurn;
+    this.#compact = options.compact;
     this.#close = options.close;
   }
 
@@ -552,7 +584,7 @@ export class WorkerSession<Identified extends boolean = false> {
     return this.#state.options.engine;
   }
 
-  /** Completed turns so far (a settled send, whatever its outcome). */
+  /** Completed turns so far (a settled send or compaction, whatever its outcome). */
   get turns(): number {
     return this.#state.turnCount;
   }
@@ -610,6 +642,33 @@ export class WorkerSession<Identified extends boolean = false> {
   send(prompt: string, turn?: SessionTurnOptions): Promise<Identified extends true ? IdentifiedAgentResult : unknown>;
   send(prompt: string, turn: SessionTurnOptions = {}): Promise<string | unknown | null> {
     return this.#sendTurn(prompt, turn);
+  }
+
+  /**
+   * How many tokens the worker's context held at its last model call, as the
+   * engine told it: what the next turn starts from. Never a sum over a turn's
+   * calls. Null until the engine first tells, and after a compaction whose
+   * result it does not size.
+   */
+  get contextTokens(): number | null {
+    return this.#state.context?.tokens ?? null;
+  }
+
+  /** The size of the worker's context window in tokens, or null where its engine does not tell it. */
+  get contextWindow(): number | null {
+    return this.#state.contextWindow;
+  }
+
+  /**
+   * Compacts the worker's conversation now, as a turn of the session: the
+   * engine replaces what the worker holds with a summary, written to keep
+   * what `focus` names. Resolves true once the engine shows it compacted, and
+   * false where it did not, where its engine cannot be asked to (said on
+   * stderr and in the run record), and before the session's first turn. The
+   * session carries on either way.
+   */
+  compact(focus?: string): Promise<boolean> {
+    return this.#compact(focus);
   }
 
   /** Idempotent: stops the held worker and finalises the session's placement. */
@@ -1452,28 +1511,34 @@ export class EnsembleRuntime {
       effortResolution: null,
       pendingTurn: null,
       closed: false,
-      lost: null
+      lost: null,
+      compaction: null,
+      compactionRefusals: new Set(),
+      context: null,
+      contextWindow: null
+    };
+    const settling = <Value>(pending: Promise<Value>): Promise<Value> => {
+      state.pendingTurn = pending;
+      void pending.catch(() => undefined).finally(() => {
+        if (state.pendingTurn === pending) {
+          state.pendingTurn = null;
+        }
+      });
+      return pending;
     };
     const session = new WorkerSession<boolean>({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => {
-        const pending = this.#runSessionTurn(state, prompt, turn);
-        state.pendingTurn = pending;
-        void pending.catch(() => undefined).finally(() => {
-          if (state.pendingTurn === pending) {
-            state.pendingTurn = null;
-          }
-        });
-        return pending;
-      },
+      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(this.#compactSession(state, focus)),
       close: () => this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
   }
 
-  async #runSessionTurn(state: WorkerSessionState, prompt: string, turn: SessionTurnOptions): Promise<unknown> {
+  /** Refuses a call on a session that has ended, or has one of its turns running. */
+  #assertSessionFree(state: WorkerSessionState): void {
     if (this.#closed) {
       // The run's ending, not the session's own close: marked for the combinators.
       throw markRunEnding(new SessionClosedError());
@@ -1484,18 +1549,64 @@ export class EnsembleRuntime {
     if (state.inFlight) {
       throw new SessionBusyError();
     }
+  }
+
+  async #runSessionTurn(state: WorkerSessionState, prompt: string, turn: SessionTurnOptions): Promise<unknown> {
+    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== undefined) {
       assertCompilableSchema(turn.schema);
     }
-    const options = state.options;
-    const engine = state.engine;
     // The creating turn may reach any of its chain's targets; a later turn
     // runs on the engine that answered it.
-    for (const target of [engine.name, ...(state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : [])]) {
+    for (const target of [state.engine.name, ...(state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : [])]) {
       assertPromptFits(target, prompt, turn.schema);
     }
+    const { output, record } = await this.#dispatchOnSession(state, {
+      prompt,
+      ...(turn.schema !== undefined ? { schema: turn.schema } : {}),
+      run: (agentRecord, target, targetEngine, ledger, chainRemains) =>
+        this.#runSessionBody(state, prompt, turn, agentRecord.id, agentRecord, target, targetEngine, ledger, chainRemains)
+    });
+    return state.options.identity === true
+      ? identifiedResult(state.options, output, record, (target) => this.modelFamilyOf(target))
+      : output;
+  }
+
+  /**
+   * A compaction the script asked for: a turn of the session in every way
+   * but its message, so it is admitted, budgeted, recorded and ended by the
+   * run as one. It is attempted once. A second try would summarise whatever
+   * the first left, and the script can ask again.
+   */
+  async #compactSession(state: WorkerSessionState, focus: string | undefined): Promise<boolean> {
+    this.#assertSessionFree(state);
+    assertValidCompactionFocus(focus);
+    if (state.engineSession === null) return false;
+    const { engine } = state;
+    const gap = (control: CompactionControl): string | null => compactionGap(engine.name, engine.compactionGaps, control);
+    const refusal = gap("request");
+    if (refusal !== null) {
+      this.#noteCompactionUnavailable(state, "request", refusal);
+      return false;
+    }
+    const unfocused = focus === undefined ? null : gap("focus");
+    if (unfocused !== null) this.#noteCompactionUnavailable(state, "focus", unfocused);
+    const kept = unfocused === null ? focus : undefined;
+    const { record } = await this.#dispatchOnSession(state, {
+      prompt: focus ?? "",
+      compaction: { focus: focus ?? null },
+      maxAttempts: 1,
+      run: (agentRecord, target, _engine, ledger) => this.#runCompaction(state, kept, agentRecord, target, ledger)
+    });
+    return record.status === "complete";
+  }
+
+  async #dispatchOnSession(state: WorkerSessionState, dispatch: SessionDispatch): Promise<{ output: unknown; record: RuntimeAgentRecord }> {
+    const options = state.options;
+    const engine = state.engine;
+    const maxAttempts = dispatch.maxAttempts ?? options.maxAttempts;
     let phase = options.phase ?? this.progress.snapshot().currentPhase;
     state.inFlight = true;
     try {
@@ -1532,10 +1643,10 @@ export class EnsembleRuntime {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.isolation !== undefined ? { isolation: options.isolation } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+        ...(maxAttempts !== undefined ? { maxAttempts } : {}),
         ...(options.label !== undefined ? { label: options.label } : {}),
         ...(phase !== null ? { phase } : {}),
-        ...(turn.schema !== undefined ? { schema: turn.schema } : {}),
+        ...(dispatch.schema !== undefined ? { schema: dispatch.schema } : {}),
         ...(options.strip !== undefined ? { strip: options.strip } : {}),
         ...(options.lean === true ? { lean: true } : {})
       };
@@ -1545,7 +1656,7 @@ export class EnsembleRuntime {
       const fallback: SelectedFallback = state.turnCount === 0 ? state.fallback : { chain: undefined, source: { kind: "later-turn" } };
       const remap = state.turnCount === 0 ? state.remap : undefined;
       const agentRecord = this.#newAgentRecord(
-        agentId, engine.name, prompt, recordOptions, fallback, state.namedTarget, state.stripRoutes, state.leanRoute, remap,
+        agentId, engine.name, dispatch.prompt, recordOptions, fallback, state.namedTarget, state.stripRoutes, state.leanRoute, remap,
         state.turnCount === 0 ? state.leftOut : []
       );
       // The engine exposes the served model and effort when its held worker
@@ -1555,7 +1666,12 @@ export class EnsembleRuntime {
       agentRecord.effortResolution = state.effortResolution;
       agentRecord.resolvedModel = state.resolvedModel;
       agentRecord.resolvedEffort = state.resolvedEffort;
-      agentRecord.session = { id: state.id, turn: turnNumber };
+      agentRecord.session = {
+        id: state.id,
+        turn: turnNumber,
+        ...(dispatch.compaction !== undefined ? { compaction: dispatch.compaction } : {})
+      };
+      agentRecord.compaction = state.compaction;
       state.records.push(agentRecord);
       const unsettled: UnsettledAgentRecord = { record: agentRecord, stage: "dispatching" };
       this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -1576,22 +1692,19 @@ export class EnsembleRuntime {
             engine,
             targets,
             { label: options.label ?? null, phase },
-            options.maxAttempts,
+            maxAttempts,
             state.worker,
             agentId,
             agentRecord,
             queuedAt,
             (target, targetEngine, ledger, chainRemains) =>
-              this.#runSessionBody(state, prompt, turn, agentId, agentRecord, target, targetEngine, ledger, chainRemains)
+              dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains)
           );
           // Record only what the engine actually reported. A requested pin
           // is not a served-model claim, and a missing response stays null.
           state.resolvedModel ??= agentRecord.resolvedModel;
           state.resolvedEffort ??= agentRecord.resolvedEffort;
-          if (options.identity === true) {
-            return identifiedResult(options, output, agentRecord, (target) => this.modelFamilyOf(target));
-          }
-          return output;
+          return { output, record: agentRecord };
         } catch (error) {
           // A failed first turn can still have reached a live session and
           // reported its served identity. Preserve that evidence for the
@@ -1679,6 +1792,14 @@ export class EnsembleRuntime {
       // The observer is this engine session's own: a chain step replaces the
       // session, and a report from the one it replaced is nobody's loss.
       const opened: { session: EngineWorkerSession | null } = { session: null };
+      const settings = options.compaction;
+      state.compaction = settings === undefined ? null : { settings: { ...settings }, unavailable: {} };
+      state.compactionRefusals.clear();
+      agentRecord.compaction = state.compaction;
+      for (const control of ["atTokens", "prompt"] as const) {
+        const gap = settings?.[control] === undefined ? null : compactionGap(targetEngine.name, targetEngine.compactionGaps, control);
+        if (gap !== null) this.#noteCompactionUnavailable(state, control, gap);
+      }
       opened.session = createSession.call(
         state.engine,
         {
@@ -1691,6 +1812,11 @@ export class EnsembleRuntime {
             if (opened.session !== null && state.engineSession === opened.session) {
               this.#noteSessionLost(state, loss);
             }
+          },
+          onCompactionUnavailable: (control, reason) => {
+            if (opened.session !== null && state.engineSession === opened.session) {
+              this.#noteCompactionUnavailable(state, control, reason);
+            }
           }
         }
       );
@@ -1701,7 +1827,7 @@ export class EnsembleRuntime {
     });
     const invocation: EngineInvocation = {
       runAttempt: async (context) => {
-        const result = await turnInvocation.runAttempt(context);
+        const result = await turnInvocation.runAttempt(this.#observingSession(state, context));
         // A held worker keeps its observed identity across turns. Some
         // transports report the model only when the worker first starts;
         // a later answer from that same worker still has that served model.
@@ -1744,6 +1870,8 @@ export class EnsembleRuntime {
       // carries across a chain step.
       const refused = state.engineSession;
       state.engineSession = null;
+      state.context = null;
+      state.contextWindow = null;
       await refused.close().catch(() => undefined);
     } else if (outcome.status === "complete") {
       agentRecord.answeredBy = {
@@ -1753,6 +1881,118 @@ export class EnsembleRuntime {
       };
     }
     return outcome;
+  }
+
+  /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
+  async #runCompaction(
+    state: WorkerSessionState,
+    focus: string | undefined,
+    agentRecord: RuntimeAgentRecord,
+    target: ChainTarget,
+    ledger: AttemptLedger
+  ): Promise<AgentExecutionOutcome> {
+    const { engineSession, placement, options } = state;
+    if (state.closed || this.#closed) {
+      throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
+    }
+    if (engineSession?.compact === undefined || placement === null) {
+      throw new Error(`the ${target.engine} engine declares that it compacts a held session on request, and its session has no way to`);
+    }
+    const agentId = agentRecord.id;
+    agentRecord.resolvedCwd = placement.cwd;
+    agentRecord.isolation = options.isolation ?? null;
+    this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
+    target.effortResolution = state.effortResolution;
+    const attempts: TargetAttempts = { target, ledger, chainRemains: false };
+    const invocation = engineSession.compact(focus);
+    const attempt = ++ledger.dispatched;
+    this.progress.noteAttempt(agentId, attempt);
+    const startedAt = Date.now();
+    try {
+      const result = await this.#runRecordedAttempt(target.engine, target, {
+        runAttempt: (context) => invocation.runAttempt(this.#observingSession(state, context, "requested"))
+      }, {
+        attempt,
+        onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
+        onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait)
+      }, agentId, startedAt, agentRecord.resolvedCwd);
+      ledger.worker.spawned = true;
+      recordTurnMetadata(agentRecord, result);
+      if (this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts) !== undefined) {
+        return { status: "failed", value: null };
+      }
+      ledger.answered += 1;
+      agentRecord.attempts.push(
+        attemptRecord(attempt, target, "complete", null, result.text === "" ? null : result.text, null, startedAt, result)
+      );
+      agentRecord.answeredBy = { entry: target.entry, engine: target.engine, model: result.resolvedModel ?? agentRecord.resolvedModel };
+      return { status: "complete", value: null };
+    } catch (error) {
+      if (this.#recordThrownFailure(agentRecord, attempt, error, startedAt, attempts).leaves) throw error;
+      return { status: "failed", value: null, cause: error };
+    } finally {
+      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
+    }
+  }
+
+  /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
+  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, awaited: CompactionTrigger = "automatic"): EngineAttemptContext {
+    const session = state.engineSession;
+    const occupy = (occupancy: ContextOccupancy | null): void => {
+      state.context = occupancy;
+      state.contextWindow = occupancy?.window ?? state.contextWindow;
+      context.onContext?.(occupancy);
+    };
+    return {
+      ...context,
+      onContext: (occupancy) => {
+        if (state.engineSession === session) occupy(occupancy);
+      },
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
+        if (state.engineSession !== session) return;
+        occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
+        void this.#recordSessionEventSafely({
+          ...this.#sessionEventOf(state),
+          event: "compacted",
+          nativeSession,
+          reason: trigger === "requested" ? "the script asked for it" : "the engine compacted the conversation by itself",
+          trigger,
+          tokensBefore,
+          tokensAfter
+        });
+      }
+    };
+  }
+
+  /**
+   * Something the script asked of compaction is not done for this session.
+   * Said once, on the run's notices and in its record; the session carries
+   * on without it.
+   */
+  #noteCompactionUnavailable(state: WorkerSessionState, control: CompactionControl, reason: string): void {
+    if (state.compactionRefusals.has(control)) return;
+    state.compactionRefusals.add(control);
+    if (state.compaction !== null && (control === "atTokens" || control === "prompt")) state.compaction.unavailable[control] = reason;
+    const event: SessionEventRecord = {
+      ...this.#sessionEventOf(state), event: "compaction-unavailable", nativeSession: null, reason, control
+    };
+    void this.#recordSessionEventSafely(event);
+    this.#emitEvent({
+      method: "session/compactionUnavailable",
+      params: { ...event, label: state.options.label ?? null },
+      receivedAt: event.observedAt
+    });
+  }
+
+  /** Where the session stood as something happened to it. */
+  #sessionEventOf(state: WorkerSessionState): Pick<SessionEventRecord, "sessionId" | "engine" | "turnsSettled" | "turnInFlight" | "observedAt"> {
+    return {
+      sessionId: state.id,
+      engine: state.engine.name,
+      turnsSettled: state.turnCount,
+      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
+      observedAt: Date.now()
+    };
   }
 
   /**
@@ -1769,12 +2009,9 @@ export class EnsembleRuntime {
     }
     state.lost = loss;
     const event: SessionEventRecord = {
-      sessionId: state.id,
-      engine: state.engine.name,
+      ...this.#sessionEventOf(state),
       event: "lost",
       nativeSession: loss.nativeSession,
-      turnsSettled: state.turnCount,
-      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
       reason: loss.reason,
       observedAt: loss.observedAt
     };
@@ -1954,6 +2191,7 @@ export class EnsembleRuntime {
             // identity stays on its own attempts and is never the record's.
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            agentRecord.context = null;
             // The refused target's attempts are archived already, but the
             // worktree it left was finished after them. It is archived before
             // the next target can wait or run, so that a run which dies there
@@ -2087,7 +2325,8 @@ export class EnsembleRuntime {
       // Retain successful outputs so a timeout can surface completed work.
       // This includes schema-valid JSON null; failure is carried separately
       // by the execution status rather than inferred from the returned value.
-      if (outcome === "done") {
+      // A compaction is upkeep with no output of its own.
+      if (outcome === "done" && agentRecord.session?.compaction === undefined) {
         this.#completed.push({
           id: agentId,
           engine: engineName,
@@ -2413,6 +2652,7 @@ export class EnsembleRuntime {
         }));
     }
     this.progress.noteAgentTranscript(agentId, null);
+    if (record?.session === null) record.context = null;
     if (record?.session === null && engine !== "claude") {
       this.progress.noteAgentIdentity(agentId, { resolvedModel: null, resolvedEffort: null });
     }
@@ -2438,6 +2678,10 @@ export class EnsembleRuntime {
           observedUsage.push(event);
           attemptSpend += event.last.totalTokens;
           this.progress.noteAgentSpend(agentId, previousSpend + attemptSpend);
+        },
+        onContext: (occupancy) => {
+          if (active && record !== undefined) record.context = occupancy;
+          context.onContext?.(occupancy);
         },
         // The engine's row in LIVE_TRANSCRIPTS says which observer it is
         // handed; an engine with no row has no live transcript.
@@ -3859,7 +4103,7 @@ export class EnsembleRuntime {
     }, engine.modelRegistry);
   }
 
-  #engineTurnOptions(options: Partial<AgentOptions>, cwd: string): EngineTurnOptions {
+  #engineTurnOptions(options: Partial<AgentOptions> & Pick<LiteralWorkerSessionOptions, "compaction">, cwd: string): EngineTurnOptions {
     const resolvedTimeoutMs = options.timeoutMs ?? this.#defaultTurnTimeoutMs;
     return {
       ...(resolvedTimeoutMs !== undefined ? { timeoutMs: resolvedTimeoutMs } : {}),
@@ -3868,6 +4112,7 @@ export class EnsembleRuntime {
       ...(options.effort !== undefined ? { effort: options.effort } : {}),
       ...(options.strip !== undefined && options.strip.length > 0 ? { strip: options.strip } : {}),
       ...(options.lean === true ? { lean: true } : {}),
+      ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
       cwd
     };
   }
@@ -3922,6 +4167,8 @@ export class EnsembleRuntime {
           : { requested: [...options.strip], enforcement: stripRoutes },
       lean: leanRoute === null ? null : { requested: true, ...leanRoute },
       session: null,
+      compaction: null,
+      context: null,
       transcriptCapture: null,
       parseRoute: null,
       decodeFailure: null,

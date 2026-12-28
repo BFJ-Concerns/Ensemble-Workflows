@@ -2285,6 +2285,9 @@ await builder.close();
   bounds it, `handle.turns` counts it, and it has an agent record of its own.
   It is attempted once, whatever `maxAttempts` says. It throws where `send()`
   would: while another turn is unsettled, after `close()` and past the budget.
+  Claude Code can still be compacting after a timeout. The next `send()` or
+  `compact()` waits for that command to finish before submitting anything.
+  If the wait times out too, the new request stays unsent.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.
 

@@ -566,6 +566,30 @@ test("a held Claude session compacts when asked, to the focus it is given, and s
   });
 });
 
+test("a timed-out Claude compaction finishes before another command or message can reach the worker", async () => {
+  await heldForCompaction({ timeoutMs: 300 }, async ({ f, held, sessionEvents }) => {
+    assert.equal(await held.send("one"), "done");
+    const poll = f.plane.poll.bind(f.plane);
+    let busy = false;
+    f.plane.poll = async (handle) => busy ? { present: true, status: "busy", state: "working" } : poll(handle);
+    f.plane.rowsFor = async () => { busy = true; return []; };
+    assert.equal(await held.compact("first"), false);
+    assert.equal(await held.send("too soon"), null);
+    assert.equal(await held.compact("too soon"), false);
+    assert.equal(f.plane.steers, 2, "only the opening and the first command reached the worker");
+
+    const late = [...boundary("manual", 42_000), printed("stdout", "Compacted")];
+    await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+    busy = false;
+    f.plane.rowsFor = async () => [printed("stderr", "Nothing left to compact")];
+    assert.equal(await held.compact("again"), false);
+    assert.equal(f.plane.steers, 3);
+    assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
+    f.plane.rowsFor = undefined;
+    assert.equal(await held.send("two"), "done");
+  });
+});
+
 test("a held Claude session is lost, not left waiting, when its worker goes before or during a compaction", async () => {
   for (const during of [false, true]) {
     await heldForCompaction({}, async ({ f, held, records }) => {

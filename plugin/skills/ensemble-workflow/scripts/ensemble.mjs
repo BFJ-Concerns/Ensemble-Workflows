@@ -25338,6 +25338,8 @@ var ClaudeEngineInvocation = class {
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
+  /** A submitted /compact can outlive the attempt that typed it. */
+  #pendingCompaction = null;
   /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
@@ -25471,6 +25473,7 @@ var ClaudeEngineInvocation = class {
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
         if (await this.#foundGone(this.#handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(this.#handle, this.#pendingCompaction, context);
       }
       const previousFailure = context.previousFailure;
       if (this.#refused !== null && this.#handle !== null) {
@@ -25623,6 +25626,7 @@ var ClaudeEngineInvocation = class {
     try {
       if (this.#pending === null) {
         if (await this.#foundGone(handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(handle, this.#pendingCompaction, context);
       } else {
         this.#pending = { ...this.#pending, answersTurn: false };
         await this.#accountForPending(handle, this.#pending, context).catch((error) => {
@@ -25637,6 +25641,7 @@ var ClaudeEngineInvocation = class {
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === void 0 ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
+      this.#pendingCompaction = mark;
       const { transcript, notMade } = await this.#followCompaction(handle, mark, context);
       const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
@@ -25670,6 +25675,7 @@ var ClaudeEngineInvocation = class {
       const printed = commandOutput(transcript.digest.rows, mark);
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
+        this.#pendingCompaction = null;
         return { transcript, notMade: made ? null : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
       absences = status.present ? 0 : absences + 1;
@@ -26638,6 +26644,7 @@ var ClaudeEngineInvocation = class {
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     this.#pending = null;
     this.#refused = null;

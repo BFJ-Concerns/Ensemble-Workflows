@@ -982,9 +982,9 @@ export class EffortBoundsUnservedError extends AgentOptionRejectedError {
 
 /**
  * How an engine adapter says that it cannot arrange the lean start it was
- * asked for, before a worker is given its prompt. The runtime answers by
- * dispatching again without the request, with a warning and an entry on the
- * agent record, so it reaches only a caller driving an adapter directly.
+ * asked for, before a worker is given its prompt. For opencode this refuses
+ * the target, since an ordinary launch could change the provider address.
+ * Other engines can dispatch again without the request.
  */
 export class LeanStartUnsupportedError extends AgentOptionRejectedError {
   constructor(engine: string, readonly detail: string) {
@@ -995,8 +995,8 @@ export class LeanStartUnsupportedError extends AgentOptionRejectedError {
 /**
  * How an engine adapter says that a strip does not hold there, before a
  * worker is given its prompt: `capabilities` are the ones it could not
- * remove, or could not show removed. Answered as `LeanStartUnsupportedError`
- * is. A strip found not to hold on a worker already at work is that
+ * remove, or could not show removed. The worker is dispatched
+ * again without those strips. A strip found not to hold on a worker already at work is that
  * attempt's failure instead (`EngineAttemptFailure`).
  */
 export class CapabilityStripUnsupportedError extends AgentOptionRejectedError {

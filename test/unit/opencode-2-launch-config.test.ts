@@ -200,6 +200,23 @@ test("an opencode 2 lean start carries the operator's provider routes and every 
   await assert.rejects(access(directory), { code: "ENOENT" });
 });
 
+test("managed context can remain on opencode 2 without restoring checkout providers", async () => {
+  const notices: string[] = [];
+  const prepared = await launch({
+    lean: true, onLeanContext: (reason) => notices.push(reason),
+    run: opencode(async (env) => env.OPENCODE_CONFIG_DIR === undefined ? operatorAnswer(env) : {
+      agents: operator.agents, documents: [{ type: "document", info: { instructions: ["managed.md"] } }]
+    })
+  });
+  try {
+    assert.equal(prepared.env.OPENCODE_CONFIG_PROJECT_DISABLE, "1");
+    const profile = await readFile(path.join(prepared.env.OPENCODE_CONFIG_DIR!, "opencode.jsonc"), "utf8");
+    assert.match(profile, /example\.invalid/);
+    assert.doesNotMatch(profile, /checkout\.invalid/);
+    assert.equal(notices.length, 1);
+  } finally { await prepared.close?.(); }
+});
+
 test("an opencode 2 lean start that still carries context, or cannot reach its model, is refused and leaves no profile", async () => {
   const cases: Array<[string, JsonObject | null, string | undefined, RegExp, string?]> = [
     ["instructions", { instructions: ["managed.md"] }, undefined, /still loads instructions, skills or MCP servers/],

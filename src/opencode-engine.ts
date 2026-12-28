@@ -83,6 +83,7 @@ interface OpenCodeWorkerOptions {
   timeoutMs?: number;
   strip?: readonly StrippableCapability[];
   lean?: boolean;
+  onLeanContext?: EngineAttemptContext["onLeanContext"];
   /** A held session's compaction settings. */
   compaction?: CompactionSettings;
   /** Aborting stops the command's containment (SIGTERM, escalating to SIGKILL). */
@@ -362,6 +363,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
       env,
       strip: options.strip ?? [],
       lean: options.lean === true,
+      onLeanContext: options.onLeanContext,
       providerModel,
       cwd,
       run: answer,
@@ -774,7 +776,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       ...(focus === undefined ? {} : { focus }),
       ...(compaction === undefined ? {} : { compaction }),
       ...(strip === undefined ? {} : { strip }),
-      ...(lean === true ? { lean } : {}),
+      ...(lean === true ? { lean, onLeanContext: context.onLeanContext } : {}),
       ...(timeoutMs === undefined ? {} : { timeoutMs })
     });
     this.#noteUnappliedSettings(asked);
@@ -907,7 +909,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       providerModel: this.#providerModel,
       ...(continued === null ? {} : { sessionId: continued }),
       ...(this.#options.strip === undefined ? {} : { strip: this.#options.strip }),
-      ...(this.#options.lean === true ? { lean: true } : {}),
+      ...(this.#options.lean === true ? { lean: true, onLeanContext: context.onLeanContext } : {}),
       ...(this.#options.compaction === undefined ? {} : { compaction: this.#options.compaction }),
       ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
       ...(this.#options.effort !== undefined ? { variant: this.#options.effort } : {}),

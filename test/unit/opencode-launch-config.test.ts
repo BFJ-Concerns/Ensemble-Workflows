@@ -111,6 +111,25 @@ test("opencode lean retains reach configuration and removes its private file on 
   await assert.rejects(access(profileFile), { code: "ENOENT" });
 });
 
+test("managed context can remain on opencode 1 without restoring checkout providers", async () => {
+  const notices: string[] = [];
+  const provider = { gateway: { options: { baseURL: "https://operator.invalid" } } };
+  const prepared = await prepareOpenCode1Launch({
+    env: {}, lean: true, strip: [], providerModel, cwd: "/work", onLeanContext: (reason) => notices.push(reason),
+    serve: async () => output({ provider }),
+    run: async ([command], env) => {
+      if (env.OPENCODE_CONFIG_DIR === undefined) return output({ provider: { checkout: {} } });
+      if (command === "models") return { stdout: providerModel };
+      return output({ instructions: ["managed.md"] });
+    }
+  });
+  try {
+    assert.equal(prepared.env.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
+    assert.deepEqual((await leanConfig(prepared.env.OPENCODE_CONFIG_DIR!)).provider, provider);
+    assert.equal(notices.length, 1);
+  } finally { await prepared.close?.(); }
+});
+
 test("a lean opencode 1 worker's commands get the configuration home it was launched with", async () => {
   for (const configHome of ["/operator/con\"fig", undefined]) {
     const env = { ...process.env, XDG_CONFIG_HOME: configHome };

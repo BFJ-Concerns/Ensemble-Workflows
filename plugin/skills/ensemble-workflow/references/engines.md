@@ -270,41 +270,36 @@ Each attempt is one run of the opencode CLI.
   none that only the project's opencode configuration or an external
   plugin supplies.
 
-  In the first four cases below the lean start cannot be arranged. The
-  worker then starts as an ordinary one, and the warning says why. In the
-  last, a lean call fails in a way an ordinary call does not:
+  If the isolated configuration still carries extra context, the worker
+  keeps that configuration and the warning says why. If it cannot be
+  prepared or the model cannot be reached there, the target refuses the
+  dispatch and any next fallback can answer. Retries, later turns and
+  compactions keep the project's provider settings excluded.
 
-  - **opencode does not list the model for the lean worker.** The warning
+  - **opencode does not list the model for the lean worker.** The refusal
     says that the isolated configuration cannot reach the registered
     model, because opencode does not list it there. Where opencode could
-    not parse a configuration file, the warning names the file. opencode 2
+    not parse a configuration file, the refusal names the file. opencode 2
     names such a file only in its log. Where the command that shows the log
-    failed, the warning says that whether opencode passed over a file is
+    failed, the refusal says that whether opencode passed over a file is
     not known, and names the command and how it ended. A file it names is
-    not always why the model is missing. The warning cannot tell which of
+    not always why the model is missing. The refusal cannot tell which of
     two things it met:
 
     - The lean start left the model out. Only the project's opencode
       configuration or an external plugin supplies the provider, the
-      model or the provider's credential, and the ordinary worker
-      reaches the model.
+      model or the provider's credential, and an ordinary worker
+      could reach the model.
     - No opencode worker on this machine can reach the model. The
       provider no longer offers it, has no credential, is turned off in
       opencode's configuration or, on opencode 2, is defined in a
       configuration file opencode cannot read. opencode 2 passes over
-      such a file, so what the file defines is missing. The ordinary
-      worker fails too. On opencode 2 its failure names a file
-      opencode could not parse where the log shows one, and says that
-      whether there is one is not known where the command that shows the
-      log failed. On opencode 1 it says neither. A failure that says
-      neither leaves the other causes.
+      such a file, so what the file defines is missing.
 
-    How the call ends tells the two apart: it answers in the first case
-    and fails in the second. The second is
-    the operator's to repair. Give the user the warning and those four
-    causes, or use another declared model.
+    The second is the operator's to repair. Give the user the refusal
+    and those four causes, or use another declared model.
 
-    A warning saying that it *is not known* whether the isolated
+    A refusal saying that it *is not known* whether the isolated
     configuration reaches the model is a different one: opencode's model
     listing failed. Read *A warning that names an opencode
     command* below.
@@ -319,7 +314,7 @@ Each attempt is one run of the opencode CLI.
     make it.
   - **The system has no Linux `/proc`, as macOS has none, and the
     operator's opencode configuration has provider settings or, on
-    opencode 2, `identities`.** The warning names `/proc`. Either
+    opencode 2, `identities`.** The refusal names `/proc`. Either
     can hold a key, and without `/proc` the runtime cannot pass them to
     the worker without leaving the key on disk if the runtime is killed.
     Where that configuration has neither, a lean worker starts there as
@@ -370,24 +365,24 @@ Each attempt is one run of the opencode CLI.
 - **A warning that names an opencode command:** before a worker
   with a `strip` or `lean` starts, the runtime asks opencode itself for
   its configuration and its agents, and for a lean start its models too.
-  Where one of those commands fails, the worker runs without the lean start
-  or the strip. The warning names the
+  Where one of those commands fails, a lean launch is refused and a
+  strip alone is dropped. The refusal or warning names the
   command and how it ended: its exit code, the signal that ended it, or the
-  deadline it was stopped at. A warning that says what was wrong with a
+  deadline it was stopped at. A message that says what was wrong with a
   command's answer, and gives no ending, is the other case: opencode ran, and
   the runtime could not use what it answered.
 
   Either way it is opencode or its configuration that failed, and no
   fault in the call. The
-  ordinary opencode worker can fail on the same thing. A warning over a
+  ordinary opencode worker can fail on the same thing. A refusal over a
   model opencode does not list can name a failed command as well. The repair
   is the operator's: give
-  the user the warning as it reads. To carry on meanwhile, put the leg
+  the user the message as it reads. To carry on meanwhile, put the leg
   on another engine.
 
   Where the command's standard error begins with an opening known to hold
   nothing from the configuration, such as the path of a file that is not
-  valid JSON, the warning shows that opening and does not mention any
+  valid JSON, the message shows that opening and does not mention any
   text after it. Any other text there it withholds whole, and says so,
   because opencode can quote a configuration there, keys included. It
   then also names the directory to run the command in, where running it
@@ -553,16 +548,15 @@ Each turn is one headless run of the ZCode CLI.
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |
-| An `opencode` worker ran without its lean start because the isolated configuration cannot reach the registered model | Where the worker answered, drop `lean` from the call. Where it failed too, no opencode worker reaches the model: ask the user, or use another declared model. A configuration file the warning names is one opencode could not parse. It is the user's to correct, and may not be why the model is missing, which the worker's answer still shows. See `lean` under `opencode` |
-| An `opencode` worker ran without its `strip` or `lean`, and the warning names an opencode command and how it ended | opencode or its configuration failed. Give the user the warning, with the command it names, and the directory where it names one. Do not run that command yourself. See *A warning that names an opencode command* under `opencode` |
+| A lean `opencode` launch was refused because the isolated configuration cannot reach the registered model | The model may be missing only in isolation or unavailable to every worker. Ask the user, or use another declared model. A configuration file the refusal names is one opencode could not parse. It is the user's to correct, and may not be why the model is missing. See `lean` under `opencode` |
+| An `opencode` strip warning or lean refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the message, with the command it names, and the directory where it names one. Do not run that command yourself. See *A warning that names an opencode command* under `opencode` |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |
 | `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again and failed again, or could not close another editor that was still open; the message says which. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
 
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.
-The two rows about an `opencode` worker without its `strip` or `lean` stop no
-call. The other rows are availability failures. A fallback
+An `opencode` strip warning stops no call. The other rows are availability failures. A fallback
 chain with an entry remaining moves past one, and with none the call fails
 or throws as [failures.md](failures.md) describes. When the user cannot
 repair an engine now and the run should proceed on another, move the

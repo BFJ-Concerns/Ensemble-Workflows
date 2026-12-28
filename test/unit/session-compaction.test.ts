@@ -308,14 +308,35 @@ test("a held worker whose strip stops holding is compacted without it, as a turn
   assert.deepEqual(last.map(unhonoured), [[], [["strip", ["skills"], -1, "opencode"]], [["strip", ["skills"], -1, "opencode"]]]);
 });
 
+test("a refused lean opencode compaction leaves the session isolated", async (t) => {
+  const engine = new CompactingEngine("opencode", [answer("one"), answer("two")], [
+    async () => { throw new LeanStartUnsupportedError("opencode", "the profile is gone"); }
+  ]);
+  const relaxed: unknown[] = [];
+  const open = engine.createSession.bind(engine);
+  const adapter = Object.assign(engine, {
+    leanStart: { route: "config", detail: "isolated" } as const,
+    createSession: (options: EngineTurnOptions, observer: EngineSessionObserver) =>
+      ({ ...open(options, observer), relax: (options: unknown) => { relaxed.push(options); } })
+  });
+  const { runtime, records } = recordingRuntime(t, [adapter]);
+  const session = runtime.createWorkerSession({ engine: "opencode", model: "local/model", lean: true });
+  await session.send("a");
+  assert.equal(await session.compact(), false);
+  assert.match(records.at(-1)?.attempts[0]?.failure?.message ?? "", /profile is gone/);
+  assert.equal(await session.send("b"), "two");
+  assert.deepEqual(relaxed, []);
+  assert.equal(records.at(-1)?.lean?.route, "config");
+});
+
 for (const compactionDrops of ["strip", "lean"] as const) {
   test(`what a compaction found a held worker cannot keep of its ${compactionDrops} is not asked for again by a later turn`, async (t) => {
     const refusals = {
-      strip: async () => { throw new CapabilityStripUnsupportedError("opencode", ["skills"], "the project now allows skills"); },
-      lean: async () => { throw new LeanStartUnsupportedError("opencode", "the profile is gone"); }
+      strip: async () => { throw new CapabilityStripUnsupportedError("codex", ["skills"], "the project now allows skills"); },
+      lean: async () => { throw new LeanStartUnsupportedError("codex", "the profile is gone"); }
     };
     const turnDrops = compactionDrops === "strip" ? "lean" : "strip";
-    const engine = new CompactingEngine("opencode", [answer("one"), refusals[turnDrops], answer("two")], [refusals[compactionDrops], compacts(9, 3)]);
+    const engine = new CompactingEngine("codex", [answer("one"), refusals[turnDrops], answer("two")], [refusals[compactionDrops], compacts(9, 3)]);
     const relaxed: unknown[] = [];
     const open = engine.createSession.bind(engine);
     const adapter: EngineAdapter = Object.assign(engine, {
@@ -325,7 +346,7 @@ for (const compactionDrops of ["strip", "lean"] as const) {
         ({ ...open(options, observer), relax: (options: unknown) => { relaxed.push(options); } })
     });
     const { runtime, records } = recordingRuntime(t, [adapter]);
-    const session = runtime.createWorkerSession({ engine: "opencode", model: "local/model", strip: ["skills"], lean: true });
+    const session = runtime.createWorkerSession({ engine: "codex", model: "local/model", strip: ["skills"], lean: true });
     await session.send("a");
     assert.equal(await session.compact(), true);
     assert.equal(await session.send("b"), "two");

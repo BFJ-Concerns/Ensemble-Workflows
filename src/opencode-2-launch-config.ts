@@ -2,7 +2,7 @@ import type { StrippableCapability } from "./capability-stripping.js";
 import { CapabilityStripUnsupportedError } from "./errors.js";
 import { isObject, list, object, overlay, parseList } from "./opencode-json.js";
 import {
-  openCodeAnswerText, permissionPatternCovers, refuseOpenCodeLaunch, requireListedModel,
+  openCodeAnswerText, permissionPatternCovers, refuseOpenCodeLaunch, reportOpenCodeContext, requireListedModel,
   type OpenCodeLaunchConfig, type OpenCodeLaunchRequest
 } from "./opencode-launch-config.js";
 import { createOpenCodeLeanProfile, resolvedConfigText } from "./opencode-lean-profile.js";
@@ -127,12 +127,12 @@ export async function prepareOpenCode2Launch(options: OpenCodeLaunchRequest): Pr
       options.run(["--standalone", "models"], isolated)
     ]);
     // Organisation or managed settings can still arrive beside the profile.
-    if (resolved.some((entry) => carriesContext(object(entry.info))) ||
-        resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
-    }
     verifyStrips(isolatedAgents, strip);
     await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
+    if (resolved.some((entry) => carriesContext(object(entry.info))) ||
+        resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
+      reportOpenCodeContext(options);
+    }
     return { env: isolated, close };
   } catch (error) {
     await close();

@@ -2652,6 +2652,13 @@ export class EnsembleRuntime {
       await this.#resourceGate.require(engine, cwd);
       result = await invocation.runAttempt({
         ...context,
+        onLeanContext: (reason) => {
+          if (!active || record === undefined || !target.lean || record.lean?.route === "unsupported") return;
+          // The profile still protects the provider on every subsequent launch.
+          record.lean = { requested: true, route: "unsupported", detail: reason };
+          this.#noteUnhonoured(record, target, "lean", true, reason);
+          enqueue(() => this.#recordUnhonoured(record));
+        },
         onLiveEvidence: () => { if (active) context.onLiveEvidence?.(); },
         onWaiting: (wait) => { if (active) context.onWaiting?.(wait); },
         onOutput: () => { if (active) this.progress.noteAgentEvidence(agentId); },
@@ -3566,7 +3573,7 @@ export class EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean?.route === "config",
+      lean: attempts.target.lean,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
@@ -3625,7 +3632,7 @@ export class EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean?.route === "config",
+      lean: attempts.target.lean,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
@@ -3895,7 +3902,7 @@ export class EnsembleRuntime {
       this.#withdraw(record, target, "strip", detail, [capability]);
     }
     const lean = resolveLeanStart(engine.leanStart);
-    if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    if (target.lean && engine.name !== "opencode" && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
     for (const control of ["atTokens", "prompt"] as const) {
       const gap = target.compaction?.[control] === undefined ? null : compactionGap(engine.name, engine.compactionGaps, control);
       if (gap !== null) this.#withdraw(record, target, COMPACTION_OPTIONS[control], gap);
@@ -3920,8 +3927,17 @@ export class EnsembleRuntime {
   ): Promise<T> {
     for (;;) {
       try {
+        if (target.lean && engine.name === "opencode") {
+          const lean = resolveLeanStart(engine.leanStart);
+          if (lean.route === "unsupported") throw new LeanStartUnsupportedError(engine.name, lean.detail);
+        }
         return await dispatch();
       } catch (error) {
+        // An ordinary opencode launch would let the checkout choose where
+        // the operator's credentials go. Only another target can take over.
+        if (target.lean && engine.name === "opencode" && error instanceof LeanStartUnsupportedError) {
+          throw new SubstrateRefusedError(error.message, { cause: error });
+        }
         if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
         await this.#recordUnhonoured(record);
         await renew();

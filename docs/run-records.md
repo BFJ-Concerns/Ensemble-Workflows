@@ -1018,7 +1018,8 @@ The fields present throughout a record's lifetime are:
   `model` is the one the attempt was dispatched on, or the one it reported where
   the call named none, or `null`. All the turns of a held session share one
   worktree: `made_by` names the attempt of the turn that opened it, by that
-  turn's `agent_id`, and `answered_by` is each record's own. A version-7 record
+  turn's `agent_id`, and `answered_by` is each record's own. It is `null` for a
+  compaction, which gives no answer. A version-7 record
   from an older Ensemble checkout can lack `worktrees`; read a missing one as
   unrecorded, never as none kept.
 - `phase`: the explicit agent/session option, or the current run phase set by

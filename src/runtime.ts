@@ -534,7 +534,7 @@ interface WorkerSessionState {
   turnCount: number;
   lastTurnEndedAt: number | null;
   inFlight: boolean;
-  /** The unsettled send, so close() can await it before finalising the placement. */
+  /** The unsettled send or compaction, so close() can await it before finalising the placement. */
   pendingTurn: Promise<unknown> | null;
   closed: boolean;
   /** The engine's report that the held worker is gone (`EngineSessionObserver.onLost`); null while none has arrived. */
@@ -1487,7 +1487,13 @@ export class EnsembleRuntime {
       context: null,
       contextWindow: null
     };
-    const settling = <Value>(pending: Promise<Value>): Promise<Value> => {
+    const settling = <Value>(start: () => Promise<Value>): Promise<Value> => {
+      try {
+        this.#assertSessionFree(state);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const pending = start();
       state.pendingTurn = pending;
       void pending.catch(() => undefined).finally(() => {
         if (state.pendingTurn === pending) {
@@ -1496,12 +1502,13 @@ export class EnsembleRuntime {
       });
       return pending;
     };
+    let closing: Promise<void> | undefined;
     const session = new WorkerSession<boolean>({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
-      compact: (focus) => settling(this.#compactSession(state, focus)),
-      close: () => this.#closeWorkerSession(state)
+      sendTurn: (prompt, turn) => settling(() => this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(() => this.#compactSession(state, focus)),
+      close: () => closing ??= this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
@@ -1522,7 +1529,6 @@ export class EnsembleRuntime {
   }
 
   async #runSessionTurn(state: WorkerSessionState, prompt: string, turn: SessionTurnOptions): Promise<unknown> {
-    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== undefined) {
@@ -1551,7 +1557,6 @@ export class EnsembleRuntime {
    * the first left, and the script can ask again.
    */
   async #compactSession(state: WorkerSessionState, focus: string | undefined): Promise<boolean> {
-    this.#assertSessionFree(state);
     assertValidCompactionFocus(focus);
     if (state.engineSession === null) return false;
     const { engine } = state;
@@ -3224,12 +3229,12 @@ export class EnsembleRuntime {
   /** Each turn's record says whether the worktree holds that turn's answer, and the run's list names the latest turn that answered. */
   async #publishSessionWorktree(state: WorkerSessionState, { openedFor }: OpenedPlacement, finished: IsolatedWorktreeRecord): Promise<RunWorktree> {
     const madeBy = worktreeMaker(openedFor);
-    const answerOf = (record: RuntimeAgentRecord): WorktreeAttempt | null => record.answeredBy === null ? null : lastWorktreeAttempt(record);
-    const latest = state.records.findLast((record) => record.answeredBy !== null);
-    const worktree = { ...finished, madeBy, answeredBy: latest === undefined ? null : answerOf(latest) };
+    const answered = (record: RuntimeAgentRecord): boolean => record.session?.compaction === undefined && record.answeredBy !== null;
+    const latest = state.records.findLast(answered);
+    const worktree = { ...finished, madeBy, answeredBy: latest === undefined ? null : lastWorktreeAttempt(latest) };
     this.worktrees.push(worktree);
     for (const record of state.records) {
-      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answerOf(record) });
+      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answered(record) ? lastWorktreeAttempt(record) : null });
       await this.#recordAgentSafely(record);
     }
     return worktree;

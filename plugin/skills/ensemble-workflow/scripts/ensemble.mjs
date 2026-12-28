@@ -37210,7 +37210,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
       context: null,
       contextWindow: null
     };
-    const settling = (pending) => {
+    const settling = (start) => {
+      try {
+        this.#assertSessionFree(state);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const pending = start();
       state.pendingTurn = pending;
       void pending.catch(() => void 0).finally(() => {
         if (state.pendingTurn === pending) {
@@ -37219,12 +37225,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
       });
       return pending;
     };
+    let closing;
     const session = new WorkerSession({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
-      compact: (focus) => settling(this.#compactSession(state, focus)),
-      close: () => this.#closeWorkerSession(state)
+      sendTurn: (prompt, turn) => settling(() => this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(() => this.#compactSession(state, focus)),
+      close: () => closing ??= this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
@@ -37242,7 +37249,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   async #runSessionTurn(state, prompt, turn) {
-    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== void 0) {
@@ -37265,7 +37271,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * the first left, and the script can ask again.
    */
   async #compactSession(state, focus) {
-    this.#assertSessionFree(state);
     assertValidCompactionFocus(focus);
     if (state.engineSession === null) return false;
     const { engine } = state;
@@ -38607,12 +38612,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** Each turn's record says whether the worktree holds that turn's answer, and the run's list names the latest turn that answered. */
   async #publishSessionWorktree(state, { openedFor }, finished) {
     const madeBy = worktreeMaker(openedFor);
-    const answerOf = (record) => record.answeredBy === null ? null : lastWorktreeAttempt(record);
-    const latest = state.records.findLast((record) => record.answeredBy !== null);
-    const worktree = { ...finished, madeBy, answeredBy: latest === void 0 ? null : answerOf(latest) };
+    const answered = (record) => record.session?.compaction === void 0 && record.answeredBy !== null;
+    const latest = state.records.findLast(answered);
+    const worktree = { ...finished, madeBy, answeredBy: latest === void 0 ? null : lastWorktreeAttempt(latest) };
     this.worktrees.push(worktree);
     for (const record of state.records) {
-      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answerOf(record) });
+      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answered(record) ? lastWorktreeAttempt(record) : null });
       await this.#recordAgentSafely(record);
     }
     return worktree;

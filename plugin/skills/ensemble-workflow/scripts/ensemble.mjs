@@ -37242,10 +37242,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
             queuedAt,
             async (target, targetEngine, ledger, chainRemains) => {
               state.target = target;
+              state.options = optionsForTarget(state.created, target);
               try {
                 return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
               } finally {
                 state.honoured = carriedOptions(agentRecord, target);
+                if (target.effort === void 0) state.effortResolution = null;
               }
             }
           );
@@ -37270,7 +37272,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
   }
   async #runSessionBody(state, prompt, turn, agentId, agentRecord, target, targetEngine, ledger, chainRemains) {
     state.engine = targetEngine;
-    state.options = optionsForTarget(state.created, target);
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;
@@ -37337,7 +37338,10 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
       ...options.model !== void 0 ? { model: options.model } : {}
     };
-    const outcome = turn.schema !== void 0 ? await this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts) : await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    const running = turn.schema !== void 0 ? this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts) : this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    const outcome = await running.finally(async () => {
+      if (stale) await retire();
+    });
     if (outcome.status === "refused") {
       await retire();
     } else if (outcome.status === "complete") {
@@ -39011,7 +39015,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * withdrawn from the target.
    */
   async #judgeOptions(record, engine, target, asked) {
-    Object.assign(record, declaredRoutes(engine, asked.strip, target.strip, asked.lean));
+    const declared = declaredRoutes(engine, asked.strip, target.strip, asked.lean);
+    record.strip = declared.strip;
+    if (target.lean === asked.lean) record.lean = declared.lean;
     for (const { capability, detail } of judgeStrip(engine.capabilities, target.strip).unsupported) {
       this.#withdraw(record, target, "strip", detail, [capability]);
     }

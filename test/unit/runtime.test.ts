@@ -25,6 +25,7 @@ import {
   AppServerStartupTimeoutError,
   AppServerSystemError,
   BudgetExceededError,
+  CapabilityStripUnsupportedError,
   ClaudeDispatchError,
   CodexSchemaSubsetUnsupportedError,
   CodexSubstrateRefusedError,
@@ -33,6 +34,7 @@ import {
   FallbackTargetRejectedError,
   InvalidAgentOptionValueError,
   InvalidAgentSchemaError,
+  LeanStartUnsupportedError,
   MissingEngineError,
   RemovedAgentOptionError,
   TurnTimeoutError,
@@ -6159,6 +6161,95 @@ test("a held session whose first turn failed before a worker opened still record
     assert.deepEqual([opened[0]?.effort, opened[0]?.lean, opened[0]?.strip, opened[0]?.compaction], [undefined, undefined, ["skills"], {}]);
     assert.equal(announced.length, 4, "each is warned of once");
   } finally { await runtime.close(); }
+});
+
+for (const fallback of [false, true]) {
+  test(`a lean start or strip refused as ${fallback ? "a fallback entry's" : "the session's"} worker opened stays off the record's routes after a failed first turn`, async () => {
+    const refusals = [
+      new LeanStartUnsupportedError("opencode", "no lean profile here"),
+      new CapabilityStripUnsupportedError("opencode", ["skills"], "the project allows skills"),
+      new SubstrateRefusedError("opencode did not start")
+    ];
+    const opened: EngineTurnOptions[] = [];
+    const engine: EngineAdapter = {
+      name: "opencode", concurrency: 1,
+      capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } },
+      leanStart: { route: "config", detail: "isolated configuration" },
+      schedule: async (task) => task(),
+      createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+      createSession: (options) => {
+        const refusal = refusals.shift();
+        if (refusal !== undefined) throw refusal;
+        opened.push(options);
+        return { beginTurn: () => ({ runAttempt: async () => turn("done") }), close: async () => {} };
+      },
+      close: async () => {}
+    };
+    const claude = Object.assign(new SessionEngine("claude", [claudeRefusal(429, "rate_limit_error")]), {
+      leanStart: { route: "config" as const, detail: "claude's own" }
+    });
+    const runtime = new EnsembleRuntime({ engines: new EngineRegistry([claude, engine]), defaultMaxAttempts: 1 });
+    try {
+      const session = runtime.createWorkerSession({
+        lean: true, strip: ["skills", "agents"],
+        ...(fallback ? { engine: "claude", fallback: [{ engine: "opencode", model: "local/model" }] } : { engine: "opencode", model: "local/model" })
+      });
+      await session.send("one").catch(() => undefined);
+      assert.equal(opened.length, 0, "no worker was opened");
+      for (const prompt of ["two", "three"]) {
+        assert.equal(await session.send(prompt), "done");
+        const record = runtime.lastAgentRecord()!;
+        assert.deepEqual(record.lean, { requested: true, route: "unsupported", detail: "no lean profile here" });
+        assert.deepEqual([record.strip?.requested, Object.keys(record.strip?.enforcement ?? {})], [["skills", "agents"], ["agents"]]);
+        assert.deepEqual(record.unhonouredOptions?.map(({ option }) => option), ["lean", "strip"]);
+      }
+      assert.deepEqual(opened.map(({ lean, strip }) => [lean, strip]), [[undefined, ["agents"]]]);
+    } finally { await runtime.close(); }
+  });
+}
+
+test("a held worker whose effort was dropped is replaced, even where the first turn ended before it could be", async () => {
+  const blocker = path.join(await mkdtemp(path.join(tmpdir(), "ensemble-dropped-effort-")), "a-file");
+  await writeFile(blocker, "");
+  let blocked = false;
+  const opened: Array<string | undefined> = [];
+  const closed: Array<string | undefined> = [];
+  const engine: EngineAdapter = {
+    name: "claude", concurrency: 1,
+    schedule: async (task) => task(),
+    createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+    createSession: ({ effort }) => {
+      opened.push(effort);
+      return {
+        beginTurn: () => ({ runAttempt: async () => {
+          if (effort === undefined) return turn("done");
+          blocked = true;
+          return { ...turn(""), attemptFailure: { kind: "claude-worker-diagnostic", message: "Invalid reasoning_effort: supported values are low and high" },
+            diagnostics: { apiError: { status: 400, code: "invalid_request_error" } } };
+        } }),
+        close: async () => { closed.push(effort); }
+      };
+    },
+    close: async () => {}
+  };
+  const registry = new EngineRegistry([engine], [], () => blocked
+    ? [{ owner: "claude", role: "test store", access: "create-entries", path: path.join(blocker, "store"), location: { kind: "fixed", rule: "the test" } }]
+    : []);
+  const runtime = new EnsembleRuntime({ engines: registry, defaultMaxAttempts: 1 });
+  try {
+    const session = runtime.createWorkerSession({ engine: "claude", model: "unknown", effort: "low" });
+    assert.equal(await session.send("one"), null);
+    assert.deepEqual([opened, closed], [["low"], ["low"]]);
+    blocked = false;
+    assert.equal(await session.send("two"), "done");
+    assert.deepEqual(opened, ["low", undefined]);
+    const record = runtime.lastAgentRecord()!;
+    assert.deepEqual([record.effort, record.effortResolution], ["low", null]);
+    assert.deepEqual(record.unhonouredOptions?.map(({ option }) => option), ["effort"]);
+  } finally {
+    await runtime.close();
+    await rm(path.dirname(blocker), { recursive: true, force: true });
+  }
 });
 
 test("a lean held session retains its fallback context route on later turns", async () => {

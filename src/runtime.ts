@@ -1670,6 +1670,8 @@ export class EnsembleRuntime {
             queuedAt,
             async (target, targetEngine, ledger, chainRemains) => {
               state.target = target;
+              // Whichever kind of turn finds an option not to hold, no later one asks for it.
+              state.options = optionsForTarget(state.created, target);
               try {
                 return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
               } finally {
@@ -1677,6 +1679,7 @@ export class EnsembleRuntime {
                 // the session's options have lost what the target was found
                 // not to honour, and the next record must still say so.
                 state.honoured = carriedOptions(agentRecord, target);
+                if (target.effort === undefined) state.effortResolution = null;
               }
             }
           );
@@ -1723,7 +1726,6 @@ export class EnsembleRuntime {
     // turn read one answer: a refused target's engine session is closed
     // below and the next target re-points the state afresh.
     state.engine = targetEngine;
-    state.options = optionsForTarget(state.created, target);
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;
@@ -1806,9 +1808,12 @@ export class EnsembleRuntime {
       ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
       ...(options.model !== undefined ? { model: options.model } : {})
     };
-    const outcome = turn.schema !== undefined
-      ? await this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts)
-      : await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    const running = turn.schema !== undefined
+      ? this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts)
+      : this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    // A turn can end before the attempt that would have replaced its worker,
+    // and a later turn must not reach the one that has the dropped option.
+    const outcome = await running.finally(async () => { if (stale) await retire(); });
     if (outcome.status === "refused") {
       // The refused target's held worker is not this session's: close it
       // so the next target creates its own, fresh — no session state
@@ -3871,7 +3876,10 @@ export class EnsembleRuntime {
     target: ChainTarget,
     asked: AskedOptions
   ): Promise<void> {
-    Object.assign(record, declaredRoutes(engine, asked.strip, target.strip, asked.lean));
+    const declared = declaredRoutes(engine, asked.strip, target.strip, asked.lean);
+    record.strip = declared.strip;
+    // A session's earlier turn may have found that lean does not hold here, whatever the engine declares.
+    if (target.lean === asked.lean) record.lean = declared.lean;
     for (const { capability, detail } of judgeStrip(engine.capabilities, target.strip).unsupported) {
       this.#withdraw(record, target, "strip", detail, [capability]);
     }

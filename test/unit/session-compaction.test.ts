@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { runEnsembleCli } from "../../src/cli.js";
 import { EngineRegistry } from "../../src/engines.js";
 import {
-  BudgetExceededError, CapabilityStripUnsupportedError, InvalidAgentOptionValueError, SessionBusyError, SessionClosedError, UnrecognisedAgentOptionError
+  BudgetExceededError, CapabilityStripUnsupportedError, InvalidAgentOptionValueError, LeanStartUnsupportedError, SessionBusyError, SessionClosedError, UnrecognisedAgentOptionError
 } from "../../src/errors.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { Scheduler } from "../../src/scheduler.js";
@@ -307,6 +307,34 @@ test("a held worker whose strip stops holding is compacted without it, as a turn
   const last = [...new Map(records.map((record) => [record.id, record])).values()];
   assert.deepEqual(last.map(unhonoured), [[], [["strip", ["skills"], -1, "opencode"]], [["strip", ["skills"], -1, "opencode"]]]);
 });
+
+for (const compactionDrops of ["strip", "lean"] as const) {
+  test(`what a compaction found a held worker cannot keep of its ${compactionDrops} is not asked for again by a later turn`, async (t) => {
+    const refusals = {
+      strip: async () => { throw new CapabilityStripUnsupportedError("opencode", ["skills"], "the project now allows skills"); },
+      lean: async () => { throw new LeanStartUnsupportedError("opencode", "the profile is gone"); }
+    };
+    const turnDrops = compactionDrops === "strip" ? "lean" : "strip";
+    const engine = new CompactingEngine("opencode", [answer("one"), refusals[turnDrops], answer("two")], [refusals[compactionDrops], compacts(9, 3)]);
+    const relaxed: unknown[] = [];
+    const open = engine.createSession.bind(engine);
+    const adapter: EngineAdapter = Object.assign(engine, {
+      capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } } as const,
+      leanStart: { route: "config", detail: "isolated" } as const,
+      createSession: (options: EngineTurnOptions, observer: EngineSessionObserver) =>
+        ({ ...open(options, observer), relax: (options: unknown) => { relaxed.push(options); } })
+    });
+    const { runtime, records } = recordingRuntime(t, [adapter]);
+    const session = runtime.createWorkerSession({ engine: "opencode", model: "local/model", strip: ["skills"], lean: true });
+    await session.send("a");
+    assert.equal(await session.compact(), true);
+    assert.equal(await session.send("b"), "two");
+    assert.deepEqual(relaxed, [
+      compactionDrops === "strip" ? { strip: [], lean: true } : { strip: ["skills"], lean: false }, { strip: [], lean: false }
+    ]);
+    assert.deepEqual(records.at(-1)?.unhonouredOptions?.map(({ option }) => option), [compactionDrops, turnDrops]);
+  });
+}
 
 test("a session whose options are frozen runs without the settings its engine cannot apply", async (t) => {
   const engine = new CompactingEngine("agy", [answer("one")], [], { atTokens: "agy has no such setting" });

@@ -311,7 +311,7 @@ test("an opencode worker that only narrated is retried as one that gave an empty
   assert.equal(first?.classification?.class, "output");
 });
 
-test("a strip or lean start opencode cannot arrange is dropped, and the same model answers in the same attempt", async () => {
+test("a refused opencode strip can be dropped, but a refused lean launch advances to an isolated fallback", async () => {
   const [first, second] = testOpenCodeModels;
   assert.ok(first && second && first.providerModel !== second.providerModel);
   const { stream, exports } = session({ text: "The answer.", finish: "stop" });
@@ -322,7 +322,7 @@ test("a strip or lean start opencode cannot arrange is dropped, and the same mod
       engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
         run: async ({ providerModel, lean, strip }) => {
           runs.push([providerModel, lean === true, strip ?? []]);
-          if (lean === true) throw new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1");
+          if (lean === true && providerModel === first.providerModel) throw new LeanStartUnsupportedError("opencode", "`opencode models` failed with exit code 1");
           if (strip !== undefined && strip.length > 0) throw new CapabilityStripUnsupportedError("opencode", strip, "`opencode debug config` failed with exit code 1");
           return { stdout: stream, stderr: "", exitCode: 0, signal: null, durationMs: 1 };
         },
@@ -335,10 +335,54 @@ test("a strip or lean start opencode cannot arrange is dropped, and the same mod
       engine: "opencode", model: first.key, fallback: [{ engine: "opencode", model: second.key }],
       ...(asked === "lean" ? { lean: true } : { strip: ["skills"] })
     }), "The answer.");
-    assert.deepEqual(runs, [[first.providerModel, asked === "lean", asked === "strip" ? ["skills"] : []], [first.providerModel, false, []]]);
-    const record = runtime.lastAgentRecord();
-    assert.equal(record?.attempts.length, 1);
-    assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]), [[asked, asked === "lean" ? true : ["skills"]]]);
+    const record = runtime.lastAgentRecord()!;
+    if (asked === "lean") {
+      assert.deepEqual(runs, [[first.providerModel, true, []], [second.providerModel, true, []]]);
+      assert.equal(record.attempts[0]?.classification?.class, "availability");
+      assert.match(record.attempts[0]?.failure?.message ?? "", /opencode models.*exit code 1/);
+      assert.equal(record.unhonouredOptions, undefined);
+    } else {
+      assert.deepEqual(runs, [[first.providerModel, false, ["skills"]], [first.providerModel, false, []]]);
+      assert.equal(record.attempts.length, 1);
+      assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]), [["strip", ["skills"]]]);
+    }
+    await runtime.close();
+  }
+});
+
+test("a held opencode worker keeps provider isolation through extra context, retries and later turns", async () => {
+  const runs: boolean[] = [];
+  const { stream, exports } = session({ text: "Answered.", finish: "stop" });
+  let available = false;
+  const runtime = new EnsembleRuntime({
+    lean: true, defaultMaxAttempts: 2,
+    engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner: {
+      run: async ({ lean, onLeanContext }) => {
+        runs.push(lean === true);
+        if (!available) throw new LeanStartUnsupportedError("opencode", "cannot read the operator profile");
+        onLeanContext?.("managed instructions");
+        return { stdout: stream, stderr: "", exitCode: 0, signal: null, durationMs: 1 };
+      },
+      subagentSessions: async () => ({ sessions: [] }),
+      exportSession: async () => ({ status: "ok", stdout: exports[1]! }),
+      deleteSession: async () => null
+    } })])
+  });
+  const options = { engine: "opencode", model: testOpenCodeModels[0]!.key } as const;
+  const held = runtime.createWorkerSession(options);
+  try {
+    await assert.rejects(runtime.agent("one shot", options), SubstrateRefusedError);
+    available = true;
+    assert.equal(await held.send("first"), "Answered.");
+    assert.equal(runtime.lastAgentRecord()?.unhonouredOptions?.[0]?.reason, "managed instructions");
+    available = false;
+    assert.equal(await held.send("next"), null);
+    assert.equal(runtime.lastAgentRecord()?.attempts.length, 2);
+    available = true;
+    assert.equal(await held.send("last"), "Answered.");
+    assert.deepEqual(runs, [true, true, true, true, true]);
+  } finally {
+    await held.close();
     await runtime.close();
   }
 });

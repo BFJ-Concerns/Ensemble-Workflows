@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { EngineRegistry, OpenCodeEngineAdapter } from "../../src/engines.js";
+import { EnsembleRuntime } from "../../src/runtime.js";
+import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/opencode/models.js";
+import { ChainEngine } from "./chain-engine-fakes.js";
 import { SubstrateRefusedError } from "../../src/errors.js";
 import { openCodeCommandFailure, safeOpenCodeAccount } from "../../src/opencode-command-failure.js";
 import { OpenCodeCliRunner, OpenCodeEngineInvocation } from "../../src/opencode-engine.js";
@@ -89,18 +93,58 @@ test("a refused opencode strip says how the command it needed ended, and what of
   }
 });
 
-test("a lean opencode refusal tells a model that is not listed from a listing that failed", async () => {
-  const served = `serve*) exec "${process.execPath}" --input-type=module --eval 'import { createServer } from "node:http";
+const served = `serve*) exec "${process.execPath}" --input-type=module --eval 'import { createServer } from "node:http";
     const server = createServer((request, response) => response.end("{}"));
     server.listen(0, "127.0.0.1", () => console.log("listening on http://127.0.0.1:" + server.address().port));';;`;
-  const releases = [
-    ["1.19.6", `"debug config"|"own-debug config") echo '{}';;\n${served}`, "models"],
-    ["v2.6.7", `"debug agents"|"own-debug agents") echo '[{"id":"build","permissions":[]}]';;
+const leanReleases = [
+  ["1.19.6", `"debug config"|"own-debug config") echo '{}';;\n${served}`, "models"],
+  ["v2.6.7", `"debug agents"|"own-debug agents") echo '[{"id":"build","permissions":[]}]';;
 "api get"*) echo '[]';;
 "--print-logs api get"*) echo 'level=INFO message="cli starting"' >&2; echo '[]';;
 "own-api get"*) echo '[{"type":"document","info":{"policies":[{"action":"skill.use","resource":"*","effect":"deny"}]}}]';;`, "--standalone models"]
-  ] as const;
-  for (const [version, cases, shown] of releases) {
+] as const;
+
+for (const [version, cases] of leanReleases) {
+  test(`opencode ${version} leaves the attempt for a fallback when its lean profile cannot be used`, async () => {
+    await withOpenCode(version, `${cases}\nown-models) echo gateway/other;;`, async (runner, directory) => {
+      const roots = [["missing", "ENOENT"], ["opencode", "ENOTDIR"], [".", "cannot reach the registered model"]] as const;
+      const fallback = new ChainEngine("claude", roots.map(() => async () => ({
+        text: "safe answer", deltaText: "", durationMs: 1, firstDeltaMs: null, items: {}, tokenUsageEvents: []
+      })));
+      const runtime = new EnsembleRuntime({
+        lean: true, defaultMaxAttempts: 1, cwd: directory,
+        engines: new EngineRegistry([new OpenCodeEngineAdapter({ modelRegistry: testOpenCodeModelRegistry, runner }), fallback])
+      });
+      const saved = process.env.TMPDIR;
+      try {
+        for (const [root, reason] of roots) {
+          process.env.TMPDIR = path.join(directory, root);
+          const answer = await runtime.agent("answer", {
+            engine: "opencode", model: testOpenCodeModels[0]!.key, fallback: [{ engine: "claude", model: "haiku" }]
+          });
+          const [refusal, next] = runtime.lastAgentRecord()!.attempts;
+          assert.match(refusal?.failure?.message ?? "", new RegExp(reason));
+          assert.equal(refusal?.classification?.class, "availability");
+          assert.equal(refusal?.dispatched, false);
+          assert.equal(next?.target.engine, "claude");
+          assert.equal(answer, "safe answer");
+          if (root !== ".") {
+            await assert.rejects(runner.compactSession({
+              cwd: directory, providerModel, sessionId: "held", lean: true
+            }), (error) => error instanceof SubstrateRefusedError && error.message.includes(reason));
+          }
+        }
+      } finally {
+        if (saved === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = saved;
+        await runtime.close();
+      }
+    });
+  });
+}
+
+test("a lean opencode refusal tells a model that is not listed from a listing that failed", async () => {
+  for (const [version, cases, shown] of leanReleases) {
     for (const [behaviour, expected] of [
       ["echo gateway/other", /cannot reach the registered model "gateway\/proof": opencode does not list it there/],
       [`echo '${key}' >&2; exit 5`, new RegExp(`whether .+ reaches the registered model "gateway/proof" is not known.+\`opencode ${shown}\` failed with exit code 5`)]

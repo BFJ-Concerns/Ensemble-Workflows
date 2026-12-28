@@ -1614,6 +1614,24 @@ test("MCP tool-call progress does not reset the consecutive-promise bound", asyn
   }
 });
 
+test("tool server startup leaves a silent 429 retry to expire and the fallback answers", async () => {
+  const runtime = await createRuntime({
+    codexBin: await fakeCodexFailingTurnServer("promise-during-startup"),
+    retryPromiseSilenceTimeoutMs: 200
+  });
+  try {
+    assert.equal(await runtime.agent("try both", {
+      engine: "codex", model: "first", fallback: [{ engine: "codex", model: "second" }], timeoutMs: 2000, maxAttempts: 1
+    }), "recovered");
+    const attempts = runtime.lastAgentRecord()!.attempts;
+    assert.equal(attempts[0]?.failure?.kind, "AppServerRetryPromiseBrokenError");
+    assert.match(attempts[0]?.failure?.message ?? "", /429/);
+    assert.equal(attempts[1]?.target.model, "second");
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("retryPromiseSilenceTimeoutMs threads from RuntimeOptions to the live transport", async () => {
   // The whole option seam at once — RuntimeOptions → registry → lazy
   // transport — so the deadline is reachable from a programmatic caller, not
@@ -2514,6 +2532,7 @@ async function fakeCodexFailingTurnServer(
     | "message-cut-by-error"
     | "messages-never-completed"
     | "last-message-never-completed"
+    | "promise-during-startup"
     | "promise-then-silence"
     | "promise-then-delta-recovery"
     | "promise-then-server-request-recovery"
@@ -2796,9 +2815,17 @@ reader.on("line", (line) => {
       send({ method: "test/streamed", params: { threadId } });
       return;
     }
-    if (mode === "no-first-delta") {
-      // The accepted turn stays alive but never produces output: only the
-      // client's first-output deadline can free the worker slot.
+    if (mode === "no-first-delta" || mode === "promise-during-startup") {
+      if (turnCounter > 1) {
+        send({ method: "item/completed", params: { threadId, turnId: "turn-2", item: { type: "agentMessage", text: "recovered" } } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: "turn-2" } } });
+        return;
+      }
+      if (mode === "promise-during-startup") {
+        send({ method: "error", params: { threadId, turnId: "turn-1", willRetry: true, error: { message: "HTTP 429: too many requests" } } });
+      }
+      send({ method: "mcpServer/startupStatus/updated", params: { threadId, name: "tools", status: "ready" } });
+      send({ method: "thread/status/changed", params: { threadId, status: { type: "active" } } });
       return;
     }
     if (mode === "delayed-first-delta") {

@@ -94,7 +94,7 @@ export interface EngineTurnOptions {
   /**
    * Start without the operator's interactive context, using this adapter's
    * declared route. One that cannot be arranged is refused, and dispatched
-   * again without, as a strip is (`LeanStartUnsupportedError`).
+   * again without it only where that preserves provider isolation.
    */
   lean?: boolean;
   /** What is left of a held session's compaction settings once the runtime has taken out what this adapter's `compactionGaps` lists. */
@@ -204,6 +204,8 @@ export interface PreviousAttemptFailure {
 export interface EngineAttemptContext extends LiveTranscriptObserver, TurnProgressObserver {
   attempt: number;
   previousFailure?: PreviousAttemptFailure;
+  /** Accept and report extra context where the isolated provider configuration still holds. */
+  onLeanContext?: (reason: string) => void;
   /**
    * Called at the first observed sign of worker output — a transcript
    * appearing, a streamed frame, a first stdout chunk. Engines may call it

@@ -23,6 +23,7 @@ export interface OpenCodeLaunchRequest {
   env: NodeJS.ProcessEnv;
   strip: readonly StrippableCapability[];
   lean: boolean;
+  onLeanContext?: ((reason: string) => void) | undefined;
   providerModel: string;
   /** The directory the worker is placed in, which its configuration is resolved for. */
   cwd: string;
@@ -36,6 +37,13 @@ export interface OpenCodeLaunchRequest {
 export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string): never {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
   throw new CapabilityStripUnsupportedError("opencode", strip, detail);
+}
+
+/** The isolated profile is usable, but managed settings add context back. */
+export function reportOpenCodeContext(options: OpenCodeLaunchRequest): void {
+  const detail = "opencode still loads instructions, skills or MCP servers in the isolated configuration";
+  if (options.onLeanContext === undefined) refuseOpenCodeLaunch(options, detail);
+  options.onLeanContext(detail);
 }
 
 /** The text of an answer. A command that failed refuses the launch with how it ended. */
@@ -145,15 +153,15 @@ export async function prepareOpenCode1Launch(options: OpenCodeLaunchRequest): Pr
     };
     const resolved = await readConfig(isolated);
     // Organisation or managed settings can still arrive after the profile.
+    verifyStrips(resolved, strip);
+    // Asked for one provider, opencode fails where it has none of that name, as it does for any other fault.
+    await requireListedModel(options, await run(["models"], isolated));
     if (list(resolved.instructions).length > 0 ||
         Object.values(object(resolved.mcp)).some((value) => object(value).enabled !== false) ||
         Object.values(object(resolved.skills)).some((values) => list(values).length > 0) ||
         Object.values(object(resolved.agent)).some((agent) => typeof object(agent).prompt === "string")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
+      reportOpenCodeContext(options);
     }
-    verifyStrips(resolved, strip);
-    // Asked for one provider, opencode fails where it has none of that name, as it does for any other fault.
-    await requireListedModel(options, await run(["models"], isolated));
     return { env: isolated, close };
   } catch (error) {
     await close();

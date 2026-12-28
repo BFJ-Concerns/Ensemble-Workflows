@@ -83,6 +83,7 @@ interface OpenCodeWorkerOptions {
   timeoutMs?: number;
   strip?: readonly StrippableCapability[];
   lean?: boolean;
+  onLeanContext?: EngineAttemptContext["onLeanContext"];
   /** A held session's compaction settings. */
   compaction?: CompactionSettings;
   /** Aborting stops the command's containment (SIGTERM, escalating to SIGKILL). */
@@ -358,17 +359,20 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     const { cwd, providerModel } = options;
     // Run by hand, only a command under the worker's own environment meets the same configuration.
     const answer = (command: string[], asked: NodeJS.ProcessEnv) => this.#answer(command, cwd, options, asked, asked === env ? cwd : undefined);
-    const launch = await release.prepareLaunch({
-      env,
-      strip: options.strip ?? [],
-      lean: options.lean === true,
-      providerModel,
-      cwd,
-      run: answer,
-      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
-    });
-    if (compaction === undefined) return launch;
+    let profile: OpenCodeLaunchConfig | undefined;
     try {
+      const launch = await release.prepareLaunch({
+        env,
+        strip: options.strip ?? [],
+        lean: options.lean === true,
+        onLeanContext: options.onLeanContext,
+        providerModel,
+        cwd,
+        run: answer,
+        serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+      });
+      if (compaction === undefined) return launch;
+      profile = launch;
       const inquiry: OpenCodeInquiry = {
         providerModel, cwd, env: launch.env,
         run: (command) => answer(command, launch.env),
@@ -391,7 +395,12 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
         }
       };
     } catch (error) {
-      await launch.close?.().catch(() => undefined);
+      await profile?.close?.().catch(() => undefined);
+      // File creation, writes and links can fail even after the directory
+      // was made. Neither a run nor a compaction has been sent yet.
+      if (options.lean === true && error instanceof Error && "syscall" in error && "code" in error) {
+        throw new SubstrateRefusedError(`opencode could not prepare its isolated configuration: ${error.message}`, { cause: error });
+      }
       throw error;
     }
   }
@@ -774,7 +783,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       ...(focus === undefined ? {} : { focus }),
       ...(compaction === undefined ? {} : { compaction }),
       ...(strip === undefined ? {} : { strip }),
-      ...(lean === true ? { lean } : {}),
+      ...(lean === true ? { lean, onLeanContext: context.onLeanContext } : {}),
       ...(timeoutMs === undefined ? {} : { timeoutMs })
     });
     this.#noteUnappliedSettings(asked);
@@ -907,7 +916,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
       providerModel: this.#providerModel,
       ...(continued === null ? {} : { sessionId: continued }),
       ...(this.#options.strip === undefined ? {} : { strip: this.#options.strip }),
-      ...(this.#options.lean === true ? { lean: true } : {}),
+      ...(this.#options.lean === true ? { lean: true, onLeanContext: context.onLeanContext } : {}),
       ...(this.#options.compaction === undefined ? {} : { compaction: this.#options.compaction }),
       ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
       ...(this.#options.effort !== undefined ? { variant: this.#options.effort } : {}),

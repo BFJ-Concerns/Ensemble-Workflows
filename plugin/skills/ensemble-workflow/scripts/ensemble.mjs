@@ -28142,7 +28142,7 @@ ${standing}`;
         receivedAt: Date.now()
       });
       const requestParams = asJsonObject(parsed.params);
-      if (requestParams !== null) {
+      if (requestParams !== null && turnIdFromParams(requestParams) !== void 0) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== void 0) {
           this.#disarmRetryPromiseSilenceDeadline(turn);
@@ -28263,21 +28263,19 @@ ${standing}`;
       return;
     }
     const speaksForTurn = this.#correlatesWithTurn(turn, params);
-    if (speaksForTurn) {
+    if (speaksForTurn && isOutputBearingTurnFrame(method, turnId)) {
       this.#disarmRetryPromiseSilenceDeadline(turn);
-      if (isOutputBearingTurnFrame(method)) {
-        this.#disarmFirstOutputDeadline(turn);
-        this.#noteTurnFirstOutput(turn);
-        try {
-          turn.progress.onOutput?.();
-        } catch {
-        }
+      this.#disarmFirstOutputDeadline(turn);
+      this.#noteTurnFirstOutput(turn);
+      try {
+        turn.progress.onOutput?.();
+      } catch {
       }
     }
     if (speaksForTurn && isToolOrReasoningActivity(method, params)) {
       turn.whitespace.observeActivity();
     }
-    if (isTurnProgressNotification(method)) {
+    if (speaksForTurn && isTurnProgressNotification(method)) {
       turn.consecutiveRetryPromises = 0;
     }
     if (method === "turn/started") {
@@ -28406,9 +28404,8 @@ ${standing}`;
    * identity has already matched; a frame naming a different turn (a
    * straggler from an abandoned turn on a recycled thread) must neither
    * disarm the live turn's deadline, settle it, nor stamp its served model.
-   * Frames carrying no turn identity are thread-scoped and count: ephemeral
-   * threads run one turn, so the thread speaking is the turn's server
-   * speaking.
+   * Some turn events omit the id. The method still has to establish
+   * turn activity before a frame can disarm a deadline.
    *
    * A turn learns its id from the first correlated frame when the
    * `turn/start` response has not yet named it — except that an id this
@@ -28976,8 +28973,8 @@ function recordsPromptOf(turn, params) {
   const item = asJsonObject(params.item);
   return turn.promptId !== void 0 && itemTypeFromItem(item) === "userMessage" && item?.clientId === turn.promptId;
 }
-function isOutputBearingTurnFrame(method) {
-  return method !== "turn/started";
+function isOutputBearingTurnFrame(method, turnId) {
+  return method.startsWith("item/") || method === "turn/diff/updated" || method === "turn/plan/updated" || method === "turn/completed" || method === "error" || turnId !== void 0 && (method === "thread/tokenUsage/updated" || method === "model/rerouted");
 }
 function turnIdFromParams(params) {
   if (typeof params.turnId === "string") {
@@ -32014,6 +32011,11 @@ function refuseOpenCodeLaunch({ lean, strip }, detail) {
   if (lean) throw new LeanStartUnsupportedError("opencode", detail);
   throw new CapabilityStripUnsupportedError("opencode", strip, detail);
 }
+function reportOpenCodeContext(options) {
+  const detail = "opencode still loads instructions, skills or MCP servers in the isolated configuration";
+  if (options.onLeanContext === void 0) refuseOpenCodeLaunch(options, detail);
+  options.onLeanContext(detail);
+}
 function openCodeAnswerText(request, answer) {
   return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
 }
@@ -32095,11 +32097,11 @@ async function prepareOpenCode1Launch(options) {
       OPENCODE_PURE: "1"
     };
     const resolved = await readConfig(isolated);
-    if (list(resolved.instructions).length > 0 || Object.values(object(resolved.mcp)).some((value) => object(value).enabled !== false) || Object.values(object(resolved.skills)).some((values) => list(values).length > 0) || Object.values(object(resolved.agent)).some((agent) => typeof object(agent).prompt === "string")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
-    }
     verifyStrips(resolved, strip);
     await requireListedModel(options, await run(["models"], isolated));
+    if (list(resolved.instructions).length > 0 || Object.values(object(resolved.mcp)).some((value) => object(value).enabled !== false) || Object.values(object(resolved.skills)).some((values) => list(values).length > 0) || Object.values(object(resolved.agent)).some((agent) => typeof object(agent).prompt === "string")) {
+      reportOpenCodeContext(options);
+    }
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -32443,11 +32445,11 @@ async function prepareOpenCode2Launch(options) {
       readAgents(isolated),
       options.run(["--standalone", "models"], isolated)
     ]);
-    if (resolved.some((entry) => carriesContext(object(entry.info))) || resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
-      refuse("opencode still loads instructions, skills or MCP servers in the isolated configuration");
-    }
     verifyStrips2(isolatedAgents, strip);
     await requireListedModel(options, models, () => readPassedOver(cwd, (args) => options.run(args, env)));
+    if (resolved.some((entry) => carriesContext(object(entry.info))) || resolved.some((entry) => ruling(list(object(entry.info).policies), "skill.use") === "granted")) {
+      reportOpenCodeContext(options);
+    }
     return { env: isolated, close };
   } catch (error) {
     await close();
@@ -32677,17 +32679,20 @@ var OpenCodeCliRunner = class {
   async #launch(release, env, options, compaction) {
     const { cwd, providerModel } = options;
     const answer = (command, asked) => this.#answer(command, cwd, options, asked, asked === env ? cwd : void 0);
-    const launch = await release.prepareLaunch({
-      env,
-      strip: options.strip ?? [],
-      lean: options.lean === true,
-      providerModel,
-      cwd,
-      run: answer,
-      serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
-    });
-    if (compaction === void 0) return launch;
+    let profile;
     try {
+      const launch = await release.prepareLaunch({
+        env,
+        strip: options.strip ?? [],
+        lean: options.lean === true,
+        onLeanContext: options.onLeanContext,
+        providerModel,
+        cwd,
+        run: answer,
+        serve: (request, asked) => this.#withServer(release, cwd, options, asked, (ask) => ask(request))
+      });
+      if (compaction === void 0) return launch;
+      profile = launch;
       const inquiry = {
         providerModel,
         cwd,
@@ -32712,7 +32717,10 @@ var OpenCodeCliRunner = class {
         }
       };
     } catch (error) {
-      await launch.close?.().catch(() => void 0);
+      await profile?.close?.().catch(() => void 0);
+      if (options.lean === true && error instanceof Error && "syscall" in error && "code" in error) {
+        throw new SubstrateRefusedError(`opencode could not prepare its isolated configuration: ${error.message}`, { cause: error });
+      }
       throw error;
     }
   }
@@ -33066,7 +33074,7 @@ var OpenCodeEngineInvocation = class {
       ...focus === void 0 ? {} : { focus },
       ...compaction === void 0 ? {} : { compaction },
       ...strip === void 0 ? {} : { strip },
-      ...lean === true ? { lean } : {},
+      ...lean === true ? { lean, onLeanContext: context.onLeanContext } : {},
       ...timeoutMs === void 0 ? {} : { timeoutMs }
     });
     this.#noteUnappliedSettings(asked);
@@ -33201,7 +33209,7 @@ var OpenCodeEngineInvocation = class {
       providerModel: this.#providerModel,
       ...continued === null ? {} : { sessionId: continued },
       ...this.#options.strip === void 0 ? {} : { strip: this.#options.strip },
-      ...this.#options.lean === true ? { lean: true } : {},
+      ...this.#options.lean === true ? { lean: true, onLeanContext: context.onLeanContext } : {},
       ...this.#options.compaction === void 0 ? {} : { compaction: this.#options.compaction },
       ...this.#options.timeoutMs !== void 0 ? { timeoutMs: this.#options.timeoutMs } : {},
       ...this.#options.effort !== void 0 ? { variant: this.#options.effort } : {},
@@ -38131,6 +38139,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
       await this.#resourceGate.require(engine, cwd);
       result = await invocation.runAttempt({
         ...context,
+        onLeanContext: (reason) => {
+          if (!active || record === void 0 || !target.lean || record.lean?.route === "unsupported") return;
+          record.lean = { requested: true, route: "unsupported", detail: reason };
+          this.#noteUnhonoured(record, target, "lean", true, reason);
+          enqueue(() => this.#recordUnhonoured(record));
+        },
         onLiveEvidence: () => {
           if (active) context.onLiveEvidence?.();
         },
@@ -38885,7 +38899,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean?.route === "config",
+      lean: attempts.target.lean,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
@@ -38936,7 +38950,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean?.route === "config",
+      lean: attempts.target.lean,
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
@@ -39158,7 +39172,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       this.#withdraw(record, target, "strip", detail, [capability]);
     }
     const lean = resolveLeanStart(engine.leanStart);
-    if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    if (target.lean && engine.name !== "opencode" && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
     for (const control of ["atTokens", "prompt"]) {
       const gap = target.compaction?.[control] === void 0 ? null : compactionGap(engine.name, engine.compactionGaps, control);
       if (gap !== null) this.#withdraw(record, target, COMPACTION_OPTIONS[control], gap);
@@ -39177,8 +39191,17 @@ var EnsembleRuntime = class _EnsembleRuntime {
   }) {
     for (; ; ) {
       try {
+        if (target.lean && engine.name === "opencode") {
+          const lean = resolveLeanStart(engine.leanStart);
+          if (lean.route === "unsupported") throw new LeanStartUnsupportedError(engine.name, lean.detail);
+        }
         return await dispatch();
       } catch (error) {
+        if (target.lean && engine.name === "opencode" && error instanceof LeanStartUnsupportedError) {
+          const refusal2 = new SubstrateRefusedError(error.message, { cause: error });
+          markUndispatched(refusal2);
+          throw refusal2;
+        }
         if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
         await this.#recordUnhonoured(record);
         await renew();

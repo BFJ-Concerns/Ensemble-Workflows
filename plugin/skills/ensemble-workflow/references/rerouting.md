@@ -238,7 +238,8 @@ spends none of the call's attempts. A bad answer is retried on the same
 target and never moves the chain.
 
 - An entry on an engine that cannot honour the call's `strip` or `lean` runs
-  without it.
+  without it, except that a lean `opencode` entry refuses the dispatch if
+  it cannot run the model with the project's provider settings excluded.
 - A step to another engine is admitted again under that engine's
   concurrency cap and token budget, and a budget refusal there throws.
 - Codex entries share the run's one app-server. Once it has died, a later

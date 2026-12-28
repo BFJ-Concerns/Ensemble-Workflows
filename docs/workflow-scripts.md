@@ -151,7 +151,8 @@ call's own chain still takes precedence over `fallback: false` in defaults.
   lean settings on the next target. Each target is judged for itself, as the
   chain reaches it: an entry whose engine cannot honour the strip, the lean
   start or the effort runs [without it](#unsupported-options), and the targets
-  before and after it keep it where they can.
+  before and after it keep it where they can. An opencode entry that cannot
+  keep provider settings isolated for a lean call refuses the dispatch.
 - An entry with no `effort` takes the call's, held to the levels its own
   model serves.
 - An entry whose effort the [machine's bounds](configuration.md#effort) rule
@@ -708,7 +709,13 @@ agent that launched the run can decide whether to let it finish:
   [`unhonoured_options`](run-records.md#agent-records), which names the
   option, the target it was asked of and the reason.
 
-The same holds where support turns out to be missing only at dispatch or after it:
+An opencode worker asked to start lean must always exclude the project's
+provider settings. If the isolated configuration still loads extra context,
+Ensemble warns and records the unmet request. If the configuration cannot
+be prepared or cannot reach the model, the target refuses the dispatch
+(see [Lean workers](#lean-workers)).
+
+Otherwise the same holds where support turns out to be missing only at dispatch or after it:
 
 - a `strip` or `lean` the engine normally honours, but that Ensemble finds
   does not hold on this machine, because of an operator's own configuration
@@ -1054,19 +1061,23 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
 - **opencode** uses an isolated configuration with the resolved permissions,
   your own provider settings, the original data home and built-in tools.
   Providers and models defined in the project's own opencode configuration are
-  left out, so a checkout cannot send your credentials to an address it chose;
-  a worker whose model's provider only the project defines starts as an
-  ordinary one, project configuration included. The project's
+  left out, so a checkout cannot send your credentials to an address it chose.
+  This holds on retries, later turns and compactions. The project's
   permissions, and its limits on which providers may be used, still apply.
   It loads none of your external plugins and skips discovery of project
   configuration and instructions. At the opencode target's dispatch, Ensemble checks
   that the registered model is still listed and that the isolated
   configuration loads no instructions, skills or MCP servers. A provider
   supplied only by an external plugin may be unavailable to a lean worker.
-  Where any of these fails, the worker starts as an ordinary one
-  ([Unsupported options](#unsupported-options)), and the warning says which it
-  was. One that says the isolated
-  configuration cannot reach the registered model means that opencode listed
+  If managed settings add context back, the worker keeps its isolated
+  configuration and Ensemble [warns](#unsupported-options). If Ensemble cannot
+  prepare that configuration or confirm the model is listed, it reports why
+  and tries the next fallback. With no fallback and no worker yet started,
+  the call throws `SubstrateRefusedError`. Once a worker has run, the usual
+  attempt bound applies. An explicit ordinary launch still reads the project
+  configuration.
+  A refusal saying the isolated configuration cannot reach the registered
+  model means that opencode listed
   its models there and yours was not among them: only the project's
   configuration or an external plugin supplies its provider, definition or
   credential, or no opencode worker can reach it, because the provider no
@@ -1075,25 +1086,24 @@ call cannot lift a run-wide `--lean` by setting `lean: false`.
   opencode 1 stops at a configuration file it cannot parse. opencode 2 carries
   on without it, and without any provider in it, and says so only in its log.
   Ensemble reads that log where opencode 2 lacks a worker's model, so on both
-  releases the warning over a lean start, or the failed attempt of any other
+  releases the refusal of a lean start, or the failed attempt of any other
   worker, names the file. Correct the file. It is named whether or not it is the
   one that defines the model, so where only the project's configuration supplies
   the model, a lean start still cannot be arranged once the file is mended. A failed
-  attempt moves the call to its next fallback entry
+  attempt on an ordinary worker moves the call to its next fallback entry
   (`opencode.configuration-error`).
-  Where the command that shows opencode 2's log fails, the warning or failed
+  Where the command that shows opencode 2's log fails, the refusal or failed
   attempt instead says that whether opencode passed over a file is not known,
   and names the command and how it ended.
-  Where one of the opencode commands Ensemble asks failed, for a strip as for
-  a lean start, the warning names the command and its exit code, signal or
-  deadline. The ordinary worker that then runs can meet the same fault. The one
-  exception is that log: the warning is
-  then over the model opencode does not list.
+  When a configuration command fails, the lean refusal or strip warning
+  names the command and its exit code, signal or deadline. A worker running
+  without its strip can meet the same fault. If the command was the log
+  lookup, the refusal still concerns the missing model.
   Where the command's standard error begins with an opening known to
   hold nothing from your configuration, such as the file that is not valid
-  JSON, the warning shows that opening and does not mention any text after it.
+  JSON, Ensemble shows that opening and omits any text after it.
   Any other text there is withheld whole, since opencode can print a
-  configuration, keys included. The warning then says so, and names the
+  configuration, keys included. Ensemble then says so and names the
   directory to run the command in where that would meet the same configuration.
   The commands a lean worker runs see the `XDG_CONFIG_HOME` an ordinary
   worker's would, so `git`, `gh` and the like find your settings and sign-ins.
@@ -1979,7 +1989,9 @@ resets the count. opencode 1 says nothing while it retries, so neither bound
 applies to it: set `timeoutMs` where such a wait must end.
 
 The Codex app-server can report an error with `willRetry: true`, promising to
-retry the turn itself. Turn progress
+retry the turn itself. Thread activity such as a tool server finishing startup
+leaves both the retry deadline and the first output deadline in force. Output
+from the active turn, including a tool request, ends the wait. Turn progress
 (`turn/started`, a turn diff or plan update, or an `item/*` notification other
 than `item/mcpToolCall/progress`) resets the count of such promises. A sixth
 consecutive promise without progress ends the turn as a retryable failure,

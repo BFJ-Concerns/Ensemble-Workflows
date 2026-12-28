@@ -6166,13 +6166,13 @@ test("a held session whose first turn failed before a worker opened still record
 for (const fallback of [false, true]) {
   test(`a lean start or strip refused as ${fallback ? "a fallback entry's" : "the session's"} worker opened stays off the record's routes after a failed first turn`, async () => {
     const refusals = [
-      new LeanStartUnsupportedError("opencode", "no lean profile here"),
-      new CapabilityStripUnsupportedError("opencode", ["skills"], "the project allows skills"),
-      new SubstrateRefusedError("opencode did not start")
+      new LeanStartUnsupportedError("codex", "no lean profile here"),
+      new CapabilityStripUnsupportedError("codex", ["skills"], "the project allows skills"),
+      new SubstrateRefusedError("codex did not start")
     ];
     const opened: EngineTurnOptions[] = [];
     const engine: EngineAdapter = {
-      name: "opencode", concurrency: 1,
+      name: "codex", concurrency: 1,
       capabilities: { skills: { route: "config", detail: "denied" }, agents: { route: "config", detail: "denied" } },
       leanStart: { route: "config", detail: "isolated configuration" },
       schedule: async (task) => task(),
@@ -6192,7 +6192,7 @@ for (const fallback of [false, true]) {
     try {
       const session = runtime.createWorkerSession({
         lean: true, strip: ["skills", "agents"],
-        ...(fallback ? { engine: "claude", fallback: [{ engine: "opencode", model: "local/model" }] } : { engine: "opencode", model: "local/model" })
+        ...(fallback ? { engine: "claude", fallback: [{ engine: "codex", model: "local/model" }] } : { engine: "codex", model: "local/model" })
       });
       await session.send("one").catch(() => undefined);
       assert.equal(opened.length, 0, "no worker was opened");

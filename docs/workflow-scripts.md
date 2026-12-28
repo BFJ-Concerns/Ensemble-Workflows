@@ -1816,11 +1816,13 @@ export it had already read. If the deletion fails,
 that clears it.
 
 A worker held by `session()` keeps its session after an attempt that left a
-turn open, since the next turn continues it. Ensemble deletes that session
-when the worker closes, and only then: a background service that starts while
-the worker is idle can resume the open turn. If the deletion fails, stderr
-names the session and the command that clears it. A held worker whose every
-turn ended cleanly leaves its session archived, as a one-shot worker does.
+turn open, since the next turn continues it. Ensemble treats an opencode 2
+session as possibly active if the wait for an accepted compaction failed or
+the export after the request was unreadable. It deletes the session when the
+worker closes because a background service can resume an open turn. If the
+deletion fails, stderr names the session and the command that clears it.
+A held worker whose every turn ended cleanly leaves its session archived,
+as a one-shot worker does.
 
 Ensemble cannot do this when it is itself killed outright, by SIGKILL or a
 power cut. A worker whose own processes survive runs on to the end of its
@@ -2372,7 +2374,17 @@ await builder.close();
   fallback step they are judged again on the next one.
 
   `compact()` resolves `true` once the engine shows that it compacted the
-  conversation. It resolves `false` where the engine did not, and before the
+  conversation. On agy a checkpoint confirms the request even if the
+  follow-up fails. That failure remains in the attempt record. A checkpoint
+  found before submission belongs to the earlier turn.
+  If opencode's export after the request is unreadable, `compact()` returns
+  `false`, clears `contextTokens` and reports the unknown outcome on stderr.
+  The first readable export becomes the new baseline. Any completed summary
+  it shows for the first time counts once on the attempt that finds it.
+  Only the summary message's own spend counts. Anything it leaves unknown
+  stays unmeasured. A late summary cannot confirm a request opencode declined.
+
+  `compact()` also resolves `false` where the engine did not compact, and before the
   session's first turn. An engine can refuse, as opencode 2 does while there
   is little to summarise. A compaction runs as one of the session's turns:
   `send()` throws until it settles, it holds an engine slot, the spend the
@@ -2386,7 +2398,11 @@ await builder.close();
   The next request waits until Codex reports completion, a terminal error
   or a refusal to start. The run records any summary the worker completed
   in the meantime.
-  If either wait times out, the new request stays unsent.
+  If either wait times out, the new request stays unsent. On Claude the wait,
+  delivery and collection share the attempt's deadline. The last transcript
+  read on failure still counts towards context and compaction reporting.
+  A turn without a fresh measurement leaves its record's context empty, even
+  where the handle still has a measurement from a previous turn.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.
 
@@ -2446,9 +2462,10 @@ await builder.close();
   as an opencode run error, or, where opencode could not be started, as the
   engine being unavailable. The export passes through a file in the launcher's
   temporary directory (`TMPDIR`) whose name is removed before anything is
-  written to it. If what opencode printed of the session cannot be read as
-  JSON, the turn still runs, and its answer and usage come from the run's own
-  output stream.
+  written to it. If the opening export cannot be read as JSON or lacks
+  an identifiable list of messages, a send still runs. Its answer and usage
+  come from the run's own output stream. A compaction needs that list to
+  distinguish a new summary from an earlier one, so it stays unsent.
 - **Lifetime:** `await handle.close()` ends a session early, once any turn in
   flight has settled, and every session is closed when the run ends. A session cannot outlive its run or be reattached
   by a later run.

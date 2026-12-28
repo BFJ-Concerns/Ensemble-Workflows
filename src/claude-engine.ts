@@ -346,6 +346,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued: Submission[] = [];
 
+  #attemptDeadline = Infinity;
   #pollIntervalMs: number;
   #receiptTimeoutMs: number;
   #firstLifeTimeoutMs: number;
@@ -355,6 +356,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #handle: ClaudeSessionHandle | null = null;
   /** How many of the session's compactions have been reported. */
   #compactionsReported = 0;
+  #contextReportedAt = -1;
   /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
   #unprovenCompactionPrompt = false;
   /** The reading of that, which the turn it is made in settles after, so that its record can hold the answer. */
@@ -454,7 +456,14 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     };
   }
 
+  #checkDeadline(deadline = this.#attemptDeadline): void {
+    if (Date.now() < deadline) return;
+    const subject = this.#pendingCompaction === null ? "worker" : "the compaction";
+    throw new ClaudePollTimeoutError(`${subject} did not complete within ${this.#options.timeoutMs}ms`);
+  }
+
   #beginAttempt(): void {
+    this.#attemptDeadline = this.#multiTurn ? Date.now() + (this.#options.timeoutMs ?? Infinity) : Infinity;
     this.#reportedUsage = null;
     this.#usageAtSettlement = null;
     this.#waits = [];
@@ -571,8 +580,9 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       // Preflight has no collection window. Draining a pending turn does,
       // even if this turn's prompt is still unsent and the pending state
       // has been cleared before its delivery failure reaches this catch.
-      const evidence = error instanceof Error && fromIndex !== null
-        ? await this.#tryFailureEvidence(fromIndex, error) : null;
+      const evidenceFrom = fromIndex ?? this.#pendingCompaction;
+      const evidence = error instanceof Error && evidenceFrom !== null
+        ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError && evidence !== null && fromIndex !== null) {
         const completed = this.#collectAtShutdown(evidence, fromIndex);
         if (completed !== null) return completed;
@@ -653,6 +663,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    */
   async #foundGone(handle: ClaudeSessionHandle): Promise<boolean> {
     for (let misses = 1; ; misses += 1) {
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       if (this.#lost !== null) return true;
@@ -691,6 +702,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const before = await this.#readTranscript(handle, context);
       this.#reportUsage(handle, before.digest, context);
       mark = before.digest.rows.length;
+      this.#checkDeadline();
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === undefined ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
@@ -699,7 +711,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const result: EngineAttemptResult = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure! };
     } catch (error) {
-      const evidence = error instanceof Error && mark !== null ? await this.#tryFailureEvidence(mark, error) : null;
+      const evidenceFrom = mark ?? this.#pendingCompaction ?? (this.#pending === null ? null : this.#collectionMark);
+      const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError) {
         attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
         throw error;
@@ -718,11 +731,11 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   async #followCompaction(
     handle: ClaudeSessionHandle, mark: number, observers: AttemptObservers
   ): Promise<{ transcript: FollowedTranscript; notMade: string | null }> {
-    const deadline = Date.now() + (this.#options.timeoutMs ?? Infinity);
     let absences = 0;
     let restingPolls = 0;
     for (;;) {
       this.#assertOpen();
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       const transcript = await this.#readTranscript(handle, observers);
@@ -732,6 +745,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
         this.#pendingCompaction = null;
+        this.#checkDeadline();
         return { transcript, notMade: made ? null
           : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
@@ -740,7 +754,6 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
         throw new ClaudeWorkerLostError("worker left the roster before completing");
       }
-      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
       await this.#pollDelay();
     }
   }
@@ -887,6 +900,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       (openingCommand(submission.message) === null ? (closed: string) => closedPromptPreface(closed, submission.message) : undefined);
     const textFor = (closed: string | undefined) =>
       closed !== undefined && onInputClosed !== undefined ? onInputClosed(closed) : submission.message;
+    this.#checkDeadline();
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== undefined ? { onInputClosed } : {});
     // What the valve typed is what the receipt must show. Keep the account
     // after a refusal once Escape was sent, even if the roster still showed
@@ -1157,6 +1171,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     const dialog = this.#commandDialogWatch();
     for (;;) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       const receipt: SubmissionReceipt | CommandNotSkill =
         transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
@@ -1171,6 +1186,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       // the roster has just reported open is the command's, whether or not
       // it has yet been seen for the whole grace period, and however long
       // the poll took.
+      this.#checkDeadline();
       const expired = Date.now() >= deadline;
       if (command !== null && status !== null &&
         (dialog.held(status) || (expired && status.waitingFor === CLAUDE_COMMAND_DIALOG))) {
@@ -1350,7 +1366,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   ): Promise<FollowedTranscript> {
     // No timeoutMs → no poll deadline; wait indefinitely for the worker to settle.
     const startedAt = Date.now();
-    const deadline = startedAt + (this.#options.timeoutMs ?? Infinity);
+    const deadline = this.#multiTurn ? this.#attemptDeadline : startedAt + (this.#options.timeoutMs ?? Infinity);
     const firstLifeDeadline = startedAt + this.#firstLifeTimeoutMs;
     const whitespace = new WhitespaceStream(startedAt);
     let observedEntries = fromIndex;
@@ -1372,6 +1388,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
     for (;;) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       if (transcript !== null) {
         // First life establishes the worker even while its opening turn
@@ -1496,9 +1513,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
             throw new ClaudeCommandNotSkillError(commandNotSkillAccount(opening.what, openingCommandName, "interactive"));
           }
           await this.#pollDelay();
-          if (Date.now() >= deadline) {
-            throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-          }
+          this.#checkDeadline(deadline);
           continue;
         }
         // The request can settle while the roster poll is in flight. Read
@@ -1557,10 +1572,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
         settledPolls = 0;
       }
 
-      if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` +
-          (queued === undefined ? "" : `, and ${queued.what} was still queued behind its running turn`));
-      }
+      this.#checkDeadline(deadline);
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
   }
@@ -1592,7 +1604,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
 
   /** A poll gap that ends early — by rejecting — the moment close() aborts. */
   #pollDelay(maxMs = Infinity): Promise<void> {
-    return delay(Math.max(0, Math.min(this.#pollIntervalMs, maxMs)), AbortSignal.any([this.#abortController.signal, this.#lossController.signal]),
+    this.#checkDeadline();
+    return delay(Math.max(0, Math.min(this.#pollIntervalMs, maxMs, this.#attemptDeadline - Date.now())), AbortSignal.any([this.#abortController.signal, this.#lossController.signal]),
       () => this.#closed || this.#lost === null ? new EngineShutdownError("claude") : new ClaudeWorkerLostError(this.#lost.reason));
   }
 
@@ -1718,8 +1731,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(collectionMark: number, error?: Error): Promise<FailureEvidence | null> {
-    const fromIndex = this.#answerFrom(collectionMark);
+  async #tryFailureEvidence(collectionMark: number, observers: AttemptObservers, error: Error): Promise<FailureEvidence | null> {
     let handle: Pick<ClaudeSessionHandle, "sessionId"> | null = this.#handle;
     let transcript: FollowedTranscript | null;
     if (this.#handle === null) {
@@ -1730,9 +1742,22 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       handle = { sessionId: retained.sessionId };
       transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
-      transcript = await this.#tryReadTranscript(this.#handle);
+      transcript = await this.#tryReadTranscript(this.#handle, observers);
+      if (transcript !== null) this.#reportContext(this.#handle, transcript.digest, observers);
+    }
+    // Delivery itself can exhaust the deadline. The final read may be the
+    // first receipt, and text before the worker took the message is earlier work.
+    const pending = this.#queued[0] ?? this.#pending;
+    if (error instanceof ClaudePollTimeoutError && pending !== null) {
+      const receipt = transcript === null ? null : this.#receiptOf(transcript.digest.rows, pending);
+      if (receipt?.state === "verified") this.#receivedAt(pending, receipt.at);
+      else if (receipt?.state === "queued" || (receipt === null && this.#queued.length > 0)) {
+        if (!pending.resumes) this.#answerMark = NOT_YET_RECEIVED;
+        error.message += `, and ${pending.what} was still queued behind its running turn`;
+      }
     }
     if (handle === null || transcript === null) return null;
+    const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(transcript.digest);
     return {
       handle,
@@ -1793,18 +1818,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle: ClaudeSessionHandle, digest: TranscriptDigest, observers?: AttemptObservers): void {
-    const { contextTokens, compactions } = digest;
-    if (observers !== undefined) {
-      for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
-        this.#judgeCompactionPrompt(handle);
-        try { observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...(trigger === undefined ? {} : { trigger }) }); }
-        catch { /* Observability cannot fail a turn. */ }
-      }
-      this.#compactionsReported = compactions.length;
-    }
-    if (contextTokens !== null) {
-      try { observers?.onContext?.({ tokens: contextTokens, window: null }); } catch { /* Observability cannot fail a turn. */ }
-    }
+    if (observers !== undefined) this.#reportContext(handle, digest, observers);
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === undefined) {
@@ -1821,6 +1835,21 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       params: event.raw,
       receivedAt: Date.now()
     });
+  }
+
+  /** A poll or the final failure read can reveal the same rows. Publish each observation once. */
+  #reportContext(handle: ClaudeSessionHandle, digest: TranscriptDigest, observers: AttemptObservers): void {
+    const { contextTokens, contextRow, compactions } = digest;
+    for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
+      this.#judgeCompactionPrompt(handle);
+      try { observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...(trigger === undefined ? {} : { trigger }) }); }
+      catch { /* Observability cannot fail a turn. */ }
+    }
+    this.#compactionsReported = compactions.length;
+    if (contextTokens !== null && contextRow > this.#contextReportedAt) {
+      this.#contextReportedAt = contextRow;
+      try { observers.onContext?.({ tokens: contextTokens, window: null }); } catch { /* Observability cannot fail a turn. */ }
+    }
   }
 
   /**
@@ -1864,6 +1893,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#contextReportedAt = -1;
     this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     // A stopped session runs nothing, so nothing submitted to it is pending,

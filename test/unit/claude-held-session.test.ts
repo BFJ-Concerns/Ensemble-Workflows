@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 
 import { ClaudeCliControlPlane } from "../../src/claude-control-plane.js";
 import { ClaudeEngineAdapter, EngineRegistry } from "../../src/engines.js";
-import { wasUndispatched } from "../../src/errors.js";
+import { ClaudePollTimeoutError, wasUndispatched } from "../../src/errors.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import { heldBytes } from "../held-memory.js";
@@ -577,12 +577,19 @@ test("a held Claude session compacts when asked, to the focus it is given, and s
   });
 });
 
-test("a timed-out Claude compaction finishes before another command or message can reach the worker", async () => {
-  await heldForCompaction({ timeoutMs: 300 }, async ({ f, held, sessionEvents }) => {
+test("a timed-out Claude compaction finishes before another command or message can reach the worker", async (t) => {
+  await heldForCompaction({ timeoutMs: 10_000 }, async ({ f, held, sessionEvents }) => {
     assert.equal(await held.send("one"), "done");
     const poll = f.plane.poll.bind(f.plane);
+    const now = Date.now;
+    let elapsed = 0;
+    t.mock.method(Date, "now", () => now() + elapsed);
     let busy = false;
-    f.plane.poll = async (handle) => busy ? { present: true, status: "busy", state: "working" } : poll(handle);
+    f.plane.poll = async (handle) => {
+      if (!busy) return poll(handle);
+      elapsed += 10_000;
+      return { present: true, status: "busy", state: "working" };
+    };
     f.plane.rowsFor = async () => { busy = true; return []; };
     assert.equal(await held.compact("first"), false);
     assert.equal(await held.send("too soon"), null);
@@ -598,6 +605,62 @@ test("a timed-out Claude compaction finishes before another command or message c
     assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
     f.plane.rowsFor = undefined;
     assert.equal(await held.send("two"), "done");
+  });
+});
+
+for (const wait of [6_000, 10_000]) {
+  test(`waiting ${wait}ms for a previous Claude summary leaves only the remainder of the attempt for delivery`, async (t) => {
+    await heldForCompaction({ timeoutMs: 10_000 }, async ({ f, held, sessionEvents }) => {
+      assert.equal(await held.send("one"), "done");
+      const now = Date.now;
+      let elapsed = 0;
+      t.mock.method(Date, "now", () => now() + elapsed);
+      f.plane.rowsFor = async () => {
+        elapsed += 10_000;
+        return [];
+      };
+      assert.equal(await held.compact("first"), false);
+
+      // While the session is being checked, the earlier command finishes.
+      const poll = f.plane.poll.bind(f.plane);
+      f.plane.poll = async () => {
+        f.plane.poll = poll;
+        elapsed += wait;
+        const late = [...boundary("manual", 42_000), printed("stdout", "Compacted")];
+        await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+        return { present: true, status: "idle", state: "done" };
+      };
+      f.plane.rowsFor = async () => {
+        elapsed += 5_000;
+        return undefined;
+      };
+      assert.equal(await held.send("second"), null);
+      assert.equal(f.plane.steers, wait === 10_000 ? 2 : 3, "delivery starts only with time remaining");
+      assert.deepEqual(compactions(sessionEvents), [["requested", 42_000, null]]);
+    });
+  });
+}
+
+test("the final Claude failure read reports its summary and size once, and an unmetered reply inherits neither", async () => {
+  await heldForCompaction({}, async ({ f, held, records, sessionEvents }) => {
+    assert.equal(await held.send("one"), "done");
+    const poll = f.plane.poll.bind(f.plane);
+    f.plane.rowsFor = async (message) => {
+      f.plane.poll = async () => {
+        f.plane.poll = poll;
+        const late = [...boundary("auto", 90_000), reply("msg-2", "late", 12_000)];
+        await appendFile(await f.plane.transcriptPath(), late.map(row => JSON.stringify(row) + "\n").join(""));
+        throw new ClaudePollTimeoutError("deadline reached");
+      };
+      return [{ type: "user", message: { content: message } }];
+    };
+    assert.equal(await held.send("two"), null);
+    assert.equal(held.contextTokens, 12_000);
+    f.plane.rowsFor = undefined;
+    assert.equal(await held.send("three"), "done");
+    assert.equal(held.contextTokens, 12_000);
+    assert.deepEqual(records.map(record => record.context?.tokens ?? null), [null, 12_000, null]);
+    assert.deepEqual(compactions(sessionEvents), [["automatic", 90_000, null]]);
   });
 });
 

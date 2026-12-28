@@ -19,7 +19,7 @@ import type {
   EngineAdapter, EngineAttemptContext, EngineAttemptResult, EngineInvocation, EngineSessionObserver, EngineTurnOptions, EngineWorkerSession
 } from "../../src/engines.js";
 import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
-import type { EngineName, RuntimeEvent, RuntimeOptions, RuntimeTransport, TurnResult } from "../../src/types.js";
+import type { EngineName, RuntimeEvent, RuntimeTransport, TurnResult } from "../../src/types.js";
 
 type Step = (context: EngineAttemptContext) => Promise<EngineAttemptResult>;
 
@@ -85,7 +85,7 @@ const compacts = (tokensBefore: number | null, tokensAfter: number | null): Step
   return result();
 };
 
-function recordingRuntime(t: TestContext, engines: EngineAdapter[], options: Partial<RuntimeOptions> = {}): {
+function recordingRuntime(t: TestContext, engines: EngineAdapter[], options: Partial<ConstructorParameters<typeof EnsembleRuntime>[0]> = {}): {
   runtime: EnsembleRuntime; records: RuntimeAgentRecord[]; sessionEvents: SessionEventRecord[]; events: RuntimeEvent[];
 } {
   const records: RuntimeAgentRecord[] = [];
@@ -216,6 +216,44 @@ test("a compaction holds its engine's slot, and the session with it, until it en
   assert.equal(await compacting, true);
   await other;
   assert.equal(elsewhere, "elsewhere");
+});
+
+test("rejected overlaps leave close waiting for the active compaction and the worktree credited to the last answer", async (t) => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const tree = { path: process.cwd(), branch: "created", baseCommit: "base" };
+  const engine = new CompactingEngine("codex", [answer("one"), answer("two")], [async (context) => {
+    started.resolve();
+    await finish.promise;
+    return compacts(100, 12)(context);
+  }]);
+  const { runtime, records } = recordingRuntime(t, [engine], {
+    worktreeManager: {
+      create: async () => tree,
+      finish: async () => ({ ...tree, tipCommit: "tip", state: "committed", changed: true, removed: false })
+    }
+  });
+  const session = runtime.createWorkerSession({ engine: "codex", isolation: "worktree" });
+  await session.send("a");
+  await session.send("b");
+  const compacting = session.compact();
+  await started.promise;
+  let closed = false;
+  try {
+    await assert.rejects(session.send("overlap"), SessionBusyError);
+    await assert.rejects(session.compact(), SessionBusyError);
+    void session.close();
+    void session.close().then(() => { closed = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(closed, false);
+    assert.equal(runtime.worktrees.length, 0);
+  } finally {
+    finish.resolve();
+    await session.close();
+  }
+  assert.equal(await compacting, true);
+  assert.equal(runtime.worktrees[0]?.answeredBy?.agentId, 2);
+  assert.deepEqual(records.filter(({ worktrees }) => worktrees.length).map(({ worktrees }) => worktrees[0]?.answeredBy?.agentId ?? null), [1, 2, null]);
 });
 
 test("compact() is refused on a closed session and past the budget, and before the first turn there is nothing to compact", async (t) => {

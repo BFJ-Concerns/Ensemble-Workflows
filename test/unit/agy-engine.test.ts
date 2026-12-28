@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, openSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -23,7 +23,7 @@ import { taskFilePathOfLength } from "../../src/task-files.js";
 import { NoWorkerScopes } from "../../src/worker-scopes.js";
 import { transcriptText } from "../transcript-text.js";
 
-import type { RuntimeAgentRecord } from "../../src/run-record.js";
+import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
 import type { AgyStripWatcher, PreparedAgyStrip } from "../../src/agy-strip-preparation.js";
 import type { PreparedStrip } from "../../src/capability-stripping.js";
 import type { JsonObject, TokenUsageEvent } from "../../src/types.js";
@@ -2982,6 +2982,60 @@ test("a held agy session tells how full its context is, and is compacted bare an
   const received = steps.map((line) => JSON.parse(line) as { type: string; content: string }).filter(({ type }) => type === "USER_INPUT")
     .map(({ content }) => /<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>/.exec(content)![1]);
   assert.deepEqual([received[1], received[3]], ["/compact", "/compact the code word"], "agy takes a command only as a message of its own");
+});
+
+function recordSummaries(runtime: EnsembleRuntime): SessionEventRecord[] {
+  const summaries: SessionEventRecord[] = [];
+  runtime.setRunRecorder({
+    recordAttemptStart: async () => {}, recordAttemptEnd: async () => {}, recordAgent: async () => {},
+    recordSessionEvent: async (event: SessionEventRecord) => { if (event.event === "compacted") summaries.push(event); }
+  } as unknown as RunRecordWriter);
+  return summaries;
+}
+
+test("an agy checkpoint written between turns belongs to the earlier work, even if the next request is declined", async (t) => {
+  const declined = [notice("Rate limited."), UNMETERED];
+  const { runtime, dir } = await scriptedRuntime(t, {
+    record: { bound: 192_000 }, turns: [[holds(5_000), say("one")], [say("Too short.")], declined, [say("again")]]
+  });
+  const events = recordSummaries(runtime);
+  const session = runtime.createWorkerSession({ engine: "agy" });
+  await session.send("go");
+  const [id] = await readdir(path.join(dir, ".gemini", "antigravity-cli", "brain"));
+  const record = agyConversationRecordPath({ HOME: dir }, dir, id!);
+  const late = JSON.stringify({ type: "CHECKPOINT", content: "A summary." }) + "\n";
+  await appendFile(record, late);
+  assert.equal(await session.compact(), false);
+  assert.equal(session.contextTokens, 5_000);
+  await appendFile(record, late);
+  assert.equal(await session.compact(), false);
+  assert.equal(session.contextTokens, null);
+  assert.equal(await session.send("next"), "again");
+  assert.deepEqual(events.map(event => event.event === "compacted" && [event.trigger, event.tokensBefore, event.tokensAfter]),
+    [["automatic", null, 5_000], ["requested", 5_000, null]]);
+});
+
+test("agy replacing the conversation survives a failed follow-up, whose failure remains visible", async (t) => {
+  for (const [followUp, failure, left] of [
+    [[holds(9_000), { result: { stopReason: "max_tokens" } }], "agy-stop-reason", 9_000],
+    [[{ untilCancelled: true }], "TurnTimeoutError", null],
+    [[{ error: { code: -32603, message: "unavailable" } }], "agy-prompt-error", null],
+    [[{ exit: 1 }], "session-lost", null]
+  ] as const) {
+    const { runtime } = await scriptedRuntime(t, {
+      record: { bound: 192_000 }, turns: [[holds(60_000), say("one")], [holds(61_000), CHECKPOINT, ...followUp], [say("again")]]
+    });
+    const events = recordSummaries(runtime);
+    const session = runtime.createWorkerSession({ engine: "agy", timeoutMs: 500 });
+    await session.send("go");
+    assert.equal(await session.compact("the plan"), true, failure);
+    assert.equal(session.contextTokens, left);
+    assert.deepEqual(runtime.lastAgentRecord()!.attempts.map(attempt => attempt.failure?.kind), [failure]);
+    if (failure === "session-lost") assert.equal(session.lost, true);
+    else assert.equal(await session.send("next"), "again");
+    assert.deepEqual(events.map(event => event.event === "compacted" && [event.trigger, event.tokensBefore, event.tokensAfter]),
+      [["requested", 60_000, left]]);
+  }
 });
 
 test("an agy compaction its record does not show is not one, and the session goes on", async (t) => {

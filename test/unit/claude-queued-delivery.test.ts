@@ -164,6 +164,35 @@ test("a turn that runs out of time with its message still queued sends nothing m
   });
 });
 
+test("a follow-up queued as delivery times out cannot claim the previous answer", async t => {
+  let elapsed = 0;
+  const now = Date.now;
+  t.mock.method(Date, "now", () => now() + elapsed);
+  await withSession(async (session, message, index) => {
+    if (index === 0) {
+      session.onPoll = async () => {
+        elapsed += TURN_MS;
+        session.onPoll = async () => {};
+      };
+      return session.write(says("still working", "tool_use"));
+    }
+    await session.write(enqueued(message), says("the late answer to the first turn"));
+    elapsed += TURN_MS;
+  }, TURN_MS, async (session, plane) => {
+    assert.equal(failed(await session.beginTurn("first", {}).runAttempt({ attempt: 1 })).kind, "claude-poll-timeout");
+    const second = session.beginTurn("second", {});
+    const unanswered = await second.runAttempt({ attempt: 1 });
+    assert.equal(unanswered.text, "");
+    assert.equal(failed(unanswered).kind, "claude-poll-timeout");
+    assert.match(failed(unanswered).message ?? "", /still queued/);
+    await plane.write(...absorbed(plane.messages[1]!), says("the second answer"));
+    plane.status = IDLE;
+    const result = await second.runAttempt({ attempt: 2, previousFailure: unanswered.attemptFailure! });
+    assert.equal(result.text, "the second answer");
+    assert.equal(plane.messages.length, 2);
+  });
+});
+
 for (const [name, account, end] of [
   ["a session at rest never takes", /the session settled before the worker received it/, async (session: ScriptedSession) => { session.status = IDLE; }],
   ["Claude Code drops", /Claude Code dropped it from its queue before the worker received it/, async (session: ScriptedSession, message: string) => {

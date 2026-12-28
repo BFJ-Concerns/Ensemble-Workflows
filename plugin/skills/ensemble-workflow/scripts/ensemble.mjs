@@ -20927,14 +20927,14 @@ async function readAgyConversationRecord(record, judged, sent = null) {
   try {
     text = await readFile9(record, "utf8");
   } catch {
-    return { steps: judged, cut: null, received: false, modelMessage: null, compacted: false };
+    return { steps: judged, cut: null, received: false, modelMessage: null, checkpoints: 0 };
   }
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   const lines = complete.split("\n").filter((line) => line.trim().length > 0);
   let cut = null;
   let copies = 0;
   let modelMessage = null;
-  let compacted = false;
+  let checkpoints = 0;
   for (const [index, line] of lines.entries()) {
     if (index < judged && sent === null) continue;
     let step;
@@ -20945,7 +20945,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     }
     if (typeof step !== "object" || step === null) continue;
     const { type, content } = step;
-    if (type === "CHECKPOINT" && index >= judged) compacted = true;
+    if (type === "CHECKPOINT" && index >= judged) checkpoints += 1;
     if (typeof content !== "string") continue;
     if (type === "USER_INPUT" && sent !== null && wholeUserInput(content) === sent.text) copies += 1;
     if (index < judged) continue;
@@ -20954,7 +20954,7 @@ async function readAgyConversationRecord(record, judged, sent = null) {
     const found = cutOfUserInput(content);
     if (found !== null) cut = { ...found, record };
   }
-  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, compacted };
+  return { steps: Math.max(judged, lines.length), cut, received: sent !== null && copies >= sent.sends, modelMessage, checkpoints };
 }
 var AGENT_STARTED = /^Created At: .*\nCompleted At: .*\n(?:Created the following subagent:\s*\{\s*"conversationId":\s*|\{"status":"added",.*?"conversation_id":\s*)"([\w-]+)"/;
 var WORKFLOW_ENDED = /^(?:Workflow ".*" completed\.|Encountered error in tool execution: workflow execution failed)/m;
@@ -23375,6 +23375,7 @@ var TranscriptDigest = class {
   #model = null;
   #effort = null;
   #lastAssistantRow = -1;
+  #contextRow = -1;
   /** Rows before `letGoBefore` are taken as already let go (`letGo`). */
   constructor(entries = [], letGoBefore = 0) {
     this.#letGoBefore = letGoBefore;
@@ -23401,7 +23402,9 @@ var TranscriptDigest = class {
     this.#lastAssistantRow = at2;
     this.#model = resolvedModelSince([entry]) ?? this.#model;
     this.#effort = effortSince([entry]) ?? this.#effort;
+    const previous = this.#usage.latest;
     this.#usage.add(entry.message ?? {});
+    if (this.#usage.latest !== previous) this.#contextRow = at2;
   }
   /** Lets go of the rows before `row`, which no turn still to be judged reads. */
   letGo(row) {
@@ -23436,6 +23439,10 @@ var TranscriptDigest = class {
    */
   get contextTokens() {
     return this.#usage.latest?.totalTokens ?? null;
+  }
+  /** Which transcript row last measured the context, even when successive calls used the same number of tokens. */
+  get contextRow() {
+    return this.#contextRow;
   }
   /** The background tasks whose ending has not yet reached the model (`BackgroundTasks`). */
   get outstandingTasks() {
@@ -25822,6 +25829,7 @@ var ClaudeEngineInvocation = class {
   #nudgeTexts = /* @__PURE__ */ new Set();
   /** Submissions Claude Code is keeping until the running turn can take them in, oldest first. No answer is collected while one waits. */
   #queued = [];
+  #attemptDeadline = Infinity;
   #pollIntervalMs;
   #receiptTimeoutMs;
   #firstLifeTimeoutMs;
@@ -25830,6 +25838,7 @@ var ClaudeEngineInvocation = class {
   #handle = null;
   /** How many of the session's compactions have been reported. */
   #compactionsReported = 0;
+  #contextReportedAt = -1;
   /** The compaction prompt the session was dispatched with, until a compaction shows whether it is used. */
   #unprovenCompactionPrompt = false;
   /** The reading of that, which the turn it is made in settles after, so that its record can hold the answer. */
@@ -25917,7 +25926,13 @@ var ClaudeEngineInvocation = class {
       ...result.resolvedEffort === void 0 && this.#resolvedEffort !== null ? { resolvedEffort: this.#resolvedEffort } : {}
     };
   }
+  #checkDeadline(deadline = this.#attemptDeadline) {
+    if (Date.now() < deadline) return;
+    const subject = this.#pendingCompaction === null ? "worker" : "the compaction";
+    throw new ClaudePollTimeoutError(`${subject} did not complete within ${this.#options.timeoutMs}ms`);
+  }
   #beginAttempt() {
+    this.#attemptDeadline = this.#multiTurn ? Date.now() + (this.#options.timeoutMs ?? Infinity) : Infinity;
     this.#reportedUsage = null;
     this.#usageAtSettlement = null;
     this.#waits = [];
@@ -25998,7 +26013,8 @@ var ClaudeEngineInvocation = class {
           diagnostics: this.#handle.launchFailure.diagnostics
         });
       }
-      const evidence = error instanceof Error && fromIndex !== null ? await this.#tryFailureEvidence(fromIndex, error) : null;
+      const evidenceFrom = fromIndex ?? this.#pendingCompaction;
+      const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError && evidence !== null && fromIndex !== null) {
         const completed = this.#collectAtShutdown(evidence, fromIndex);
         if (completed !== null) return completed;
@@ -26062,6 +26078,7 @@ var ClaudeEngineInvocation = class {
    */
   async #foundGone(handle) {
     for (let misses = 1; ; misses += 1) {
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       if (this.#lost !== null) return true;
@@ -26097,6 +26114,7 @@ var ClaudeEngineInvocation = class {
       const before = await this.#readTranscript(handle, context);
       this.#reportUsage(handle, before.digest, context);
       mark = before.digest.rows.length;
+      this.#checkDeadline();
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === void 0 ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
@@ -26105,7 +26123,8 @@ var ClaudeEngineInvocation = class {
       const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
     } catch (error) {
-      const evidence = error instanceof Error && mark !== null ? await this.#tryFailureEvidence(mark, error) : null;
+      const evidenceFrom = mark ?? this.#pendingCompaction ?? (this.#pending === null ? null : this.#collectionMark);
+      const evidence = error instanceof Error && evidenceFrom !== null ? await this.#tryFailureEvidence(evidenceFrom, context, error) : null;
       if (error instanceof EngineShutdownError) {
         attachFailedTurnResult(error, this.#withObservedIdentity(failedTurnResult(error, evidence, this.#failureUsageEvent(evidence))));
         throw error;
@@ -26121,11 +26140,11 @@ var ClaudeEngineInvocation = class {
    * come to rest without a word of it. `notMade` says why nothing was.
    */
   async #followCompaction(handle, mark, observers) {
-    const deadline = Date.now() + (this.#options.timeoutMs ?? Infinity);
     let absences = 0;
     let restingPolls = 0;
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const status = await this.#controlPlane.poll(handle);
       this.#assertOpen();
       const transcript = await this.#readTranscript(handle, observers);
@@ -26135,6 +26154,7 @@ var ClaudeEngineInvocation = class {
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
         this.#pendingCompaction = null;
+        this.#checkDeadline();
         return { transcript, notMade: made ? null : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
       absences = status.present ? 0 : absences + 1;
@@ -26142,7 +26162,6 @@ var ClaudeEngineInvocation = class {
         this.#noteLost({ nativeSession: handle.sessionId, reason: CLAUDE_ROSTER_LOSS_REASON, observedAt: Date.now() });
         throw new ClaudeWorkerLostError("worker left the roster before completing");
       }
-      if (Date.now() >= deadline) throw new ClaudePollTimeoutError(`the compaction did not complete within ${this.#options.timeoutMs}ms`);
       await this.#pollDelay();
     }
   }
@@ -26269,6 +26288,7 @@ var ClaudeEngineInvocation = class {
     if (submission.carriesTurn) this.#collectFrom(submission.mark);
     const onInputClosed = submission.onInputClosed ?? (openingCommand(submission.message) === null ? (closed) => closedPromptPreface(closed, submission.message) : void 0);
     const textFor = (closed) => closed !== void 0 && onInputClosed !== void 0 ? onInputClosed(closed) : submission.message;
+    this.#checkDeadline();
     const outcome = await this.#controlPlane.steer(handle, textFor(submission.closedInput), onInputClosed !== void 0 ? { onInputClosed } : {});
     const closedInput = outcome.closedInput ?? submission.closedInput;
     if (!outcome.submitted) {
@@ -26500,6 +26520,7 @@ var ClaudeEngineInvocation = class {
     const dialog = this.#commandDialogWatch();
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       const receipt = transcript === null ? { state: "missing" } : this.#receiptOf(transcript.digest.rows, submission);
       let status = null;
@@ -26508,6 +26529,7 @@ var ClaudeEngineInvocation = class {
         const replaced = await this.#commandInReplacingSession(handle, status, command);
         if (replaced !== null) return { state: "command-not-skill", command, ran: replaced };
       }
+      this.#checkDeadline();
       const expired = Date.now() >= deadline;
       if (command !== null && status !== null && (dialog.held(status) || expired && status.waitingFor === CLAUDE_COMMAND_DIALOG)) {
         return { state: "command-not-skill", command, ran: "interactive" };
@@ -26666,7 +26688,7 @@ var ClaudeEngineInvocation = class {
    */
   async #runToCompletion(handle, fromIndex, observers, opening) {
     const startedAt = Date.now();
-    const deadline = startedAt + (this.#options.timeoutMs ?? Infinity);
+    const deadline = this.#multiTurn ? this.#attemptDeadline : startedAt + (this.#options.timeoutMs ?? Infinity);
     const firstLifeDeadline = startedAt + this.#firstLifeTimeoutMs;
     const whitespace = new WhitespaceStream(startedAt);
     let observedEntries = fromIndex;
@@ -26682,6 +26704,7 @@ var ClaudeEngineInvocation = class {
     const openingDialog = this.#commandDialogWatch();
     for (; ; ) {
       this.#assertOpen();
+      this.#checkDeadline();
       const transcript = await this.#tryReadTranscript(handle, observers);
       if (transcript !== null) {
         this.#nativeLifeObserved = true;
@@ -26782,9 +26805,7 @@ var ClaudeEngineInvocation = class {
             throw new ClaudeCommandNotSkillError(commandNotSkillAccount(opening.what, openingCommandName, "interactive"));
           }
           await this.#pollDelay();
-          if (Date.now() >= deadline) {
-            throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms`);
-          }
+          this.#checkDeadline(deadline);
           continue;
         }
         const canNudge = this.#nudges < this.#blockedRecoveryBound && await this.#controlPlane.tmuxAvailable();
@@ -26830,9 +26851,7 @@ var ClaudeEngineInvocation = class {
       } else {
         settledPolls = 0;
       }
-      if (Date.now() >= deadline) {
-        throw new ClaudePollTimeoutError(`worker did not complete within ${this.#options.timeoutMs}ms` + (queued === void 0 ? "" : `, and ${queued.what} was still queued behind its running turn`));
-      }
+      this.#checkDeadline(deadline);
       await this.#pollDelay(whitespaceDeadline - Date.now());
     }
   }
@@ -26860,8 +26879,9 @@ var ClaudeEngineInvocation = class {
   }
   /** A poll gap that ends early — by rejecting — the moment close() aborts. */
   #pollDelay(maxMs = Infinity) {
+    this.#checkDeadline();
     return delay2(
-      Math.max(0, Math.min(this.#pollIntervalMs, maxMs)),
+      Math.max(0, Math.min(this.#pollIntervalMs, maxMs, this.#attemptDeadline - Date.now())),
       AbortSignal.any([this.#abortController.signal, this.#lossController.signal]),
       () => this.#closed || this.#lost === null ? new EngineShutdownError("claude") : new ClaudeWorkerLostError(this.#lost.reason)
     );
@@ -26966,8 +26986,7 @@ var ClaudeEngineInvocation = class {
    * the failure, and the transcript itself. Best-effort — an unreadable or
    * absent transcript is `null`, and nothing here polls or retries.
    */
-  async #tryFailureEvidence(collectionMark, error) {
-    const fromIndex = this.#answerFrom(collectionMark);
+  async #tryFailureEvidence(collectionMark, observers, error) {
     let handle = this.#handle;
     let transcript;
     if (this.#handle === null) {
@@ -26976,9 +26995,20 @@ var ClaudeEngineInvocation = class {
       handle = { sessionId: retained.sessionId };
       transcript = { content: retained.content, digest: new TranscriptDigest(parseTranscriptText(retained.content)) };
     } else {
-      transcript = await this.#tryReadTranscript(this.#handle);
+      transcript = await this.#tryReadTranscript(this.#handle, observers);
+      if (transcript !== null) this.#reportContext(this.#handle, transcript.digest, observers);
+    }
+    const pending = this.#queued[0] ?? this.#pending;
+    if (error instanceof ClaudePollTimeoutError && pending !== null) {
+      const receipt = transcript === null ? null : this.#receiptOf(transcript.digest.rows, pending);
+      if (receipt?.state === "verified") this.#receivedAt(pending, receipt.at);
+      else if (receipt?.state === "queued" || receipt === null && this.#queued.length > 0) {
+        if (!pending.resumes) this.#answerMark = NOT_YET_RECEIVED;
+        error.message += `, and ${pending.what} was still queued behind its running turn`;
+      }
     }
     if (handle === null || transcript === null) return null;
+    const fromIndex = this.#answerFrom(collectionMark);
     const replies = this.#ownReplies(transcript.digest);
     return {
       handle,
@@ -27031,23 +27061,7 @@ var ClaudeEngineInvocation = class {
    * usage summarises — budget and archive read one arithmetic.
    */
   #reportUsage(handle, digest, observers) {
-    const { contextTokens, compactions } = digest;
-    if (observers !== void 0) {
-      for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
-        this.#judgeCompactionPrompt(handle);
-        try {
-          observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...trigger === void 0 ? {} : { trigger } });
-        } catch {
-        }
-      }
-      this.#compactionsReported = compactions.length;
-    }
-    if (contextTokens !== null) {
-      try {
-        observers?.onContext?.({ tokens: contextTokens, window: null });
-      } catch {
-      }
-    }
+    if (observers !== void 0) this.#reportContext(handle, digest, observers);
     const total = this.#unaccountedUsage(handle, digest);
     const last = subtractUsage(total, this.#reportedUsage);
     if (last.totalTokens === 0 && last.unreadable === void 0) {
@@ -27067,6 +27081,25 @@ var ClaudeEngineInvocation = class {
       params: event.raw,
       receivedAt: Date.now()
     });
+  }
+  /** A poll or the final failure read can reveal the same rows. Publish each observation once. */
+  #reportContext(handle, digest, observers) {
+    const { contextTokens, contextRow, compactions } = digest;
+    for (const { trigger, tokensBefore } of compactions.slice(this.#compactionsReported)) {
+      this.#judgeCompactionPrompt(handle);
+      try {
+        observers.onCompacted?.({ nativeSession: handle.sessionId, tokensBefore, tokensAfter: null, ...trigger === void 0 ? {} : { trigger } });
+      } catch {
+      }
+    }
+    this.#compactionsReported = compactions.length;
+    if (contextTokens !== null && contextRow > this.#contextReportedAt) {
+      this.#contextReportedAt = contextRow;
+      try {
+        observers.onContext?.({ tokens: contextTokens, window: null });
+      } catch {
+      }
+    }
   }
   /**
    * Finds out, at the session's first compaction, whether its prompt went
@@ -27103,6 +27136,7 @@ var ClaudeEngineInvocation = class {
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#contextReportedAt = -1;
     this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     this.#pending = null;
@@ -30544,6 +30578,8 @@ var AgyWorker = class _AgyWorker {
   #recordOf;
   /** How many of the record's steps earlier turns have judged. */
   #judgedSteps = 0;
+  /** Sizes reported on a request whose checkpoint might still arrive before the next turn. */
+  awaitingCheckpoint = null;
   /**
    * A turn that ended unjudged, so the record may hold steps past
    * `#judgedSteps` that are not the next turn's. It names the turn's
@@ -30716,12 +30752,31 @@ var AgyWorker = class _AgyWorker {
    * retry knows whether the message it would correct reached the worker
    * whole.
    */
-  async judgeUnjudged() {
-    if (this.#unjudged === null) return null;
-    const { message } = this.#unjudged;
+  async judgeUnjudged(context) {
+    if (this.#sends.size === 0) return null;
+    const earlier = this.#unjudged;
     this.#unjudged = null;
-    const { cut, received } = await this.judgeTurn(message);
-    return { cut, reached: received };
+    const { cut, received, checkpoints } = await this.judgeTurn(earlier?.message ?? null);
+    if (checkpoints > 0 && this.awaitingCheckpoint !== null) {
+      const { tokensBefore, after } = this.awaitingCheckpoint;
+      this.reportCheckpoint(context, tokensBefore, after, false);
+      this.reportAutomatic(context, checkpoints - 1);
+    } else {
+      this.reportAutomatic(context, checkpoints);
+    }
+    this.awaitingCheckpoint = null;
+    return earlier === null ? null : { cut, reached: received };
+  }
+  reportCheckpoint(context, tokensBefore, after, confirmsRequest) {
+    this.contextTokens = after?.tokens ?? null;
+    safely(() => context.onContext?.(after));
+    safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "requested", confirmsRequest, tokensBefore, tokensAfter: this.contextTokens }));
+  }
+  reportAutomatic(context, count) {
+    for (let remaining = count; remaining > 0; remaining--) {
+      const tokensAfter = remaining === 1 ? this.contextTokens : null;
+      safely(() => context.onCompacted?.({ nativeSession: this.session.id, trigger: "automatic", tokensBefore: null, tokensAfter }));
+    }
   }
   /** What agy's record shows of the turn that just ended, and of its message where `sent` names it. */
   async judgeTurn(sent) {
@@ -30750,12 +30805,11 @@ var AgyWorker = class _AgyWorker {
     this.guard?.sending(this.session.id);
     this.#sends.set(text, (this.#sends.get(text) ?? 0) + 1);
   }
-  /** Whether agy's record shows it compacted the conversation in the turn just judged, or in a step written since. */
-  async compacted(judged) {
+  /** Allow a checkpoint to reach the record after the reply. */
+  async checkpoints(judged) {
     const until = Date.now() + CHECKPOINT_MS;
     for (let reading = judged; ; reading = await this.judgeTurn(null)) {
-      if (reading.compacted) return true;
-      if (Date.now() >= until) return false;
+      if (reading.checkpoints > 0 || Date.now() >= until) return reading.checkpoints;
       await delay4(CHECKPOINT_POLL_MS);
     }
   }
@@ -30992,7 +31046,7 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
     promptCut: null,
     unprovenStrip: null,
     shown: worker.guard === null,
-    compacted: false,
+    checkpoints: 0,
     taskFile
   };
   let stopping = null;
@@ -31175,13 +31229,12 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
       answered: !compacting && ending.reply.stopReason === "end_turn" && turn.notice === null,
       metered: !compacting && turn.replies.some(({ usage: usage2 }) => usage2 !== null)
     });
-    turn.compacted = compacting && turnCompleted(turn) ? await worker.compacted(judged) : judged.compacted;
-    if (turn.compacted && !compacting) {
-      safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore: null, tokensAfter: worker.contextTokens }));
-    }
+    turn.checkpoints = compacting && turnCompleted(turn) ? await worker.checkpoints(judged) : judged.checkpoints;
+    if (!compacting) worker.reportAutomatic(context, turn.checkpoints);
   } else {
     turn.reached = holds2 ?? false;
-    worker.leaveUnjudged(holds2 === null ? message : null);
+    if (compacting) turn.checkpoints = (await worker.judgeTurn(message)).checkpoints;
+    else worker.leaveUnjudged(holds2 === null ? message : null);
     if (ending.kind === "notice") turn.notice = ending.notice;
   }
   if (turn.notice !== null) turn.loggedError = await worker.log.turnError();
@@ -31508,7 +31561,7 @@ var AgyWorkerSession = class {
         const worker = await this.#ensureWorker();
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
-        const left = await worker.judgeUnjudged();
+        const left = await worker.judgeUnjudged(context);
         if (left?.reached === true) {
           this.#opened = true;
           if (unproven) turnDelivered = true;
@@ -31548,7 +31601,7 @@ var AgyWorkerSession = class {
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         const worker = this.#worker;
-        if (worker !== null && (await worker.judgeUnjudged())?.reached === true) this.#opened = true;
+        if (worker !== null && (await worker.judgeUnjudged(context))?.reached === true) this.#opened = true;
         if (this.#lost !== null) return this.#lostResult();
         if (this.#closed) throw new EngineShutdownError("agy");
         if (worker === null || !this.#opened) return compactionNotMade("no message has reached the agy worker, so there is no conversation to compact");
@@ -31568,16 +31621,15 @@ var AgyWorkerSession = class {
             if (reports > 1) after = occupancy;
           }
         }, true);
-        if (ran.compacted) {
-          const measured = after;
-          worker.contextTokens = measured?.tokens ?? null;
-          safely(() => context.onContext?.(measured));
-          safely(() => context.onCompacted?.({ nativeSession: worker.session.id, tokensBefore, tokensAfter: worker.contextTokens }));
+        if (ran.checkpoints > 0) {
+          worker.reportCheckpoint(context, tokensBefore, after, true);
+          worker.reportAutomatic(context, ran.checkpoints - 1);
         } else {
+          worker.awaitingCheckpoint = { tokensBefore, after };
           worker.contextTokens = tokensBefore;
         }
         const result = await this.#settleRun(worker, ran, context, null);
-        if (ran.compacted || result.attemptFailure !== void 0) return result;
+        if (ran.checkpoints > 0 || result.attemptFailure !== void 0) return result;
         return { ...result, attemptFailure: compactionNotMade("agy ended the turn, and its record of the conversation shows no compaction").attemptFailure };
       })
     };
@@ -32532,7 +32584,7 @@ var OPENCODE_1 = {
   async compactSession(sessionId, providerModel, ask) {
     const { provider, model } = splitRoute(providerModel);
     const answer = await ask(`/session/${sessionId}/summarize`, { body: { providerID: provider, modelID: model } });
-    return "failure" in answer ? answer.failure : null;
+    return { prevented: "failure" in answer ? answer.failure : null };
   },
   prepareLaunch: prepareOpenCode1Launch
 };
@@ -32557,9 +32609,9 @@ var OPENCODE_2 = {
   arrangeCompaction: (env, compaction, { providerModel, cwd, run }, limits) => arrangeOpenCode2Compaction(env, providerModel, compaction, { limits, injected: () => readInjectedConfig(cwd, run) }),
   async compactSession(sessionId, _providerModel, ask) {
     const queued = await ask(`/api/session/${sessionId}/compact`, { body: {} });
-    if ("failure" in queued) return queued.failure;
+    if ("failure" in queued) return { prevented: queued.failure };
     const settled = await ask(`/api/experimental/session/${sessionId}/wait`, { body: {} });
-    return "failure" in settled ? settled.failure : null;
+    return "failure" in settled ? { prevented: settled.failure, turnLeftOpen: true } : { prevented: null };
   },
   apiArguments: (request) => ["--standalone", "api", "get", request],
   readPassedOver,
@@ -32587,6 +32639,7 @@ function replyCutShort(finish) {
 }
 
 // src/opencode-engine.ts
+var UNMEASURED_USAGE = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0, unreadable: 1 };
 var MAX_CONSECUTIVE_OPENCODE_RETRY_PROMISES = 10;
 var OPENCODE_COMMAND_TIMEOUT_MS = 3e4;
 var STOP_HOLD_MS = 1e4;
@@ -32744,7 +32797,7 @@ var OpenCodeCliRunner = class {
           cwd,
           options,
           launch.env,
-          async (ask) => ({ prevented: await release.compactSession(sessionId, providerModel, ask) }),
+          (ask) => release.compactSession(sessionId, providerModel, ask),
           { timeoutMs: options.timeoutMs }
         );
         const failure = "failure" in answered ? answered.failure : answered.prevented;
@@ -32754,7 +32807,7 @@ var OpenCodeCliRunner = class {
           deadlineExpired,
           durationMs: Date.now() - startedAt,
           // The session may still hold the request, or a summary cut short.
-          ...release.openTurns !== void 0 && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered) ? { turnLeftOpen: true } : {},
+          ...release.openTurns !== void 0 && failure !== null && (deadlineExpired || signal?.aborted === true || "failure" in answered || answered.turnLeftOpen === true) ? { turnLeftOpen: true } : {},
           ...await compactionOutcome(launch)
         };
       } finally {
@@ -32996,6 +33049,7 @@ var OpenCodeEngineInvocation = class {
   #onEvent;
   #reportedUsage = null;
   #usageEvents;
+  #recoveredUsage = [];
   #abortController = new AbortController();
   /** How much of `STOP_HOLD_MS` reading a stopped worker's subagents has used. */
   #stopHeldMs = 0;
@@ -33060,7 +33114,7 @@ var OpenCodeEngineInvocation = class {
       return compactionNotMade("no message has reached the opencode worker, so there is no conversation to compact");
     }
     this.#reportedUsage = null;
-    const before = await this.#sessionBefore(sessionId, onCommandStop);
+    const before = await this.#sessionBefore(sessionId, context, onCommandStop);
     if ("unsent" in before) return before.unsent;
     if (before.session === null) return compactionNotMade(`opencode's export of the session ${sessionId} could not be read, so a compaction of it would not be seen`);
     context.onIdentity?.({ resolvedModel: this.#providerModel, resolvedEffort: null });
@@ -33080,7 +33134,7 @@ var OpenCodeEngineInvocation = class {
     this.#noteUnappliedSettings(asked);
     if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
-    const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
+    const { session, diagnostic } = await this.#readSession(sessionId, context, onCommandStop);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
     const added = session === null ? null : exportSince(session, before.session);
     const usage2 = added === null ? { breakdown: null, cost: null } : usageFromExport(added, { breakdown: null, cost: null });
@@ -33090,7 +33144,7 @@ var OpenCodeEngineInvocation = class {
     }
     const exportEvent = added === null ? null : { type: "session/export", data: added };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null, focus !== void 0);
+    const { made, failure, unfinished } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null, focus !== void 0);
     const result = {
       text: "",
       resolvedModel: this.#providerModel,
@@ -33101,13 +33155,27 @@ var OpenCodeEngineInvocation = class {
       ...this.#attemptEvidence({ events: [], sessionId }, exportEvent, sessionId, usage2, { events: [] }, made),
       diagnostics: { opencode: { session_export: diagnostic } }
     };
-    if (made) return result;
+    if (made && (asked.failure === null || asked.turnLeftOpen)) return result;
+    const unknown = asked.compactionUnapplied?.focus === void 0 && (added === null || (asked.turnLeftOpen || unfinished) && failure === null);
+    if (unknown && this.#turn !== void 0) {
+      this.#turn.leftOpen(true);
+      this.#turn.occupancy.unreadCompaction = added === null;
+      this.#turn.occupancy.tokens = null;
+      context.onContext?.(null);
+    }
+    const uncertainty = "opencode's compaction outcome is unknown" + (added === null ? " because its session export could not be read" : "");
     if (asked.deadlineExpired) {
-      throw attachFailedTurnResult(new TurnTimeoutError(`opencode did not compact the session within ${timeoutMs}ms`, {
+      const message = unknown ? `${uncertainty} after ${timeoutMs}ms` : `opencode did not compact the session within ${timeoutMs}ms`;
+      throw attachFailedTurnResult(new TurnTimeoutError(message, {
         kind: "turn",
         timeoutMs: timeoutMs ?? 0,
-        threadId: sessionId
+        threadId: sessionId,
+        ...unknown ? { advice: uncertainty } : {}
       }), result);
+    }
+    if (unknown) {
+      const message = asked.failure === null ? uncertainty : `${uncertainty}: ${asked.failure}`;
+      return { ...result, attemptFailure: compactionNotMade(message).attemptFailure };
     }
     const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
     return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure };
@@ -33126,8 +33194,9 @@ var OpenCodeEngineInvocation = class {
    */
   #noteCompactions(added, context, outcome, occupied, focused = false) {
     const turn = this.#turn;
-    if (turn === void 0) return { made: false, failure: null };
+    if (turn === void 0) return { made: false, failure: null, unfinished: false };
     let made = false;
+    let unfinished = false;
     let failure = null;
     let tokens = occupied;
     for (const message of messagesOf(added)) {
@@ -33141,6 +33210,8 @@ var OpenCodeEngineInvocation = class {
         made = true;
         context.onCompacted?.({ nativeSession: turn.sessionId, tokensBefore: tokens, tokensAfter: null, ...summary.trigger });
         tokens = null;
+      } else {
+        unfinished = true;
       }
     }
     if (made) {
@@ -33152,7 +33223,7 @@ var OpenCodeEngineInvocation = class {
         if (focused) turn.compactionUnavailable("focus", reason);
       }
     }
-    return { made, failure };
+    return { made, failure, unfinished };
   }
   async #runAttempt(context, onCommandStop) {
     this.#reportedUsage = null;
@@ -33201,7 +33272,7 @@ var OpenCodeEngineInvocation = class {
     };
     const continued = this.#turn?.sessionId ?? null;
     const occupied = this.#turn?.occupancy.tokens ?? null;
-    const before = continued === null ? null : await this.#sessionBefore(continued, onCommandStop);
+    const before = continued === null ? null : await this.#sessionBefore(continued, context, onCommandStop);
     if (before !== null && "unsent" in before) return before.unsent;
     const run = await this.#runner.run({
       prompt: this.#message(before === null ? [] : before.session === null ? null : promptIds(before.session), context.previousFailure),
@@ -33292,7 +33363,7 @@ var OpenCodeEngineInvocation = class {
       if (!stopped) await this.#deleteOpenTurn(run, null, onCommandStop);
     } else {
       try {
-        ({ session: exportData, diagnostic: exportDiagnostic } = await this.#readSession(parsedRun.sessionId, onCommandStop));
+        ({ session: exportData, diagnostic: exportDiagnostic } = await this.#readSession(parsedRun.sessionId, context, onCommandStop));
         if (exportData !== null && before !== null) {
           if (before.session === null) {
             exportData = null;
@@ -33399,7 +33470,7 @@ var OpenCodeEngineInvocation = class {
       }
     };
   }
-  async #readSession(sessionId, onCommandStop) {
+  async #readSession(sessionId, context, onCommandStop) {
     const read = await this.#runner.exportSession(sessionId, this.#cwd, this.#abortController.signal, onCommandStop);
     if (read.status === "command-failed") {
       return {
@@ -33409,7 +33480,33 @@ var OpenCodeEngineInvocation = class {
       };
     }
     const parsed = parseExport(read.stdout);
-    return parsed.ok ? { session: parsed.data, diagnostic: { status: "available" } } : { session: null, diagnostic: { status: "parse-failed", error: parsed.error } };
+    if (!parsed.ok) return { session: null, diagnostic: { status: "parse-failed", error: parsed.error } };
+    if (this.#turn !== void 0) {
+      if (!identifiesMessages(parsed.data.messages)) {
+        return { session: null, diagnostic: { status: "unusable", error: "the session export did not identify its messages" } };
+      }
+      this.#observeSummaries(sessionId, parsed.data, context, this.#turn.occupancy);
+    }
+    return { session: parsed.data, diagnostic: { status: "available" } };
+  }
+  /** The first readable export after a gap starts afresh. Only the summary itself can tell us its spend. */
+  #observeSummaries(sessionId, session, context, occupancy) {
+    const recovering = occupancy.unreadCompaction;
+    occupancy.unreadCompaction = false;
+    for (const message of messagesOf(session)) {
+      const fields = messageFields(message);
+      const summary = compactionOf(fields);
+      if (summary === null || occupancy.seenSummaries.has(fields.id)) continue;
+      occupancy.seenSummaries.add(fields.id);
+      if (!recovering || !summary.made || summary.error !== null) continue;
+      context.onCompacted?.({ nativeSession: sessionId, trigger: "requested", ...summary.trigger, tokensBefore: null, tokensAfter: null });
+      if (occupancy.tokens !== null) context.onContext?.({ tokens: occupancy.tokens, window: null });
+      const usage2 = aggregateOpenCodeUsage([fields.tokens]) ?? UNMEASURED_USAGE;
+      const event = this.#makeUsageEvent(sessionId, usage2, usage2, numberValue(fields.cost));
+      this.#recoveredUsage.push(event);
+      this.#announceUsage(event);
+      context.onUsage?.(event);
+    }
   }
   /**
    * The held worker's session as it stands before a run continues it: what the
@@ -33419,8 +33516,8 @@ var OpenCodeEngineInvocation = class {
    * that it has the session. `session` is null where it did, and what it
    * printed of it cannot be read.
    */
-  async #sessionBefore(sessionId, onCommandStop) {
-    const { session, diagnostic, refusal: refusal2 } = await this.#readSession(sessionId, onCommandStop);
+  async #sessionBefore(sessionId, context, onCommandStop) {
+    const { session, diagnostic, refusal: refusal2 } = await this.#readSession(sessionId, context, onCommandStop);
     if (this.#abortController.signal.aborted) {
       const cancelled = new EngineShutdownError("opencode");
       markUndispatched(cancelled);
@@ -33579,10 +33676,13 @@ var OpenCodeEngineInvocation = class {
     onCommandStop({ outcome: { kind: "unconfirmed", reason }, attemptAccount: { owner, reason } });
   }
   #attemptEvidence(parsedRun, exportEvent, sessionId, usage2, subagents, turnCompleted2) {
-    const usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
+    let usageEvent = usage2.breakdown === null ? null : this.#usageEvent(sessionId, usage2.breakdown, usage2.breakdown, usage2.cost);
+    if (usageEvent === null && exportEvent === null && this.#recoveredUsage.length > 0) {
+      usageEvent = this.#makeUsageEvent(sessionId, UNMEASURED_USAGE, UNMEASURED_USAGE, null);
+    }
     const events = exportEvent === null ? parsedRun.events : [...parsedRun.events, exportEvent];
     return {
-      tokenUsageEvents: [...usageEvent === null ? [] : [usageEvent], ...subagents.events],
+      tokenUsageEvents: [...this.#recoveredUsage, ...usageEvent === null ? [] : [usageEvent], ...subagents.events],
       transcripts: events.length === 0 ? [] : [{
         filename: OPENCODE_TRANSCRIPT.filename,
         format: "jsonl",
@@ -33630,9 +33730,9 @@ var OpenCodeEngineInvocation = class {
     });
   }
   #usageEvent(sessionId, last, total, cost, subagent) {
-    if (total.totalTokens === 0) {
-      return null;
-    }
+    return total.totalTokens === 0 ? null : this.#makeUsageEvent(sessionId, last, total, cost, subagent);
+  }
+  #makeUsageEvent(sessionId, last, total, cost, subagent) {
     this.#usageEvents.made += 1;
     const turnId = `${sessionId}:opencode-${this.#usageEvents.made}`;
     const event = {
@@ -33726,6 +33826,17 @@ function messageFields(message) {
 }
 function messagesOf(exportData) {
   return Array.isArray(exportData?.messages) ? exportData.messages.filter(isRecord2) : [];
+}
+function identifiesMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  const seen = /* @__PURE__ */ new Set();
+  for (const message of messages) {
+    if (!isRecord2(message)) return false;
+    const { id } = messageFields(message);
+    if (typeof id !== "string" || id.trim() === "" || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
 }
 function promptIds(session) {
   return messagesOf(session).map(messageFields).flatMap(({ role, type, id }) => (role ?? type) === "user" && typeof id === "string" ? [id] : []);
@@ -34159,7 +34270,7 @@ var OpenCodeWorkerSession = class {
     lost: null,
     subagents: /* @__PURE__ */ new Map(),
     usageEvents: { made: 0 },
-    occupancy: { tokens: null }
+    occupancy: { tokens: null, seenSummaries: /* @__PURE__ */ new Set() }
   };
   /** Options still in force for subsequent launches on this session. */
   #options;
@@ -37218,7 +37329,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
       context: null,
       contextWindow: null
     };
-    const settling = (pending) => {
+    const settling = (start) => {
+      try {
+        this.#assertSessionFree(state);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const pending = start();
       state.pendingTurn = pending;
       void pending.catch(() => void 0).finally(() => {
         if (state.pendingTurn === pending) {
@@ -37227,12 +37344,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
       });
       return pending;
     };
+    let closing;
     const session = new WorkerSession({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
-      compact: (focus) => settling(this.#compactSession(state, focus)),
-      close: () => this.#closeWorkerSession(state)
+      sendTurn: (prompt, turn) => settling(() => this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(() => this.#compactSession(state, focus)),
+      close: () => closing ??= this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
@@ -37250,7 +37368,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   async #runSessionTurn(state, prompt, turn) {
-    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== void 0) {
@@ -37273,7 +37390,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
    * the first left, and the script can ask again.
    */
   async #compactSession(state, focus) {
-    this.#assertSessionFree(state);
     assertValidCompactionFocus(focus);
     if (state.engineSession === null) return false;
     const { engine } = state;
@@ -37283,6 +37399,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       await this.#noteCompactionUnavailable(state, "request", refusal2);
       return false;
     }
+    let confirmed = false;
     const unfocused = focus === void 0 ? null : gap("focus");
     const { record } = await this.#dispatchOnSession(state, {
       prompt: focus ?? "",
@@ -37290,10 +37407,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
       maxAttempts: 1,
       run: async (agentRecord, target, targetEngine, ledger) => {
         if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
-        return this.#runCompaction(state, unfocused === null ? focus : void 0, agentRecord, target, targetEngine, ledger);
+        return this.#runCompaction(state, unfocused === null ? focus : void 0, agentRecord, target, targetEngine, ledger, () => {
+          confirmed = true;
+        });
       }
     });
-    return record.status === "complete";
+    return confirmed || record.status === "complete";
   }
   async #dispatchOnSession(state, dispatch) {
     const options = state.options;
@@ -37515,7 +37634,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     return opened.session;
   }
   /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
-  async #runCompaction(state, focus, agentRecord, target, engine, ledger) {
+  async #runCompaction(state, focus, agentRecord, target, engine, ledger, confirm) {
     const { engineSession, placement, options } = state;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
@@ -37539,7 +37658,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
           agentRecord,
           engine,
           target,
-          () => invocation.runAttempt(this.#observingSession(state, context, "requested")),
+          () => invocation.runAttempt(this.#observingSession(state, context, confirm)),
           relaxing(engineSession, target)
         )
       }, {
@@ -37564,7 +37683,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
   }
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
-  #observingSession(state, context, awaited = "automatic") {
+  #observingSession(state, context, confirm) {
     const session = state.engineSession;
     const occupy = (occupancy) => {
       state.context = occupancy;
@@ -37576,8 +37695,9 @@ var EnsembleRuntime = class _EnsembleRuntime {
       onContext: (occupancy) => {
         if (state.engineSession === session) occupy(occupancy);
       },
-      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = confirm === void 0 ? "automatic" : "requested", confirmsRequest }) => {
         if (state.engineSession !== session) return;
+        if (confirmsRequest === true) confirm?.();
         occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
         void this.#recordSessionEventSafely({
           ...this.#sessionEventOf(state),
@@ -38621,12 +38741,12 @@ var EnsembleRuntime = class _EnsembleRuntime {
   /** Each turn's record says whether the worktree holds that turn's answer, and the run's list names the latest turn that answered. */
   async #publishSessionWorktree(state, { openedFor }, finished) {
     const madeBy = worktreeMaker(openedFor);
-    const answerOf = (record) => record.answeredBy === null ? null : lastWorktreeAttempt(record);
-    const latest = state.records.findLast((record) => record.answeredBy !== null);
-    const worktree = { ...finished, madeBy, answeredBy: latest === void 0 ? null : answerOf(latest) };
+    const answered = (record) => record.session?.compaction === void 0 && record.answeredBy !== null;
+    const latest = state.records.findLast(answered);
+    const worktree = { ...finished, madeBy, answeredBy: latest === void 0 ? null : lastWorktreeAttempt(latest) };
     this.worktrees.push(worktree);
     for (const record of state.records) {
-      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answerOf(record) });
+      this.#setWorktreeRecord(record, { ...worktree, answeredBy: answered(record) ? lastWorktreeAttempt(record) : null });
       await this.#recordAgentSafely(record);
     }
     return worktree;

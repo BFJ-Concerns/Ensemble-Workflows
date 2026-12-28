@@ -246,7 +246,9 @@ test("an opencode 1 worker keeps a configuration that parses only once its refer
       const compact = (focus?: string) => runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel, compaction, ...(focus === undefined ? {} : { focus }) });
       const bare = await compact();
       assert.deepEqual([bare.failure, Object.keys(bare.compactionUnapplied ?? {})], [null, ["prompt"]]);
-      assert.match((await compact("the plan")).failure ?? "", /focus could not be given.*OPENCODE_CONFIG_CONTENT/);
+      const focused = await compact("the plan");
+      assert.match(focused.failure ?? "", /focus could not be given.*OPENCODE_CONFIG_CONTENT/);
+      assert.deepEqual(Object.keys(focused.compactionUnapplied ?? {}).sort(), ["focus", "prompt"]);
     });
   });
 });

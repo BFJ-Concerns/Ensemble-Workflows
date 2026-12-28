@@ -25757,6 +25757,8 @@ var ClaudeEngineInvocation = class {
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending = null;
+  /** A submitted /compact can outlive the attempt that typed it. */
+  #pendingCompaction = null;
   /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
@@ -25890,6 +25892,7 @@ var ClaudeEngineInvocation = class {
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
         if (await this.#foundGone(this.#handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(this.#handle, this.#pendingCompaction, context);
       }
       const previousFailure = context.previousFailure;
       if (this.#refused !== null && this.#handle !== null) {
@@ -26042,6 +26045,7 @@ var ClaudeEngineInvocation = class {
     try {
       if (this.#pending === null) {
         if (await this.#foundGone(handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(handle, this.#pendingCompaction, context);
       } else {
         this.#pending = { ...this.#pending, answersTurn: false };
         await this.#accountForPending(handle, this.#pending, context).catch((error) => {
@@ -26056,6 +26060,7 @@ var ClaudeEngineInvocation = class {
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === void 0 ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
+      this.#pendingCompaction = mark;
       const { transcript, notMade } = await this.#followCompaction(handle, mark, context);
       const result = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure };
@@ -26089,6 +26094,7 @@ var ClaudeEngineInvocation = class {
       const printed = commandOutput(transcript.digest.rows, mark);
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
+        this.#pendingCompaction = null;
         return { transcript, notMade: made ? null : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
       absences = status.present ? 0 : absences + 1;
@@ -27057,6 +27063,7 @@ var ClaudeEngineInvocation = class {
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     this.#pending = null;
     this.#refused = null;
@@ -27490,6 +27497,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #threadUsage = /* @__PURE__ */ new Map();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = /* @__PURE__ */ new Set();
+  /** Timed-out compactions still occupying their threads. */
+  #pendingCompactions = /* @__PURE__ */ new Map();
   /**
    * Each thread's turns given up while their `turn/start` was unanswered.
    * Codex may be running one, under an id nothing has said yet, so until a
@@ -27899,6 +27908,22 @@ ${standing}`;
     }
     state.promise.catch(() => void 0);
     try {
+      const pending = this.#pendingCompactions.get(threadId);
+      if (pending !== void 0) {
+        state.start = "waiting";
+        try {
+          await Promise.race([state.promise, new Promise((resolve) => {
+            pending.resume = resolve;
+          })]);
+        } finally {
+          delete pending.resume;
+        }
+        if (this.#turns.get(threadId) !== state) return await state.promise;
+        state.start = "unanswered";
+      }
+      if (method === "thread/compact/start") {
+        state.compaction = { turnId: void 0, tokensBeforeCompaction: null, onCompacted: options.onCompacted };
+      }
       const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -28135,6 +28160,25 @@ ${standing}`;
     if (typeof threadId !== "string") {
       return;
     }
+    const pending = this.#pendingCompactions.get(threadId);
+    if (pending !== void 0) {
+      const ended = method === "turn/completed" || isSystemErrorStatus(method, params) || method === "error" && params.willRetry !== true;
+      const id = turnIdFromParams(params);
+      if (id !== void 0) {
+        if (pending.turnId === void 0 && !this.#settledTurnIds.has(id)) {
+          pending.turnId = id;
+          this.#rememberSettledTurn(id);
+          if (!ended) this.#interruptTurn(threadId, id);
+        }
+        if (pending.turnId !== id) return;
+      }
+      if (ended) this.#releaseCompaction(threadId, pending);
+      else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
+        if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+        if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
+      }
+      return;
+    }
     this.#appendTranscript(threadId, {
       direction: "server",
       method,
@@ -28166,7 +28210,7 @@ ${standing}`;
     return total.unreadable !== void 0 || total.totalTokens !== (before?.total ?? 0);
   }
   #applyToTurn(threadId, turn, frame) {
-    if (turn.start === "refused") return;
+    if (turn.start === "waiting" || turn.start === "refused") return;
     const { method, params, receivedAt: now } = frame;
     const turnId = turnIdFromParams(params);
     if (turn.turnId === void 0 && turnId !== void 0 && recordsPromptOf(turn, params)) {
@@ -28246,15 +28290,7 @@ ${standing}`;
         }
       }
       if (itemType === "contextCompaction") {
-        const compaction = {
-          nativeSession: threadId,
-          tokensBefore: turn.tokensBeforeCompaction,
-          tokensAfter: this.#threadUsage.get(threadId)?.context?.tokens ?? null
-        };
-        try {
-          turn.progress.onCompacted?.(compaction);
-        } catch {
-        }
+        this.#reportCompaction(threadId, turn.tokensBeforeCompaction, turn.progress.onCompacted);
       }
       if (recordsPromptOf(turn, params)) {
         try {
@@ -28282,11 +28318,8 @@ ${standing}`;
       }
       return;
     }
-    if (method === "thread/status/changed") {
-      const status = asJsonObject(params.status);
-      if (status?.type === "systemError") {
-        this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
-      }
+    if (isSystemErrorStatus(method, params)) {
+      if (speaksForTurn) this.#armSystemErrorDiagnosticGrace(threadId, turn, method, params);
       return;
     }
     if (method === "turn/completed") {
@@ -28327,7 +28360,7 @@ ${standing}`;
         this.#armRetryPromiseSilenceDeadline(threadId, turn, params);
         return;
       }
-      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params));
+      void this.#rejectTurn(threadId, turn, appServerErrorFromNotification(params), { over: turn.compaction !== void 0 });
     }
   }
   /**
@@ -28413,12 +28446,32 @@ ${standing}`;
       if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
       return;
     }
+    if (turn.compaction !== void 0 && this.#pendingCompactions.get(threadId) === turn.compaction) {
+      if (turn.start === "refused") this.#releaseCompaction(threadId, turn.compaction);
+      else if (turnId !== void 0 && turn.compaction.turnId === void 0) {
+        turn.compaction.turnId = turnId;
+        this.#stopGivenUpTurn(threadId, turnId);
+      }
+      return;
+    }
     const unnamed = this.#unnamedTurns.get(threadId);
     if (unnamed?.delete(turn) !== true) return;
     if (unnamed.size === 0) this.#unnamedTurns.delete(threadId);
     if (turnId !== void 0) this.#stopGivenUpTurn(threadId, turnId);
     const live = this.#turns.get(threadId);
     if (live !== void 0 && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, void 0);
+  }
+  #reportCompaction(threadId, tokensBefore, report) {
+    const tokensAfter = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+    try {
+      report?.({ nativeSession: threadId, tokensBefore, tokensAfter });
+    } catch {
+    }
+  }
+  /** A refusal, terminal failure or completion frees the thread. */
+  #releaseCompaction(threadId, pending) {
+    this.#pendingCompactions.delete(threadId);
+    pending.resume?.();
   }
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
   #stopGivenUpTurn(threadId, turnId) {
@@ -28444,7 +28497,7 @@ ${standing}`;
       return void 0;
     }
     const turn = this.#turns.get(threadId);
-    if (turn === void 0 || !this.#correlatesWithTurn(turn, params)) {
+    if (turn === void 0 || turn.start === "waiting" || !this.#correlatesWithTurn(turn, params)) {
       return void 0;
     }
     return turn;
@@ -28573,10 +28626,15 @@ ${standing}`;
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (over) {
+    if (over || turn.compaction !== void 0 && turn.systemErrorDiagnosticFallback !== void 0) {
+    } else if (turn.start !== "refused" && turn.compaction !== void 0) {
+      turn.compaction.turnId = turn.turnId;
+      turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
+      this.#pendingCompactions.set(threadId, turn.compaction);
+      this.#interruptTurn(threadId, turn.turnId ?? "");
     } else if (turn.turnId !== void 0) {
       this.#interruptTurn(threadId, turn.turnId);
-    } else if (turn.start !== "refused") {
+    } else if (turn.start !== "refused" && turn.start !== "waiting") {
       if (turn.start === "unanswered") {
         this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? /* @__PURE__ */ new Set()).add(turn));
       }
@@ -28763,6 +28821,7 @@ ${this.#stderrTail.join("\n")}` : "";
     this.#turns.clear();
     this.#transcripts.clear();
     this.#unnamedTurns.clear();
+    this.#pendingCompactions.clear();
     this.#lateAnswers.clear();
   }
 };
@@ -28869,6 +28928,9 @@ function isTurnProgressNotification(method) {
   // resuming — the reset set's rationale. Counting it would let a
   // promise/heartbeat alternation defeat the consecutive-promise bound.
   method.startsWith("item/") && method !== "item/mcpToolCall/progress";
+}
+function isSystemErrorStatus(method, params) {
+  return method === "thread/status/changed" && asJsonObject(params.status)?.type === "systemError";
 }
 function recordsPromptOf(turn, params) {
   const item = asJsonObject(params.item);
@@ -32607,7 +32669,9 @@ var OpenCodeCliRunner = class {
       const expiry = options.timeoutMs === void 0 ? void 0 : startedAt + options.timeoutMs;
       try {
         const unfocused = launch.unapplied?.focus;
-        if (unfocused !== void 0) return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0 };
+        if (unfocused !== void 0) {
+          return { failure: `the focus could not be given: ${unfocused}`, deadlineExpired: false, durationMs: 0, compactionUnapplied: launch.unapplied };
+        }
         dispatched();
         const answered = await this.#withServer(
           release,
@@ -32947,6 +33011,7 @@ var OpenCodeEngineInvocation = class {
       ...lean === true ? { lean } : {},
       ...timeoutMs === void 0 ? {} : { timeoutMs }
     });
+    this.#noteUnappliedSettings(asked);
     if (asked.turnLeftOpen === true) this.#turn?.leftOpen(true);
     if (this.#abortController.signal.aborted) throw new EngineShutdownError("opencode");
     const { session, diagnostic } = await this.#readSession(sessionId, onCommandStop);
@@ -32981,6 +33046,12 @@ var OpenCodeEngineInvocation = class {
     const reason = failure ?? asked.failure ?? "opencode answered that it had, and its export of the session shows no compaction";
     return { ...result, attemptFailure: compactionNotMade(`opencode did not compact the session: ${reason}`).attemptFailure };
   }
+  /** A launch can tell us which settings it dropped even when it ends without an export. */
+  #noteUnappliedSettings({ compactionUnapplied }) {
+    for (const [control, reason] of Object.entries(compactionUnapplied ?? {})) {
+      this.#turn?.compactionUnavailable(control, reason);
+    }
+  }
   /**
    * Reports the compactions among the messages a session `added`, which only
    * its export shows, with how full its context was at the call before each.
@@ -32990,7 +33061,6 @@ var OpenCodeEngineInvocation = class {
   #noteCompactions(added, context, outcome, occupied, focused = false) {
     const turn = this.#turn;
     if (turn === void 0) return { made: false, failure: null };
-    for (const [control, reason] of Object.entries(outcome.compactionUnapplied ?? {})) turn.compactionUnavailable(control, reason);
     let made = false;
     let failure = null;
     let tokens = occupied;
@@ -33082,6 +33152,7 @@ var OpenCodeEngineInvocation = class {
       onCommandStop,
       signal: this.#abortController.signal
     });
+    this.#noteUnappliedSettings(run);
     const printed = parseRunEvents(run.stdout);
     const parsedRun = { ...printed, sessionId: printed.sessionId ?? continued };
     const sessionId = parsedRun.sessionId ?? syntheticSessionId;
@@ -34037,10 +34108,13 @@ var OpenCodeWorkerSession = class {
     usageEvents: { made: 0 },
     occupancy: { tokens: null }
   };
+  /** Options still in force for subsequent launches on this session. */
+  #options;
   #current = null;
   #closing = null;
   constructor(settings) {
     this.#settings = settings;
+    this.#options = settings.options;
   }
   beginTurn(prompt, { schema }) {
     const turn = this.#turn(prompt, schema);
@@ -34057,6 +34131,10 @@ var OpenCodeWorkerSession = class {
     return new HeldTurn(this.#state, prompt, schema, {
       lost: (loss) => this.#noteLost(loss),
       compactionUnavailable: (control, reason) => {
+        if (control === "atTokens") {
+          const { compaction, ...options } = this.#options;
+          this.#options = compaction?.prompt === void 0 ? options : { ...options, compaction: { prompt: compaction.prompt } };
+        }
         try {
           this.#settings.observer.onCompactionUnavailable?.(control, reason);
         } catch {
@@ -34077,13 +34155,13 @@ var OpenCodeWorkerSession = class {
       };
     }
     if (this.#closing !== null) throw new EngineShutdownError("opencode");
-    const { cwd, providerModel, modelKey, options, runner, onEvent } = this.#settings;
+    const { cwd, providerModel, modelKey, runner, onEvent } = this.#settings;
     const invocation = new OpenCodeEngineInvocation({
       turn,
       cwd,
       providerModel,
       modelKey,
-      options,
+      options: this.#options,
       runner,
       ...onEvent === void 0 ? {} : { onEvent }
     });

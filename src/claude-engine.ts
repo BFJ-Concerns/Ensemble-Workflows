@@ -318,6 +318,8 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
   #acceptedTurnCopy = "";
   /** The submission the session accepted whose receipt has not verified, if any. Outlives the turn that made it. */
   #pending: PendingSubmission | null = null;
+  /** A submitted /compact can outlive the attempt that typed it. */
+  #pendingCompaction: number | null = null;
   /** A message the valve refused before submission; the next attempt sends it again, a turn's with a note of the failure it follows where the worker can mend it. */
   #refused: Submission | null = null;
   /** A differing receipt survives nudges until a fresh answer is requested. */
@@ -468,6 +470,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     try {
       if (this.#multiTurn && this.#nativeLifeObserved && this.#handle !== null && this.#pending === null) {
         if (await this.#foundGone(this.#handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(this.#handle, this.#pendingCompaction, context);
       }
       const previousFailure = context.previousFailure;
 
@@ -672,6 +675,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     try {
       if (this.#pending === null) {
         if (await this.#foundGone(handle)) return this.#lostResult();
+        if (this.#pendingCompaction !== null) await this.#followCompaction(handle, this.#pendingCompaction, context);
       } else {
         // An earlier turn settled without this message's reply. That turn is
         // over, so all the message still owes is that the session finish with it.
@@ -688,6 +692,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       this.#collectFrom(mark);
       const typed = await this.#controlPlane.steer(handle, focus === undefined ? COMPACT_COMMAND : `${COMPACT_COMMAND} ${focus.trim()}`);
       if (!typed.submitted) throw new ClaudeValveError(`reply valve failed to inject ${COMPACT_COMMAND}: ${typed.reason}`);
+      this.#pendingCompaction = mark;
       const { transcript, notMade } = await this.#followCompaction(handle, mark, context);
       const result: EngineAttemptResult = { ...this.#collectedResult(handle, transcript, ""), text: "" };
       return notMade === null ? result : { ...result, attemptFailure: compactionNotMade(notMade).attemptFailure! };
@@ -724,6 +729,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
       const printed = commandOutput(transcript.digest.rows, mark);
       restingPolls = status.present && status.status === "idle" ? restingPolls + 1 : 0;
       if (printed !== null || restingPolls >= SETTLED_CONFIRMATION_POLLS) {
+        this.#pendingCompaction = null;
         return { transcript, notMade: made ? null
           : printed === null ? "the claude session came to rest, and its transcript shows no compaction" : `Claude Code did not compact the session: ${printed}` };
       }
@@ -1856,6 +1862,7 @@ export class ClaudeEngineInvocation implements EngineInvocation, EngineWorkerSes
     this.#handle = null;
     this.#follower = new ClaudeTranscriptFollower();
     this.#compactionsReported = 0;
+    this.#pendingCompaction = null;
     this.#nativeLifeObserved = false;
     // A stopped session runs nothing, so nothing submitted to it is pending,
     // and the turn's prompt is in no session: the next launch submits it anew.

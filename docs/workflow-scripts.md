@@ -2250,7 +2250,8 @@ await builder.close();
   Codex and is set by the model's own limits on Claude and opencode. On
   opencode that point keeps a reserve free: opencode's own, or the one your
   opencode configuration sets. Where opencode does not show the limits or the
-  reserve, the threshold is not applied, and the run says so. On an
+  reserve, the run says so and leaves the threshold off for the rest of
+  that session, even if the turn that tried to read them fails. On an
   engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the
@@ -2288,6 +2289,13 @@ await builder.close();
   bounds it, `handle.turns` counts it, and it has an agent record of its own.
   It is attempted once, whatever `maxAttempts` says. It throws where `send()`
   would: while another turn is unsettled, after `close()` and past the budget.
+  Claude Code can still be compacting after a timeout. The next `send()` or
+  `compact()` waits for that command to finish before submitting anything.
+  On Codex, Ensemble asks the worker to interrupt a timed-out compaction.
+  The next request waits until Codex reports completion, a terminal error
+  or a refusal to start. The run records any summary the worker completed
+  in the meantime.
+  If either wait times out, the new request stays unsent.
   The budget does not count what a summary cost on Claude, whose transcript
   does not tell it, or on Codex where the provider's service writes it.
 

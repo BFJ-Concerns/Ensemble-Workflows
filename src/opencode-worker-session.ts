@@ -55,11 +55,14 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
     sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 },
     occupancy: { tokens: null }
   };
+  /** Options still in force for subsequent launches on this session. */
+  #options: EngineTurnOptions;
   #current: OpenCodeEngineInvocation | null = null;
   #closing: Promise<void> | null = null;
 
   constructor(settings: OpenCodeWorkerSessionOptions) {
     this.#settings = settings;
+    this.#options = settings.options;
   }
 
   beginTurn(prompt: string, { schema }: EngineSessionTurn): EngineInvocation {
@@ -81,6 +84,12 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
     return new HeldTurn(this.#state, prompt, schema, {
       lost: (loss) => this.#noteLost(loss),
       compactionUnavailable: (control, reason) => {
+        // Limits may become readable later, but the run has recorded this
+        // threshold as unavailable for the session. Keep any prompt intact.
+        if (control === "atTokens") {
+          const { compaction, ...options } = this.#options;
+          this.#options = compaction?.prompt === undefined ? options : { ...options, compaction: { prompt: compaction.prompt } };
+        }
         try { this.#settings.observer.onCompactionUnavailable?.(control, reason); }
         catch { /* Observability cannot fail a turn. */ }
       }
@@ -95,9 +104,9 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
       };
     }
     if (this.#closing !== null) throw new EngineShutdownError("opencode");
-    const { cwd, providerModel, modelKey, options, runner, onEvent } = this.#settings;
+    const { cwd, providerModel, modelKey, runner, onEvent } = this.#settings;
     const invocation = new OpenCodeEngineInvocation({
-      turn, cwd, providerModel, modelKey, options, runner, ...(onEvent === undefined ? {} : { onEvent })
+      turn, cwd, providerModel, modelKey, options: this.#options, runner, ...(onEvent === undefined ? {} : { onEvent })
     } satisfies OpenCodeEngineInvocationOptions);
     this.#current = invocation;
     try {

@@ -1816,30 +1816,17 @@ function carriedError(event: unknown): OpenCodeReportedFailure | null {
     return { message: error };
   }
   if (isRecord(error)) {
-    const data = error.data;
-    if (isRecord(data) && typeof data.message === "string") {
-      const api = error.name === "APIError";
-      const { status, codes: providerCodes } = providerFields(api ? data.responseBody : undefined);
-      const httpStatus = api && typeof data.statusCode === "number" ? data.statusCode : status;
-      return {
-        message: data.message,
-        ...(httpStatus === undefined ? {} : { status: httpStatus }),
-        ...(providerCodes.length === 0 ? {} : { providerCodes })
-      };
-    }
-    if (typeof error.message === "string") {
-      const { codes, status } = providerFields(error);
-      const providerCodes = codes.filter((name) => name !== error.type);
-      return {
-        message: error.message,
-        ...(providerCodes.length === 0 ? {} : { providerCodes }),
-        ...(status === undefined ? {} : { status }),
-        ...(typeof error.type === "string" ? { type: error.type } : {})
-      };
-    }
-    if (typeof error.name === "string") {
-      return { message: error.name };
-    }
+    const data = isRecord(error.data) ? error.data : undefined;
+    const message = [data?.message, error.message, error.name].find((text) => typeof text === "string");
+    if (message === undefined) return null;
+    const { status, codes } = providerFields(error, data, data?.responseBody, error.responseBody);
+    const providerCodes = codes.filter((name) => name !== error.type);
+    return {
+      message,
+      ...(status === undefined ? {} : { status }),
+      ...(providerCodes.length === 0 ? {} : { providerCodes }),
+      ...(typeof error.type === "string" ? { type: error.type } : {})
+    };
   }
   return null;
 }

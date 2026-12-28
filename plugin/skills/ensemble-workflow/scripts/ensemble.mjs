@@ -20806,7 +20806,7 @@ var AgyServerLog = class {
 };
 
 // src/request-fault.ts
-var REQUEST_FAULTS = new Set([
+var REQUEST_FAULTS = new Map([
   // Anthropic's error types, and Claude Code's own code.
   "invalid_request_error",
   "not_found_error",
@@ -20828,20 +20828,21 @@ var REQUEST_FAULTS = new Set([
   "invalid_argument",
   "out_of_range",
   "not_found"
-].map(letters));
-function isRequestFault(name) {
-  return name.split(":").some((part) => REQUEST_FAULTS.has(letters(part)));
+].map((name) => [letters(name), name]));
+function requestFaultCode(name) {
+  for (const part of name.split(":")) {
+    const code = REQUEST_FAULTS.get(letters(part));
+    if (code) return code;
+  }
+  return void 0;
 }
 function letters(name) {
   return name.toLowerCase().replace(/[^a-z]/g, "");
 }
-function namesRequestFault(names) {
-  return names.some(isRequestFault);
-}
 
 // src/provider-error.ts
-function response(message) {
-  const body = message.trim().replace(/^(?:API Error: \d{3} |unexpected status \d{3}[^:]*: |Error from provider: )/i, "");
+var HTTP_FAILURE = /^(?:(?:unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i;
+function response(body) {
   if (!body.startsWith("{") && !body.startsWith("[")) return void 0;
   try {
     const value = JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
@@ -20857,21 +20858,34 @@ function isRecord(value) {
 function responseStatus(error) {
   return [error.status, error.statusCode, error.code].find((value) => typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599);
 }
-function providerFields(value) {
-  const body = typeof value === "string" ? response(value) : value;
-  if (!isRecord(body)) return { codes: [] };
-  const status = responseStatus(body) ?? (isRecord(body.error) ? responseStatus(body.error) : void 0);
-  const codes = errorNames(body).filter(isCode);
-  return status === void 0 ? { codes } : { status, codes };
+function providerFields(...values) {
+  let status;
+  const codes = /* @__PURE__ */ new Set();
+  for (const value of values) {
+    const body = typeof value === "string" ? response(value.trim()) : Array.isArray(value) ? value[0] : value;
+    if (!isRecord(body)) continue;
+    status ??= responseStatus(body);
+    const error = isRecord(body.error) ? body.error : body;
+    status ??= responseStatus(error);
+    for (const field of [error.code, error.type, error.status, error.reason]) {
+      if (typeof field !== "string") continue;
+      const code = isCode(field) ? field : requestFaultCode(field);
+      if (code) codes.add(code);
+    }
+    if (error.name === "ProviderAuthError") codes.add(error.name);
+    if (isCode(body.error)) codes.add(body.error);
+    if (Array.isArray(error.details)) {
+      for (const detail of error.details) {
+        if (isRecord(detail) && isCode(detail.reason)) codes.add(detail.reason);
+      }
+    }
+  }
+  return { ...status === void 0 ? {} : { status }, codes: [...codes] };
 }
 function isCode(value) {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
-function errorNames(body) {
-  const error = isRecord(body.error) ? body.error : body;
-  return [...new Set([error.code, error.type, error.status, isCode(body.error) ? body.error : null].filter((name) => typeof name === "string"))];
-}
-var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|auth_failed|model_request_auth_missing)$/i;
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
 var REFUSALS = [
   /\b(?:HTTP|status code) 401\b|\b401 Unauthorized\b/i,
   /\b(?:invalid (?:x-)?api key|incorrect api key provided|missing api key|no api key provided|missing bearer or basic authentication)\b/i,
@@ -20883,14 +20897,16 @@ var QUOTA_REACHED = /^(?:(?:individual|third-party) quota reached|you have exhau
 function providerCause(status, codes, messages) {
   const names = codes.filter((code) => typeof code === "string");
   const words = messages.flatMap((message) => {
-    const http = /^(?:(?:unexpected |stream error: unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i.exec(message);
+    const text = message.trim().replace(/^stream error:\s*/i, "");
+    const http = HTTP_FAILURE.exec(text);
     if (http) status ??= Number(http[1]);
-    const body = response(message);
+    const content = http ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart() : text.replace(/^Error from provider:\s*/i, "");
+    const body = response(content);
     if (!body) return [message];
-    names.push(...errorNames(body));
-    if (body.name === "ProviderAuthError") names.push("authentication_error");
+    const fields = providerFields(body);
+    names.push(...fields.codes);
+    status ??= fields.status;
     const error = isRecord(body.error) ? body.error : body;
-    status ??= responseStatus(body) ?? responseStatus(error);
     return [error.message, body.error_description, body.error].filter((word) => typeof word === "string");
   });
   if (status === 401) return "authentication-failure";
@@ -20900,7 +20916,7 @@ function providerCause(status, codes, messages) {
   if (status === 429 || names.some((name) => /^(?:rate_limit(?:ed|_error|_exceeded)?|model_rate_limited|resource_exhausted)$/i.test(name))) return "rate-limit";
   if (names.some((name) => REFUSAL_CODE.test(name))) return "authentication-failure";
   if (status === 400 && names.includes("INVALID_ARGUMENT") && words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "authentication-failure";
-  if (namesRequestFault(names)) return "request";
+  if (names.some(requestFaultCode)) return "request";
   if (names.some((name) => /^(?:network_error|connection_error|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/i.test(name))) return "provider-unreachable";
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
   if (status == null && names.includes("server_error")) return "provider-internal-error";
@@ -21284,6 +21300,8 @@ function providerRule(evidence) {
       if (isZCodeUnlistedRefusal(message)) return zcodeListingFailureRule(diagnostics);
       const error = objectField(diagnostics?.zcode, "turn_error");
       const names = ["reason", "code", "type"].map((key) => objectField(error, key));
+      const codes = objectField(error, "provider_codes");
+      if (Array.isArray(codes)) names.push(...codes);
       if (names.includes("provider_not_configured")) return "zcode.provider-not-configured";
       const status = objectField(error, "http_status");
       const text = objectField(error, "message");
@@ -32773,30 +32791,17 @@ function carriedError(event) {
     return { message: error };
   }
   if (isRecord2(error)) {
-    const data2 = error.data;
-    if (isRecord2(data2) && typeof data2.message === "string") {
-      const api = error.name === "APIError";
-      const { status, codes: providerCodes } = providerFields(api ? data2.responseBody : void 0);
-      const httpStatus = api && typeof data2.statusCode === "number" ? data2.statusCode : status;
-      return {
-        message: data2.message,
-        ...httpStatus === void 0 ? {} : { status: httpStatus },
-        ...providerCodes.length === 0 ? {} : { providerCodes }
-      };
-    }
-    if (typeof error.message === "string") {
-      const { codes, status } = providerFields(error);
-      const providerCodes = codes.filter((name) => name !== error.type);
-      return {
-        message: error.message,
-        ...providerCodes.length === 0 ? {} : { providerCodes },
-        ...status === void 0 ? {} : { status },
-        ...typeof error.type === "string" ? { type: error.type } : {}
-      };
-    }
-    if (typeof error.name === "string") {
-      return { message: error.name };
-    }
+    const data2 = isRecord2(error.data) ? error.data : void 0;
+    const message = [data2?.message, error.message, error.name].find((text) => typeof text === "string");
+    if (message === void 0) return null;
+    const { status, codes } = providerFields(error, data2, data2?.responseBody, error.responseBody);
+    const providerCodes = codes.filter((name) => name !== error.type);
+    return {
+      message,
+      ...status === void 0 ? {} : { status },
+      ...providerCodes.length === 0 ? {} : { providerCodes },
+      ...typeof error.type === "string" ? { type: error.type } : {}
+    };
   }
   return null;
 }
@@ -33738,7 +33743,8 @@ var ZCodeStream = class {
     const result = this.#result;
     const response2 = typeof result?.response === "string" ? result.response : null;
     const turnError = this.#turnError;
-    const status = turnError?.statusCode ?? turnError?.status;
+    const { status, codes } = providerFields(turnError, turnError?.responseBody);
+    const providerCodes = codes.filter((code) => code !== turnError?.code && code !== turnError?.type);
     const content = transcriptContent(this.#allEvents());
     return {
       /** The last message's text, as zcode's closing result gives it. */
@@ -33763,7 +33769,8 @@ var ZCodeStream = class {
         outcome: typeof result?.outcome === "string" ? result.outcome : null,
         ...typeof result?.error === "string" ? { error: result.error } : {},
         turn_error: turnError === null ? null : {
-          ...typeof status === "number" ? { http_status: status } : {},
+          ...status === void 0 ? {} : { http_status: status },
+          ...providerCodes.length ? { provider_codes: providerCodes } : {},
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),

@@ -1,8 +1,9 @@
-import { namesRequestFault } from "./request-fault.js";
+import { requestFaultCode } from "./request-fault.js";
 
-/** The response itself, including the envelopes Codex and Claude put around JSON. */
-function response(message: string): Record<string, unknown> | undefined {
-  const body = message.trim().replace(/^(?:API Error: \d{3} |unexpected status \d{3}[^:]*: |Error from provider: )/i, "");
+/** Codex can prefix the same HTTP failure with "stream error:" on a streaming request. */
+const HTTP_FAILURE = /^(?:(?:unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i;
+
+function response(body: string): Record<string, unknown> | undefined {
   if (!body.startsWith("{") && !body.startsWith("[")) return undefined;
   try {
     const value: unknown = JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
@@ -23,26 +24,40 @@ function responseStatus(error: Record<string, unknown>): number | undefined {
     typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599);
 }
 
-/** Keep only the status and names of the error itself in the attempt's diagnostics. */
-export function providerFields(value: unknown): { status?: number; codes: string[] } {
-  const body = typeof value === "string" ? response(value) : value;
-  if (!isRecord(body)) return { codes: [] };
-  const status = responseStatus(body) ?? (isRecord(body.error) ? responseStatus(body.error) : undefined);
-  const codes = errorNames(body).filter(isCode);
-  return status === undefined ? { codes } : { status, codes };
+/** Read a provider error and any separately carried response body. Keep
+ * codes, never the rest of a detail object or an arbitrary error label. */
+export function providerFields(...values: unknown[]): { status?: number; codes: string[] } {
+  let status: number | undefined;
+  const codes = new Set<string>();
+  for (const value of values) {
+    const body = typeof value === "string" ? response(value.trim()) : Array.isArray(value) ? value[0] as unknown : value;
+    if (!isRecord(body)) continue;
+    status ??= responseStatus(body);
+    const error = isRecord(body.error) ? body.error : body;
+    status ??= responseStatus(error);
+    for (const field of [error.code, error.type, error.status, error.reason]) {
+      if (typeof field !== "string") continue;
+      const code = isCode(field) ? field : requestFaultCode(field);
+      if (code) codes.add(code);
+    }
+    if (error.name === "ProviderAuthError") codes.add(error.name);
+    if (isCode(body.error)) codes.add(body.error);
+    // Google puts the specific reason in google.rpc.ErrorInfo alongside
+    // other detail types. Only the immediate reason describes the error.
+    if (Array.isArray(error.details)) {
+      for (const detail of error.details) {
+        if (isRecord(detail) && isCode(detail.reason)) codes.add(detail.reason);
+      }
+    }
+  }
+  return { ...(status === undefined ? {} : { status }), codes: [...codes] };
 }
 
 function isCode(value: unknown): value is string {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
 }
 
-function errorNames(body: Record<string, unknown>): string[] {
-  const error = isRecord(body.error) ? body.error : body;
-  return [...new Set([error.code, error.type, error.status, isCode(body.error) ? body.error : null]
-    .filter((name): name is string => typeof name === "string"))];
-}
-
-const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|auth_failed|model_request_auth_missing)$/i;
+const REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
 
 // Engine and SDK diagnostics. Match a known phrase, without interpreting the surrounding prose.
 const REFUSALS = [
@@ -63,14 +78,18 @@ export type ProviderCause = "authentication-failure" | "usage-limit" | "rate-lim
 export function providerCause(status: number | null | undefined, codes: readonly unknown[], messages: string[]): ProviderCause | undefined {
   const names = codes.filter((code): code is string => typeof code === "string");
   const words = messages.flatMap((message) => {
-    const http = /^(?:(?:unexpected |stream error: unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i.exec(message);
+    const text = message.trim().replace(/^stream error:\s*/i, "");
+    const http = HTTP_FAILURE.exec(text);
     if (http) status ??= Number(http[1]);
-    const body = response(message);
+    const content = http
+      ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart()
+      : text.replace(/^Error from provider:\s*/i, "");
+    const body = response(content);
     if (!body) return [message];
-    names.push(...errorNames(body));
-    if (body.name === "ProviderAuthError") names.push("authentication_error");
+    const fields = providerFields(body);
+    names.push(...fields.codes);
+    status ??= fields.status;
     const error = isRecord(body.error) ? body.error : body;
-    status ??= responseStatus(body) ?? responseStatus(error);
     return [error.message, body.error_description, body.error].filter((word): word is string => typeof word === "string");
   });
 
@@ -83,7 +102,7 @@ export function providerCause(status: number | null | undefined, codes: readonly
   // Google's bad-key response uses INVALID_ARGUMENT, just like a malformed request.
   if (status === 400 && names.includes("INVALID_ARGUMENT") &&
       words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "authentication-failure";
-  if (namesRequestFault(names)) return "request";
+  if (names.some(requestFaultCode)) return "request";
   if (names.some((name) => /^(?:network_error|connection_error|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/i.test(name))) return "provider-unreachable";
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
   if (status == null && names.includes("server_error")) return "provider-internal-error";

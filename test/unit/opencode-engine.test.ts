@@ -1310,6 +1310,49 @@ test("a bare 403 stays on the same provider and a lean worker still gives recove
   }
 });
 
+test("opencode keeps named provider failures across the run boundary even when the message only says Denied", async () => {
+  const google = { code: 400, status: "INVALID_ARGUMENT", details: [
+    { reason: "API_KEY_INVALID", metadata: { key: "private-example" } }
+  ] };
+  const api = (body: unknown, statusCode: number) => ({
+    name: "APIError", data: { message: "Denied", statusCode, responseBody: JSON.stringify(body) }
+  });
+  for (const [error, auth] of [
+    [{ name: "ProviderAuthError", data: { message: "Denied" } }, true],
+    [{ name: "ProviderAuthError", message: "Denied" }, true],
+    [{ name: "ProviderAuthError" }, true],
+    [{ name: "APIError", data: { message: "Denied", code: "invalid_api_key" } }, true],
+    [api({ error: google }, 400), true],
+    [{ message: "Denied", ...google }, true],
+    [api({ error: { type: "Bad Request" } }, 500), false],
+    [api({ error: { code: "Error: Bad Request" } }, 500), false],
+    [api([{ error: { status: "INVALID ARGUMENT" } }], 500), false],
+    [{ message: "Denied", status: 500, type: "Bad Request" }, false]
+  ] as const) {
+    const runner = new FakeOpenCodeRunner({
+      runResults: [{ exitCode: 1, stdout: JSON.stringify({ type: "error", sessionID: "ses_refused", error }) }],
+      exportText: null,
+      runResult: { stdout: JSON.stringify({ type: "text", part: { type: "text", text: "backup answered" } }) }
+    });
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]),
+      defaultMaxAttempts: 1
+    });
+    try {
+      const answer = await runtime.agent("work", {
+        engine: "opencode", model: "glm-5.2", fallback: [{ engine: "opencode", model: "glm-5.2" }]
+      });
+      assert.equal(answer, auth ? "backup answered" : null, JSON.stringify(error));
+      const attempt = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(attempt?.classification?.rule, auth ? "opencode.authentication-failure" : "opencode.run-error");
+      if (auth) assert.match(attempt?.failure?.message ?? "", /opencode auth login/);
+      assert.doesNotMatch(JSON.stringify(attempt?.diagnostics), /private-example/);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
 test("a refusal the provider names only in its response's error code is an authentication failure, whoever wrote the response", async () => {
   const denied = "Request denied";
   const openAi = { error: { message: denied, type: "invalid_request_error", code: "invalid_api_key" } };

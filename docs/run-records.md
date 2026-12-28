@@ -1143,9 +1143,10 @@ The fields present throughout a record's lifetime are:
     `unusable` where the session could not be read before the turn, so that
     the turn's part of it is unknown), and on a failure
     the provider's `http_status`, opencode 2's `error_type` (such
-    as `provider.quota`) and `provider_codes`, the names the provider's own
-    response gives the error (such as `invalid_api_key`), where the error
-    carried them. `subagent_sessions`
+    as `provider.quota`) and `provider_codes`, the names opencode or the provider
+    gives the error (such as `ProviderAuthError` or Google's `API_KEY_INVALID`
+    detail reason). A labelled request fault such as `Error: Bad Request`
+    is stored as `bad_request`. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1167,7 +1168,8 @@ The fields present throughout a record's lifetime are:
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
-    `code`, `type`, `message`, `http_status` where supplied and attribution `reason` and `source`, or
+    `code`, `type`, `message`, attribution `reason` and `source`, and where
+    supplied `http_status` and additional `provider_codes`, or
     `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
     where there was any, `listing_failure` (the `provider` and zcode's
     `reason`, such as `HTTP 401`) where zcode called the run's provider or

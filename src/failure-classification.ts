@@ -582,6 +582,8 @@ function providerRule(evidence: AttemptFailureEvidence): string | undefined {
       if (isZCodeUnlistedRefusal(message)) return zcodeListingFailureRule(diagnostics);
       const error = objectField(diagnostics?.zcode, "turn_error");
       const names = ["reason", "code", "type"].map((key) => objectField(error, key));
+      const codes = objectField(error, "provider_codes");
+      if (Array.isArray(codes)) names.push(...codes);
       if (names.includes("provider_not_configured")) return "zcode.provider-not-configured";
       const status = objectField(error, "http_status");
       const text = objectField(error, "message");

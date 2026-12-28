@@ -376,6 +376,44 @@ function refusalOf(engine: "codex" | "claude" | "opencode" | "agy", status: numb
   });
 }
 
+test("Codex forwards the status and body of a failed stream even without a separate HTTP field", () => {
+  for (const [message, rule] of [
+    ["unexpected status 429 Too Many Requests", "codex.rate-limit"],
+    ["unexpected status 502 Bad Gateway", "codex.provider-internal-error"],
+    ['unexpected status 403 Forbidden: {"error":{"code":"invalid_api_key"}}', "codex.authentication-failure"],
+    ['unexpected status 500: {"error":{"type":"Bad Request"}}', "codex.provider-request-rejected"],
+    ['unexpected HTTP status 429: {"error":{"code":"insufficient_quota"}}', "codex.usage-limit"]
+  ]) {
+    for (const prefix of ["", "stream error: "]) {
+      const text = prefix + message;
+      const error = appServerErrorFromPayload("turn notification", {
+        code: "other", message: text, data: { error: { message: text, codexErrorInfo: "other" } }
+      });
+      const input = evidence({
+        engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
+      });
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(classifyAttemptFailure({ ...input, failure }).rule, rule, text);
+      if (rule === "codex.authentication-failure") assert.match(failure.message, /codex login/);
+    }
+  }
+});
+
+test("Google's error detail identifies a rejected key independently of the language of the message", () => {
+  for (const engine of ENGINES) {
+    const input = (details: unknown[]) => unstatusedFailure(engine, JSON.stringify({
+      error: { code: 400, status: "INVALID_ARGUMENT", message: "Requête refusée", details }
+    }));
+    const reason = { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID" };
+    const failure = diagnoseAttemptFailure(input([null, { locale: "fr" }, reason]));
+    assert.equal(failure.kind, "authentication-failure", engine);
+    for (const unrelated of [{ input: reason }, { metadata: reason }, { reason: "API_KEY_SERVICE_BLOCKED" }]) {
+      const other = input([unrelated]);
+      assert.deepEqual(diagnoseAttemptFailure(other), other.failure, engine);
+    }
+  }
+});
+
 test("the same provider responses give the same fallback decision across transports", () => {
   for (const engine of ENGINES) {
     for (const [code, expected] of [

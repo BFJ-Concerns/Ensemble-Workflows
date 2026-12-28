@@ -384,23 +384,28 @@ test("a provider refusal zcode could not outlast is an availability failure that
   }
 });
 
-test("a zcode provider status survives a generic turn error and gives the sign-in remedy", async () => {
-  const runner = new FakeZCodeRunner([
-    failedRun("sess_a", "Denied", { statusCode: 401, code: "model_request_failed", message: "Denied" }),
-    finishedRun("sess_b", "from the fallback", "claude-opus-5-5[1m]")
-  ]);
-  const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
-  try {
-    assert.equal(await runtime.agent("work", {
-      engine: "zcode", model: "gateway/gpt-6.2-sol", fallback: [{ engine: "zcode", model: "gateway/claude-opus-5-5[1m]" }]
-    }), "from the fallback");
-    const attempt = records.at(-1)!.attempts[0]!;
-    assert.match(attempt.failure?.message ?? "", /Configure the provider's credentials in ZCode/);
-    assert.equal(attempt.classification?.rule, "zcode.authentication-failure");
-  } finally {
-    await runtime.close();
-  }
-});
+for (const refusal of [
+  { statusCode: 401, code: "model_request_failed" },
+  { status: "INVALID_ARGUMENT", code: 400, details: [{ reason: "API_KEY_INVALID" }] }
+]) {
+  test(`a zcode provider refusal (${refusal.code}) survives a generic message and gives the sign-in remedy`, async () => {
+    const runner = new FakeZCodeRunner([
+      failedRun("sess_a", "Denied", { ...refusal, message: "Denied" }),
+      finishedRun("sess_b", "from the fallback", "claude-opus-5-5[1m]")
+    ]);
+    const { runtime, records } = runtimeWith(runner, { maxAttempts: 1 });
+    try {
+      assert.equal(await runtime.agent("work", {
+        engine: "zcode", model: "gateway/gpt-6.2-sol", fallback: [{ engine: "zcode", model: "gateway/claude-opus-5-5[1m]" }]
+      }), "from the fallback");
+      const attempt = records.at(-1)!.attempts[0]!;
+      assert.match(attempt.failure?.message ?? "", /Configure the provider's credentials in ZCode/);
+      assert.equal(attempt.classification?.rule, "zcode.authentication-failure");
+    } finally {
+      await runtime.close();
+    }
+  });
+}
 
 test("a zcode prompt a hook blocked is a failed attempt with the hook's reason, and never the worker's answer", async () => {
   const started = { type: "turn.started", sessionId: "sess_a", payload: { turnNumber: 0 } };

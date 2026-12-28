@@ -307,6 +307,18 @@ test("an effort only its engine could refuse is dropped, and the worker answers 
   } finally { await runtime.close(); }
 });
 
+test("options frozen by the script run at the model's default where the effort is dropped", async () => {
+  const { runtime, codex } = scene({ codex: [answer("one"), answer("two")] });
+  const options = Object.freeze({ engine: "codex", model: "gpt-6-luna", effort: "thinking" } as const);
+  try {
+    assert.equal(await runtime.agent("go", options), "one");
+    const session = runtime.createWorkerSession(options);
+    assert.equal(await session.send("go"), "two");
+    assert.deepEqual(codex.dispatches.map(({ effort }) => effort), [undefined, undefined]);
+    assert.deepEqual(unhonoured(runtime.lastAgentRecord()), [{ option: "effort", requested: "thinking", entry: -1, engine: "codex", model: "gpt-6-luna" }]);
+  } finally { await runtime.close(); }
+});
+
 test("an opencode variant a remap carries to another engine is dropped, and the worker answers at the model's default", async () => {
   const codex = new ListingEngine("codex", [answer("from codex")]);
   const runtime = new EnsembleRuntime({

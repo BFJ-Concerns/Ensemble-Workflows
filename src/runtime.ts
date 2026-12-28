@@ -309,19 +309,15 @@ function chainTargets(
  * The call's options re-pointed at one of its targets: engine, model,
  * effort, strip and lean start are the target's, read as it stands, since a
  * target can turn out at dispatch not to honour one of them; everything else
- * rides unchanged. A Proxy over the options rather than a copy — a copy would
- * drop options an author's accessor or Proxy trap supplies (the same
- * discipline as `snapshotAgentCwd`), and `in`/`ownKeys` keep answering as the
- * author's object does.
+ * rides unchanged.
  */
 function optionsForTarget<T extends object>(options: T, target: ChainTarget): T {
-  return new Proxy(options, {
-    get(source, property, receiver) {
-      switch (property) {
-        case "engine": case "model": case "effort": case "strip": case "lean": return target[property];
-        default: return Reflect.get(source, property, receiver);
-      }
-    }
+  return withOptionOverrides(options, {
+    get engine() { return target.engine; },
+    get model() { return target.model; },
+    get effort() { return target.effort; },
+    get strip() { return target.strip; },
+    get lean() { return target.lean; }
   });
 }
 
@@ -485,6 +481,9 @@ interface WorkerSessionState {
   worker: WorkerEvidence;
   effortResolution: EffortResolution | null;
   id: number;
+  /** The options as the session was created with them. */
+  created: LiteralWorkerSessionOptions;
+  /** The same as they stand for the target now serving the session. */
   options: LiteralWorkerSessionOptions;
   engine: EngineAdapter;
   /** The strip and lean start the session was created with, whatever its worker turned out to honour. */
@@ -1450,6 +1449,7 @@ export class EnsembleRuntime {
     this.#sessionCounter += 1;
     const state: WorkerSessionState = {
       id: this.#sessionCounter,
+      created: sessionOptions,
       options: sessionOptions,
       engine,
       resolvedModel: null,
@@ -1707,7 +1707,7 @@ export class EnsembleRuntime {
     // turn read one answer: a refused target's engine session is closed
     // below and the next target re-points the state afresh.
     state.engine = targetEngine;
-    state.options = optionsForTarget(state.options, target);
+    state.options = optionsForTarget(state.created, target);
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;

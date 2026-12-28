@@ -36226,18 +36226,21 @@ function chainTargets(engine, options, chain, namedTarget, remap) {
   ];
 }
 function optionsForTarget(options, target) {
-  return new Proxy(options, {
-    get(source, property, receiver) {
-      switch (property) {
-        case "engine":
-        case "model":
-        case "effort":
-        case "strip":
-        case "lean":
-          return target[property];
-        default:
-          return Reflect.get(source, property, receiver);
-      }
+  return withOptionOverrides(options, {
+    get engine() {
+      return target.engine;
+    },
+    get model() {
+      return target.model;
+    },
+    get effort() {
+      return target.effort;
+    },
+    get strip() {
+      return target.strip;
+    },
+    get lean() {
+      return target.lean;
     }
   });
 }
@@ -36989,6 +36992,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     this.#sessionCounter += 1;
     const state = {
       id: this.#sessionCounter,
+      created: sessionOptions,
       options: sessionOptions,
       engine,
       resolvedModel: null,
@@ -37199,7 +37203,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
   }
   async #runSessionBody(state, prompt, turn, agentId, agentRecord, target, targetEngine, ledger, chainRemains) {
     state.engine = targetEngine;
-    state.options = optionsForTarget(state.options, target);
+    state.options = optionsForTarget(state.created, target);
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;

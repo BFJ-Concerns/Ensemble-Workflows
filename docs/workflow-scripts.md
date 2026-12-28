@@ -2247,7 +2247,8 @@ await builder.close();
   Codex and is set by the model's own limits on Claude and opencode. On
   opencode that point keeps a reserve free: opencode's own, or the one your
   opencode configuration sets. Where opencode does not show the limits or the
-  reserve, the threshold is not applied, and the run says so. On an
+  reserve, the run says so and leaves the threshold off for the rest of
+  that session. On an
   engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the

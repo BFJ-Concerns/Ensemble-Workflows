@@ -33954,10 +33954,13 @@ var OpenCodeWorkerSession = class {
     usageEvents: { made: 0 },
     occupancy: { tokens: null }
   };
+  /** Options still in force for subsequent launches on this session. */
+  #options;
   #current = null;
   #closing = null;
   constructor(settings) {
     this.#settings = settings;
+    this.#options = settings.options;
   }
   beginTurn(prompt, { schema }) {
     const turn = this.#turn(prompt, schema);
@@ -33974,6 +33977,10 @@ var OpenCodeWorkerSession = class {
     return new HeldTurn(this.#state, prompt, schema, {
       lost: (loss) => this.#noteLost(loss),
       compactionUnavailable: (control, reason) => {
+        if (control === "atTokens") {
+          const { compaction, ...options } = this.#options;
+          this.#options = compaction?.prompt === void 0 ? options : { ...options, compaction: { prompt: compaction.prompt } };
+        }
         try {
           this.#settings.observer.onCompactionUnavailable?.(control, reason);
         } catch {
@@ -33994,13 +34001,13 @@ var OpenCodeWorkerSession = class {
       };
     }
     if (this.#closing !== null) throw new EngineShutdownError("opencode");
-    const { cwd, providerModel, modelKey, options, runner, onEvent } = this.#settings;
+    const { cwd, providerModel, modelKey, runner, onEvent } = this.#settings;
     const invocation = new OpenCodeEngineInvocation({
       turn,
       cwd,
       providerModel,
       modelKey,
-      options,
+      options: this.#options,
       runner,
       ...onEvent === void 0 ? {} : { onEvent }
     });

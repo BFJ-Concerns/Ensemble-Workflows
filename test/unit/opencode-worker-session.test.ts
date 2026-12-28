@@ -322,7 +322,7 @@ for (const release of [1, 2] as const) {
 
 test("a compaction setting opencode did not apply is reported once, and the session goes on", async () => {
   const opencode = new ScriptedOpenCode(2, [
-    { text: "first", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }, { text: "second", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }
+    { text: "first", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }, { text: "second" }
   ]);
   opencode.outcomes.push({ compactionInstructed: false }, { compactionInstructed: false });
   await held(opencode, async ({ session, sessionEvents }) => {
@@ -330,6 +330,9 @@ test("a compaction setting opencode did not apply is reported once, and the sess
     assert.equal(await session.compact(), true);
     assert.equal(await session.compact(), true);
     assert.equal(await session.send("two"), "second");
+    assert.deepEqual(opencode.runs.map(run => run.compaction), [
+      { atTokens: 50_000, prompt: "Keep the plan." }, { prompt: "Keep the plan." }
+    ], "a later launch must not apply the threshold reported unavailable for this session");
     const reported = sessionEvents.flatMap((event) => event.event === "compaction-unavailable" ? [[event.control, event.reason] as const] : []);
     assert.deepEqual(reported.map(([control]) => control), ["atTokens", "prompt"]);
     assert.match(reported[0]![1], /the limits could not be read/);

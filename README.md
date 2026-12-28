@@ -316,13 +316,11 @@ and optimises the executable shim; see
 No script approval is needed for this build route; `npm ci --ignore-scripts`
 also works with development and optional dependencies installed.
 
-The current lockfile also has unresolved audit advisories: denial of
-service findings in the lint toolchain's `minimatch`, `brace-expansion` and
-`js-yaml`, all development dependencies that the launcher does not include.
-`npm audit` gives the affected versions and advisory links;
-`npm audit --omit=dev` shows that the runtime dependencies carry none.
-A successful build does not resolve these advisories. Review dependency
-changes separately rather than applying `npm audit fix --force`, which can
+`npm audit` lists the known advisories against the locked packages, with the
+affected versions and links. Most of those packages are development tools that
+the launcher does not include; `npm audit --omit=dev` lists only what affects
+the runtime dependencies. A successful build does not resolve an advisory.
+Review dependency changes separately rather than applying `npm audit fix --force`, which can
 change the declared tooling versions.
 
 ## Licence

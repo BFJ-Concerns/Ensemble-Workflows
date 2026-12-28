@@ -20854,7 +20854,10 @@ function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function responseStatus(error) {
-  return [error.status, error.statusCode, error.code].find((value) => typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599);
+  for (const value of [error.status, error.statusCode, error.code]) {
+    if ((typeof value === "number" || typeof value === "string") && /^[45]\d\d$/.test(String(value))) return Number(value);
+  }
+  return void 0;
 }
 function providerFields(...values) {
   let status;
@@ -20885,7 +20888,7 @@ function providerFields(...values) {
       const http = HTTP_FAILURE.exec(text);
       if (http) status ??= Number(http[1]);
       const content = http ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart() : text.replace(/^Error from provider:\s*/i, "");
-      body = response(content) ?? value;
+      body = response(content) ?? content;
     }
     for (const entry of Array.isArray(body) ? body : [body]) {
       if (typeof entry === "string") words.push(entry);
@@ -20954,9 +20957,10 @@ function claudeConnectionFault(message) {
   }
   return /\bRequest timed out\b/.test(message);
 }
+var AMBIGUOUS_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 function providerCause(status, codes, messages, fallback, bodyWording) {
   const fields = providerFields(...messages);
-  status ??= fields.status;
+  if (status == null || AMBIGUOUS_STATUSES.has(status)) status = fields.status ?? status;
   const match = wording(fields.words);
   const names = [...codes, ...fields.codes].filter((code) => typeof code === "string");
   if (status === 401) return "authentication-failure";
@@ -20973,7 +20977,7 @@ function providerCause(status, codes, messages, fallback, bodyWording) {
   if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
   if (status == null && names.includes("server_error")) return "provider-internal-error";
   if (status === 408 || status != null && status >= 500 && status <= 599) return "provider-internal-error";
-  if (status != null && ![400, 403, 407, 422].includes(status)) return void 0;
+  if (status != null && !AMBIGUOUS_STATUSES.has(status)) return void 0;
   if (names.some((name) => /^(?:permission_error|permission_denied|insufficient_permissions)$/i.test(name))) return "request";
   if (status == null && fallback) return fallback;
   if (quotaNotice && (status == null || names.includes("FAILED_PRECONDITION"))) return "usage-limit";

@@ -541,6 +541,19 @@ test("a named limit or overload decides when a status alone leaves the cause ope
 
 test("the same provider responses give the same fallback decision across transports", () => {
   for (const engine of ENGINES) {
+    for (const [text, rule] of [
+      ['{"errors":[{"status":"401","title":"Denied"}]}', /authentication-failure$/],
+      ['{"error":{"statusCode":"402"}}', /quota|usage-limit/],
+      ['{"status":"429"}', /rate-limit$/],
+      ['{"error":{"code":"503"}}', /provider-internal-error$/],
+      ["HTTP 429: Individual quota reached", /quota|usage-limit/]
+    ] as const) {
+      const input = unstatusedFailure(engine, text);
+      const failure = diagnoseAttemptFailure(input);
+      const result = classifyAttemptFailure({ ...input, failure });
+      assert.equal(result.class, "availability", engine + text);
+      assert.match(result.rule ?? "", rule, engine + text);
+    }
     for (const [code, expected] of [
       ["invalid_api_key", "authentication-failure"], ["insufficient_quota", "quota"],
       ["rate_limit_exceeded", "rate-limit"], ["network_error", "provider-unreachable"],
@@ -799,6 +812,8 @@ test("a missing or refused credential an engine reports with no status is an aut
     // Codex 0.177.1's.
     "Gateway OAuth authentication failed; check the gateway configuration and credential store.", "stream error: unexpected status 401 Unauthorized",
     // Statuses in words and JSON error responses.
+    "API Error: 403 Invalid token", "stream error: unexpected status 403 Forbidden: Invalid token",
+    "API Error: 403 Missing auth header", "unexpected status 403 Forbidden: invalid_api_key",
     "Invalid API key", "Missing API key", "Your access token has expired", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
     'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}',
     '{"name":"ProviderAuthError","data":{"message":"Denied"}}',

@@ -1349,9 +1349,10 @@ on the same target.
 Across engines, provider codes for credentials, quota, rate limits,
 overload and connection loss give the corresponding availability rule.
 A generic transport or server label can carry a more specific HTTP
-response. Ensemble reads the status and codes on both the response
-and its nested `error` object, including entries in an
-`errors` list. OAuth `invalid_client` and `invalid_grant` identify a
+response. Ensemble reads statuses and codes from the response, its nested
+`error` and entries in an `errors` list. A three-digit status counts
+equally as text or a number. For a plain-text response, Ensemble checks
+the wording after the HTTP prefix. OAuth `invalid_client` and `invalid_grant` identify a
 credential refusal. System codes such as `ENOTFOUND` and `EPIPE` identify
 an unreachable provider.
 HTTP 408 and 5xx give `<engine>.provider-internal-error` unless a more

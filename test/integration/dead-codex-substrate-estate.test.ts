@@ -10,7 +10,7 @@ const bundledCliPath = path.resolve("plugin/skills/ensemble-workflow/scripts/ens
 
 const runsPerOrdering = 10;
 const runWaitMilliseconds = 20_000;
-const deadSubstrateOrderings = ["exit-at-start", "close-stdin-before-exit"] as const;
+const deadSubstrateOrderings = ["exit-at-start", "close-stdin-before-exit", "close-stdout-before-exit"] as const;
 const outerWaitMilliseconds = deadSubstrateOrderings.length * runsPerOrdering * runWaitMilliseconds + 30_000;
 
 test("a dead Codex app-server always yields a handled refusal across write and exit orderings", { timeout: outerWaitMilliseconds }, async () => {
@@ -31,6 +31,10 @@ if (process.argv[2] === "--version") {
 } else if (${JSON.stringify(mode)} === "exit-at-start") {
   process.stderr.write("fake app-server exited before startup\\n");
   process.exitCode = 73;
+} else if (${JSON.stringify(mode)} === "close-stdout-before-exit") {
+  // As a dying process does on a busy machine, long before its status is read.
+  closeSync(1);
+  setTimeout(() => { process.exitCode = 73; }, 250);
 } else {
   process.stdin.on("error", () => undefined);
   const reader = createInterface({ input: process.stdin });

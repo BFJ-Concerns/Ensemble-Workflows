@@ -10,7 +10,7 @@ import { removeTestDirectory } from "../failure-evidence.js";
 import { runNode } from "../integration/estate-process.js";
 import type { ProcessResult } from "../integration/estate-process.js";
 import { heldProbeFollowUpPrompt, heldProbePrompt, probePaths } from "./held-worker-probes.js";
-import { EndedWhileHeld, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
+import { EndedWhileHeld, afterItsRun, archivedDepartures, assertStillHeld, assertUnlessDeparted, auditDeparture, untilProcedureFollowed, waitUntilHeld } from "./probe-departures.js";
 import { runNodeWithMachineConfiguration } from "./worker-credentials.js";
 
 import type { HeldProbe } from "./held-worker-probes.js";
@@ -66,7 +66,7 @@ for (const engine of ["claude", "codex"] as const) {
       );
       const readProcess = runNode([consumer, store, "4", "1100000", acknowledgements], {}, 1_110_000);
       processes.push(runProcess, readProcess);
-      void readProcess.then(
+      void afterItsRun(readProcess, runProcess).then(
         (result) => observation.abort(new (result.code === 0 ? EndedWhileHeld : Error)(`independent reader exited while a probe was held: ${result.code}\n${result.stderr}`)),
         (error: unknown) => observation.abort(error)
       );

@@ -14466,18 +14466,18 @@ function markUndispatched(error) {
 function wasUndispatched(error) {
   return error instanceof Error && undispatched.has(error);
 }
-function attachWorkerExitStatus(error, exit) {
+function attachWorkerExitStatus(error, exit2) {
   const carrier = error;
-  if ((exit.exitCode !== null || exit.signal !== null) && carrier.workerExitStatus === void 0) {
-    carrier.workerExitStatus = exit;
+  if ((exit2.exitCode !== null || exit2.signal !== null) && carrier.workerExitStatus === void 0) {
+    carrier.workerExitStatus = exit2;
   }
   return error;
 }
 function workerExitStatusOf(error) {
   if (error instanceof Error) {
-    const exit = error.workerExitStatus;
-    if (exit !== void 0) {
-      return exit;
+    const exit2 = error.workerExitStatus;
+    if (exit2 !== void 0) {
+      return exit2;
     }
   }
   return null;
@@ -19097,8 +19097,8 @@ function diagnose(error, context) {
     return [stripControl(error.message)];
   }
   if (error instanceof Error && error.name === "AppServerExitedError") {
-    const exit = workerExitStatusOf(error);
-    const how = exit?.signal !== null && exit?.signal !== void 0 ? `terminated by ${exit.signal}` : exit?.exitCode !== null && exit?.exitCode !== void 0 ? `exited with code ${exit.exitCode}` : "exited unexpectedly";
+    const exit2 = workerExitStatusOf(error);
+    const how = exit2?.signal !== null && exit2?.signal !== void 0 ? `terminated by ${exit2.signal}` : exit2?.exitCode !== null && exit2?.exitCode !== void 0 ? `exited with code ${exit2.exitCode}` : "exited unexpectedly";
     const lines = [`Codex app-server ${how}`, ...stripControl(error.message).split("\n")];
     const diagnostic = appServerDiagnosticOf(error);
     if (diagnostic !== null) {
@@ -27021,8 +27021,7 @@ function readBoundedLines(stream, options) {
 var MAX_CONSECUTIVE_APP_SERVER_RETRY_PROMISES = 5;
 var SYSTEM_ERROR_WITHOUT_DIAGNOSTIC = "Codex app-server reported terminal systemError without a diagnostic";
 var DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 15 * 60 * 1e3;
-var STDOUT_CLOSE_EXIT_GRACE_MS = 50;
-var STDIN_CLOSE_EXIT_GRACE_MS = 500;
+var PIPE_CLOSE_EXIT_GRACE_MS = 500;
 var SYSTEM_ERROR_DIAGNOSTIC_GRACE_MS = 50;
 var MAX_APP_SERVER_STDOUT_LINE_BYTES = 1024 * 1024;
 var DECODE_FAILURE_BUFFER_PREFIX_BYTES = 512;
@@ -27726,10 +27725,9 @@ ${standing}`;
       if (this.#hasExited) {
         return;
       }
-      const grace = setTimeout(() => {
+      const grace = afterExitGrace(() => {
         this.#failAll(new AppServerExitedError("codex app-server stdout closed"));
-      }, STDOUT_CLOSE_EXIT_GRACE_MS);
-      grace.unref();
+      });
       this.#process.once("exit", () => {
         clearTimeout(grace);
       });
@@ -28429,10 +28427,9 @@ ${standing}`;
     if (this.#hasExited || this.#stdinFailureGrace !== void 0) {
       return;
     }
-    this.#stdinFailureGrace = setTimeout(() => {
+    this.#stdinFailureGrace = afterExitGrace(() => {
       this.#failAll(new AppServerExitedError("codex app-server stdin closed unexpectedly"));
-    }, STDIN_CLOSE_EXIT_GRACE_MS);
-    this.#stdinFailureGrace.unref();
+    });
   }
   #failAll(error) {
     if (this.#hasExited) {
@@ -28487,6 +28484,9 @@ function appServerErrorFromPayload(method, errorPayload) {
   const diagnostic = appServerDiagnosticFromPayload(errorPayload);
   const error = errorPayload.code === -32001 ? new AppServerBackpressureError(method, errorPayload) : payloadContainsInvalidJsonSchema(errorPayload) ? new CodexSchemaSubsetUnsupportedError(errorPayload, diagnostic) : new AppServerRequestError(method, errorPayload);
   return attachAppServerDiagnostic(error, diagnostic);
+}
+function afterExitGrace(fail) {
+  return setTimeout(() => setImmediate(fail), PIPE_CLOSE_EXIT_GRACE_MS).unref();
 }
 function appServerErrorFromNotification(params) {
   return appServerTurnError("turn notification", errorPayloadFromNotification(params));
@@ -30259,7 +30259,7 @@ var AgyWorker = class _AgyWorker {
     this.log = new AgyServerLog(home, client.pid);
     this.guard = guard;
     route(this);
-    void client.exited.then((exit) => this.#exitListener?.(exit));
+    void client.exited.then((exit2) => this.#exitListener?.(exit2));
   }
   /**
    * Start the server, open the session and apply the model and level.
@@ -30479,8 +30479,8 @@ var ModelNotListedError = class extends Error {
 function refusal(detail, cause) {
   const reason = cause instanceof Error ? cause.message : String(cause);
   const refused2 = new AgySubstrateRefusedError(`${detail}: ${reason}`, cause instanceof Error ? cause : void 0);
-  const exit = workerExitStatusOf(cause);
-  return exit === null ? refused2 : attachWorkerExitStatus(refused2, exit);
+  const exit2 = workerExitStatusOf(cause);
+  return exit2 === null ? refused2 : attachWorkerExitStatus(refused2, exit2);
 }
 function listsCommand(update, name) {
   const commands = update.kind === "available_commands_update" ? update.body.availableCommands : void 0;
@@ -30488,8 +30488,8 @@ function listsCommand(update, name) {
 }
 async function confirmLoaded(client, loaded, timeoutMs) {
   const bound = setTimeout(() => loaded.resolve(false), timeoutMs);
-  const ended = client.exited.then((exit) => {
-    throw new AcpExitedError(describeExit(exit));
+  const ended = client.exited.then((exit2) => {
+    throw new AcpExitedError(describeExit(exit2));
   });
   try {
     if (await Promise.race([loaded.promise, ended])) return;
@@ -30638,10 +30638,10 @@ var FollowUpWait = class {
   disarm(...names) {
     for (const name of names) clearTimeout(this.#timers.get(name));
   }
-  end(exit = null) {
+  end(exit2 = null) {
     this.#over = true;
     this.disarm(...this.#timers.keys());
-    this.#outcome.resolve(exit);
+    this.#outcome.resolve(exit2);
   }
 };
 async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
@@ -30760,7 +30760,7 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
       resetSilence(waiting);
     }
     safely(() => context.onOutput?.());
-  }, (exit) => wait?.end(exit));
+  }, (exit2) => wait?.end(exit2));
   const awaitRestart = (waiting) => {
     if (stopping === null) waiting.arm("restart", STOPPED_TURN_RESTART_MS, () => waiting.end());
     else if (commands.size === 0) waiting.end();
@@ -30793,10 +30793,10 @@ async function runTurn(worker, sent, timeoutMs, context, compacting = false) {
     const waiting = wait;
     if (waiting !== null) {
       if (left !== null) await failOn(left, waiting, () => false);
-      const exit = await waiting.ended;
-      if (exit !== null) {
-        const error = new AcpExitedError(describeExit(exit));
-        throw attachWorkerExitStatus(error, { exitCode: exit.exitCode, signal: exit.signal });
+      const exit2 = await waiting.ended;
+      if (exit2 !== null) {
+        const error = new AcpExitedError(describeExit(exit2));
+        throw attachWorkerExitStatus(error, { exitCode: exit2.exitCode, signal: exit2.signal });
       }
     }
     return reply;
@@ -31021,8 +31021,8 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
       return evidence;
     case "lost": {
       evidence.attemptFailure = { kind: "agy-worker-lost", message: `the agy worker ended before its turn did: ${ending.error.message}` };
-      const exit = workerExitStatusOf(ending.error);
-      if (exit !== null) evidence.workerExit = exit;
+      const exit2 = workerExitStatusOf(ending.error);
+      if (exit2 !== null) evidence.workerExit = exit2;
       return evidence;
     }
   }
@@ -31282,8 +31282,8 @@ var AgyWorkerSession = class {
     } else if (unusable) {
       this.#noteLost(worker, 'it was stopped, as its conversation holds a turn that ran without the check its "skills" strip needs', await worker.client.exited);
     } else if (gone) {
-      const exit = await worker.client.exited;
-      this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit);
+      const exit2 = await worker.client.exited;
+      this.#noteLost(worker, ran.ending.kind === "lost" ? ran.ending.error.message : "it did not end a cancelled turn and was stopped", exit2);
       const lost = this.#lostResult();
       if (lost.workerExit !== void 0) evidence.workerExit = lost.workerExit;
       if (!harnessStopped(ran.ending)) {
@@ -31330,8 +31330,8 @@ ${message}`;
           throw new EngineShutdownError("agy");
         }
         this.#worker = worker;
-        void worker.client.exited.then((exit) => {
-          if (!worker.closed) this.#noteLost(worker, describeExit(exit), exit);
+        void worker.client.exited.then((exit2) => {
+          if (!worker.closed) this.#noteLost(worker, describeExit(exit2), exit2);
         });
         return worker;
       } finally {
@@ -31340,10 +31340,10 @@ ${message}`;
     })();
     return this.#opening;
   }
-  #noteLost(worker, reason, exit) {
+  #noteLost(worker, reason, exit2) {
     if (this.#closed || this.#lost !== null) return;
     this.#lost = { nativeSession: worker.session.id, reason: `the agy worker is gone: ${reason}`, observedAt: Date.now() };
-    this.#lostExit = exit.exitCode !== null || exit.signal !== null ? { exitCode: exit.exitCode, signal: exit.signal } : null;
+    this.#lostExit = exit2.exitCode !== null || exit2.signal !== null ? { exitCode: exit2.exitCode, signal: exit2.signal } : null;
     safely(() => this.#options.observer?.onLost(this.#lost));
   }
   #lostResult() {
@@ -31371,9 +31371,9 @@ ${message}`;
     }
   }
 };
-function describeExit(exit) {
-  const how = exit.signal !== null ? `${AGY_ACP} was ended by ${exit.signal}` : `${AGY_ACP} exited with code ${exit.exitCode}`;
-  const stderr = exit.stderrTail.trim();
+function describeExit(exit2) {
+  const how = exit2.signal !== null ? `${AGY_ACP} was ended by ${exit2.signal}` : `${AGY_ACP} exited with code ${exit2.exitCode}`;
+  const stderr = exit2.stderrTail.trim();
   return stderr.length > 0 ? `${how}; its last stderr: ${stderr}` : how;
 }
 var AgyEngineAdapter = class {
@@ -35897,7 +35897,7 @@ var CodexWorkerSession = class {
   #lostResult(error = this.#transportFailure) {
     const text = partialWorkerTextOf(error) ?? "";
     const transcript = partialTranscriptOf(error);
-    const exit = workerExitStatusOf(error);
+    const exit2 = workerExitStatusOf(error);
     return {
       text,
       deltaText: text,
@@ -35907,7 +35907,7 @@ var CodexWorkerSession = class {
       tokenUsageEvents: [],
       attemptFailure: { kind: "session-lost", message: this.#lost.reason },
       ...transcript === null ? {} : { transcripts: [transcript] },
-      ...exit === null ? {} : { workerExit: exit }
+      ...exit2 === null ? {} : { workerExit: exit2 }
     };
   }
   /**
@@ -36306,8 +36306,8 @@ async function startCodexThread(transport, options, cwd, onModelProvider) {
   } catch (error) {
     if (error instanceof AppServerStartupTimeoutError || error instanceof AppServerExitedError) {
       const refused2 = new CodexSubstrateRefusedError(cwd, error, presentOperationalError(error) ?? error.message);
-      const exit = workerExitStatusOf(error);
-      throw exit === null ? refused2 : attachWorkerExitStatus(refused2, exit);
+      const exit2 = workerExitStatusOf(error);
+      throw exit2 === null ? refused2 : attachWorkerExitStatus(refused2, exit2);
     }
     throw error;
   }
@@ -47305,7 +47305,7 @@ async function runEnsembleCli(argv, options = {}) {
         const rule = typeof classification?.rule === "string" ? `; rule ${boundedEvidence(classification.rule)}` : "";
         const entries = typeof event.params.chainEntries === "number" ? event.params.chainEntries : 0;
         stderr.write(
-          `[${engine}] agent ${agentId}${label} fallback chain not consulted \u2014 attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances on availability failures only
+          `[${engine}] agent ${agentId}${label} fallback chain not consulted \u2014 attempt ${attempt} on ${targetName(event.params.target)} failed ${failureClass} (${kind}: ${message}${rule}); the declared chain (${entries} entr${entries === 1 ? "y" : "ies"}) advances only on an availability failure or past an entry that cannot run at its effort
 `
         );
         return;
@@ -47502,6 +47502,7 @@ async function runEnsembleCli(argv, options = {}) {
           if (statusWriter !== null) {
             await statusWriter.close();
           }
+          await options.endProcess?.(exitCode);
         } finally {
           try {
             await stopExpiry?.();
@@ -48699,8 +48700,16 @@ function readerIsGone(stream, error) {
 var isMain = process.argv[1] !== void 0 && realpathSync(path35.resolve(process.argv[1])) === fileURLToPath4(import.meta.url);
 function flushed(stream) {
   return new Promise((resolve) => {
-    stream.write("", () => resolve());
+    stream.write("", (error) => {
+      resolve(error == null || error.code === "ERR_STREAM_DESTROYED" || readerIsGone(stream, error));
+    });
   });
+}
+var exit = process.exit.bind(process);
+async function endProcess(exitCode) {
+  process.exitCode = exitCode;
+  const written = await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
+  exit(written.every(Boolean) ? exitCode : 1);
 }
 if (isMain) {
   outliveLostReader(process.stdout);
@@ -48715,11 +48724,10 @@ if (isMain) {
     const cwd = process.cwd();
     const exitCode = await runEnsembleCli(process.argv.slice(2), {
       cwd,
-      programName: programNameFor(process.argv[1])
+      programName: programNameFor(process.argv[1]),
+      endProcess
     });
-    process.exitCode = exitCode;
-    await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
-    process.exit(exitCode);
+    await endProcess(exitCode);
   }
 }
 

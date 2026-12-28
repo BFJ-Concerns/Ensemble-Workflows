@@ -147,6 +147,22 @@ export async function auditDeparture(error: unknown, audits: ReadonlyArray<() =>
   for (const audit of audits) await audit();
 }
 
+/**
+ * What `reader`, which follows the archive of `run`, came to, once `run` has
+ * had `settlementMs` to end as well. A failing run seals its archive before
+ * its launcher exits, so the reader can give up on that archive first, and
+ * whoever watches both would take the reader's complaint for the cause.
+ */
+export async function afterItsRun<T>(reader: Promise<T>, run: Promise<unknown>, settlementMs = SETTLEMENT_MS): Promise<T> {
+  const waited = new AbortController();
+  try {
+    return await reader;
+  } finally {
+    await Promise.race([run.catch(() => undefined), delay(settlementMs, undefined, { signal: waited.signal }).catch(() => undefined)]);
+    waited.abort();
+  }
+}
+
 /** Throw the failure of a run that ended by failing, and nothing for one that is going on or merely ended. */
 export function assertRunSound(ended: AbortSignal): void {
   if (ended.aborted && !(ended.reason instanceof EndedWhileHeld)) throw ended.reason;

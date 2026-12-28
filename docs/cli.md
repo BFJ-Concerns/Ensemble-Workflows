@@ -456,12 +456,18 @@ had. Any other error writing to either stream remains a failure.
   had made of it is removed, the processes they started are ended, and the
   worker counts as cut short.
   A signal that arrives after the script has returned changes
-  nothing: the printed result stands and the run ends `complete`.
+  nothing: the run ends `complete`, and the launcher stays until its result has
+  been read, however long the reader takes, or until the reader has gone.
+  The same holds for the partial-result envelope of a run that did not
+  complete. SIGKILL ends a launcher whose reader has stalled.
 - **Hangups.** Closing the terminal a run was started from sends it SIGHUP,
   so the run ends as an interruption. Its envelope has nowhere to be printed
   then, and is in the archive's `result.json`. A run whose caller asked for
   hangups to be ignored goes on, workers and all: start it with
-  `nohup node <launcher> …`, or from a script that has run `trap '' HUP`. Node
+  `nohup node <launcher> …`, or from a script that has run `trap '' HUP` and
+  stays the launcher's parent. `exec node <launcher> …` in that script loses the
+  protection, and so does `bash -c "trap '' HUP; node <launcher> …"`, where bash
+  replaces itself with its last command. Node
   does not keep that request, so the launcher works it out at startup from
   what `nohup` and the shell leave to see. Where stdin is not a terminal it can
   tell only a `nohup` that bash or zsh ran directly before `node`, so
@@ -480,7 +486,7 @@ had. Any other error writing to either stream remains a failure.
   saying the result stands. An uncaught exception after that means the run did
   not end cleanly: the printed result stands, but the sentinel and the exit
   code report `failed`. An exception that lands while the sentinel itself is
-  being written is not reported.
+  being written, or later, is not reported.
 - **Unawaited workers.** A script that returns while a worker it started is
   still running has ended its run. A worker already dispatched is stopped
   unless it finishes first; a stopped worker's record reads `interrupted` with

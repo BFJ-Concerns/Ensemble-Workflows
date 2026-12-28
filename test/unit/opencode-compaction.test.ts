@@ -236,6 +236,21 @@ test("what opencode could not be given of a worker's compaction settings is told
   });
 });
 
+test("an opencode 1 worker keeps a configuration that parses only once its references are expanded, and is said to go without its settings", async () => {
+  await withVariables({ RESERVED: "10000", OPENCODE_CONFIG_CONTENT: '{"compaction":{"reserved":{env:RESERVED}}}' }, async () => {
+    await withOpenCode(1, {}, async ({ runner, directory, logged }) => {
+      const compaction = { atTokens: 50_000, prompt: PROMPT };
+      const { compactionUnapplied } = await runner.run({ prompt: "one", cwd: directory, providerModel, compaction });
+      assert.deepEqual(Object.keys(compactionUnapplied ?? {}), ["atTokens", "prompt"]);
+      assert.deepEqual((await logged()).at(-1)!.config, { compaction: { reserved: 10_000 } });
+      const compact = (focus?: string) => runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel, compaction, ...(focus === undefined ? {} : { focus }) });
+      const bare = await compact();
+      assert.deepEqual([bare.failure, Object.keys(bare.compactionUnapplied ?? {})], [null, ["prompt"]]);
+      assert.match((await compact("the plan")).failure ?? "", /focus could not be given.*OPENCODE_CONFIG_CONTENT/);
+    });
+  });
+});
+
 test("a compaction opencode's server refuses is a failure that says so", async () => {
   for (const [release, refused] of [[1, "/session/ses_a/summarize"], [2, "/api/session/ses_a/compact"], [2, "/api/experimental/session/ses_a/wait"]] as const) {
     await withOpenCode(release, { answers: { [refused]: 503 } }, async ({ runner, directory }) => {

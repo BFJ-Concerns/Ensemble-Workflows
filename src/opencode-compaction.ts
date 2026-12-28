@@ -124,8 +124,10 @@ export async function arrangeOpenCode1Compaction(
   read: { limits: () => Promise<OpenCodeModelLimits | null>; ownPrompt: () => Promise<string | undefined> }
 ): Promise<ArrangedCompaction> {
   const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
-  // opencode gives the account of a configuration it cannot read.
-  if (injected === null) return { env };
+  // opencode expands the references in the text before it parses it, so it can take text that does not parse yet.
+  if (injected === null) {
+    return unjoined(env, { atTokens, prompt, focus }, "OPENCODE_CONFIG_CONTENT, which the setting has to join, is not JSONC before opencode expands its {env:...} and {file:...} references");
+  }
   let settings: JsonObject = {};
   let unapplied: ArrangedCompaction["unapplied"];
   if (atTokens !== undefined) {

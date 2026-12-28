@@ -2265,6 +2265,11 @@ await builder.close();
   `prompt` is not applied. On opencode 2 a `focus` goes the same way, and its
   loss is said too, while `compact()` still resolves `true`.
 
+  On opencode 1, an `OPENCODE_CONFIG_CONTENT` that is JSONC only once opencode
+  has expanded its `{env:...}` and `{file:...}` references, as with an
+  unquoted number, leaves the settings nothing to join. They are then not
+  applied, and the run says so. A `compact(focus)` there resolves `false`.
+
   Asking an engine for something it cannot do never stops the session. The
   run says so once on stderr, records it in the manifest's
   [`session_events`](run-records.md#manifest), and carries on without it. The

@@ -32018,7 +32018,9 @@ function listedModelSizes(listing, providerModel) {
 }
 async function arrangeOpenCode1Compaction(env, providerModel, { atTokens, prompt, focus }, read) {
   const injected = parseConfigContent(env.OPENCODE_CONFIG_CONTENT || "{}");
-  if (injected === null) return { env };
+  if (injected === null) {
+    return unjoined(env, { atTokens, prompt, focus }, "OPENCODE_CONFIG_CONTENT, which the setting has to join, is not JSONC before opencode expands its {env:...} and {file:...} references");
+  }
   let settings = {};
   let unapplied;
   if (atTokens !== void 0) {

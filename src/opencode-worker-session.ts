@@ -53,7 +53,7 @@ export class OpenCodeWorkerSession implements EngineWorkerSession {
   readonly #settings: OpenCodeWorkerSessionOptions;
   readonly #state: HeldState = {
     sessionId: null, opened: false, leftOpen: false, lost: null, subagents: new Map(), usageEvents: { made: 0 },
-    occupancy: { tokens: null }
+    occupancy: { tokens: null, seenSummaries: new Set() }
   };
   /** Options still in force for subsequent launches on this session. */
   #options: EngineTurnOptions;

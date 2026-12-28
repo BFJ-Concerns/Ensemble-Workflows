@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
+import { runEnsembleCli } from "../../src/cli.js";
 import { EngineRegistry, OpenCodeEngineAdapter, type EngineAdapter } from "../../src/engines.js";
 import { SubstrateRefusedError } from "../../src/errors.js";
 import type { OpenCodeCompactOptions, OpenCodeCompactResult, OpenCodeRunner, OpenCodeRunOptions, OpenCodeRunResult } from "../../src/opencode-engine.js";
@@ -9,7 +14,7 @@ import { EnsembleRuntime } from "../../src/runtime.js";
 import {
   inSessionCorrection, laterTurnPrompt, openingPrompt, WORKER_STANDING_INSTRUCTIONS
 } from "../../src/worker-instructions.js";
-import { testOpenCodeModels } from "../fixtures/opencode/models.js";
+import { testOpenCodeModelRegistry, testOpenCodeModels } from "../fixtures/opencode/models.js";
 import { transcriptText } from "../transcript-text.js";
 
 import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
@@ -81,6 +86,16 @@ class ScriptedOpenCode implements OpenCodeRunner {
 
   #spend(session: { tokens: Tokens }, tokens: Tokens): void {
     for (const key of ["input", "output", "read", "write"] as const) session.tokens[key] = (session.tokens[key] ?? 0) + (tokens[key] ?? 0);
+  }
+
+  /** The session total always includes the summary, even when its message has no figures. */
+  summarySpend(measured: boolean): void {
+    const session = this.sessions.get("ses_1")!;
+    session.cost += 0.75;
+    const message = session.messages.at(-1)!;
+    const fields = this.release === 1 ? message.info as JsonObject : message;
+    if (measured) fields.cost = 0.75;
+    else delete fields.tokens;
   }
 
   async compactSession(options: OpenCodeCompactOptions): Promise<OpenCodeCompactResult> {
@@ -304,40 +319,101 @@ for (const release of [1, 2] as const) {
     }, { session: { strip: ["skills"], lean: true, timeoutMs: 60_000, compaction } });
   });
 
-  test(`a later opencode ${release} export accounts for an uncertain summary once, separately from the answer`, async () => {
-    for (const broken of [[2], [2, 3]]) {
+  test(`opencode ${release} records only the new summary on the first readable export after a gap`, async () => {
+    for (const brokenOpening of [false, true]) {
       const opencode = new ScriptedOpenCode(release, [
-        { text: "first", tokens: { input: 90_000, output: 5 } }, { text: "second" }, { text: "third" }
+        { text: "first" }, { text: "second" }, { text: "third", tokens: { input: 1_500, output: 100 } }, { text: "fourth" }
       ]);
-      opencode.onExport = nth => broken.includes(nth) ? { status: "ok", stdout: "{" } : undefined;
-      await held(opencode, async ({ session, records, runtime, sessionEvents }) => {
+      opencode.onExport = nth => {
+        if (nth === 2) opencode.summarySpend(false); // A readable pair still measures the first summary from the session.
+        if (nth === 6) {
+          opencode.summarySpend(true);
+          return failed("busy");
+        }
+        if (brokenOpening && nth === 7) return { status: "ok", stdout: "{}" };
+        return undefined;
+      };
+      await held(opencode, async ({ session, runtime, records, sessionEvents }) => {
         await session.send("one");
-        assert.equal(await session.compact(), false);
-        assert.match(records[2]!.attempts[0]!.failure!.message, /unknown/);
-        assert.equal(session.contextTokens, null);
-        assert.equal(sessionEvents.length, 0);
-        assert.equal(await session.send("two"), "second");
+        assert.equal(await session.compact(), true);
+        await session.send("two");
         assert.equal(session.contextTokens, 15);
+        assert.equal(await session.compact(), false);
+        assert.equal(session.contextTokens, null);
         assert.equal(await session.send("three"), "third");
-        assert.deepEqual(sessionEvents.map(event => event.event === "compacted" && [event.trigger, event.tokensBefore, event.tokensAfter]),
-          [["requested", 90_005, null]]);
-        assert.deepEqual(settled(records).map(record => spent(record).map(([, tokens]) => tokens)), [[90_005], [], [1_000, 15], [15]]);
-        assert.equal(runtime.budget.spent("opencode"), 90_005 + 1_000 + 30);
+        assert.equal(session.contextTokens, 1_600);
+        assert.equal(await session.send("four"), "fourth");
+        assert.deepEqual(sessionEvents.map(event => event.turnInFlight), [2, 5]);
+        assert.deepEqual(spent(records[5]), [["ses_1", 1_000, 0.75], ["ses_1", 1_600, 0.5]]);
+        assert.equal(runtime.budget.spent("opencode"), 15 + 1_000 + 15 + 1_000 + 1_600 + 15);
       });
     }
   });
 
-  test(`a recovered opencode ${release} summary does not confirm the next request`, async () => {
-    const opencode = new ScriptedOpenCode(release, [{ text: "first" }]);
-    opencode.onExport = nth => nth === 2 ? failed("database busy") : undefined;
-    opencode.outcomes.push({}, { made: false, failure: "nothing left" });
-    await held(opencode, async ({ session, sessionEvents, runtime }) => {
-      await session.send("one");
-      assert.equal(await session.compact(), false);
-      assert.equal(await session.compact(), false);
-      assert.equal(sessionEvents.length, 1);
-      assert.equal(runtime.budget.spent("opencode"), 1_015);
+  test(`opencode ${release} reports unknown compaction on stderr and leaves missing summary spend unmeasured`, async t => {
+    const directory = await mkdtemp(path.join(tmpdir(), "ensemble-unread-summary-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const script = path.join(directory, "workflow.js");
+    await writeFile(script, `export const meta = { name: "summary" };
+const worker = session({ engine: "opencode", model: "${MODEL.key}" });
+await worker.send("one");
+const compacted = [await worker.compact(), await worker.compact()];
+return { compacted, left: worker.contextTokens, answer: await worker.send("two") };
+`);
+    const runner = new ScriptedOpenCode(release, [{ text: "first" }, { text: "second" }]);
+    runner.onExport = nth => {
+      if (nth !== 2 && nth !== 4) return undefined;
+      runner.summarySpend(nth === 2);
+      return { status: "ok", stdout: "{" };
+    };
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let notices = "";
+    stderr.setEncoding("utf8").on("data", chunk => { notices += chunk; });
+    const code = await runEnsembleCli([script], {
+      cwd: directory, stdout, stderr, runRecordDir: path.join(directory, "store"), statusDir: null,
+      createRuntime: async () => new EnsembleRuntime({ cwd: directory, defaultMaxAttempts: 1, engines: new EngineRegistry([
+        new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })
+      ]) })
     });
+    assert.equal(code, 0, notices);
+    assert.match(notices, /compaction outcome is unknown/);
+    assert.deepEqual(JSON.parse(String(stdout.read())), { compacted: [false, false], left: null, answer: "second" });
+    const { archive_path } = JSON.parse(/^\[run-record-archive\] (.*)$/m.exec(notices)![1]!) as { archive_path: string };
+    const manifest = JSON.parse(await readFile(path.join(archive_path, "manifest.json"), "utf8"));
+    assert.equal(manifest.session_events.length, 2);
+    const spend = manifest.cost_rollup.opencode[MODEL.providerModel];
+    assert.equal(spend.tokens.totalTokens, 1_030);
+    assert.equal(spend.complete, false);
+    assert.deepEqual(spend.unobserved, [
+      { agent: 2, attempt: 1, reason: "engine-reported-no-usage", measured: "none" },
+      { agent: 3, attempt: 1, reason: "usage-unreadable", measured: "partial" },
+      { agent: 4, attempt: 1, reason: "usage-unreadable", measured: "partial" }
+    ]);
+  });
+
+  test(`a late opencode ${release} summary cannot confirm a declined request`, async () => {
+    for (const staleOpening of [false, true]) {
+      const opencode = new ScriptedOpenCode(release, [{ text: "first" }]);
+      let stale = "";
+      opencode.onExport = nth => {
+        if (nth === 1) {
+          const store = opencode.sessions.get("ses_1")!;
+          stale = JSON.stringify({ info: { tokens: counted(store.tokens) }, messages: store.messages });
+        }
+        if (nth === 2) return failed("database busy");
+        if (staleOpening && nth === 3) return { status: "ok", stdout: stale };
+        return undefined;
+      };
+      opencode.outcomes.push({ failure: "wait failed", turnLeftOpen: true }, { made: false, failure: "nothing left" });
+      await held(opencode, async ({ session, sessionEvents, records }) => {
+        await session.send("one");
+        assert.equal(await session.compact(), false);
+        assert.equal(await session.compact(), false);
+        assert.match(records[3]!.attempts[0]!.failure!.message, /nothing left/);
+        assert.equal(sessionEvents.length, 1);
+      });
+    }
   });
 
   test(`a compaction opencode ${release} makes by itself is recorded against its turn, whose answer it leaves as the worker gave it`, async () => {
@@ -522,23 +598,26 @@ test("a subagent a held worker puts to work again is charged to each turn for th
   }
 });
 
-test("a failed wait after opencode 2 queued a summary requires cleanup or a warning at close", async () => {
-  for (const undeletable of [true, false]) {
-    const opencode = new ScriptedOpenCode(2, [{ text: "first" }]);
-    opencode.undeletable = undeletable;
-    opencode.outcomes.push({ made: false, failure: "wait failed", turnLeftOpen: true });
-    await held(opencode, async ({ session, events }) => {
-      await session.send("one");
-      assert.equal(await session.compact(), false);
-      assert.equal(session.contextTokens, null);
-      await session.close();
-      assert.equal(opencode.sessions.has("ses_1"), undeletable);
-      const warnings = events.filter(event => event.method === "opencode/sessionNotDeleted");
-      assert.equal(warnings.length, undeletable ? 1 : 0);
-      if (undeletable) assert.match(String(warnings[0]?.params.reason), /store is locked.*session delete ses_1/);
-    });
-  }
-});
+for (const cause of ["a failed wait", "an unreadable export"]) {
+  test(`opencode 2 cleans up or warns at close after ${cause} leaves a summary uncertain`, async () => {
+    for (const undeletable of [true, false]) {
+      const opencode = new ScriptedOpenCode(2, [{ text: "first" }]);
+      opencode.undeletable = undeletable;
+      if (cause === "a failed wait") opencode.outcomes.push({ made: false, failure: "wait failed", turnLeftOpen: true });
+      else opencode.onExport = nth => nth === 2 ? failed("busy") : undefined;
+      await held(opencode, async ({ session, events }) => {
+        await session.send("one");
+        assert.equal(await session.compact(), false);
+        assert.equal(session.contextTokens, null);
+        await session.close();
+        assert.equal(opencode.sessions.has("ses_1"), undeletable);
+        const warnings = events.filter(event => event.method === "opencode/sessionNotDeleted");
+        assert.equal(warnings.length, undeletable ? 1 : 0);
+        if (undeletable) assert.match(String(warnings[0]?.params.reason), /store is locked.*session delete ses_1/);
+      });
+    }
+  });
+}
 
 for (const undeletable of [false, true]) {
   test(`a held worker's session with a turn left open is kept for its next turn and deleted as it closes${undeletable ? ", or announced where it cannot be" : ""}`, async () => {

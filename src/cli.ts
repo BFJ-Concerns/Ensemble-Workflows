@@ -97,6 +97,14 @@ export interface EnsembleCliOptions {
   runRecordDir?: string | null;
   /** Injectable environment for registry resolution; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Ends the process with the run's exit code, once its output has been
+   * taken. Called when an accepted run's records are written and while
+   * signals, `process.exit` and uncaught exceptions are still absorbed, so
+   * none of them can cut the output short. The launcher gives this. A caller
+   * whose process goes on after the run leaves it out.
+   */
+  endProcess?: (exitCode: number) => Promise<void>;
 }
 
 export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions = {}): Promise<number> {
@@ -1013,6 +1021,7 @@ export async function runEnsembleCli(argv: string[], options: EnsembleCliOptions
           if (statusWriter !== null) {
             await statusWriter.close();
           }
+          await options.endProcess?.(exitCode);
         } finally {
           // The run's terminal work is done: the handlers come off so a
           // library caller's process keeps its own signal behaviour.
@@ -1394,8 +1403,8 @@ interface RunEndingWatch {
    * changes nothing — the result already printed stands; an uncaught
    * exception is the run failing to end cleanly, and the terminal path
    * degrades the outcome. An exception replaces an earlier absorbed ending;
-   * an ending that lands during the sentinel's own write, after the last
-   * judgement, is outside every surface.
+   * an ending that lands during the sentinel's own write or later, after the
+   * last judgement, is outside every surface.
    */
   readonly lateEnding: Error | null;
   /** Releases the handlers and restores `process.exit`: only once the launcher's terminal work is done, never on the way there. */

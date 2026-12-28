@@ -12,6 +12,6 @@ export function outliveLostReader(stream: NodeJS.WriteStream): void {
 }
 
 /** A closed terminal answers a write with EIO, which on anything else is a real fault. */
-function readerIsGone(stream: NodeJS.WriteStream, error: NodeJS.ErrnoException): boolean {
+export function readerIsGone(stream: NodeJS.WriteStream, error: NodeJS.ErrnoException): boolean {
   return error.code === "EPIPE" || error.code === "ECONNRESET" || (error.code === "EIO" && stream.isTTY);
 }

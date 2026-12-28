@@ -16,18 +16,23 @@ const PROMPT = "Keep the plan's \"open\" questions, {env:HOME}, {file:notes.md} 
 
 /**
  * An opencode as far as compaction meets it: it lists its models' limits and
- * its summary agent's prompt, resolves the configuration it is given, serves,
- * and logs what each command was started with. Release 2 loads the plugins of
- * its configuration when it writes a summary, unless `pluginsRefused`.
+ * its summary agent's prompt, shows its configuration (the operator's own
+ * files, `configured`, under what is injected), serves, and logs what each
+ * command was started with. Release 1 expands the injected text's references
+ * before it parses it. Release 2 loads the plugins of its configuration when
+ * it writes a summary, unless `pluginsRefused`.
  */
 const OPENCODE = `
 import { appendFileSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
-const { release, limits, injected, pluginsRefused, answers } = JSON.parse(readFileSync(new URL("setup.json", import.meta.url), "utf8"));
+const { release, limits, injected, configured, pluginsRefused, answers } = JSON.parse(readFileSync(new URL("setup.json", import.meta.url), "utf8"));
 const args = process.argv.slice(2);
 const command = args.filter((arg) => arg !== "--standalone").join(" ");
-const config = (() => { try { return JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "{}"); } catch { return {}; } })();
+const content = process.env.OPENCODE_CONFIG_CONTENT ?? "{}";
+const expanded = release === 1 ? content.replace(/\\{env:([^}]+)\\}/g, (_, name) => process.env[name] ?? "") : content;
+const config = (() => { try { return JSON.parse(expanded); } catch { return {}; } })();
+const documents = [{ type: "directory", path: "/operator" }, { type: "document", path: "/operator/opencode.json", info: configured }, { type: "document", info: injected }];
 const log = (more) => appendFileSync(new URL("log", import.meta.url), JSON.stringify({ args, config, disabled: process.env.OPENCODE_DISABLE_AUTOCOMPACT ?? null, ...more }) + "\\n");
 const summarise = async () => {
   const system = [${JSON.stringify(OWN_PROMPT)}];
@@ -49,7 +54,8 @@ else if (command === "models gateway --verbose") {
   log();
   console.log("gateway/other\\n" + JSON.stringify({ limit: { context: 1, output: 1 } }, null, 2) + "\\ngateway/pro/of\\n" + JSON.stringify({ id: "pro/of", limit: limits }, null, 2));
 } else if (command === "debug agent compaction") console.log(JSON.stringify({ name: "compaction", prompt: ${JSON.stringify(OWN_PROMPT)} }));
-else if (command.startsWith("api get /api/config")) console.log(JSON.stringify([{ type: "document", info: injected }]));
+else if (command === "debug config") console.log(JSON.stringify({ ...configured, ...config }));
+else if (command.startsWith("api get /api/config")) console.log(JSON.stringify(documents));
 else if (command.startsWith("run ")) log({ system: await summarise() });
 else if (command.startsWith("serve ")) {
   const authorised = "Basic " + Buffer.from("opencode:" + process.env.OPENCODE_SERVER_PASSWORD).toString("base64");
@@ -62,13 +68,14 @@ else if (command.startsWith("serve ")) {
     log({ request: request.method + " " + url.pathname, ...(text === "" ? {} : { body: JSON.parse(text) }), ...(compacts ? { system: await summarise() } : {}) });
     const status = answers?.[url.pathname] ?? 200;
     response.writeHead(status, { "content-type": "application/json" });
-    response.end(url.pathname === "/api/model" ? JSON.stringify({ data: [{ id: "pro/of", providerID: "gateway", limit: limits }] }) : "true");
+    response.end(url.pathname === "/api/model" ? JSON.stringify({ data: [{ id: "pro/of", providerID: "gateway", limit: limits }] })
+      : url.pathname === "/api/config" ? JSON.stringify(documents) : "true");
   });
   server.listen(0, "127.0.0.1", () => console.log("opencode server listening on http://127.0.0.1:" + server.address().port));
 }
 `;
 
-interface Setup { limits?: JsonObject | null; injected?: JsonObject; pluginsRefused?: boolean; answers?: Record<string, number> }
+interface Setup { limits?: JsonObject | null; injected?: JsonObject; configured?: JsonObject; pluginsRefused?: boolean; answers?: Record<string, number> }
 
 async function withOpenCode(
   release: Release, setup: Setup, body: (opencode: { runner: OpenCodeCliRunner; directory: string; logged: () => Promise<Command[]> }) => Promise<void>
@@ -78,7 +85,7 @@ async function withOpenCode(
     const bin = path.join(directory, "opencode");
     await writeFile(path.join(directory, "opencode.mjs"), OPENCODE);
     await writeFile(bin, `#!/bin/sh\nexec '${process.execPath}' '${directory}/opencode.mjs' "$@"\n`, { mode: 0o700 });
-    await writeFile(path.join(directory, "setup.json"), JSON.stringify({ release, limits: { context: 200_000, output: 32_000 }, injected: {}, ...setup }));
+    await writeFile(path.join(directory, "setup.json"), JSON.stringify({ release, limits: { context: 200_000, output: 32_000 }, injected: {}, configured: {}, ...setup }));
     await body({
       directory, runner: new OpenCodeCliRunner(bin),
       logged: async () => (await readFile(path.join(directory, "log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Command)
@@ -100,42 +107,57 @@ async function withVariables(variables: Record<string, string>, body: () => Prom
 const providerModel = "gateway/pro/of";
 const object = (value: unknown): JsonObject => (value ?? {}) as JsonObject;
 
-/** How full a context opencode lets get under `config`, by the arithmetic each release does with the model's limits. */
+/** How full a context opencode lets get under `config`, by the arithmetic of opencode 1.19.6 and 2.6.6. */
 function compactsAt(release: Release, config: JsonObject, limits: { context: number; output: number; input?: number }): number {
   const compaction = object(config.compaction);
   const providers = object(release === 1 ? config.provider : config.providers);
   const set = object(object(object(object(providers.gateway).models)["pro/of"]).limit) as typeof limits;
   const { context, output, input } = { ...limits, ...set };
   if (release === 1) {
-    const reserved = (compaction.reserved as number | undefined) ?? Math.min(20_000, output);
-    return input === undefined ? context - output : input - reserved;
+    const reply = Math.min(output, 32_000);
+    return input === undefined ? context - reply : input - ((compaction.reserved as number | undefined) ?? Math.min(20_000, reply));
   }
-  return Math.min(input ?? Infinity, context) - ((compaction.buffer as number | undefined) ?? 20_000);
+  const limit = Math.min(input ?? Infinity, context);
+  const buffer = compaction.buffer as number | string | undefined;
+  if (typeof buffer === "string") return limit - limit * Number(buffer.replace("%", "")) / 100;
+  return limit - (buffer ?? Math.max(limit * 0.15, 16_000));
 }
 
 for (const release of [1, 2] as const) {
   test(`an opencode ${release} worker compacts at the threshold it is given, or as before where its model allows less`, async () => {
     await withVariables({ OPENCODE_DISABLE_AUTOCOMPACT: "1" }, async () => {
-      for (const limits of [{ context: 200_000, output: 32_000 }, { context: 200_000, output: 32_000, input: 160_000 }]) {
-        await withOpenCode(release, { limits }, async ({ runner, directory, logged }) => {
+      const reserve = release === 1 ? "reserved" : "buffer";
+      const models: Array<{ limits: Parameters<typeof compactsAt>[2]; compaction?: JsonObject }> = [
+        { limits: { context: 200_000, output: 32_000 } },
+        { limits: { context: 400_000, output: 128_000 } },
+        { limits: { context: 200_000, output: 32_000, input: 160_000 } },
+        { limits: { context: 200_000, output: 8_000, input: 160_000 } },
+        { limits: { context: 200_000, output: 32_000, input: 160_000 }, compaction: { [reserve]: 5_000 } },
+        { limits: { context: 200_000, output: 32_000, input: 160_000 }, compaction: { [reserve]: release === 1 ? 38_000 : "24%" } }
+      ];
+      await Promise.all(models.map(async ({ limits, compaction }) => {
+        const configured: JsonObject = compaction === undefined ? {} : { compaction };
+        const byItself = compactsAt(release, configured, limits);
+        /** Where the worker compacts, its launch's settings over the operator's own. */
+        const under = ({ config }: Command) => compactsAt(release, { ...config, compaction: { ...compaction, ...object(config.compaction) } }, limits);
+        await withOpenCode(release, { limits, configured }, async ({ runner, directory, logged }) => {
           const run = (atTokens?: number) => runner.run({
             prompt: "one", cwd: directory, providerModel, ...(atTokens === undefined ? {} : { compaction: { atTokens } })
           });
-          for (const atTokens of [50_000, 120_000, 500_000]) {
+          for (const atTokens of [50_000, byItself - 1_000, byItself + 1_000, 500_000]) {
             assert.equal((await run(atTokens)).compactionUnapplied, undefined);
           }
           await run();
-          const [low, high, beyond, unset] = (await logged()).filter(({ args }) => args[0] === "run") as [Command, Command, Command, Command];
-          assert.equal(compactsAt(release, low.config, limits), 50_000);
-          assert.equal(compactsAt(release, high.config, limits), 120_000);
-          assert.equal(compactsAt(release, beyond.config, limits), compactsAt(release, {}, limits), "a threshold past the model's own changes nothing");
-          for (const { config, disabled } of [low, high, beyond]) {
+          const [low, high, past, beyond, unset] = (await logged()).filter(({ args }) => args[0] === "run") as [Command, Command, Command, Command, Command];
+          assert.deepEqual([low, high, past, beyond].map(under), [50_000, byItself - 1_000, byItself, byItself],
+            `a threshold never puts compaction off: ${JSON.stringify({ limits, compaction })}`);
+          for (const { config, disabled } of [low, high, past, beyond]) {
             assert.equal(object(config.compaction).auto, true);
             if (release === 1) assert.equal(disabled, null, "opencode 1 takes the switch over its configuration");
           }
           assert.deepEqual([unset.config, unset.disabled], [{}, "1"], "a worker that sets nothing is launched as it was");
         });
-      }
+      }));
     });
   });
 
@@ -199,14 +221,33 @@ printf %s "$OPENCODE_CONFIG_CONTENT" > '${directory}/content'
 });
 
 test("what opencode could not be given of a worker's compaction settings is told with the reason", async () => {
-  await withOpenCode(1, { limits: null }, async ({ runner, directory, logged }) => {
-    const { compactionUnapplied } = await runner.run({ prompt: "one", cwd: directory, providerModel, compaction: { atTokens: 50_000, prompt: PROMPT } });
-    assert.deepEqual(Object.keys(compactionUnapplied ?? {}), ["atTokens"]);
-    assert.ok((await logged()).find(({ args }) => args[0] === "run")!.system![0]!.includes(PROMPT), "the prompt is applied without it");
-  });
+  for (const [release, setup] of [[1, { limits: null }], [2, { limits: null }], [2, { answers: { "/api/model": 503 } }], [2, { answers: { "/api/config": 503 } }]] as const) {
+    await withOpenCode(release, setup, async ({ runner, directory, logged }) => {
+      const { compactionUnapplied } = await runner.run({ prompt: "one", cwd: directory, providerModel, compaction: { atTokens: 50_000, prompt: PROMPT } });
+      assert.deepEqual(Object.keys(compactionUnapplied ?? {}), ["atTokens"]);
+      const { config, system } = (await logged()).find(({ args }) => args.includes("run"))!;
+      assert.deepEqual([config.provider, config.providers], [undefined, undefined], "the model keeps its own limits");
+      assert.ok(system!.some((text) => text.includes(PROMPT)), "the prompt is applied without it");
+    });
+  }
   await withOpenCode(2, { pluginsRefused: true }, async ({ runner, directory }) => {
     const compacted = await runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel, compaction: { prompt: PROMPT } });
     assert.deepEqual([compacted.failure, compacted.compactionInstructed], [null, false]);
+  });
+});
+
+test("an opencode 1 worker keeps a configuration that parses only once its references are expanded, and is said to go without its settings", async () => {
+  await withVariables({ RESERVED: "10000", OPENCODE_CONFIG_CONTENT: '{"compaction":{"reserved":{env:RESERVED}}}' }, async () => {
+    await withOpenCode(1, {}, async ({ runner, directory, logged }) => {
+      const compaction = { atTokens: 50_000, prompt: PROMPT };
+      const { compactionUnapplied } = await runner.run({ prompt: "one", cwd: directory, providerModel, compaction });
+      assert.deepEqual(Object.keys(compactionUnapplied ?? {}), ["atTokens", "prompt"]);
+      assert.deepEqual((await logged()).at(-1)!.config, { compaction: { reserved: 10_000 } });
+      const compact = (focus?: string) => runner.compactSession({ sessionId: "ses_a", cwd: directory, providerModel, compaction, ...(focus === undefined ? {} : { focus }) });
+      const bare = await compact();
+      assert.deepEqual([bare.failure, Object.keys(bare.compactionUnapplied ?? {})], [null, ["prompt"]]);
+      assert.match((await compact("the plan")).failure ?? "", /focus could not be given.*OPENCODE_CONFIG_CONTENT/);
+    });
   });
 });
 

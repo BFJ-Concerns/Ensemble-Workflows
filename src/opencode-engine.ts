@@ -110,7 +110,7 @@ export interface OpenCodeCompactResult extends CompactionOutcome {
 interface CompactionOutcome {
   /** The settings that were not applied, each with the reason. */
   compactionUnapplied?: ArrangedCompaction["unapplied"];
-  /** Whether a summary made in the launch was given the session's prompt, where opencode can leave it out. */
+  /** Whether a summary made in the launch was given the session's prompt and the focus asked for, where opencode can leave it out. */
   compactionInstructed?: boolean;
 }
 
@@ -370,7 +370,7 @@ export class OpenCodeCliRunner implements OpenCodeRunner {
     if (compaction === undefined) return launch;
     try {
       const inquiry: OpenCodeInquiry = {
-        providerModel, cwd,
+        providerModel, cwd, env: launch.env,
         run: (command) => answer(command, launch.env),
         converse: async (converse) => {
           const learnt = await this.#withServer(release, cwd, options, launch.env, async (ask) => ({ learnt: await converse(ask) }));
@@ -787,7 +787,7 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     }
     const exportEvent = added === null ? null : { type: "session/export", data: added };
     if (exportEvent !== null) context.onTranscriptEvent?.(exportEvent);
-    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null);
+    const { made, failure } = this.#noteCompactions(added, context, asked, this.#turn?.occupancy.tokens ?? null, focus !== undefined);
     const result: EngineAttemptResult = {
       text: "", resolvedModel: this.#providerModel, deltaText: "", durationMs: asked.durationMs, firstDeltaMs: null, items: {},
       ...this.#attemptEvidence({ events: [], sessionId }, exportEvent, sessionId, usage, { events: [] }, made),
@@ -807,9 +807,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
    * Reports the compactions among the messages a session `added`, which only
    * its export shows, with how full its context was at the call before each.
    * The call after the last, where there was one, measures it since.
+   * `focused` tells that the one asked for was given a focus.
    */
   #noteCompactions(
-    added: OpenCodeExport | null, context: EngineAttemptContext, outcome: CompactionOutcome, occupied: number | null
+    added: OpenCodeExport | null, context: EngineAttemptContext, outcome: CompactionOutcome, occupied: number | null, focused = false
   ): { made: boolean; failure: string | null } {
     const turn = this.#turn;
     if (turn === undefined) return { made: false, failure: null };
@@ -833,8 +834,10 @@ export class OpenCodeEngineInvocation implements EngineInvocation {
     if (made) {
       turn.occupancy.tokens = tokens;
       if (tokens !== null) context.onContext?.({ tokens, window: null });
-      if (outcome.compactionInstructed === false && this.#options.compaction?.prompt !== undefined) {
-        turn.compactionUnavailable("prompt", "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins");
+      if (outcome.compactionInstructed === false) {
+        const reason = "opencode compacted the session without the plugin that adds it to the request, as it does where its configuration refuses plugins";
+        if (this.#options.compaction?.prompt !== undefined) turn.compactionUnavailable("prompt", reason);
+        if (focused) turn.compactionUnavailable("focus", reason);
       }
     }
     return { made, failure };

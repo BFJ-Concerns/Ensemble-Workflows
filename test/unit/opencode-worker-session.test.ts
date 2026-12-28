@@ -338,6 +338,19 @@ test("a compaction setting opencode did not apply is reported once, and the sess
   }, { session: { compaction: { atTokens: 50_000, prompt: "Keep the plan." } } });
 });
 
+test("a focus opencode left out of a summary is reported, and the compaction still counts as made", async () => {
+  for (const compaction of [undefined, { prompt: "Keep the plan." }]) {
+    const opencode = new ScriptedOpenCode(2, [{ text: "first" }]);
+    opencode.outcomes.push({ compactionInstructed: false });
+    await held(opencode, async ({ session, records }) => {
+      assert.equal(await session.send("one"), "first");
+      assert.equal(await session.compact("the plan"), true);
+      const reported = (records.at(-1)?.unhonouredOptions ?? []).map(({ option }) => option);
+      assert.deepEqual(reported, compaction === undefined ? ["focus"] : ["compaction.prompt", "focus"]);
+    }, { session: compaction === undefined ? {} : { compaction } });
+  }
+});
+
 test("a held worker is told again whatever its session does not hold", async () => {
   const failure = { run: { exitCode: 1 } };
   // No session, then one without the prompt, then the prompt but no answer; and on the next turn, a run that never got the prompt there.

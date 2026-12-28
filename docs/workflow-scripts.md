@@ -2313,7 +2313,10 @@ await builder.close();
 
   A threshold brings compaction forward. It never puts it off past the point
   the engine keeps to by itself, which is about 90% of the model's window on
-  Codex and is set by the model's own limits on Claude and opencode. On an
+  Codex and is set by the model's own limits on Claude and opencode. On
+  opencode that point keeps a reserve free: opencode's own, or the one your
+  opencode configuration sets. Where opencode does not show the limits or the
+  reserve, the threshold is not applied, and the run says so. On an
   engine without one, compare `contextTokens` and call `compact()`.
 
   Codex has the provider's service write the summary, with no prompt of the
@@ -2328,7 +2331,13 @@ await builder.close();
   the worker's own session, and opencode 2 from a plugin written for each
   launch. Where hooks or plugins are turned off in the operator's settings,
   the session's first compaction shows it, and the run then says that the
-  `prompt` is not applied.
+  `prompt` is not applied. On opencode 2 a `focus` goes the same way, and its
+  loss is said too, while `compact()` still resolves `true`.
+
+  On opencode 1, an `OPENCODE_CONFIG_CONTENT` that is JSONC only once opencode
+  has expanded its `{env:...}` and `{file:...}` references, as with an
+  unquoted number, leaves the settings nothing to join. They are then not
+  applied, and the run says so. A `compact(focus)` there resolves `false`.
 
   Asking an engine for something it cannot do never stops the session. It is
   warned of and recorded as any other

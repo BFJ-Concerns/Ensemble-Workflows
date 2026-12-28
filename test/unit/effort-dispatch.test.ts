@@ -92,6 +92,8 @@ for (const kind of ["returned", "thrown"] as const) {
       assert.equal(record.resolvedEffort, null);
       assert.equal(record.attempts[0]?.resolvedEffort, null);
       assert.deepEqual(record.attempts.map(({ failure }) => failure?.kind), ["effort-rejected", undefined]);
+      assert.deepEqual(record.attempts.map(({ effortResolution }) => effortResolution?.dispatched ?? null), ["low", null],
+        "the refused attempt keeps the effort it was sent with, and the next had none");
       assert.deepEqual(record.unhonouredOptions?.map(({ option, requested, entry }) => [option, requested, entry]), [["effort", "low", -1]]);
     } finally { await f.runtime.close(); }
   });

@@ -38760,6 +38760,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     }
     const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
     const refused2 = classification.class === "availability" && attempts.chainRemains;
+    const dispatchedTo = { ...attempts.target };
     const relaxed = !refused2 && this.#withdrawFailed(record, attempts, failure);
     if (!refused2 && !relaxed) {
       attempts.ledger.answered += 1;
@@ -38769,7 +38770,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       record,
       attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         // Returned operational failures use empty text when the worker
@@ -38822,6 +38823,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
     const refused2 = settlement === null && (classification.class === "availability" && attempts.chainRemains || this.#passesOver(error, attempts));
     if (!(error instanceof PreSpawnAuthorError)) attempts.ledger.worker.spawned = true;
     const leaves = !refused2 && this.#crossesSpawnBoundary(error, attempts.ledger.worker);
+    const dispatchedTo = { ...attempts.target };
     const relaxed = !refused2 && !leaves && this.#withdrawFailed(record, attempts, observed2);
     if (!refused2 && !relaxed && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
@@ -38838,7 +38840,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       record,
       { ...attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         partialWorkerTextOf(error),

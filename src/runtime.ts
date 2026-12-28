@@ -3568,6 +3568,8 @@ export class EnsembleRuntime {
     }
     const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
     const refused = classification.class === "availability" && attempts.chainRemains;
+    /** The target as this attempt was dispatched to it: a withdrawal is for the next. */
+    const dispatchedTo = { ...attempts.target };
     const relaxed = !refused && this.#withdrawFailed(record, attempts, failure);
     if (!refused && !relaxed) {
       attempts.ledger.answered += 1;
@@ -3577,7 +3579,7 @@ export class EnsembleRuntime {
       record,
       attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         // Returned operational failures use empty text when the worker
@@ -3653,6 +3655,8 @@ export class EnsembleRuntime {
     // numbered and recorded with its class, but the bound is not spent on
     // it — the call advances the chain or throws, never retries. Once a
     // worker has existed, the refusal spends an attempt like any failure.
+    /** The target as this attempt was dispatched to it: a withdrawal is for the next. */
+    const dispatchedTo = { ...attempts.target };
     const relaxed = !refused && !leaves && this.#withdrawFailed(record, attempts, observed);
     if (!refused && !relaxed && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
@@ -3679,7 +3683,7 @@ export class EnsembleRuntime {
       record,
       { ...attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         partialWorkerTextOf(error),

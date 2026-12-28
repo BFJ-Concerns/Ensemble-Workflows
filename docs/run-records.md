@@ -1135,7 +1135,9 @@ The fields present throughout a record's lifetime are:
     was launched with, or `null` in the cases given there, some of which had a
     worker running.
   - `effort_resolution`: the target's harness resolution, with the same shape
-    as the agent-level field, and `null` in the same cases. An abandoned attempt retains the resolution persisted at start.
+    as the agent-level field, and `null` in the same cases. An attempt the
+    provider failed over its effort keeps the resolution it was dispatched
+    with, and an abandoned one the resolution persisted at start.
   - `failure`: `{ kind, message }` or `null`.
   - `classification` and `chain_decision` (below).
   - `observed_failure`: when the run's own ending ended the turn, `failure`

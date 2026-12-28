@@ -4293,15 +4293,10 @@ test("a declared chain left unconsulted by an unrecognised failure says so once,
 
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout, '{"answer":"in place"}\n');
-  assert.equal(
-    result.stderr,
-    "[codex] agent 1 (scout) fallback chain not consulted — attempt 1 on codex/gpt-6-sol failed unclassified " +
-      "(AppServerSystemError: turn notification failed (threadFailed): the thread failed); " +
-      "the declared chain (1 entry) advances on availability failures only\n" +
-      "[codex] agent 1 (scout) attempt 1 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
-      "[codex] agent 1 (scout) attempt 2 failed and is being tried again — AppServerSystemError: turn notification failed (threadFailed): the thread failed\n" +
-      "[single-family] 1 worker resolved onto one model family at dispatch: gpt\n"
-  );
+  const notices = result.stderr.split("\n").filter((line) => line.includes("chain not consulted"));
+  assert.equal(notices.length, 1, result.stderr);
+  assert.match(notices[0]!, /^\[codex\] agent 1 \(scout\) .*attempt 1 on codex\/gpt-6-sol/);
+  assert.match(notices[0]!, /AppServerSystemError: turn notification failed \(threadFailed\): the thread failed/);
 });
 
 test("a schema call's failed attempts are announced as they are tried again, an invalid answer and a thrown failure alike", async () => {

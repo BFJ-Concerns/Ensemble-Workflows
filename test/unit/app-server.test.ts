@@ -16,7 +16,7 @@ import { CodexEngineAdapter, createDefaultEngineRegistry, type PreviousAttemptFa
 import { createRuntime, EnsembleRuntime } from "../../src/runtime.js";
 import { RunRecordWriter } from "../../src/run-record.js";
 import { transcriptText } from "../transcript-text.js";
-import type { RuntimeAgentRecord } from "../../src/run-record.js";
+import type { RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
 import {
   AppServerBackpressureError,
   AppServerOverloadedError,
@@ -1508,19 +1508,34 @@ test("a straggler arriving before the live turn learns its id is not learned as 
   }
 });
 
-test("a Codex compaction named after its timeout cannot answer the next compaction", async () => {
-  const codexBin = await fakeCodexFailingTurnServer("late-compaction");
-  const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
-  try {
-    const threadId = await transport.openThread({});
-    await assert.rejects(transport.compactThread(threadId, { timeoutMs: 100 }), TurnTimeoutError);
-    let compacted = false;
-    await transport.compactThread(threadId, { timeoutMs: 2_000, onCompacted: () => { compacted = true; } });
-    assert.equal(compacted, false, "only the first request compacted the conversation");
-  } finally {
-    await transport.close();
+for (const named of ["early", "late"] as const) {
+  for (const next of ["send", "compact"]) {
+    test(`Codex waits for a timed-out compaction named ${named} before ${next} and records its late summary`, async () => {
+      const codexBin = await fakeCodexFailingTurnServer(`compaction-named-${named}`);
+      const transport = await CodexAppServerTransport.start(defaultTransportOptions(codexBin));
+      const runtime = new EnsembleRuntime({ transport, defaultMaxAttempts: 1 });
+      const events: SessionEventRecord[] = [];
+      runtime.setRunRecorder({
+        recordAttemptStart: async () => undefined, recordAttemptEnd: async () => undefined, recordAttemptIdentity: async () => undefined,
+        appendLiveTranscript: async () => null, recordAgent: async () => undefined,
+        recordSessionEvent: async (event: SessionEventRecord) => { events.push(event); }
+      } as unknown as RunRecordWriter);
+      try {
+        const session = runtime.createWorkerSession({ engine: "codex", timeoutMs: 350 });
+        assert.equal(await session.send("open"), "ready");
+        assert.equal(await session.compact(), false);
+        if (next === "send") assert.equal(await session.send("continue"), "ready");
+        else {
+          assert.equal(await session.compact(), false, "only the first command compacted");
+          assert.equal(runtime.lastAgentRecord()!.attempts[0]!.failure!.kind, "compaction-not-made");
+        }
+        assert.deepEqual(events.flatMap(event => event.event === "compacted" ? [event.trigger] : []), ["requested"]);
+      } finally {
+        await runtime.close();
+      }
+    });
   }
-});
+}
 
 test("a held turn is retried with its own prompt when an earlier turn's prompt is reported late", async () => {
   const codexBin = await fakeCodexFailingTurnServer("unnamed-turn-reports-late");
@@ -2488,7 +2503,7 @@ async function fakeCodexFailingTurnServer(
     | "delayed-first-delta"
     | "recycled-thread-stragglers"
     | "recycled-thread-straggler-before-ack"
-    | "late-compaction"
+    | `compaction-named-${"early" | "late"}`
     | "unnamed-turn-reports-late"
 ): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "ensemble-fake-codex-failing-"));
@@ -2531,19 +2546,34 @@ reader.on("line", (line) => {
     send({ id: message.id, result: { thread: { id: "thread-" + threadCounter } } });
     return;
   }
-  if (mode === "late-compaction") {
+  if (mode.startsWith("compaction-named-")) {
     const threadId = message.params.threadId;
-    if (message.method === "thread/compact/start") {
+    const started = () => send({ method: "turn/started", params: { threadId, turn: { id: "slow" } } });
+    if (message.method === "turn/interrupt") {
+      send({ id: message.id, result: {} });
+      if (!message.params.turnId) started();
+      else {
+        setTimeout(() => send({ method: "item/completed", params: { threadId, turnId: "slow", item: { type: "contextCompaction" } } }), 30);
+        setTimeout(() => {
+          turnCounter++;
+          send({ method: "turn/completed", params: { threadId, turn: { id: "slow" } } });
+        }, 100);
+      }
+    } else if (message.method === "thread/compact/start" || message.method === "turn/start") {
+      if (turnCounter === 2) {
+        send({ id: message.id, error: { code: -32602, message: "still compacting" } });
+        return;
+      }
       send({ id: message.id, result: {} });
       if (++turnCounter === 2) {
-        setTimeout(() => send({ method: "turn/completed", params: { threadId, turn: { id: "second" } } }), 150);
+        if (mode === "compaction-named-early") started();
+        return;
       }
-    } else if (message.method === "turn/interrupt" && message.params.turnId === "") {
-      setTimeout(() => {
-        send({ method: "turn/started", params: { threadId, turn: { id: "first" } } });
-        send({ method: "item/completed", params: { threadId, turnId: "first", item: { type: "contextCompaction" } } });
-        send({ method: "turn/completed", params: { threadId, turn: { id: "first" } } });
-      }, 30);
+      const id = "turn-" + turnCounter;
+      if (message.method === "turn/start") {
+        send({ method: "item/completed", params: { threadId, turnId: id, item: { type: "agentMessage", text: "ready" } } });
+      }
+      send({ method: "turn/completed", params: { threadId, turn: { id } } });
     }
     return;
   }

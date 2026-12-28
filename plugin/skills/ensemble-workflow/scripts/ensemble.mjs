@@ -27121,8 +27121,8 @@ var CodexAppServerTransport = class _CodexAppServerTransport {
   #threadUsage = /* @__PURE__ */ new Map();
   /** Ids of turns this transport has settled, insertion-ordered so the bound evicts the oldest. */
   #settledTurnIds = /* @__PURE__ */ new Set();
-  /** No later turn can identify a late compaction until Codex names it or refuses it. */
-  #unnamedCompactions = /* @__PURE__ */ new Map();
+  /** Timed-out compactions still occupying their threads. */
+  #pendingCompactions = /* @__PURE__ */ new Map();
   /**
    * Each thread's turns given up while their `turn/start` was unanswered.
    * Codex may be running one, under an id nothing has said yet, so until a
@@ -27532,7 +27532,7 @@ ${standing}`;
     }
     state.promise.catch(() => void 0);
     try {
-      const pending = this.#unnamedCompactions.get(threadId);
+      const pending = this.#pendingCompactions.get(threadId);
       if (pending !== void 0) {
         state.start = "waiting";
         try {
@@ -27545,7 +27545,9 @@ ${standing}`;
         if (this.#turns.get(threadId) !== state) return await state.promise;
         state.start = "unanswered";
       }
-      if (method === "thread/compact/start") state.compaction = {};
+      if (method === "thread/compact/start") {
+        state.compaction = { turnId: void 0, tokensBeforeCompaction: null, onCompacted: options.onCompacted };
+      }
       const params = begin(state.promptId);
       this.#appendTranscript(threadId, {
         direction: "client",
@@ -27782,11 +27784,21 @@ ${standing}`;
     if (typeof threadId !== "string") {
       return;
     }
-    const pending = this.#unnamedCompactions.get(threadId);
+    const pending = this.#pendingCompactions.get(threadId);
     if (pending !== void 0) {
       const id = turnIdFromParams(params);
-      if (id !== void 0 && !this.#settledTurnIds.has(id)) {
-        this.#releaseCompaction(threadId, pending, id);
+      if (id !== void 0) {
+        if (pending.turnId === void 0 && !this.#settledTurnIds.has(id)) {
+          pending.turnId = id;
+          this.#rememberSettledTurn(id);
+          if (method !== "turn/completed") this.#interruptTurn(threadId, id);
+        }
+        if (pending.turnId !== id) return;
+      }
+      if (method === "turn/completed") this.#releaseCompaction(threadId, pending);
+      else if (itemTypeFromItem(asJsonObject(params.item)) === "contextCompaction") {
+        if (method === "item/started") pending.tokensBeforeCompaction = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+        if (method === "item/completed") this.#reportCompaction(threadId, pending.tokensBeforeCompaction, pending.onCompacted);
       }
       return;
     }
@@ -27901,15 +27913,7 @@ ${standing}`;
         }
       }
       if (itemType === "contextCompaction") {
-        const compaction = {
-          nativeSession: threadId,
-          tokensBefore: turn.tokensBeforeCompaction,
-          tokensAfter: this.#threadUsage.get(threadId)?.context?.tokens ?? null
-        };
-        try {
-          turn.progress.onCompacted?.(compaction);
-        } catch {
-        }
+        this.#reportCompaction(threadId, turn.tokensBeforeCompaction, turn.progress.onCompacted);
       }
       if (recordsPromptOf(turn, params)) {
         try {
@@ -28068,8 +28072,12 @@ ${standing}`;
       if (turn.start === "accepted") this.#nameTurn(threadId, turn, turnId);
       return;
     }
-    if (turn.compaction !== void 0 && this.#unnamedCompactions.get(threadId) === turn.compaction && (turn.start === "refused" || turnId !== void 0)) {
-      this.#releaseCompaction(threadId, turn.compaction, turnId);
+    if (turn.compaction !== void 0 && this.#pendingCompactions.get(threadId) === turn.compaction) {
+      if (turn.start === "refused") this.#releaseCompaction(threadId, turn.compaction);
+      else if (turnId !== void 0 && turn.compaction.turnId === void 0) {
+        turn.compaction.turnId = turnId;
+        this.#stopGivenUpTurn(threadId, turnId);
+      }
       return;
     }
     const unnamed = this.#unnamedTurns.get(threadId);
@@ -28079,10 +28087,16 @@ ${standing}`;
     const live = this.#turns.get(threadId);
     if (live !== void 0 && !this.#ownerUndecided(threadId, live)) this.#nameTurn(threadId, live, void 0);
   }
-  /** Send the interrupt by name before the next request, unless Codex refused the compaction. */
-  #releaseCompaction(threadId, pending, turnId) {
-    if (turnId !== void 0) this.#stopGivenUpTurn(threadId, turnId);
-    this.#unnamedCompactions.delete(threadId);
+  #reportCompaction(threadId, tokensBefore, report) {
+    const tokensAfter = this.#threadUsage.get(threadId)?.context?.tokens ?? null;
+    try {
+      report?.({ nativeSession: threadId, tokensBefore, tokensAfter });
+    } catch {
+    }
+  }
+  /** Only a refusal or turn/completed establishes that the thread is free. */
+  #releaseCompaction(threadId, pending) {
+    this.#pendingCompactions.delete(threadId);
     pending.resume?.();
   }
   /** Stop a given-up turn whose id is now known, and never take the id for a later turn's. */
@@ -28238,13 +28252,16 @@ ${standing}`;
     this.#disarmSystemErrorDiagnosticGrace(turn);
     this.#disarmFirstOutputDeadline(turn);
     turn.undecided = [];
-    if (over) {
+    if (!over && turn.start !== "refused" && turn.compaction !== void 0) {
+      turn.compaction.turnId = turn.turnId;
+      turn.compaction.tokensBeforeCompaction = turn.tokensBeforeCompaction;
+      this.#pendingCompactions.set(threadId, turn.compaction);
+      this.#interruptTurn(threadId, turn.turnId ?? "");
+    } else if (over) {
     } else if (turn.turnId !== void 0) {
       this.#interruptTurn(threadId, turn.turnId);
     } else if (turn.start !== "refused" && turn.start !== "waiting") {
-      if (turn.compaction !== void 0) {
-        this.#unnamedCompactions.set(threadId, turn.compaction);
-      } else if (turn.start === "unanswered") {
+      if (turn.start === "unanswered") {
         this.#unnamedTurns.set(threadId, (this.#unnamedTurns.get(threadId) ?? /* @__PURE__ */ new Set()).add(turn));
       }
       this.#interruptTurn(threadId, "");
@@ -28430,7 +28447,7 @@ ${this.#stderrTail.join("\n")}` : "";
     this.#turns.clear();
     this.#transcripts.clear();
     this.#unnamedTurns.clear();
-    this.#unnamedCompactions.clear();
+    this.#pendingCompactions.clear();
     this.#lateAnswers.clear();
   }
 };

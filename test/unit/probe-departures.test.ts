@@ -5,10 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { heldProbePrompt, probePaths, type HeldProbe } from "../live/held-worker-probes.js";
-import {
-  EndedWhileHeld, ProcedureNotFollowed, archivedDepartures, assertReplied, assertRunSound, assertStillHeld, assertUnlessDeparted, auditDeparture,
-  claudeSessionDepartures, collectChecks, everyCheck, untilProcedureFollowed, waitUntilHeld, type DepartureSource
-} from "../live/probe-departures.js";
+import { EndedWhileHeld, ProcedureNotFollowed, afterItsRun, archivedDepartures, assertReplied, assertRunSound, assertStillHeld, assertUnlessDeparted, auditDeparture, claudeSessionDepartures, collectChecks, everyCheck, type DepartureSource, untilProcedureFollowed, waitUntilHeld } from "../live/probe-departures.js";
 import { assertScopeGrouping, assertScopesKept } from "../live/scope-grouping.js";
 
 const START = Date.parse("2026-12-23T12:00:00Z");
@@ -240,4 +237,17 @@ test("scopes are judged among the workers that wrote theirs", () => {
     assert.throws(() => assertScopeGrouping(groups, engines, grouping), /should (share a scope|have scopes of their own)/, JSON.stringify(groups));
   }
   assert.throws(() => assertScopesKept(["a", "b"], [null, "c"]), /held session 1 changed scope between turns/);
+});
+
+test("a reader that gives up on a failing run is heard after the run, and one that fails by itself is still heard", async () => {
+  const heard: string[] = [];
+  let endRun = (): void => undefined;
+  const run = new Promise<void>((resolve) => { endRun = resolve; }).then(() => { heard.push("run"); });
+  const reader = afterItsRun(Promise.reject(new Error("gave up")), run, 60_000).catch(() => { heard.push("reader"); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  endRun();
+  await Promise.all([run, reader]);
+  assert.deepEqual(heard, ["run", "reader"]);
+
+  await assert.rejects(afterItsRun(Promise.reject(new Error("at fault")), new Promise(() => undefined), 20), /at fault/);
 });

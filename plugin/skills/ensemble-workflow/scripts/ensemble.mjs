@@ -37180,7 +37180,13 @@ var EnsembleRuntime = class _EnsembleRuntime {
             agentId,
             agentRecord,
             queuedAt,
-            (target, targetEngine, ledger, chainRemains) => dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains)
+            async (target, targetEngine, ledger, chainRemains) => {
+              try {
+                return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
+              } finally {
+                state.honoured = carriedOptions(agentRecord, target);
+              }
+            }
           );
           state.resolvedModel ??= agentRecord.resolvedModel;
           state.resolvedEffort ??= agentRecord.resolvedEffort;
@@ -37272,28 +37278,7 @@ var EnsembleRuntime = class _EnsembleRuntime {
       ...options.maxAttempts !== void 0 ? { maxAttempts: options.maxAttempts } : {},
       ...options.model !== void 0 ? { model: options.model } : {}
     };
-    let outcome;
-    try {
-      if (turn.schema !== void 0) {
-        outcome = await this.#runSchemaAgent(
-          targetEngine.name,
-          invocation,
-          { ...sharedOptions, schema: turn.schema },
-          agentId,
-          agentRecord,
-          attempts
-        );
-      } else {
-        outcome = await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
-      }
-    } finally {
-      const unhonoured = agentRecord.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
-      state.honoured = {
-        strip: agentRecord.strip,
-        lean: agentRecord.lean,
-        ...unhonoured === void 0 || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured }
-      };
-    }
+    const outcome = turn.schema !== void 0 ? await this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts) : await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
     if (outcome.status === "refused") {
       await retire();
     } else if (outcome.status === "complete") {
@@ -37379,8 +37364,6 @@ var EnsembleRuntime = class _EnsembleRuntime {
     } catch (error) {
       if (this.#recordThrownFailure(agentRecord, attempt, error, startedAt, attempts).leaves) throw error;
       return { status: "failed", value: null, cause: error };
-    } finally {
-      state.honoured = { ...state.honoured, strip: agentRecord.strip };
     }
   }
   /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
@@ -39311,6 +39294,14 @@ function carriedToRetry(engine, failure, turnLimitMs) {
 }
 function boundRemains(ledger) {
   return ledger.answered < ledger.maxAttempts;
+}
+function carriedOptions(record, target) {
+  const unhonoured = record.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
+  return {
+    strip: record.strip,
+    lean: record.lean,
+    ...unhonoured === void 0 || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured }
+  };
 }
 function declaredRoutes(engine, asked, inForce, lean) {
   return {

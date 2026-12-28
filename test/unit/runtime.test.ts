@@ -28,6 +28,7 @@ import {
   ClaudeDispatchError,
   CodexSchemaSubsetUnsupportedError,
   CodexSubstrateRefusedError,
+  SubstrateRefusedError,
   EngineShutdownError,
   FallbackTargetRejectedError,
   InvalidAgentOptionValueError,
@@ -6117,6 +6118,46 @@ test("a lean held session's fallback entry that cannot start lean holds the sess
     await session.close();
     await runtime.close();
   }
+});
+
+test("a held session whose first turn failed before a worker opened still records what it runs without", async () => {
+  let preparations = 0;
+  const opened: EngineTurnOptions[] = [];
+  const engine: EngineAdapter = {
+    name: "agy", concurrency: 1,
+    capabilities: { skills: { route: "config", detail: "test strip" }, agents: { route: "unsupported", detail: "no route" } },
+    prepareStrip: async (requested) => {
+      if (++preparations === 1) throw new SubstrateRefusedError("agy did not start");
+      return { engine: "agy", requested, enforcement: { skills: { route: "config", detail: "prepared" } } };
+    },
+    schedule: async (task) => task(),
+    createInvocation: () => ({ runAttempt: async () => turn("unwanted") }),
+    createSession: (options) => {
+      opened.push(options);
+      return { beginTurn: () => ({ runAttempt: async () => turn("done") }), close: async () => {} };
+    },
+    close: async () => {}
+  };
+  const runtime = new EnsembleRuntime({ engines: new EngineRegistry([engine]), defaultMaxAttempts: 1 });
+  const announced: unknown[] = [];
+  runtime.onEvent(({ method, params }) => { if (method === "dispatch/optionUnhonoured") announced.push(params.option); });
+  try {
+    const session = runtime.createWorkerSession({
+      engine: "agy", lean: true, strip: ["skills", "agents"], effort: "thinking"
+    });
+    await assert.rejects(session.send("one"), SubstrateRefusedError);
+    assert.equal(opened.length, 0, "no worker was opened");
+    assert.equal(await session.send("two"), "done");
+
+    const record = runtime.lastAgentRecord()!;
+    assert.deepEqual(record.unhonouredOptions?.map(({ option, requested }) => [option, requested]).sort(), [
+      ["effort", "thinking"], ["lean", true], ["strip", ["agents"]]
+    ]);
+    assert.deepEqual([record.effort, record.lean?.requested, record.strip?.requested],
+      ["thinking", true, ["skills", "agents"]], "and what it was asked for");
+    assert.deepEqual([opened[0]?.effort, opened[0]?.lean, opened[0]?.strip], [undefined, undefined, ["skills"]]);
+    assert.equal(announced.length, 3, "each is warned of once");
+  } finally { await runtime.close(); }
 });
 
 test("a lean held session retains its fallback context route on later turns", async () => {

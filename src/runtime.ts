@@ -1661,8 +1661,16 @@ export class EnsembleRuntime {
             agentId,
             agentRecord,
             queuedAt,
-            (target, targetEngine, ledger, chainRemains) =>
-              dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains)
+            async (target, targetEngine, ledger, chainRemains) => {
+              try {
+                return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
+              } finally {
+                // However it ended, and whether or not a worker was reached:
+                // the session's options have lost what the target was found
+                // not to honour, and the next record must still say so.
+                state.honoured = carriedOptions(agentRecord, target);
+              }
+            }
           );
           // Record only what the engine actually reported. A requested pin
           // is not a served-model claim, and a missing response stays null.
@@ -1792,30 +1800,9 @@ export class EnsembleRuntime {
       ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
       ...(options.model !== undefined ? { model: options.model } : {})
     };
-    let outcome: AgentExecutionOutcome;
-    try {
-      if (turn.schema !== undefined) {
-        outcome = await this.#runSchemaAgent(
-          targetEngine.name,
-          invocation,
-          { ...sharedOptions, schema: turn.schema },
-          agentId,
-          agentRecord,
-          attempts
-        );
-      } else {
-        outcome = await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
-      }
-    } finally {
-      // A later turn's record opens with what the worker is known to run
-      // without, a turn that threw included. The session's own target is by
-      // then the one that served this turn.
-      const unhonoured = agentRecord.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
-      state.honoured = {
-        strip: agentRecord.strip, lean: agentRecord.lean,
-        ...(unhonoured === undefined || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured })
-      };
-    }
+    const outcome = turn.schema !== undefined
+      ? await this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts)
+      : await this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
     if (outcome.status === "refused") {
       // The refused target's held worker is not this session's: close it
       // so the next target creates its own, fresh — no session state
@@ -1922,8 +1909,6 @@ export class EnsembleRuntime {
     } catch (error) {
       if (this.#recordThrownFailure(agentRecord, attempt, error, startedAt, attempts).leaves) throw error;
       return { status: "failed", value: null, cause: error };
-    } finally {
-      state.honoured = { ...state.honoured, strip: agentRecord.strip };
     }
   }
 
@@ -4296,6 +4281,19 @@ function carriedToRetry(engine: EngineName, failure: { kind: string; message: st
 /** Whether the shared bound leaves the loop another attempt (one bound across the whole chain). */
 function boundRemains(ledger: AttemptLedger): boolean {
   return ledger.answered < ledger.maxAttempts;
+}
+
+/**
+ * What a session's next record opens with, from the turn `record` holds:
+ * what the worker `target` stands for is known to run without. By then that
+ * target is the session's own.
+ */
+function carriedOptions(record: RuntimeAgentRecord, target: ChainTarget): HonouredOptions {
+  const unhonoured = record.unhonouredOptions?.filter(({ entry }) => entry === target.entry).map((option) => ({ ...option, entry: -1 }));
+  return {
+    strip: record.strip, lean: record.lean,
+    ...(unhonoured === undefined || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured })
+  };
 }
 
 /**

@@ -22,7 +22,7 @@ runtime writes:
 
 | Artefact family | Version field | Current version |
 |---|---|---|
-| [Durable run records](#run-record-schema) | `schema_version` | `7` |
+| [Durable run records](#run-record-schema) | `schema_version` | `8` |
 | [Completion sentinel](#completion-sentinel) | `schema_version` | `4` |
 | [Live status](#ensemblerun-uuidlocaljson-schema) | `schema` | `5` |
 
@@ -565,10 +565,10 @@ attempt in flight and its spend are unobserved, never zero — and so do
 `termination_cause` and the timings. An agent record that the run's own close
 abandons (one still being dispatched when the run ended) says
 `no-attempt-ran` instead, because its writer knows no attempt began. Settled
-agent records are never rewritten. A dead run whose records carry an earlier
-`schema_version` keeps that version's sweep: its records' status is flipped,
-`current_attempt` is removed, and its roll-up stands as written, in that
-version's vocabulary: a version-5 leaf with no figures reads
+agent records are never rewritten. Version 7 records still receive this
+recovery, with a full copy of Claude's file. For records before version 7,
+the sweep changes the status and removes `current_attempt`. The roll-up
+stands as written in that version's vocabulary. A version-5 leaf with no figures reads
 `{ "unavailable": "no-usage-reported" }`, whatever its attempts did.
 
 ## Run record schema
@@ -579,9 +579,10 @@ carries:
 
 - `schema_version`: the durable run record version in [Schema versions](#schema-versions).
   A reader built for an earlier version should not interpret a current record
-  as one: in the current version an agent record's `worktree.branch` names the
-  branch checked out when the worktree was finalised, and is `null` where
-  `HEAD` was detached. Version 6 gave a `cost_rollup` leaf with no figures the
+  as one. In the current version [Claude transcripts](#reading-claude-transcripts)
+  can span several files. Since version 7 an agent record's `worktree.branch`
+  names the branch checked out when the worktree was finalised, and is
+  `null` where `HEAD` was detached. Version 6 gave a `cost_rollup` leaf with no figures the
   absence reason its attempts' entries call for, and booked no leaf for an
   agent that ran no attempt. Version 5 introduced listing an abandoned attempt
   in `attempts` and marking each `cost_rollup` leaf complete or not.
@@ -800,6 +801,11 @@ While an attempt executes, on any engine, the record also has
   a canonical effort; the shape matches a settled attempt below.
 - `transcript`: a path once a readable file exists, otherwise `null`.
   agy archives the transcript at settlement, so this value stays `null` while it runs.
+- `transcript_prefix`: present when a previous attempt in the held session
+  archived part of this live file. It gives the byte count (`bytes`), SHA-256
+  digest (`sha256`) and native `session_id` of that prefix. A sweep checks
+  the digest before skipping those bytes. The live path still reads from
+  the beginning.
 - `resolved_model` and `resolved_effort`: the served identity the engine has
   reported for this attempt so far, written as it is reported, and `null`
   until then. A held session's attempts start with the identity its worker
@@ -1304,6 +1310,7 @@ The fields present throughout a record's lifetime are:
   or the worker or its server died with the turn over. The exception is a turn
   opencode itself reported as failed, which is `true` however the model's last
   message ended.
+  A copy from Claude's file also has `start_byte`, described below.
   Empty when none were archived.
 - `transcripts_unavailable`: `null` when `transcripts` has entries, otherwise
   why it is empty: `"record-unsettled"`, `"no-attempt-ran"`,
@@ -1317,9 +1324,8 @@ Transcripts are captured per engine. Codex threads are ephemeral, so the
 archive records the prompt-bearing `turn/start` request and every app-server
 notification for the turn through completion. A turn lost before any server
 notification still links its captured request with `partial: true`, as does
-one whose completion notice says it failed or was interrupted. Claude
-transcripts are copied from the background session's own JSONL file, from its
-start to as far as the attempt read it; one is marked `partial: true` unless
+one whose completion notice says it failed or was interrupted. A Claude
+transcript is marked `partial: true` unless
 its last reply is the model's own, stopped with `end_turn` or `stop_sequence`,
 and no background task was still to wake it. A reply Claude Code wrote itself, such
 as an API refusal, does not count. opencode transcripts keep the `opencode
@@ -1340,6 +1346,39 @@ finished, or `turn.completed` does where the run died before that line, and
 the last reply did not stop with `length` or `content-filter`; a held
 session's transcripts are per turn, each naming the zcode session id it
 resumed.
+
+#### Reading Claude transcripts
+
+Check `schema_version` before reading `source: "claude-session-jsonl"`.
+In version 7 and earlier, each file contains the conversation from the
+beginning through that attempt. Read the last file of interest on its own.
+Concatenating those files would repeat earlier turns.
+
+In the current version, a one-shot call keeps a full copy per attempt.
+In a held session, each `path` names the bytes added since the previous
+capture, up to the point the attempt read. For an abandoned attempt the
+copy ends where the sweep found the file. The manifest's size and SHA-256
+cover that file alone. An attempt that saw no growth can
+have an empty slice with its own `partial` flag. If no transcript was
+readable, the attempt may have no entry at all.
+
+To read a held conversation through a particular attempt, include retries.
+
+1. Within the run, take the agent records with the same `session.id` in
+   `session.turn` order. Within each record take the Claude entries in
+   `transcripts` in `attempt` order, stopping at the attempt of interest.
+2. `start_byte` is a zero-based offset in Claude's **native** file. Read
+   each archived file from its beginning. A zero starts a fresh copy, as
+   when Claude replaces the transcript. An entry without `start_byte`
+   is also self-contained. Keep separate native `session_id` values apart.
+   A sweep may leave this ID null when the writer never recorded it.
+3. For a positive offset, the bytes assembled so far must have exactly
+   that length. A mismatch means the history is incomplete. Append the
+   archived bytes as they stand, with no separator. Decode UTF-8 and parse
+   JSONL after joining, since a capture can end within a character or line.
+
+For one turn's part, use its own entries. Each `partial` describes that
+attempt's completion, independently of whether its file ends in a newline.
 
 #### Failure classification rules
 

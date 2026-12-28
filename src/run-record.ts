@@ -49,14 +49,14 @@ import type { NamedTargetResolution, NamedTargets } from "./named-targets.js";
 import type { UsageSummary } from "./usage-summary.js";
 import type { RunWorktree, WorktreeAttempt, WorktreeState } from "./worktree-isolation.js";
 
-/**
- * Run-record documents share a versioned vocabulary. An agent record's
- * `worktree.branch` names the branch checked out when the worktree was
- * finalised, `null` where HEAD was detached. Readers must check this
- * version before interpreting the documents; abandonment reconciles only
- * this version.
- */
-const SCHEMA_VERSION = 7;
+/** A Claude transcript now holds the bytes added since the previous capture. */
+const SCHEMA_VERSION = 8;
+
+/** Version 7 has the same live evidence and accounting, but copies the whole file. */
+function canReconcile(version: unknown): boolean {
+  return version === 7 || version === SCHEMA_VERSION;
+}
+
 const MANIFEST_PATH = "manifest.json";
 
 /**
@@ -305,6 +305,8 @@ export interface LiveAttemptRecord {
    * the engine holds (`LIVE_TRANSCRIPTS`).
    */
   transcript: string | null;
+  /** Already archived from this live file. A sweep verifies this prefix before skipping it. */
+  transcript_prefix?: { bytes: number; sha256: string; session_id: string | null };
   target: { engine: EngineName; model: string | null };
   named_target: string | null;
   remap?: DispatchRemapEvidence;
@@ -627,7 +629,7 @@ interface AbandonmentRecord {
 }
 
 interface Manifest {
-  schema_version: 7;
+  schema_version: typeof SCHEMA_VERSION;
   kind: "run_manifest";
   run_id: string;
   run_uuid: string;
@@ -851,6 +853,8 @@ export interface WorkflowInvocationRecord {
 /** One entry of an agent record's `transcripts`. */
 interface TranscriptReference {
   attempt: number;
+  /** Byte position in the native file at which this copy begins. */
+  start_byte?: number;
   path: string;
   format: "jsonl" | "text";
   source: string;
@@ -885,6 +889,8 @@ export class RunRecordWriter {
   #liveTranscripts = new Map<string, { path: string; source: string }>();
   /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
   #transcriptRefs = new Map<string, TranscriptReference[]>();
+  /** Last successful copy per held session. Keep the running digest, never the conversation. */
+  #sessionTranscripts = new Map<number, { path: string; sessionId: string | null; bytes: number; hash: Hash }>();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = new Map<string, { hash: Hash; size: number }>();
 
@@ -1267,6 +1273,13 @@ export class RunRecordWriter {
       if (current?.attempt !== attempt) return;
       await stat(transcriptPath);
       current.transcript = transcriptPath;
+      const session = this.#agents.get(id)?.session;
+      const prior = session && this.#sessionTranscripts.get(session.id);
+      if (prior?.path === transcriptPath) {
+        current.transcript_prefix = { bytes: prior.bytes, sha256: prior.hash.copy().digest("hex"), session_id: prior.sessionId };
+      } else {
+        delete current.transcript_prefix;
+      }
       await this.#publishCurrentAttempt(id);
     });
   }
@@ -1569,13 +1582,15 @@ export class RunRecordWriter {
       if (content === "") continue;
       index += 1;
       const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
-      if (content === null) {
-        const earlier = archived.find((ref) => ref.path === relativePath);
+      const earlier = archived.find((ref) => ref.path === relativePath);
+      // A retry of the publication can still carry content for a copy already made.
+      if (content === null || earlier?.start_byte !== undefined) {
         if (earlier !== undefined) refs.push(earlier);
         continue;
       }
+      let start: number | undefined;
       if (typeof content !== "string") {
-        await this.#copyIn(relativePath, content);
+        start = await this.#copyIn(id, relativePath, content, sessionId ?? null);
       } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
         await this.#trackFile(relativePath);
       } else {
@@ -1588,7 +1603,8 @@ export class RunRecordWriter {
         source,
         partial: partial === true,
         thread_id: threadId ?? null,
-        session_id: sessionId ?? null
+        session_id: sessionId ?? null,
+        ...(start === undefined ? {} : { start_byte: start })
       });
     }
     // The attempt ended with no artefact where its live transcript grew:
@@ -1618,10 +1634,16 @@ export class RunRecordWriter {
       (await stat(path.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
   }
 
-  /** Copy a stretch of a file from outside the archive into it. */
-  async #copyIn(relativePath: string, { path: source, bytes }: TranscriptExtent): Promise<void> {
-    const copy = await copyFileStart(source, path.join(this.archiveDir, relativePath), bytes);
-    this.#files.set(relativePath, { path: relativePath, ...copy });
+  /** Advance only after the copy lands. A rewrite starts another sequence at byte zero. */
+  async #copyIn(id: number, relativePath: string, extent: TranscriptExtent, sessionId: string | null): Promise<number> {
+    const session = this.#agents.get(id)?.session;
+    const prior = session && this.#sessionTranscripts.get(session.id);
+    const prefix = prior?.sessionId === sessionId && prior.bytes <= extent.bytes ? prior : undefined;
+    const destination = path.join(this.archiveDir, relativePath);
+    const { start, hash, file } = await copyTranscript(extent, destination, prefix);
+    this.#files.set(relativePath, { path: relativePath, ...file });
+    if (session) this.#sessionTranscripts.set(session.id, { path: extent.path, sessionId, bytes: extent.bytes, hash });
+    return start;
   }
 
   async finish(options: RunRecordFinishOptions): Promise<void> {
@@ -1901,7 +1923,7 @@ export interface ReapAbandonedRunsOptions {
  * still-`in-progress` agent records to `abandoned` with the same
  * abandonment provenance, because a dispatch-time agent record frozen at
  * `in-progress` would otherwise read to a consumer as a run still going.
- * For records of this writer's schema version it also reconciles each one
+ * For records since version 7 it also reconciles each one
  * from the evidence its writer persisted (`reconcileAbandonedAgentRecord`)
  * and recomputes the manifest's `cost_rollup` from the reconciled records
  * (`rollupViewOfArchivedRecord`), so the attempt that demonstrably ran is
@@ -1983,7 +2005,7 @@ export async function reapAbandonedRuns(options: ReapAbandonedRunsOptions): Prom
         }
         fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
       }
-      if (fresh.schema_version === SCHEMA_VERSION) {
+      if (canReconcile(fresh.schema_version)) {
         const rollup = await abandonedCostRollup(path.join(options.namespaceDir, entry.name));
         if (rollup !== null) fresh.cost_rollup = rollup;
       }
@@ -2038,10 +2060,10 @@ async function resolveAbandonedAgentRecords(
       const agentJsonPath = path.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile(agentJsonPath, "utf8")) as Record<string, unknown>;
       if (agentRecord.status !== "in-progress" &&
-        !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject(agentRecord.abandonment))) {
+        !(agentRecord.status === "abandoned" && canReconcile(agentRecord.schema_version) && isObject(agentRecord.abandonment))) {
         continue;
       }
-      if (agentRecord.schema_version === SCHEMA_VERSION) {
+      if (canReconcile(agentRecord.schema_version)) {
         const reconciled = await reconcileAbandonedAgentRecord(runDir, agentRecord, abandonment);
         agentRecord = reconciled.record;
         for (const file of reconciled.files) rewritten.set(file.path, file);
@@ -2064,13 +2086,9 @@ async function resolveAbandonedAgentRecords(
 }
 
 /**
- * Reconcile one abandoned agent record that a writer of this schema
- * version left `in-progress`, from the evidence that writer persisted.
- * The sweep calls it in place of the bare status flip for records whose
- * `schema_version` is this writer's own; a record of an older version
- * keeps the flip alone, since its live entry carries no target or
- * identity to promote. It returns the reconciled record, and the
- * files-table entries that the sweep's one manifest write must carry for
+ * Reconcile one abandoned agent record from the evidence its writer
+ * persisted. The sweep keeps the bare status flip for versions before 7.
+ * Returns the reconciled record and the files-table entries to publish for
  * every file it rewrote, re-measured or added.
  *
  * Must hold of the returned record:
@@ -2084,7 +2102,7 @@ async function resolveAbandonedAgentRecords(
  *   across settled attempts.
  * - The entry's live transcript, where one exists, is linked in
  *   `transcripts` as `{ attempt, path, format: "jsonl", source, partial:
- *   true, thread_id: null, session_id: null }`, with `source` as the
+ *   true, thread_id: null }`, with `source` as the
  *   engine's settled capture names it (`LIVE_TRANSCRIPTS`), and
  *   `transcripts_unavailable` then reads null. An archive-held path is
  *   already in the archive: its size and digest are measured from disk,
@@ -2120,17 +2138,20 @@ export async function reconcileAbandonedAgentRecord(
       const relativePath = engineHeld
         ? attemptTranscriptPath(reconciled.id as number, live.attempt, 1, transcript.filename, "jsonl")
         : live.transcript;
-      const measured = await stat(source).then(async ({ size }) => engineHeld
-        ? await copyFileStart(source, path.join(runDir, relativePath), size)
-        : { size, sha256: await hashFile(source) }).catch(() => null);
+      const prefix = reconciled.schema_version === SCHEMA_VERSION ? live.transcript_prefix : undefined;
+      const measured = await stat(source).then(async ({ size }) => {
+        if (!engineHeld) return { file: { size, sha256: await hashFile(source) }, start: undefined };
+        return copyTranscript({ path: source, bytes: size }, path.join(runDir, relativePath), prefix);
+      }).catch(() => null);
       if (measured !== null) {
-        files.push({ path: relativePath, ...measured });
+        files.push({ path: relativePath, ...measured.file });
         const transcripts = reconciled.transcripts as Array<Record<string, unknown>>;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
             attempt: live.attempt, path: relativePath, format: "jsonl",
             source: transcript.source,
-            partial: true, thread_id: null, session_id: null
+            partial: true, thread_id: null, session_id: prefix?.session_id ?? null,
+            ...(measured.start === undefined || reconciled.schema_version !== SCHEMA_VERSION ? {} : { start_byte: measured.start })
           });
         }
         reconciled.transcripts_unavailable = null;
@@ -2174,7 +2195,7 @@ async function abandonedCostRollup(runDir: string): Promise<CostRollup | null> {
  * twin of the writer's own projection, so the sweep recomputes a dead
  * run's `cost_rollup` from the same judgements its writer would have
  * made. The sweep recomputes the roll-up only for a run whose records are
- * all of this writer's schema version, after reconciling them; null for
+ * all of a supported schema version, after reconciling them; null for
  * anything else, and the sweep then leaves the roll-up as written.
  *
  * An archived record's attempt starts are best-effort writes, so a record
@@ -2185,7 +2206,7 @@ async function abandonedCostRollup(runDir: string): Promise<CostRollup | null> {
  * attempt had begun.
  */
 export function rollupViewOfArchivedRecord(value: unknown): RollupAgentView | null {
-  if (!isObject(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject(value) || !canReconcile(value.schema_version) || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -2396,34 +2417,61 @@ async function hashFile(filePath: string): Promise<string> {
 const COPY_PIECE_BYTES = 1024 * 1024;
 
 /**
- * Copy the first `bytes` bytes of a file, a piece at a time so that its length
- * costs no memory, and return what the copy holds. Atomic, as
- * `writeAndRename` is. Rejects where the file is shorter than that.
+ * A follower supplies the digest of the whole extent. Continuing the archived
+ * prefix's hash over just the new bytes checks the join without reading the
+ * history again. A sweep has neither a follower nor a running hash, so it
+ * checks the prefix once against what the writer published.
  */
-async function copyFileStart(source: string, destination: string, bytes: number): Promise<{ size: number; sha256: string }> {
+async function copyTranscript(
+  extent: TranscriptExtent,
+  destination: string,
+  prefix?: { bytes: number; hash: Hash } | { bytes: number; sha256: string }
+): Promise<{ start: number; hash: Hash; file: { size: number; sha256: string } }> {
+  const { path: source, bytes } = extent;
+  let start = 0;
+  let hash = createHash("sha256");
+  if (prefix && Number.isSafeInteger(prefix.bytes) && prefix.bytes > 0 && prefix.bytes <= bytes) {
+    if ("hash" in prefix && extent.sha256 !== undefined) {
+      hash = prefix.hash.copy();
+      start = prefix.bytes;
+    } else {
+      const expected = "hash" in prefix ? prefix.hash.copy().digest("hex") : prefix.sha256;
+      for await (const piece of createReadStream(source, { end: prefix.bytes - 1 })) hash.update(piece as Buffer);
+      if (hash.copy().digest("hex") === expected) start = prefix.bytes;
+      else hash = createHash("sha256");
+    }
+  }
   await mkdir(path.dirname(destination), { recursive: true });
   const temporary = path.join(path.dirname(destination), `.${path.basename(destination)}.${process.pid}.${randomUUID()}.tmp`);
-  const hash = createHash("sha256");
+  const fileHash = createHash("sha256");
   let size = 0;
   try {
     await pipeline(
       async function* () {
-        // `end` is the last byte read, so no stream reads none of a file.
-        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+        const range = { start, end: bytes - 1, highWaterMark: COPY_PIECE_BYTES };
+        for await (const piece of start === bytes ? [] : createReadStream(source, range)) {
           hash.update(piece as Buffer);
+          fileHash.update(piece as Buffer);
           size += (piece as Buffer).length;
           yield piece as Buffer;
         }
-        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+        if (start + size < bytes) throw new Error(`${source} holds ${start + size} bytes of the ${bytes} read from it earlier`);
       },
       createWriteStream(temporary)
     );
+    if (extent.sha256 !== undefined && hash.copy().digest("hex") !== extent.sha256) {
+      // The file may have been replaced between turns. Accept a fresh
+      // start only if it reproduces exactly what the follower saw.
+      if (start === 0) throw new Error(`${source} changed after it was read`);
+      await rm(temporary);
+      return copyTranscript(extent, destination);
+    }
     await rename(temporary, destination);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
-  return { size, sha256: hash.digest("hex") };
+  return { start, hash, file: { size, sha256: fileHash.digest("hex") } };
 }
 
 /**

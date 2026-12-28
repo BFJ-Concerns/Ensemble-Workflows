@@ -54,7 +54,9 @@ test("built Claude follow-up preserves leading and trailing whitespace in one ex
     assert.deepEqual(JSON.parse(result.stdout), { first: records[0]?.validated_output, followUp: records[1]?.validated_output });
     const reference = records[1]?.transcripts[0];
     assert.ok(reference);
-    const entries = parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8"));
+    const conversation = Buffer.concat(await Promise.all(records.map(record =>
+      readFile(path.join(archive, record.transcripts[0]!.path)))));
+    const entries = parseTranscriptText(conversation.toString("utf8"));
     const inputs = entries.filter(entry => entry.type === "user" && typeof entry.message?.content === "string");
     assert.equal(inputs.length, 2, "no bootstrap, retry or extra turn may be submitted");
     const sent = inputs[1]?.message?.content as string;

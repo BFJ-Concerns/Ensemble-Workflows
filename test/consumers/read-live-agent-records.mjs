@@ -1,6 +1,7 @@
 /* global process */
 
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -104,7 +105,11 @@ for (;;) {
     }
     if (manifest.status === "in-progress" || agents.length !== Number(expectedCount)) continue;
     assert.equal(manifest.status, "complete", "expected the workflow to finish normally");
-    for (const entry of agents) {
+    const histories = new Map();
+    // This journey has one held conversation per native file. Read its
+    // attempts in turn order even if readdir returned them out of order.
+    const turnOf = entry => observed.get(path.join(archives, entry)).session?.turn ?? 0;
+    for (const entry of agents.sort((left, right) => turnOf(left) - turnOf(right))) {
       const file = path.join(archives, entry);
       const agent = await readJson(file);
       assert.ok(agent !== null);
@@ -118,7 +123,10 @@ for (;;) {
         if (attempt.transcript !== null && path.isAbsolute(attempt.transcript)) {
           const reference = agent.transcripts.find((candidate) => candidate.attempt === attempt.attempt);
           assert.ok(reference, "engine-owned live transcript was not archived");
-          const bytes = await readFile(path.join(archive, reference.path));
+          const prior = histories.get(attempt.transcript) ?? Buffer.alloc(0);
+          assert.equal(reference.start_byte, prior.length);
+          const bytes = Buffer.concat([prior, await readFile(path.join(archive, reference.path))]);
+          histories.set(attempt.transcript, bytes);
           assert.ok(bytes.subarray(0, attempt.lastContent.length).equals(attempt.lastContent),
             `archive lost engine-owned transcript bytes: agent=${agent.id} attempt=${attempt.attempt} captured=${bytes.length} observed=${attempt.lastContent.length} commonPrefix=${bytes.subarray(0, Math.min(bytes.length, attempt.lastContent.length)).equals(attempt.lastContent.subarray(0, Math.min(bytes.length, attempt.lastContent.length)))}`);
         }

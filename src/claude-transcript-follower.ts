@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 
 import { parseTranscriptLine, TranscriptDigest, unreadableTranscript } from "./claude-transcript.js";
@@ -43,6 +44,7 @@ export class ClaudeTranscriptFollower {
   #file: BigIntStats | null = null;
   /** How many of the file's bytes have been read. */
   #offset = 0;
+  #hash = createHash("sha256");
   #tail: Buffer = Buffer.alloc(0);
   /** What has been read of the last line, where the line is not yet an entry. */
   #unfinished: Buffer[] = [];
@@ -86,6 +88,7 @@ export class ClaudeTranscriptFollower {
   #restart(): void {
     this.#transcript = { digest: new TranscriptDigest([], this.#letGoBefore), content: "" };
     this.#offset = 0;
+    this.#hash = createHash("sha256");
     this.#tail = Buffer.alloc(0);
     this.#unfinished = [];
     this.#takenUnended = false;
@@ -100,10 +103,11 @@ export class ClaudeTranscriptFollower {
       if (bytesRead === 0) break;
       const read = chunk.subarray(0, bytesRead);
       this.#offset += bytesRead;
-      this.#transcript.content = { path, bytes: this.#offset };
+      this.#hash.update(read);
       this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
       if (!this.#take(read)) return false;
     }
+    this.#transcript.content = { path, bytes: this.#offset, sha256: this.#hash.copy().digest("hex") };
     this.#takeUnendedLine();
     return true;
   }

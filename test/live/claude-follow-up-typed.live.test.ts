@@ -72,6 +72,7 @@ test("built Claude follow-ups arrive typed, exact and expanded through the promp
     assert.equal(new Set(records.map((record) => record.session.id)).size, 1);
     assert.equal(new Set(records.flatMap((record) => record.transcripts.map((ref) => ref.session_id))).size, 1);
 
+    const parts = await Promise.all(records.map(record => readFile(path.join(archive, record.transcripts[0]!.path))));
     for (const [index, marker, prompt, kind] of [
       [1, commandMarker, command, "command"],
       [2, plainMarker, plain, "plain"],
@@ -80,7 +81,7 @@ test("built Claude follow-ups arrive typed, exact and expanded through the promp
       const reference = records[index]?.transcripts[0];
       assert.ok(reference, "turn has no native transcript");
       assert.equal(reference.source, "claude-session-jsonl");
-      const entries = parseTranscriptText(await readFile(path.join(archive, reference.path), "utf8"));
+      const entries = parseTranscriptText(Buffer.concat(parts.slice(0, index + 1)).toString("utf8"));
       // Claude writes typed input as string-content user rows and skill
       // expansion as text blocks. Count every input, including fragments
       // without our marker, rather than trusting the runtime's turn count.

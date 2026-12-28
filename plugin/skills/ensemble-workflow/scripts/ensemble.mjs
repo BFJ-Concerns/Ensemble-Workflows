@@ -17408,7 +17408,10 @@ function addProviderCost(target, event) {
 }
 
 // src/run-record.ts
-var SCHEMA_VERSION = 7;
+var SCHEMA_VERSION = 8;
+function canReconcile(version2) {
+  return version2 === 7 || version2 === SCHEMA_VERSION;
+}
 var MANIFEST_PATH = "manifest.json";
 function namedTargetsRecord(targets) {
   if (targets === void 0) {
@@ -17474,6 +17477,8 @@ var RunRecordWriter = class _RunRecordWriter {
   #liveTranscripts = /* @__PURE__ */ new Map();
   /** What links each attempt's archived transcripts, by `<agent>:<attempt>`, for a record written again after its content was let go. */
   #transcriptRefs = /* @__PURE__ */ new Map();
+  /** Last successful copy per held session. Keep the running digest, never the conversation. */
+  #sessionTranscripts = /* @__PURE__ */ new Map();
   /** The running digest of each such file, by path, so an append never re-reads what it has already written. */
   #liveTranscriptHashes = /* @__PURE__ */ new Map();
   constructor(archiveDir, cwd, manifest) {
@@ -17817,6 +17822,13 @@ var RunRecordWriter = class _RunRecordWriter {
       if (current2?.attempt !== attempt) return;
       await stat2(transcriptPath);
       current2.transcript = transcriptPath;
+      const session = this.#agents.get(id)?.session;
+      const prior = session && this.#sessionTranscripts.get(session.id);
+      if (prior?.path === transcriptPath) {
+        current2.transcript_prefix = { bytes: prior.bytes, sha256: prior.hash.copy().digest("hex"), session_id: prior.sessionId };
+      } else {
+        delete current2.transcript_prefix;
+      }
       await this.#publishCurrentAttempt(id);
     });
   }
@@ -18086,13 +18098,14 @@ var RunRecordWriter = class _RunRecordWriter {
       if (content === "") continue;
       index += 1;
       const relativePath = attemptTranscriptPath(id, attempt.attempt, index, filename, format);
-      if (content === null) {
-        const earlier = archived.find((ref2) => ref2.path === relativePath);
+      const earlier = archived.find((ref2) => ref2.path === relativePath);
+      if (content === null || earlier?.start_byte !== void 0) {
         if (earlier !== void 0) refs.push(earlier);
         continue;
       }
+      let start;
       if (typeof content !== "string") {
-        await this.#copyIn(relativePath, content);
+        start = await this.#copyIn(id, relativePath, content, sessionId ?? null);
       } else if (live?.path === relativePath && await this.#holds(relativePath, content)) {
         await this.#trackFile(relativePath);
       } else {
@@ -18105,7 +18118,8 @@ var RunRecordWriter = class _RunRecordWriter {
         source,
         partial: partial === true,
         thread_id: threadId ?? null,
-        session_id: sessionId ?? null
+        session_id: sessionId ?? null,
+        ...start === void 0 ? {} : { start_byte: start }
       });
     }
     if (live !== void 0 && !refs.some((ref2) => ref2.path === live.path) && await stat2(path8.join(this.archiveDir, live.path)).catch(() => null) !== null) {
@@ -18128,10 +18142,16 @@ var RunRecordWriter = class _RunRecordWriter {
     const file = this.#files.get(relativePath);
     return file?.sha256 === sha256(content) && (await stat2(path8.join(this.archiveDir, relativePath)).catch(() => null))?.size === file.size;
   }
-  /** Copy a stretch of a file from outside the archive into it. */
-  async #copyIn(relativePath, { path: source, bytes }) {
-    const copy = await copyFileStart(source, path8.join(this.archiveDir, relativePath), bytes);
-    this.#files.set(relativePath, { path: relativePath, ...copy });
+  /** Advance only after the copy lands. A rewrite starts another sequence at byte zero. */
+  async #copyIn(id, relativePath, extent, sessionId) {
+    const session = this.#agents.get(id)?.session;
+    const prior = session && this.#sessionTranscripts.get(session.id);
+    const prefix = prior?.sessionId === sessionId && prior.bytes <= extent.bytes ? prior : void 0;
+    const destination = path8.join(this.archiveDir, relativePath);
+    const { start, hash, file } = await copyTranscript(extent, destination, prefix);
+    this.#files.set(relativePath, { path: relativePath, ...file });
+    if (session) this.#sessionTranscripts.set(session.id, { path: extent.path, sessionId, bytes: extent.bytes, hash });
+    return start;
   }
   async finish(options) {
     await this.#serialise(async () => {
@@ -18345,7 +18365,7 @@ async function reapAbandonedRuns(options) {
         }
         fresh.files = [...files.values()].sort((a, b) => compareCodeUnits(a.path, b.path));
       }
-      if (fresh.schema_version === SCHEMA_VERSION) {
+      if (canReconcile(fresh.schema_version)) {
         const rollup = await abandonedCostRollup(path8.join(options.namespaceDir, entry.name));
         if (rollup !== null) fresh.cost_rollup = rollup;
       }
@@ -18377,10 +18397,10 @@ async function resolveAbandonedAgentRecords(runDir, abandonment) {
     try {
       const agentJsonPath = path8.join(agentsDir, agentEntry.name, "agent.json");
       let agentRecord = JSON.parse(await readFile4(agentJsonPath, "utf8"));
-      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && agentRecord.schema_version === SCHEMA_VERSION && isObject3(agentRecord.abandonment))) {
+      if (agentRecord.status !== "in-progress" && !(agentRecord.status === "abandoned" && canReconcile(agentRecord.schema_version) && isObject3(agentRecord.abandonment))) {
         continue;
       }
-      if (agentRecord.schema_version === SCHEMA_VERSION) {
+      if (canReconcile(agentRecord.schema_version)) {
         const reconciled = await reconcileAbandonedAgentRecord(runDir, agentRecord, abandonment);
         agentRecord = reconciled.record;
         for (const file of reconciled.files) rewritten.set(file.path, file);
@@ -18416,9 +18436,13 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
       const engineHeld = transcript.held === "engine";
       const source = engineHeld ? live.transcript : path8.join(runDir, live.transcript);
       const relativePath = engineHeld ? attemptTranscriptPath(reconciled.id, live.attempt, 1, transcript.filename, "jsonl") : live.transcript;
-      const measured = await stat2(source).then(async ({ size }) => engineHeld ? await copyFileStart(source, path8.join(runDir, relativePath), size) : { size, sha256: await hashFile(source) }).catch(() => null);
+      const prefix = reconciled.schema_version === SCHEMA_VERSION ? live.transcript_prefix : void 0;
+      const measured = await stat2(source).then(async ({ size }) => {
+        if (!engineHeld) return { file: { size, sha256: await hashFile(source) }, start: void 0 };
+        return copyTranscript({ path: source, bytes: size }, path8.join(runDir, relativePath), prefix);
+      }).catch(() => null);
       if (measured !== null) {
-        files.push({ path: relativePath, ...measured });
+        files.push({ path: relativePath, ...measured.file });
         const transcripts = reconciled.transcripts;
         if (!transcripts.some((entry) => entry.attempt === live.attempt && entry.path === relativePath)) {
           transcripts.push({
@@ -18428,7 +18452,8 @@ async function reconcileAbandonedAgentRecord(runDir, record, abandonment) {
             source: transcript.source,
             partial: true,
             thread_id: null,
-            session_id: null
+            session_id: prefix?.session_id ?? null,
+            ...measured.start === void 0 || reconciled.schema_version !== SCHEMA_VERSION ? {} : { start_byte: measured.start }
           });
         }
         reconciled.transcripts_unavailable = null;
@@ -18463,7 +18488,7 @@ async function abandonedCostRollup(runDir) {
   }
 }
 function rollupViewOfArchivedRecord(value) {
-  if (!isObject3(value) || value.schema_version !== SCHEMA_VERSION || value.kind !== "agent_record") {
+  if (!isObject3(value) || !canReconcile(value.schema_version) || value.kind !== "agent_record") {
     return null;
   }
   const { id, engine, status, resolved_model: resolvedModel, attempts } = value;
@@ -18635,29 +18660,50 @@ async function hashFile(filePath) {
   return hash.digest("hex");
 }
 var COPY_PIECE_BYTES = 1024 * 1024;
-async function copyFileStart(source, destination, bytes) {
+async function copyTranscript(extent, destination, prefix) {
+  const { path: source, bytes } = extent;
+  let start = 0;
+  let hash = createHash2("sha256");
+  if (prefix && Number.isSafeInteger(prefix.bytes) && prefix.bytes > 0 && prefix.bytes <= bytes) {
+    if ("hash" in prefix && extent.sha256 !== void 0) {
+      hash = prefix.hash.copy();
+      start = prefix.bytes;
+    } else {
+      const expected = "hash" in prefix ? prefix.hash.copy().digest("hex") : prefix.sha256;
+      for await (const piece of createReadStream(source, { end: prefix.bytes - 1 })) hash.update(piece);
+      if (hash.copy().digest("hex") === expected) start = prefix.bytes;
+      else hash = createHash2("sha256");
+    }
+  }
   await mkdir3(path8.dirname(destination), { recursive: true });
   const temporary = path8.join(path8.dirname(destination), `.${path8.basename(destination)}.${process.pid}.${randomUUID2()}.tmp`);
-  const hash = createHash2("sha256");
+  const fileHash = createHash2("sha256");
   let size = 0;
   try {
     await pipeline(
       async function* () {
-        for await (const piece of bytes === 0 ? [] : createReadStream(source, { end: bytes - 1, highWaterMark: COPY_PIECE_BYTES })) {
+        const range = { start, end: bytes - 1, highWaterMark: COPY_PIECE_BYTES };
+        for await (const piece of start === bytes ? [] : createReadStream(source, range)) {
           hash.update(piece);
+          fileHash.update(piece);
           size += piece.length;
           yield piece;
         }
-        if (size < bytes) throw new Error(`${source} holds ${size} bytes of the ${bytes} read from it earlier`);
+        if (start + size < bytes) throw new Error(`${source} holds ${start + size} bytes of the ${bytes} read from it earlier`);
       },
       createWriteStream(temporary)
     );
+    if (extent.sha256 !== void 0 && hash.copy().digest("hex") !== extent.sha256) {
+      if (start === 0) throw new Error(`${source} changed after it was read`);
+      await rm2(temporary);
+      return copyTranscript(extent, destination);
+    }
     await rename3(temporary, destination);
   } catch (error) {
     await rm2(temporary, { force: true });
     throw error;
   }
-  return { size, sha256: hash.digest("hex") };
+  return { start, hash, file: { size, sha256: fileHash.digest("hex") } };
 }
 function snapshotOf(record) {
   const snapshot = structuredClone({ ...record, attempts: record.attempts.map((attempt) => ({ ...attempt, transcripts: [] })) });
@@ -22355,7 +22401,7 @@ var EngineResourceGate = class {
 };
 
 // src/claude-engine.ts
-import { createHash as createHash4, randomUUID as randomUUID6 } from "node:crypto";
+import { createHash as createHash5, randomUUID as randomUUID6 } from "node:crypto";
 
 // src/claude-transcript.ts
 import { readFile as readFile10 } from "node:fs/promises";
@@ -23074,6 +23120,7 @@ function zeroUsage() {
 }
 
 // src/claude-transcript-follower.ts
+import { createHash as createHash3 } from "node:crypto";
 import { open } from "node:fs/promises";
 var CHUNK_BYTES = 1024 * 1024;
 var TAIL_BYTES = 4096;
@@ -23085,6 +23132,7 @@ var ClaudeTranscriptFollower = class {
   #file = null;
   /** How many of the file's bytes have been read. */
   #offset = 0;
+  #hash = createHash3("sha256");
   #tail = Buffer.alloc(0);
   /** What has been read of the last line, where the line is not yet an entry. */
   #unfinished = [];
@@ -23124,6 +23172,7 @@ var ClaudeTranscriptFollower = class {
   #restart() {
     this.#transcript = { digest: new TranscriptDigest([], this.#letGoBefore), content: "" };
     this.#offset = 0;
+    this.#hash = createHash3("sha256");
     this.#tail = Buffer.alloc(0);
     this.#unfinished = [];
     this.#takenUnended = false;
@@ -23137,10 +23186,11 @@ var ClaudeTranscriptFollower = class {
       if (bytesRead === 0) break;
       const read = chunk.subarray(0, bytesRead);
       this.#offset += bytesRead;
-      this.#transcript.content = { path: path33, bytes: this.#offset };
+      this.#hash.update(read);
       this.#tail = Buffer.concat([this.#tail, read.subarray(-TAIL_BYTES)]).subarray(-TAIL_BYTES);
       if (!this.#take(read)) return false;
     }
+    this.#transcript.content = { path: path33, bytes: this.#offset, sha256: this.#hash.copy().digest("hex") };
     this.#takeUnendedLine();
     return true;
   }
@@ -23501,7 +23551,7 @@ import path22 from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 // src/engine-resources.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { homedir as homedir4 } from "node:os";
 import path21 from "node:path";
 
@@ -23536,7 +23586,7 @@ function claudeResources(env) {
   const config = claudeConfigDirectory(env.worker, env.cwd);
   const uid = process.getuid?.() ?? 0;
   const daemonRoot = env.worker.TERMUX_VERSION && env.worker.PREFIX ? path21.join(env.worker.PREFIX, "tmp") : "/tmp";
-  const daemon = path21.join(daemonRoot, `cc-daemon-${uid}`, createHash3("sha256").update(config).digest("hex").slice(0, 8));
+  const daemon = path21.join(daemonRoot, `cc-daemon-${uid}`, createHash4("sha256").update(config).digest("hex").slice(0, 8));
   const homeLocation = env.written.CLAUDE_CONFIG_DIR ? declaredDirectory(readSetting("CLAUDE_CONFIG_DIR", env.written.CLAUDE_CONFIG_DIR, process.cwd())).location : defaultDirectory({ rule: "$HOME/.claude", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd), ".claude").location;
   const home = { path: config, location: homeLocation };
   const global = env.written.CLAUDE_CONFIG_DIR ? home : defaultDirectory({ rule: "$HOME (.claude.json)", movedBy: "CLAUDE_CONFIG_DIR" }, homeRoot(env.written, env.cwd));
@@ -26529,7 +26579,7 @@ function commandNotSkillAccount(what, command, ran) {
   return `${what} opens with ${command}, which Claude Code took as a command, and no skill named ${command} ran: ${cause}. To send text that begins with a slash, put something before it`;
 }
 function textIdentity(text) {
-  return `${Buffer.byteLength(text, "utf8")} UTF-8 bytes, sha256 ${createHash4("sha256").update(text).digest("hex")}`;
+  return `${Buffer.byteLength(text, "utf8")} UTF-8 bytes, sha256 ${createHash5("sha256").update(text).digest("hex")}`;
 }
 function differenceAccount(sent, received) {
   return `sent ${textIdentity(sent)}; received ${textIdentity(received)}`;
@@ -29620,7 +29670,7 @@ var Scheduler = class {
 };
 
 // src/task-files.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { mkdtemp as mkdtemp5, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
 import path25 from "node:path";
 var DIRECTORY_PREFIX = "ensemble-tasks-";
@@ -29646,7 +29696,7 @@ var TaskFiles = class {
   /** Writes the task to its file, once, and names the file. */
   write(task) {
     if (this.#closed) return Promise.reject(new Error("the run's task files were removed as the run ended"));
-    const digest = createHash5("sha256").update(task, "utf8").digest("hex");
+    const digest = createHash6("sha256").update(task, "utf8").digest("hex");
     let written = this.#written.get(digest);
     if (written === void 0) {
       written = this.#writeFile(digest, task);
@@ -38260,7 +38310,7 @@ function describeWorkerFailure(error) {
 
 // src/script-runner.ts
 import vm from "node:vm";
-import { createHash as createHash6 } from "node:crypto";
+import { createHash as createHash7 } from "node:crypto";
 import { constants as constants6 } from "node:fs";
 import { access as access4, readFile as readFile15, stat as stat9 } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
@@ -44531,7 +44581,7 @@ function ensureWorkflowModuleLoader() {
 }
 async function importWrappedModule(wrappedSource, filename, workflow) {
   ensureWorkflowModuleLoader();
-  const digest = createHash6("sha256").update(wrappedSource).digest("hex");
+  const digest = createHash7("sha256").update(wrappedSource).digest("hex");
   const url = `${pathToFileURL(filename).href}?ensemble-workflow-body=${digest}`;
   registeredWorkflowModules.set(url, wrappedSource);
   workflowModuleOrigins.set(url, workflowModuleOrigin(workflow, filename));

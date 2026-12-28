@@ -71,13 +71,13 @@ for (const manifestPath of manifestPaths) {
 assert.ok(agentPaths.length > 0, `expected at least one agent.json below ${dataHome}`);
 
 const agents = await Promise.all(agentPaths.map((agentPath) => readJson(agentPath)));
-const v3AgentKeys = await readJson(new URL("../fixtures/run-record/v7-agent-keys.json", import.meta.url));
+const agentKeys = await readJson(new URL("../fixtures/run-record/v7-agent-keys.json", import.meta.url));
 
 for (const [index, agent] of agents.entries()) {
-  assert.equal(agent.schema_version, 7);
+  assert.ok([7, 8].includes(agent.schema_version));
   assert.equal(agent.kind, "agent_record");
   const hasAbandonment = agent.abandonment !== undefined;
-  assert.deepEqual(Object.keys(agent).sort(), hasAbandonment ? [...v3AgentKeys, "abandonment"].sort() : v3AgentKeys);
+  assert.deepEqual(Object.keys(agent).sort(), hasAbandonment ? [...agentKeys, "abandonment"].sort() : agentKeys);
   assert.ok(agent.label === null || typeof agent.label === "string");
   assert.equal(typeof agent.status, "string");
   assert.ok(Array.isArray(agent.attempts));
@@ -108,7 +108,13 @@ for (const [index, agent] of agents.entries()) {
       `agent ${agent.id} transcript must remain below ${ownTranscriptPrefix}: ${transcript.path}`
     );
     const contents = await readFile(path.join(archiveDirectory, transcriptPath), "utf8");
-    assert.notEqual(contents, "", `expected transcript ${transcript.path} to retain its contents`);
+    if (contents === "") {
+      // A follow-up may end before anything was added to the native file.
+      assert.equal(agent.schema_version, 8);
+      assert.ok(agent.session);
+      assert.equal(transcript.source, "claude-session-jsonl");
+      assert.ok(Number.isSafeInteger(transcript.start_byte) && transcript.start_byte > 0);
+    }
   }
 }
 

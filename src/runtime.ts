@@ -1,4 +1,4 @@
-import { resolveEffort, resolveEffortAhead, isCanonicalEffort, assertEffortSection, effortPolicyKeys } from "./effort-resolution.js";
+import { CANONICAL_EFFORT_DOMAIN, resolveEffort, resolveEffortAhead, isCanonicalEffort, assertEffortSection, effortPolicyKeys } from "./effort-resolution.js";
 import type { EffortPolicy, EffortResolution, EffortTarget } from "./effort-resolution.js";
 import { randomUUID } from "node:crypto";
 
@@ -6,10 +6,9 @@ import { isConfiguredEngine, validateMachineFallback, validateNamedTargetBinding
 import { AgentPlacementManager, resolveAgentCwd } from "./agent-placement.js";
 import { AdmissionController } from "./admission.js";
 import { TokenBudget, tokenUsageEventFromParams } from "./budget.js";
-import { assertValidStripOption, effectiveStrip, resolveStripEnforcement } from "./capability-stripping.js";
+import { assertValidStripOption, effectiveStrip, judgeStrip } from "./capability-stripping.js";
 import { effectiveLean, resolveLeanStart } from "./lean-start.js";
 import { LIVE_TRANSCRIPTS } from "./live-transcript.js";
-import type { DischargedLeanStart } from "./lean-start.js";
 import { unestablishedStopsOf } from "./contained-command.js";
 import { isTimeoutFailureKind, runEndingFailureKind } from "./cost-rollup.js";
 import { tallyAttempts } from "./attempt-tally.js";
@@ -23,17 +22,21 @@ import { modelFamilyOf, singleFamilyOf } from "./model-family.js";
 import type { FamilyJudgedTarget, ModelFamilyAssignments, SingleFamilyJudgement } from "./model-family.js";
 import type { NamedTargetResolution, NamedTargets, SettledChainEntry } from "./named-targets.js";
 
-import type { DischargedEnforcement, PreparedStrip } from "./capability-stripping.js";
-import type { FallbackEntryLeftOut, FallbackSource, MachineFallback, SelectedFallback } from "./fallback-source.js";
+import type { PreparedStrip } from "./capability-stripping.js";
+import { COMPACTION_OPTIONS, ENGINE_SUPPORT } from "./engine-capabilities.js";
+import type { UnhonouredOption } from "./engine-capabilities.js";
+import type { FallbackEntryLeftOut, MachineFallback, SelectedFallback } from "./fallback-source.js";
+import { compactionGap } from "./compaction.js";
+import type { CompactionControl, CompactionSettings, CompactionTrigger } from "./compaction.js";
 import { harnessVersion } from "./harness-version.js";
 import {
-  assertCanonicalEffortSupported,
   assertDeclaredOpenCodeVariant,
   assertValidAgentOptions,
+  assertValidCompactionFocus,
   assertValidSessionTurnOptions,
   assertValidWorkerSessionOptions,
-  snapshotAgentCwd,
-  validateEngineDefaults
+  requireRegisteredOpenCodeModel,
+  snapshotAgentCwd
 } from "./engine-option-validation.js";
 import {
   AgentPromptRejectedError,
@@ -51,6 +54,7 @@ import {
   InvalidAgentOptionValueError,
   isEffortRefusal,
   isRunEnding,
+  LeanStartUnsupportedError,
   markRunEnding,
   MissingEngineError,
   MultiTurnUnsupportedError,
@@ -92,6 +96,7 @@ import type {
   AgentOptions,
   AgentRequest,
   Budget,
+  ContextOccupancy,
   DispatchLookup,
   DispatchTarget,
   EngineBudgetCeilings,
@@ -198,10 +203,6 @@ type AgentExecutionOutcome = AgentExecutionResult | { status: "refused" };
 interface DispatchChainEntry extends SettledChainEntry {
   /** The entry's position in the chain as declared, which records and notices name it by. */
   index: number;
-  /** Whether `effort` is the call's own level, the entry naming none. */
-  inheritsEffort: boolean;
-  /** The call's effort, where the entry has no level to take it at and runs at its model's default. */
-  effortNotCarried?: string;
   remap?: RemapMatch;
 }
 
@@ -218,10 +219,15 @@ interface ChainTarget {
   engine: EngineName;
   model: string | undefined;
   effort: string | undefined;
-  /** As on {@link DispatchChainEntry}; false for the call's own target. */
-  inheritsEffort: boolean;
-  /** As on {@link DispatchChainEntry}; cleared once announced. */
-  effortNotCarried?: string | undefined;
+  /**
+   * What this target's worker is still asked for of the call's strip and
+   * lean start, and of a session's compaction settings. These and `effort`
+   * lose what the target turns out not to honour (`#withdraw`), and every
+   * dispatch reads them as they stand.
+   */
+  strip: readonly StrippableCapability[];
+  lean: boolean;
+  compaction: CompactionSettings | undefined;
   /** The named target this target was asked for through: the call's own name on entry -1, null on chain entries and literal calls. */
   namedTarget: string | null;
 }
@@ -256,6 +262,12 @@ interface TargetAttempts {
   ledger: AttemptLedger;
   /** Whether a later chain entry exists — the condition under which an availability failure is a refusal rather than a settled failure. */
   chainRemains: boolean;
+  /**
+   * Has the target's next attempt dispatched to a fresh worker, on the
+   * options the target then stands at. Absent where the worker holds a
+   * conversation a fresh one would lose.
+   */
+  redispatch?: () => void;
 }
 
 /**
@@ -275,20 +287,20 @@ class ChainAdvance {
  */
 function chainTargets(
   engine: EngineName,
-  options: { model?: string; effort?: string },
+  options: { model?: string; effort?: string; strip?: readonly StrippableCapability[]; lean?: boolean; compaction?: CompactionSettings },
   chain: readonly DispatchChainEntry[],
   namedTarget: string | null,
   remap?: RemapMatch
 ): ChainTarget[] {
+  const asked = { strip: options.strip ?? [], lean: options.lean === true, compaction: options.compaction };
   return [
-    { entry: -1, engine, model: options.model, effort: options.effort, inheritsEffort: false, namedTarget, ...(remap === undefined ? {} : { remap }) },
+    { ...asked, entry: -1, engine, model: options.model, effort: options.effort, namedTarget, ...(remap === undefined ? {} : { remap }) },
     ...chain.map((target) => ({
+      ...asked,
       entry: target.index,
       engine: target.engine,
       model: target.model,
       effort: target.effort,
-      inheritsEffort: target.inheritsEffort,
-      effortNotCarried: target.effortNotCarried,
       namedTarget: target.namedTarget,
       ...(target.remap === undefined ? {} : { remap: target.remap })
     }))
@@ -296,23 +308,19 @@ function chainTargets(
 }
 
 /**
- * The call's options re-pointed at one chain target: engine, model, and
- * effort are the target's, read as it stands, since an entry can learn at
- * dispatch that its model has no level for the call's effort; everything
- * else rides unchanged. The call's own target is the options object itself,
- * and a chain entry's view is a Proxy over it rather than a copy — a copy would drop options an author's
- * accessor or Proxy trap supplies (the same discipline as
- * `snapshotAgentCwd`), and `in`/`ownKeys` keep answering as the author's
- * object does.
+ * The call's options re-pointed at one of its targets: engine, model,
+ * effort, strip, lean start and compaction settings are the target's, read
+ * as it stands, since a target can turn out at dispatch not to honour one of
+ * them; everything else rides unchanged.
  */
-function optionsForTarget<T extends { engine?: EngineName; model?: string; effort?: string }>(options: T, target: ChainTarget): T {
-  if (target.entry === -1) {
-    return options;
-  }
-  return new Proxy(options, {
-    get(source, property, receiver) {
-      return property === "engine" || property === "model" || property === "effort" ? target[property] : Reflect.get(source, property, receiver);
-    }
+function optionsForTarget<T extends object>(options: T, target: ChainTarget): T {
+  return withOptionOverrides(options, {
+    get engine() { return target.engine; },
+    get model() { return target.model; },
+    get effort() { return target.effort; },
+    get strip() { return target.strip; },
+    get lean() { return target.lean; },
+    get compaction() { return target.compaction; }
   });
 }
 
@@ -467,16 +475,27 @@ function identifiedFailure(options: { identity?: boolean; label?: string; phase?
   return carrier;
 }
 
+/** The options an engine may not support that hold for every target of a call; an effort is a target's own. */
+type AskedOptions = Pick<ChainTarget, "strip" | "lean" | "compaction">;
+
+/** What an agent record says became of the options its call's engine may not support. */
+type HonouredOptions = Pick<RuntimeAgentRecord, "strip" | "lean" | "unhonouredOptions">;
+
 /** A worker session's runtime-internal state, owned by EnsembleRuntime. */
 interface WorkerSessionState {
   records: RuntimeAgentRecord[];
   worker: WorkerEvidence;
   effortResolution: EffortResolution | null;
   id: number;
+  /** The options as the session was created with them. */
+  created: LiteralWorkerSessionOptions;
+  /** The same as they stand for the target now serving the session. */
   options: LiteralWorkerSessionOptions;
   engine: EngineAdapter;
-  /** The lean route the dispatching engine arranged, re-resolved on a chain advance; null when the session is not lean. */
-  leanRoute: DischargedLeanStart | null;
+  /** What the session was created with of the options an engine may not support, whatever its worker turned out to honour. */
+  asked: AskedOptions;
+  /** What the turns' records say of those, for the next one to open with. */
+  honoured: HonouredOptions;
   /**
    * The served identity learned when this held session first reaches its
    * engine. Codex keeps one thread across turns, so later records inherit
@@ -485,16 +504,20 @@ interface WorkerSessionState {
    */
   resolvedModel: string | null;
   resolvedEffort: string | null;
-  stripRoutes: Partial<Record<StrippableCapability, DischargedEnforcement>> | null;
   /** The creating turn's chain as declared and its source. */
   fallback: SelectedFallback;
   /** The named target the session was created through, resolved once at creation; null for a literal engine. */
   namedTarget: NamedTargetResolution | null;
   /** The creating turn's chain, settled once at creation. */
   chain: DispatchChainEntry[];
-  /** Entries of the machine's chain the session's effort rules out. */
+  /** Entries of the chain the machine's effort bounds rule out for the session. */
   leftOut: FallbackEntryLeftOut[];
   remap: RemapMatch | undefined;
+  /**
+   * The target of the session's latest dispatch: the running turn's, or the
+   * last one's between turns. Null before the first.
+   */
+  target: ChainTarget | null;
   /**
    * The name the target now serving the session was reached through: the
    * session's own target until a chain entry answers its creating turn,
@@ -515,6 +538,27 @@ interface WorkerSessionState {
   closed: boolean;
   /** The engine's report that the held worker is gone (`EngineSessionObserver.onLost`); null while none has arrived. */
   lost: EngineSessionLoss | null;
+  /** How full the held worker's context was when its engine last told; null while that is not known. */
+  context: ContextOccupancy | null;
+  /** The last context window the engine told of, which outlasts a compaction that leaves the size unknown. */
+  contextWindow: number | null;
+}
+
+/** One dispatch on a held session: a message sent to its worker, or a compaction of what the worker holds. */
+interface SessionDispatch {
+  prompt: string;
+  schema?: JsonSchema;
+  /** Set where the dispatch is a compaction, with what its summary should keep. */
+  compaction?: { focus: string | null };
+  /** The bound, where it is not the session's own. */
+  maxAttempts?: number;
+  run: (
+    record: RuntimeAgentRecord,
+    target: ChainTarget,
+    engine: EngineAdapter,
+    ledger: AttemptLedger,
+    chainRemains: boolean
+  ) => Promise<AgentExecutionOutcome>;
 }
 
 /**
@@ -529,17 +573,20 @@ export class WorkerSession<Identified extends boolean = false> {
   #state: WorkerSessionState;
   #now: () => number;
   #sendTurn: (prompt: string, turn: SessionTurnOptions) => Promise<unknown>;
+  #compact: (focus: string | undefined) => Promise<boolean>;
   #close: () => Promise<void>;
 
   constructor(options: {
     state: WorkerSessionState;
     now: () => number;
     sendTurn: (prompt: string, turn: SessionTurnOptions) => Promise<unknown>;
+    compact: (focus: string | undefined) => Promise<boolean>;
     close: () => Promise<void>;
   }) {
     this.#state = options.state;
     this.#now = options.now;
     this.#sendTurn = options.sendTurn;
+    this.#compact = options.compact;
     this.#close = options.close;
   }
 
@@ -552,7 +599,7 @@ export class WorkerSession<Identified extends boolean = false> {
     return this.#state.options.engine;
   }
 
-  /** Completed turns so far (a settled send, whatever its outcome). */
+  /** Completed turns so far (a settled send or compaction, whatever its outcome). */
   get turns(): number {
     return this.#state.turnCount;
   }
@@ -610,6 +657,33 @@ export class WorkerSession<Identified extends boolean = false> {
   send(prompt: string, turn?: SessionTurnOptions): Promise<Identified extends true ? IdentifiedAgentResult : unknown>;
   send(prompt: string, turn: SessionTurnOptions = {}): Promise<string | unknown | null> {
     return this.#sendTurn(prompt, turn);
+  }
+
+  /**
+   * How many tokens the worker's context held at its last model call, as the
+   * engine told it: what the next turn starts from. Never a sum over a turn's
+   * calls. Null until the engine first tells, and after a compaction whose
+   * result it does not size.
+   */
+  get contextTokens(): number | null {
+    return this.#state.context?.tokens ?? null;
+  }
+
+  /** The size of the worker's context window in tokens, or null where its engine does not tell it. */
+  get contextWindow(): number | null {
+    return this.#state.contextWindow;
+  }
+
+  /**
+   * Compacts the worker's conversation now, as a turn of the session: the
+   * engine replaces what the worker holds with a summary, written to keep
+   * what `focus` names. Resolves true once the engine shows it compacted, and
+   * false where it did not, where its engine cannot be asked to (said on
+   * stderr and in the run record), and before the session's first turn. The
+   * session carries on either way.
+   */
+  compact(focus?: string): Promise<boolean> {
+    return this.#compact(focus);
   }
 
   /** Idempotent: stops the held worker and finalises the session's placement. */
@@ -1067,32 +1141,15 @@ export class EnsembleRuntime {
     }
 
     const { effective, chain, leftOut, fallback, remap, phase: remapPhase } = this.#settleDispatch(passedOptions, options);
-    if (remap !== undefined) assertValidAgentOptions(effective);
     options = effective;
 
     const engine = this.#engineFor(options.engine);
-    // Capability stripping is judged pre-spawn, like any other rejected
-    // option: the effective set is the run-wide list united with this
-    // call's, and every member must resolve to a config or absent route on
-    // the engine's declared table — an unenforceable strip throws before
-    // admission, so no worker ever dispatches under a restriction the
-    // author believes is in force but is not. A chain target is a
-    // dispatch on its own engine, so the same judgement is made for each
-    // entry now, before anything is paid for — a strip the fallback engine
-    // cannot enforce must not surface on the day the chain first advances.
+    // The effective strip is the run-wide list united with this call's.
+    // What a target's engine does not support is settled as that target is
+    // dispatched to (`#judgeOptions`): it never refuses the call.
     const strip = effectiveStrip(this.#strip, options.strip);
-    const stripRoutes = strip.length > 0 ? this.#stripRoutesFor(engine, strip) : null;
     const lean = effectiveLean(this.#lean, options.lean);
-    const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
-    for (const target of chain) {
-      const targetEngine = this.#chainEngineFor(target);
-      if (strip.length > 0) {
-        resolveStripEnforcement(targetEngine.name, targetEngine.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(targetEngine.name, targetEngine.leanStart);
-      }
-    }
+    for (const target of chain) this.#chainEngineFor(target);
     this.#warnSharedSubstrateFallback(engine.name, chain, options.label);
     this.#validateModelTarget(engine, options);
     for (const target of [engine.name, ...chain.map((entry) => entry.engine)]) {
@@ -1140,7 +1197,7 @@ export class EnsembleRuntime {
     }
     const agentRecord = this.#newAgentRecord(
       agentId, engine.name, prompt, { ...dispatchOptions, ...(phase !== null ? { phase } : {}) }, fallback, namedTarget,
-      stripRoutes, leanRoute, remap, leftOut
+      declaredRoutes(engine, strip, strip, lean), remap, leftOut
     );
     const unsettled: UnsettledAgentRecord = { record: agentRecord, stage: "dispatching" };
     this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -1256,8 +1313,8 @@ export class EnsembleRuntime {
    * option the call itself would refuse before spawning — a target beside a
    * literal engine or model, a missing or unknown engine, an opencode call
    * with no registered model, a fallback chain entry that cannot resolve, a
-   * strip or lean start a target cannot honour, a schema that cannot
-   * compile, or an unusable cwd — is refused here with the same error.
+   * schema that cannot compile, or an unusable cwd — is refused here with
+   * the same error.
    */
   lookupDispatch(
     options: Partial<AgentRequest> = {},
@@ -1273,8 +1330,7 @@ export class EnsembleRuntime {
     const passed = applyDefaults(this.resolveNamedTarget(options) as Partial<AgentOptions>);
     const snapshot = snapshotAgentCwd(passed);
     assertValidAgentOptions(snapshot);
-    const { effective: resolved, chain, remap } = this.#settleDispatch(passed, snapshot);
-    if (remap !== undefined) assertValidAgentOptions(resolved);
+    const { effective: resolved, chain } = this.#settleDispatch(passed, snapshot);
     if (resolved.schema !== undefined) {
       assertCompilableSchema(resolved.schema);
     }
@@ -1282,18 +1338,7 @@ export class EnsembleRuntime {
       this.#placement.assertUsableCwdSync(resolved);
     }
     const engine = this.#engineFor(resolved.engine);
-    // Judge the strip and lean start on every target, as a call does.
-    const strip = effectiveStrip(this.#strip, resolved.strip);
-    const lean = effectiveLean(this.#lean, resolved.lean);
-    const targets = [engine, ...chain.map((entry) => this.#chainEngineFor(entry))];
-    for (const target of targets) {
-      if (strip.length > 0) {
-        resolveStripEnforcement(target.name, target.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(target.name, target.leanStart);
-      }
-    }
+    for (const entry of chain) this.#chainEngineFor(entry);
     this.#validateModelTarget(engine, resolved);
     const model = resolved.model ?? null;
     return { target: name, bound: true, engine: engine.name, model, family: this.modelFamilyOf({ engine: engine.name, requested: model, served: null }) };
@@ -1354,23 +1399,16 @@ export class EnsembleRuntime {
     // A remap can depend on the call's label and phase. Judge the registry
     // at dispatch in that case, after the remap has settled each target.
     if (this.#dispatchRemap !== undefined) return;
-    for (const [index, target] of targets.entries()) {
+    for (const target of targets) {
       this.#validateModelTarget(this.#engines.get(target.engine), { model: target.model });
-      // An entry with no effort of its own takes the call's, which is not known yet.
-      if (target.effort === undefined) continue;
-      try {
-        this.#settleEntryEffort(target, undefined);
-      } catch (error) {
-        throw isEffortRefusal(error) ? entryEffortRefusal(index, target, error as Error) : error;
-      }
     }
   }
 
   /**
    * Open a multi-turn worker session: one worker, held across turns,
    * with engine, model, and effort fixed for its life. Creation spawns
-   * nothing — validation and strip enforcement run here, pre-spawn, and the
-   * worker itself starts at the first `send()`. An engine that does not
+   * nothing — validation runs here, pre-spawn, and the worker itself starts
+   * at the first `send()`. An engine that does not
    * hold sessions throws before any worker exists.
    */
   createWorkerSession(options: WorkerSessionOptions & { identity: true }): WorkerSession<true>;
@@ -1393,29 +1431,19 @@ export class EnsembleRuntime {
     }
     const namedTarget = namedTargetResolutionOf(options);
     const { effective, chain, leftOut, fallback, remap } = this.#settleDispatch(options, options);
-    if (remap !== undefined) assertValidWorkerSessionOptions(effective);
     options = effective;
     const engine = this.#engineFor(options.engine);
     if (engine.createSession === undefined) {
       throw new MultiTurnUnsupportedError(engine.name);
     }
     const strip = effectiveStrip(this.#strip, options.strip);
-    const stripRoutes = strip.length > 0 ? this.#stripRoutesFor(engine, strip) : null;
     const lean = effectiveLean(this.#lean, options.lean);
-    const leanRoute = lean ? resolveLeanStart(engine.name, engine.leanStart) : null;
-    // The creating turn's chain targets are dispatches of their own:
-    // each must hold sessions, enforce the strip and arrange the lean
-    // start, judged now.
+    // The creating turn's chain targets are dispatches of their own: each
+    // must hold sessions, judged now.
     for (const target of chain) {
       const targetEngine = this.#chainEngineFor(target);
       if (targetEngine.createSession === undefined) {
         throw new MultiTurnUnsupportedError(targetEngine.name);
-      }
-      if (strip.length > 0) {
-        resolveStripEnforcement(targetEngine.name, targetEngine.capabilities, strip);
-      }
-      if (lean) {
-        resolveLeanStart(targetEngine.name, targetEngine.leanStart);
       }
     }
     this.#warnSharedSubstrateFallback(engine.name, chain, options.label);
@@ -1428,17 +1456,19 @@ export class EnsembleRuntime {
     this.#sessionCounter += 1;
     const state: WorkerSessionState = {
       id: this.#sessionCounter,
+      created: sessionOptions,
       options: sessionOptions,
       engine,
       resolvedModel: null,
       resolvedEffort: null,
-      stripRoutes,
-      leanRoute,
+      asked: { strip, lean, compaction: sessionOptions.compaction === undefined ? undefined : { ...sessionOptions.compaction } },
+      honoured: declaredRoutes(engine, strip, strip, lean),
       fallback,
       namedTarget,
       chain,
       leftOut,
       remap,
+      target: null,
       servingTarget: namedTarget?.name ?? null,
       stalenessThresholdMs: this.#sessionStaleAfterMs(engine.name, sessionOptions.model),
       markStaleness: sessionOptions.stalenessMark ?? true,
@@ -1452,28 +1482,32 @@ export class EnsembleRuntime {
       effortResolution: null,
       pendingTurn: null,
       closed: false,
-      lost: null
+      lost: null,
+      context: null,
+      contextWindow: null
+    };
+    const settling = <Value>(pending: Promise<Value>): Promise<Value> => {
+      state.pendingTurn = pending;
+      void pending.catch(() => undefined).finally(() => {
+        if (state.pendingTurn === pending) {
+          state.pendingTurn = null;
+        }
+      });
+      return pending;
     };
     const session = new WorkerSession<boolean>({
       state,
       now: this.#now,
-      sendTurn: (prompt, turn) => {
-        const pending = this.#runSessionTurn(state, prompt, turn);
-        state.pendingTurn = pending;
-        void pending.catch(() => undefined).finally(() => {
-          if (state.pendingTurn === pending) {
-            state.pendingTurn = null;
-          }
-        });
-        return pending;
-      },
+      sendTurn: (prompt, turn) => settling(this.#runSessionTurn(state, prompt, turn)),
+      compact: (focus) => settling(this.#compactSession(state, focus)),
       close: () => this.#closeWorkerSession(state)
     });
     this.#workerSessions.add(session);
     return session;
   }
 
-  async #runSessionTurn(state: WorkerSessionState, prompt: string, turn: SessionTurnOptions): Promise<unknown> {
+  /** Refuses a call on a session that has ended, or has one of its turns running. */
+  #assertSessionFree(state: WorkerSessionState): void {
     if (this.#closed) {
       // The run's ending, not the session's own close: marked for the combinators.
       throw markRunEnding(new SessionClosedError());
@@ -1484,18 +1518,68 @@ export class EnsembleRuntime {
     if (state.inFlight) {
       throw new SessionBusyError();
     }
+  }
+
+  async #runSessionTurn(state: WorkerSessionState, prompt: string, turn: SessionTurnOptions): Promise<unknown> {
+    this.#assertSessionFree(state);
     assertValidAgentPrompt(prompt);
     assertValidSessionTurnOptions(turn);
     if (turn.schema !== undefined) {
       assertCompilableSchema(turn.schema);
     }
-    const options = state.options;
-    const engine = state.engine;
     // The creating turn may reach any of its chain's targets; a later turn
     // runs on the engine that answered it.
-    for (const target of [engine.name, ...(state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : [])]) {
+    for (const target of [state.engine.name, ...(state.turnCount === 0 ? state.chain.map((entry) => entry.engine) : [])]) {
       assertPromptFits(target, prompt, turn.schema);
     }
+    const { output, record } = await this.#dispatchOnSession(state, {
+      prompt,
+      ...(turn.schema !== undefined ? { schema: turn.schema } : {}),
+      run: (agentRecord, target, targetEngine, ledger, chainRemains) =>
+        this.#runSessionBody(state, prompt, turn, agentRecord.id, agentRecord, target, targetEngine, ledger, chainRemains)
+    });
+    return state.options.identity === true
+      ? identifiedResult(state.options, output, record, (target) => this.modelFamilyOf(target))
+      : output;
+  }
+
+  /**
+   * A compaction the script asked for: a turn of the session in every way
+   * but its message, so it is admitted, budgeted, recorded and ended by the
+   * run as one. It is attempted once. A second try would summarise whatever
+   * the first left, and the script can ask again.
+   */
+  async #compactSession(state: WorkerSessionState, focus: string | undefined): Promise<boolean> {
+    this.#assertSessionFree(state);
+    assertValidCompactionFocus(focus);
+    if (state.engineSession === null) return false;
+    const { engine } = state;
+    const gap = (control: CompactionControl): string | null => compactionGap(engine.name, engine.compactionGaps, control);
+    const refusal = gap("request");
+    if (refusal !== null) {
+      await this.#noteCompactionUnavailable(state, "request", refusal);
+      return false;
+    }
+    const unfocused = focus === undefined ? null : gap("focus");
+    const { record } = await this.#dispatchOnSession(state, {
+      prompt: focus ?? "",
+      compaction: { focus: focus ?? null },
+      maxAttempts: 1,
+      run: async (agentRecord, target, targetEngine, ledger) => {
+        if (unfocused !== null) await this.#noteCompactionUnavailable(state, "focus", unfocused);
+        return this.#runCompaction(state, unfocused === null ? focus : undefined, agentRecord, target, targetEngine, ledger);
+      }
+    });
+    return record.status === "complete";
+  }
+
+  async #dispatchOnSession(state: WorkerSessionState, dispatch: SessionDispatch): Promise<{ output: unknown; record: RuntimeAgentRecord }> {
+    const options = state.options;
+    const engine = state.engine;
+    // What was asked for, where the worker serving the session runs without it.
+    const effort = options.effort ??
+      state.honoured.unhonouredOptions?.find(({ option }) => option === "effort")?.requested as string | undefined;
+    const maxAttempts = dispatch.maxAttempts ?? options.maxAttempts;
     let phase = options.phase ?? this.progress.snapshot().currentPhase;
     state.inFlight = true;
     try {
@@ -1514,7 +1598,7 @@ export class EnsembleRuntime {
         label: options.label ?? null,
         phase: options.phase ?? null,
         requestedModel: options.model ?? null,
-        requestedEffort: options.effort ?? null
+        requestedEffort: effort ?? null
       });
       phase = this.progress.queuedAgentPhase(agentId);
       if (engine.name === "claude" && options.model === undefined && state.turnCount === 0) {
@@ -1528,16 +1612,14 @@ export class EnsembleRuntime {
       const recordOptions: Partial<AgentOptions> = {
         engine: engine.name,
         ...(options.model !== undefined ? { model: options.model } : {}),
-        ...(options.effort !== undefined ? { effort: options.effort } : {}),
+        ...(effort !== undefined ? { effort } : {}),
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.isolation !== undefined ? { isolation: options.isolation } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+        ...(maxAttempts !== undefined ? { maxAttempts } : {}),
         ...(options.label !== undefined ? { label: options.label } : {}),
         ...(phase !== null ? { phase } : {}),
-        ...(turn.schema !== undefined ? { schema: turn.schema } : {}),
-        ...(options.strip !== undefined ? { strip: options.strip } : {}),
-        ...(options.lean === true ? { lean: true } : {})
+        ...(dispatch.schema !== undefined ? { schema: dispatch.schema } : {})
       };
       // The creating turn records the session's chain and its source; a
       // later turn records none, and says why, so it never reads as a call
@@ -1545,7 +1627,7 @@ export class EnsembleRuntime {
       const fallback: SelectedFallback = state.turnCount === 0 ? state.fallback : { chain: undefined, source: { kind: "later-turn" } };
       const remap = state.turnCount === 0 ? state.remap : undefined;
       const agentRecord = this.#newAgentRecord(
-        agentId, engine.name, prompt, recordOptions, fallback, state.namedTarget, state.stripRoutes, state.leanRoute, remap,
+        agentId, engine.name, dispatch.prompt, recordOptions, fallback, state.namedTarget, state.honoured, remap,
         state.turnCount === 0 ? state.leftOut : []
       );
       // The engine exposes the served model and effort when its held worker
@@ -1555,7 +1637,12 @@ export class EnsembleRuntime {
       agentRecord.effortResolution = state.effortResolution;
       agentRecord.resolvedModel = state.resolvedModel;
       agentRecord.resolvedEffort = state.resolvedEffort;
-      agentRecord.session = { id: state.id, turn: turnNumber };
+      agentRecord.session = {
+        id: state.id,
+        turn: turnNumber,
+        ...(dispatch.compaction !== undefined ? { compaction: dispatch.compaction } : {})
+      };
+      agentRecord.compaction = state.asked.compaction ?? null;
       state.records.push(agentRecord);
       const unsettled: UnsettledAgentRecord = { record: agentRecord, stage: "dispatching" };
       this.#unsettledAgentRecords.set(agentId, unsettled);
@@ -1576,22 +1663,31 @@ export class EnsembleRuntime {
             engine,
             targets,
             { label: options.label ?? null, phase },
-            options.maxAttempts,
+            maxAttempts,
             state.worker,
             agentId,
             agentRecord,
             queuedAt,
-            (target, targetEngine, ledger, chainRemains) =>
-              this.#runSessionBody(state, prompt, turn, agentId, agentRecord, target, targetEngine, ledger, chainRemains)
+            async (target, targetEngine, ledger, chainRemains) => {
+              state.target = target;
+              // Whichever kind of turn finds an option not to hold, no later one asks for it.
+              state.options = optionsForTarget(state.created, target);
+              try {
+                return await dispatch.run(agentRecord, target, targetEngine, ledger, chainRemains);
+              } finally {
+                // However it ended, and whether or not a worker was reached:
+                // the session's options have lost what the target was found
+                // not to honour, and the next record must still say so.
+                state.honoured = carriedOptions(agentRecord, target);
+                if (target.effort === undefined) state.effortResolution = null;
+              }
+            }
           );
           // Record only what the engine actually reported. A requested pin
           // is not a served-model claim, and a missing response stays null.
           state.resolvedModel ??= agentRecord.resolvedModel;
           state.resolvedEffort ??= agentRecord.resolvedEffort;
-          if (options.identity === true) {
-            return identifiedResult(options, output, agentRecord, (target) => this.modelFamilyOf(target));
-          }
-          return output;
+          return { output, record: agentRecord };
         } catch (error) {
           // A failed first turn can still have reached a live session and
           // reported its served identity. Preserve that evidence for the
@@ -1630,14 +1726,10 @@ export class EnsembleRuntime {
     // turn read one answer: a refused target's engine session is closed
     // below and the next target re-points the state afresh.
     state.engine = targetEngine;
-    state.options = optionsForTarget(state.options, target);
     state.servingTarget = target.namedTarget;
     state.stalenessThresholdMs = this.#sessionStaleAfterMs(targetEngine.name, state.options.model);
     const options = state.options;
-    if (state.engineSession === null) {
-      state.stripRoutes = this.#recordStripRoutesFor(agentRecord, targetEngine, options.strip);
-      state.leanRoute = this.#recordLeanRouteFor(agentRecord, targetEngine, options.lean);
-    }
+    if (state.engineSession === null) await this.#judgeOptions(agentRecord, targetEngine, target, state.asked);
     // Placement is the session's, opened once at its first turn and closed
     // with the session — a worktree session works one tree for its life.
     state.placement ??= await this.#openPlacement(options, agentRecord, target);
@@ -1654,54 +1746,50 @@ export class EnsembleRuntime {
     agentRecord.resolvedCwd = state.placement.cwd;
     this.progress.noteAgentWorktree(agentId, state.placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    const attempts = { target, ledger, chainRemains };
     const { cwd } = state.placement;
-    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
-      if (state.engineSession === null) {
-        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, target);
+    /** No worker holds the session yet, so one that cannot be opened as asked can be opened with less. */
+    const opening = state.engineSession === null;
+    /** Lets the engine session go, for the next attempt to open another. */
+    const retire = async (): Promise<void> => {
+      const retired = state.engineSession;
+      state.engineSession = null;
+      state.context = null;
+      state.contextWindow = null;
+      await retired?.close().catch(() => undefined);
+    };
+    let stale = false;
+    const attempts: TargetAttempts = { target, ledger, chainRemains, ...(opening ? { redispatch: () => { stale = true; } } : {}) };
+    const open = async (): Promise<EngineWorkerSession> => {
+      if (stale) await retire();
+      stale = false;
+      if (state.engineSession !== null) {
+        target.effortResolution = state.effortResolution;
+        return state.engineSession;
       }
-      target.effortResolution = state.effortResolution;
-      return state.engineSession === null
-        ? await this.#prepareStripFor(agentRecord, targetEngine, options, cwd)
-        : undefined;
-    });
+      return this.#dispatchHonoured(agentRecord, targetEngine, target, async () => {
+        state.effortResolution = await this.#resolveEffortFor(agentRecord, targetEngine, target);
+        const preparedStrip = await this.#prepareStripFor(agentRecord, targetEngine, options, cwd);
+        if (state.closed || this.#closed) {
+          throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
+        }
+        return this.#openEngineSession(state, targetEngine, options, cwd, preparedStrip);
+      });
+    };
+    const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, open);
     if ("outcome" in preparation) return preparation.outcome;
-    const preparedStrip = preparation.prepared;
-    if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
     if (state.closed || this.#closed) {
       throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
     }
-    const createSession = state.engine.createSession;
-    if (createSession === undefined) {
-      throw new MultiTurnUnsupportedError(state.engine.name);
-    }
-    if (state.engineSession === null) {
-      // The observer is this engine session's own: a chain step replaces the
-      // session, and a report from the one it replaced is nobody's loss.
-      const opened: { session: EngineWorkerSession | null } = { session: null };
-      opened.session = createSession.call(
-        state.engine,
-        {
-          ...this.#engineTurnOptions(options, state.placement.cwd),
-          ...(state.effortResolution === null ? {} : { effort: state.effortResolution.dispatched, effortResolution: state.effortResolution }),
-          ...(preparedStrip !== undefined ? { preparedStrip } : {})
-        },
-        {
-          onLost: (loss) => {
-            if (opened.session !== null && state.engineSession === opened.session) {
-              this.#noteSessionLost(state, loss);
-            }
-          }
-        }
-      );
-      state.engineSession = opened.session;
-    }
-    const turnInvocation = state.engineSession.beginTurn(prompt, {
-      ...(turn.schema !== undefined ? { schema: turn.schema } : {})
-    });
+    let served: { session: EngineWorkerSession; turn: EngineInvocation } | null = null;
     const invocation: EngineInvocation = {
       runAttempt: async (context) => {
-        const result = await turnInvocation.runAttempt(context);
+        const result = await this.#dispatchHonoured(agentRecord, targetEngine, target, async () => {
+          const session = await open();
+          if (served?.session !== session) {
+            served = { session, turn: session.beginTurn(prompt, turn.schema !== undefined ? { schema: turn.schema } : {}) };
+          }
+          return served.turn.runAttempt(this.#observingSession(state, context));
+        }, opening ? retire : relaxing(state.engineSession, target));
         // A held worker keeps its observed identity across turns. Some
         // transports report the model only when the worker first starts;
         // a later answer from that same worker still has that served model.
@@ -1720,31 +1808,17 @@ export class EnsembleRuntime {
       ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
       ...(options.model !== undefined ? { model: options.model } : {})
     };
-    let outcome: AgentExecutionOutcome;
-    try {
-      if (turn.schema !== undefined) {
-        outcome = await this.#runSchemaAgent(
-          state.engine.name,
-          invocation,
-          { ...sharedOptions, schema: turn.schema },
-          agentId,
-          agentRecord,
-          attempts
-        );
-      } else {
-        outcome = await this.#runTextAgent(state.engine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
-      }
-    } finally {
-      // A later turn's record opens with what the worker is known to run without, a turn that threw included.
-      if (agentRecord.strip !== null) state.stripRoutes = agentRecord.strip.enforcement;
-    }
+    const running = turn.schema !== undefined
+      ? this.#runSchemaAgent(targetEngine.name, invocation, { ...sharedOptions, schema: turn.schema }, agentId, agentRecord, attempts)
+      : this.#runTextAgent(targetEngine.name, invocation, sharedOptions, agentId, agentRecord, attempts);
+    // A turn can end before the attempt that would have replaced its worker,
+    // and a later turn must not reach the one that has the dropped option.
+    const outcome = await running.finally(async () => { if (stale) await retire(); });
     if (outcome.status === "refused") {
       // The refused target's held worker is not this session's: close it
       // so the next target creates its own, fresh — no session state
       // carries across a chain step.
-      const refused = state.engineSession;
-      state.engineSession = null;
-      await refused.close().catch(() => undefined);
+      await retire();
     } else if (outcome.status === "complete") {
       agentRecord.answeredBy = {
         entry: target.entry,
@@ -1753,6 +1827,154 @@ export class EnsembleRuntime {
       };
     }
     return outcome;
+  }
+
+  #openEngineSession(
+    state: WorkerSessionState,
+    engine: EngineAdapter,
+    options: LiteralWorkerSessionOptions,
+    cwd: string,
+    preparedStrip: PreparedStrip | undefined
+  ): EngineWorkerSession {
+    if (engine.createSession === undefined) throw new MultiTurnUnsupportedError(engine.name);
+    // The observer is this engine session's own: a chain step or a fresh
+    // dispatch replaces the session, and a report from the one it replaced is
+    // nobody's loss.
+    const opened: { session: EngineWorkerSession | null } = { session: null };
+    opened.session = engine.createSession(
+      {
+        ...this.#engineTurnOptions(options, cwd),
+        ...(state.effortResolution === null ? {} : { effort: state.effortResolution.dispatched, effortResolution: state.effortResolution }),
+        ...(preparedStrip !== undefined ? { preparedStrip } : {})
+      },
+      {
+        onLost: (loss) => {
+          if (opened.session !== null && state.engineSession === opened.session) {
+            this.#noteSessionLost(state, loss);
+          }
+        },
+        onCompactionUnavailable: (control, reason) => {
+          if (opened.session !== null && state.engineSession === opened.session) {
+            void this.#noteCompactionUnavailable(state, control, reason);
+          }
+        }
+      }
+    );
+    state.engineSession = opened.session;
+    return opened.session;
+  }
+
+  /** Runs a session's compaction as one recorded attempt on the engine session its turns run on. */
+  async #runCompaction(
+    state: WorkerSessionState,
+    focus: string | undefined,
+    agentRecord: RuntimeAgentRecord,
+    target: ChainTarget,
+    engine: EngineAdapter,
+    ledger: AttemptLedger
+  ): Promise<AgentExecutionOutcome> {
+    const { engineSession, placement, options } = state;
+    if (state.closed || this.#closed) {
+      throw this.#closed ? markRunEnding(new SessionClosedError()) : new SessionClosedError();
+    }
+    if (engineSession?.compact === undefined || placement === null) {
+      throw new Error(`the ${target.engine} engine declares that it compacts a held session on request, and its session has no way to`);
+    }
+    const agentId = agentRecord.id;
+    agentRecord.resolvedCwd = placement.cwd;
+    agentRecord.isolation = options.isolation ?? null;
+    this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
+    target.effortResolution = state.effortResolution;
+    const attempts: TargetAttempts = { target, ledger, chainRemains: false };
+    const invocation = engineSession.compact(focus);
+    const attempt = ++ledger.dispatched;
+    this.progress.noteAttempt(agentId, attempt);
+    const startedAt = Date.now();
+    try {
+      const result = await this.#runRecordedAttempt(target.engine, target, {
+        runAttempt: (context) => this.#dispatchHonoured(agentRecord, engine, target,
+          () => invocation.runAttempt(this.#observingSession(state, context, "requested")), relaxing(engineSession, target))
+      }, {
+        attempt,
+        onLiveEvidence: () => this.progress.noteAgentEvidence(agentId),
+        onWaiting: (wait) => this.progress.noteAgentWaiting(agentId, wait)
+      }, agentId, startedAt, agentRecord.resolvedCwd);
+      ledger.worker.spawned = true;
+      recordTurnMetadata(agentRecord, result);
+      if (this.#recordOperationalFailure(agentRecord, attempt, startedAt, result, attempts) !== undefined) {
+        return { status: "failed", value: null };
+      }
+      ledger.answered += 1;
+      agentRecord.attempts.push(
+        attemptRecord(attempt, target, "complete", null, result.text === "" ? null : result.text, null, startedAt, result)
+      );
+      agentRecord.answeredBy = { entry: target.entry, engine: target.engine, model: result.resolvedModel ?? agentRecord.resolvedModel };
+      return { status: "complete", value: null };
+    } catch (error) {
+      if (this.#recordThrownFailure(agentRecord, attempt, error, startedAt, attempts).leaves) throw error;
+      return { status: "failed", value: null, cause: error };
+    }
+  }
+
+  /** An attempt's observers, through which the session also learns how full its worker's context is and when it was compacted. */
+  #observingSession(state: WorkerSessionState, context: EngineAttemptContext, awaited: CompactionTrigger = "automatic"): EngineAttemptContext {
+    const session = state.engineSession;
+    const occupy = (occupancy: ContextOccupancy | null): void => {
+      state.context = occupancy;
+      state.contextWindow = occupancy?.window ?? state.contextWindow;
+      context.onContext?.(occupancy);
+    };
+    return {
+      ...context,
+      onContext: (occupancy) => {
+        if (state.engineSession === session) occupy(occupancy);
+      },
+      onCompacted: ({ nativeSession, tokensBefore, tokensAfter, trigger = awaited }) => {
+        if (state.engineSession !== session) return;
+        occupy(tokensAfter === null ? null : { tokens: tokensAfter, window: state.contextWindow });
+        void this.#recordSessionEventSafely({
+          ...this.#sessionEventOf(state),
+          event: "compacted",
+          nativeSession,
+          reason: trigger === "requested" ? "the script asked for it" : "the engine compacted the conversation by itself",
+          trigger,
+          tokensBefore,
+          tokensAfter
+        });
+      }
+    };
+  }
+
+  /**
+   * A held worker does not do something the script asked of compaction,
+   * found once the worker was open. Noted once for the session, on the record
+   * of its latest turn, which later turns' records repeat; a focus is one
+   * compaction's own, noted on that turn alone.
+   */
+  async #noteCompactionUnavailable(state: WorkerSessionState, control: CompactionControl, reason: string): Promise<void> {
+    const { target } = state;
+    const record = state.records.at(-1);
+    if (target === null || record === undefined) return;
+    const option = COMPACTION_OPTIONS[control];
+    const requested = control === "request" ? true
+      : control === "focus" ? record.session?.compaction?.focus
+      : state.asked.compaction?.[control];
+    if (requested === undefined || requested === null) return;
+    if (record.unhonouredOptions?.some((noted) => noted.entry === target.entry && noted.option === option)) return;
+    this.#noteUnhonoured(record, target, option, requested, reason);
+    state.honoured = carriedOptions(record, target);
+    await this.#recordUnhonoured(record);
+  }
+
+  /** Where the session stood as something happened to it. */
+  #sessionEventOf(state: WorkerSessionState): Pick<SessionEventRecord, "sessionId" | "engine" | "turnsSettled" | "turnInFlight" | "observedAt"> {
+    return {
+      sessionId: state.id,
+      engine: state.engine.name,
+      turnsSettled: state.turnCount,
+      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
+      observedAt: Date.now()
+    };
   }
 
   /**
@@ -1769,12 +1991,9 @@ export class EnsembleRuntime {
     }
     state.lost = loss;
     const event: SessionEventRecord = {
-      sessionId: state.id,
-      engine: state.engine.name,
+      ...this.#sessionEventOf(state),
       event: "lost",
       nativeSession: loss.nativeSession,
-      turnsSettled: state.turnCount,
-      turnInFlight: state.inFlight ? state.turnCount + 1 : null,
       reason: loss.reason,
       observedAt: loss.observedAt
     };
@@ -1954,6 +2173,7 @@ export class EnsembleRuntime {
             // identity stays on its own attempts and is never the record's.
             agentRecord.resolvedModel = null;
             agentRecord.resolvedEffort = null;
+            agentRecord.context = null;
             // The refused target's attempts are archived already, but the
             // worktree it left was finished after them. It is archived before
             // the next target can wait or run, so that a run which dies there
@@ -2087,7 +2307,8 @@ export class EnsembleRuntime {
       // Retain successful outputs so a timeout can surface completed work.
       // This includes schema-valid JSON null; failure is carried separately
       // by the execution status rather than inferred from the returned value.
-      if (outcome === "done") {
+      // A compaction is upkeep with no output of its own.
+      if (outcome === "done" && agentRecord.session?.compaction === undefined) {
         this.#completed.push({
           id: agentId,
           engine: engineName,
@@ -2413,6 +2634,7 @@ export class EnsembleRuntime {
         }));
     }
     this.progress.noteAgentTranscript(agentId, null);
+    if (record?.session === null) record.context = null;
     if (record?.session === null && engine !== "claude") {
       this.progress.noteAgentIdentity(agentId, { resolvedModel: null, resolvedEffort: null });
     }
@@ -2438,6 +2660,10 @@ export class EnsembleRuntime {
           observedUsage.push(event);
           attemptSpend += event.last.totalTokens;
           this.progress.noteAgentSpend(agentId, previousSpend + attemptSpend);
+        },
+        onContext: (occupancy) => {
+          if (active && record !== undefined) record.context = occupancy;
+          context.onContext?.(occupancy);
         },
         // The engine's row in LIVE_TRANSCRIPTS says which observer it is
         // handed; an engine with no row has no live transcript.
@@ -2844,21 +3070,26 @@ export class EnsembleRuntime {
     ledger: AttemptLedger,
     chainRemains: boolean
   ): Promise<AgentExecutionOutcome> {
-    const attempts = { target, ledger, chainRemains };
+    let stale = false;
+    const attempts: TargetAttempts = { target, ledger, chainRemains, redispatch: () => { stale = true; } };
     const placed = await this.#prepareTarget(agentRecord, agentId, attempts, () => this.#openPlacement(options, agentRecord, target));
     if ("outcome" in placed) return placed.outcome;
     const placement = placed.prepared;
     agentRecord.resolvedCwd = placement.cwd;
     this.progress.noteAgentWorktree(agentId, placement.worktree?.path ?? null);
     agentRecord.isolation = options.isolation ?? null;
-    this.#recordStripRoutesFor(agentRecord, engine, options.strip);
-    this.#recordLeanRouteFor(agentRecord, engine, options.lean);
-    let invocation: EngineInvocation | undefined;
-    let completion: AgentExecutionCompletion | undefined;
-    try {
-      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, async () => {
+    /** The worker the attempts are run on; null where the next one needs a fresh one. */
+    let worker: EngineInvocation | null = null;
+    const retire = async (): Promise<void> => {
+      const retired = worker;
+      worker = null;
+      await retired?.close?.();
+    };
+    const dispatch = async (): Promise<EngineInvocation> => {
+      if (stale) await retire();
+      stale = false;
+      worker ??= await this.#dispatchHonoured(agentRecord, engine, target, async () => {
         const effortResolution = await this.#resolveEffortFor(agentRecord, engine, target);
-        target.effortResolution = effortResolution;
         const preparedStrip = await this.#prepareStripFor(agentRecord, engine, options, placement.cwd);
         if (this.#closed) throw new EngineShutdownError(engine.name);
         return engine.createInvocation(prompt, {
@@ -2867,10 +3098,21 @@ export class EnsembleRuntime {
           ...(preparedStrip !== undefined ? { preparedStrip } : {})
         });
       });
+      return worker;
+    };
+    const invocation: EngineInvocation = {
+      runAttempt: (context) => this.#dispatchHonoured(agentRecord, engine, target,
+        async () => (await dispatch()).runAttempt(context), retire)
+    };
+    let completion: AgentExecutionCompletion | undefined;
+    try {
+      await this.#judgeOptions(agentRecord, engine, target, {
+        strip: agentRecord.strip?.requested ?? [], lean: agentRecord.lean !== null, compaction: undefined
+      });
+      const preparation = await this.#prepareTarget(agentRecord, agentId, attempts, dispatch);
       if ("outcome" in preparation) {
         completion = { ok: true, execution: preparation.outcome };
       } else if (options.schema !== undefined) {
-        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runSchemaAgent(
@@ -2883,7 +3125,6 @@ export class EnsembleRuntime {
           )
         };
       } else {
-        invocation = preparation.prepared;
         completion = {
           ok: true,
           execution: await this.#runTextAgent(engine.name, invocation, options, agentId, agentRecord, attempts)
@@ -2894,7 +3135,7 @@ export class EnsembleRuntime {
     } finally {
       try {
         try {
-          await invocation?.close?.();
+          await retire();
         } catch (error) {
           // Preserve the established rule that invocation shutdown replaces
           // the worker completion; finalisation must not replace either one.
@@ -3299,7 +3540,9 @@ export class EnsembleRuntime {
    * availability class with a chain entry remaining reports `refused` and
    * consumes no attempt — the worker never answered. A failure that stays on
    * its target and that no retry can change reports `settles`
-   * (`settlesWithoutRetry`): its attempt is spent, and the loop runs no other.
+   * (`settlesWithoutRetry`): its attempt is spent, and the loop runs no
+   * other. One over an option the target can be asked without spends none,
+   * and the next attempt runs without it (`#withdrawFailed`).
    */
   #recordOperationalFailure(
     record: RuntimeAgentRecord,
@@ -3316,7 +3559,7 @@ export class EnsembleRuntime {
       failure: result.attemptFailure,
       appServerDiagnostic: null,
       diagnostics: result.diagnostics,
-      lean: record.lean !== null,
+      lean: record.lean?.route === "config",
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     if (failure.kind === "effort-rejected") {
@@ -3325,15 +3568,18 @@ export class EnsembleRuntime {
     }
     const classification = this.#classify(attempts.target.engine, failure, null, result.diagnostics);
     const refused = classification.class === "availability" && attempts.chainRemains;
-    if (!refused) {
+    /** The target as this attempt was dispatched to it: a withdrawal is for the next. */
+    const dispatchedTo = { ...attempts.target };
+    const relaxed = !refused && this.#withdrawFailed(record, attempts, failure);
+    if (!refused && !relaxed) {
       attempts.ledger.answered += 1;
     }
-    const settles = !refused && settlesWithoutRetry(failure);
+    const settles = !refused && !relaxed && settlesWithoutRetry(failure);
     this.#pushFailedAttempt(
       record,
       attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         // Returned operational failures use empty text when the worker
@@ -3372,7 +3618,7 @@ export class EnsembleRuntime {
       failure: failureFromError(error),
       appServerDiagnostic: appServerDiagnosticOf(error),
       diagnostics: failedTurnResultOf(error)?.diagnostics,
-      lean: record.lean !== null,
+      lean: record.lean?.route === "config",
       credentials: declaredCredentials(attempts.target.engine, this.#workerEnvironment[attempts.target.engine])
     });
     const failedResult = failedTurnResultOf(error);
@@ -3409,7 +3655,10 @@ export class EnsembleRuntime {
     // numbered and recorded with its class, but the bound is not spent on
     // it — the call advances the chain or throws, never retries. Once a
     // worker has existed, the refusal spends an attempt like any failure.
-    if (!refused && !(leaves && error instanceof SubstrateRefusedError)) {
+    /** The target as this attempt was dispatched to it: a withdrawal is for the next. */
+    const dispatchedTo = { ...attempts.target };
+    const relaxed = !refused && !leaves && this.#withdrawFailed(record, attempts, observed);
+    if (!refused && !relaxed && !(leaves && error instanceof SubstrateRefusedError)) {
       attempts.ledger.answered += 1;
     }
     const partialTranscript = partialTranscriptOf(error);
@@ -3427,14 +3676,14 @@ export class EnsembleRuntime {
     // else retries while the bound lasts. A run ending decides nothing. An
     // author error other than a substrate's refusal is about what the call
     // asked for, which a retry would only ask again.
-    const settles = settlesWithoutRetry(failure) ||
+    const settles = (!relaxed && settlesWithoutRetry(failure)) ||
       (error instanceof PreSpawnAuthorError && !(error instanceof SubstrateRefusedError));
     const retries = !refused && !leaves && !settles && boundRemains(attempts.ledger);
     this.#pushFailedAttempt(
       record,
       { ...attemptRecord(
         attempt,
-        attempts.target,
+        dispatchedTo,
         "failed",
         failure,
         partialWorkerTextOf(error),
@@ -3453,11 +3702,11 @@ export class EnsembleRuntime {
   }
 
   /**
-   * Whether the chain steps past an entry that cannot run at the effort it
-   * carries, as only its engine could say. No worker was asked, so nothing
+   * Whether the chain steps past an entry that the machine's effort bounds
+   * rule out, as only its engine could say. No worker was asked, so nothing
    * about the call's prompt or answer is in question, and an entry nobody
    * could have run must not keep the call from the ones after it. The call's
-   * own target is never passed over: that effort is the author's to correct.
+   * own target is never passed over: that conflict is for a person to settle.
    */
   #passesOver(error: unknown, attempts: TargetAttempts): boolean {
     return attempts.target.entry >= 0 && attempts.chainRemains && isEffortRefusal(error);
@@ -3465,7 +3714,7 @@ export class EnsembleRuntime {
 
   /**
    * What a target needs before its attempts can run: a placement, a resolved
-   * effort, a verified strip. A refusal here is an attempt of its own on two
+   * effort, a prepared strip. A refusal here is an attempt of its own on two
    * accounts. A substrate's is recorded with its class, so the chain can
    * take the call. And once the call has had a worker, any refusal is
    * recorded and settled or retried as a failed attempt is, since the call
@@ -3485,7 +3734,7 @@ export class EnsembleRuntime {
       try {
         return { prepared: await prepare() };
       } catch (error) {
-        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) ||
+        if (this.#runSettlementCause(error) !== null || !(error instanceof PreSpawnAuthorError) || error instanceof SessionClosedError ||
           !(ledger.worker.spawned || error instanceof SubstrateRefusedError || this.#passesOver(error, attempts))) throw error;
         const attempt = ++ledger.dispatched;
         this.progress.noteAttempt(agentId, attempt);
@@ -3540,59 +3789,59 @@ export class EnsembleRuntime {
     };
   }
 
+  /** The `effort` section key that bounds `model`, or undefined where nothing does. */
+  #effortBoundKey(engine: EngineName, model: string | undefined): string | undefined {
+    const section = this.#effortPolicy?.section ?? {};
+    return effortPolicyKeys(engine, model).find((key) => section[key]?.ceiling !== undefined || section[key]?.floor !== undefined);
+  }
+
   /** Refuses an omitted or raw effort where the machine bounds `model`: neither can be compared with a bound. */
   #assertUnboundedEffort(engine: EngineName, model: string | undefined, effort: string | undefined): void {
-    const section = this.#effortPolicy?.section;
-    if (section === undefined) return;
-    const key = effortPolicyKeys(engine, model).find((key) => section[key]?.ceiling !== undefined || section[key]?.floor !== undefined);
+    const key = this.#effortBoundKey(engine, model);
     if (key !== undefined) throw new InvalidAgentOptionValueError("effort", effort,
       `an explicit canonical level for ${engine}:${model ?? "default"} under effort key ${JSON.stringify(key)} in ${this.#effortPolicy?.source}; an unspecified or raw effort cannot be compared with machine bounds`);
   }
 
-  /**
-   * The effort one chain entry runs at, as far as it can be told with no
-   * engine started: its own, else the call's. An entry that takes the
-   * call's and whose model has no level for it runs at the model's default,
-   * since the call chose that effort for another model. Throws where the
-   * entry cannot run: at an effort of its own that its model does not
-   * serve, or under machine bounds its effort cannot meet. An entry whose
-   * engine or model the run does not have is left for `#chainEngineFor` to
-   * refuse by name.
-   */
-  #settleEntryEffort(
-    entry: SettledChainEntry,
-    callEffort: string | undefined
-  ): Pick<DispatchChainEntry, "effort" | "inheritsEffort" | "effortNotCarried"> {
-    const inheritsEffort = entry.effort === undefined;
-    const effort = entry.effort ?? callEffort;
-    const engine = this.#engines.get(entry.engine);
-    const registered = engine instanceof OpenCodeEngineAdapter && entry.model !== undefined ? engine.modelRegistry.get(entry.model) : undefined;
-    if (engine === undefined || (engine.name === "opencode" && registered === undefined)) return { effort, inheritsEffort };
-    const subject = this.#effortSubject(engine, entry.model);
-    const atDefault = { effort: undefined, inheritsEffort, ...(effort === undefined ? {} : { effortNotCarried: effort }) };
-    if (!isCanonicalEffort(effort)) {
-      const declared = effort !== undefined && registered?.variants.includes(effort) === true;
-      if (effort !== undefined && !declared && !inheritsEffort) {
-        if (registered === undefined) assertCanonicalEffortSupported(effort);
-        else assertDeclaredOpenCodeVariant(registered, effort);
-      }
-      this.#assertUnboundedEffort(engine.name, subject.model, declared ? effort : undefined);
-      return declared ? { effort, inheritsEffort } : atDefault;
-    }
-    const resolution = resolveEffortAhead({ ...subject, requested: effort, inherited: inheritsEffort },
-      entry.model === undefined ? null : engine.effortReportAhead?.(entry.model) ?? null);
-    if (resolution === null) return atDefault;
-    if (registered !== undefined && resolution?.served === null) assertDeclaredOpenCodeVariant(registered, resolution.dispatched);
-    return { effort, inheritsEffort };
+  /** Why `effort` is no name `model` takes, or null where it is one: a canonical level, which the model's served levels judge, or a variant it declares. */
+  #undeclaredVariant(engine: EngineAdapter, model: string | undefined, effort: string): string | null {
+    if (isCanonicalEffort(effort)) return null;
+    if (!ENGINE_SUPPORT[engine.name].effortVariants) return `${engine.name} takes only ${CANONICAL_EFFORT_DOMAIN.join(" | ")}`;
+    if (!(engine instanceof OpenCodeEngineAdapter)) return null;
+    const variants = (model === undefined ? undefined : engine.modelRegistry.get(model))?.variants ?? [];
+    if (variants.includes(effort)) return null;
+    return variants.length === 0 ? "the model declares no effort variants" : `the model declares only ${variants.join(" | ")}`;
   }
 
   /**
-   * One target's effort as its engine is dispatched with it. An entry that
-   * took the call's effort and turns out, once its engine is asked, to have
-   * no level for it loses it here, on the target itself.
+   * Refuses a chain entry that the machine's effort bounds rule out, as far
+   * as that can be told with no engine started. Any other effort its model
+   * does not serve is found as the chain reaches the entry, which then runs
+   * without it. An entry whose engine or model the run does not have is left
+   * for `#chainEngineFor` to refuse by name.
+   */
+  #assertEntryWithinEffortBounds(entry: SettledChainEntry, effort: string | undefined): void {
+    const engine = this.#engines.get(entry.engine);
+    const registered = engine instanceof OpenCodeEngineAdapter && entry.model !== undefined ? engine.modelRegistry.get(entry.model) : undefined;
+    if (engine === undefined || (engine.name === "opencode" && registered === undefined)) return;
+    const subject = this.#effortSubject(engine, entry.model);
+    if (this.#effortBoundKey(engine.name, subject.model) === undefined) return;
+    if (!isCanonicalEffort(effort)) {
+      this.#assertUnboundedEffort(engine.name, subject.model, effort);
+      return;
+    }
+    const resolution = resolveEffortAhead({ ...subject, requested: effort },
+      entry.model === undefined ? null : engine.effortReportAhead?.(entry.model) ?? null);
+    if (registered !== undefined && resolution?.served === null) assertDeclaredOpenCodeVariant(registered, resolution.dispatched);
+  }
+
+  /**
+   * One target's effort as its engine is dispatched with it, on the record
+   * and the target alike. An effort its model has no level for is withdrawn,
+   * and the worker runs at its model's default.
    */
   async #resolveEffortFor(record: RuntimeAgentRecord, engine: EngineAdapter, target: ChainTarget): Promise<EffortResolution | null> {
     record.effortResolution = null;
+    target.effortResolution = null;
     const subject = this.#effortSubject(engine, target.model);
     const reportEffort = async () => {
       if (engine.effortReport === undefined) return null;
@@ -3603,28 +3852,180 @@ export class EnsembleRuntime {
     };
     let resolution: EffortResolution | null = null;
     if (isCanonicalEffort(target.effort)) {
-      resolution = await resolveEffort({ ...subject, requested: target.effort, inherited: target.inheritsEffort, engineReport: reportEffort });
-      if (resolution === null) {
-        target.effortNotCarried = target.effort;
-        target.effort = undefined;
-      }
+      resolution = await resolveEffort({ ...subject, requested: target.effort, engineReport: reportEffort });
+      if (resolution === null) this.#withdraw(record, target, "effort", "its engine names no effort level for the model");
     } else {
       let model = subject.model;
       if (model === undefined && Object.values(this.#effortPolicy?.section ?? {}).some((entry) => entry.floor !== undefined || entry.ceiling !== undefined)) {
         model = (await reportEffort())?.identity ?? undefined;
       }
       this.#assertUnboundedEffort(engine.name, model, target.effort);
-    }
-    if (target.effortNotCarried !== undefined) {
-      this.#emitEvent({
-        method: "dispatch/effortNotCarried",
-        params: { agentId: record.id, label: record.label, entry: target.entry, engine: engine.name, model: target.model ?? null, effort: target.effortNotCarried },
-        receivedAt: Date.now()
-      });
-      target.effortNotCarried = undefined;
+      const undeclared = target.effort === undefined ? null : this.#undeclaredVariant(engine, target.model, target.effort);
+      if (undeclared !== null) this.#withdraw(record, target, "effort", undeclared);
     }
     record.effortResolution = resolution;
+    target.effortResolution = resolution;
     return resolution;
+  }
+
+  /**
+   * Settles what a target's engine declares it cannot do, as the target is
+   * dispatched to: the record takes the engine's own routes, so a Claude
+   * worker is never archived under Codex's, and what has no route is
+   * withdrawn from the target.
+   */
+  async #judgeOptions(
+    record: RuntimeAgentRecord,
+    engine: EngineAdapter,
+    target: ChainTarget,
+    asked: AskedOptions
+  ): Promise<void> {
+    const declared = declaredRoutes(engine, asked.strip, target.strip, asked.lean);
+    record.strip = declared.strip;
+    // A session's earlier turn may have found that lean does not hold here, whatever the engine declares.
+    if (target.lean === asked.lean) record.lean = declared.lean;
+    for (const { capability, detail } of judgeStrip(engine.capabilities, target.strip).unsupported) {
+      this.#withdraw(record, target, "strip", detail, [capability]);
+    }
+    const lean = resolveLeanStart(engine.leanStart);
+    if (target.lean && lean.route === "unsupported") this.#withdraw(record, target, "lean", lean.detail);
+    for (const control of ["atTokens", "prompt"] as const) {
+      const gap = target.compaction?.[control] === undefined ? null : compactionGap(engine.name, engine.compactionGaps, control);
+      if (gap !== null) this.#withdraw(record, target, COMPACTION_OPTIONS[control], gap);
+    }
+    await this.#recordUnhonoured(record);
+  }
+
+  /**
+   * Runs `dispatch`, and runs it again without whatever the engine refused:
+   * a strip or lean start it could not arrange, or an effort its model does
+   * not take. An engine refuses those before the worker is given its prompt,
+   * so nothing was asked twice and no attempt is spent. `renew` readies the
+   * worker for the next try, or is null where it cannot be asked for less;
+   * the refusal then stands. So does every other failure.
+   */
+  async #dispatchHonoured<T>(
+    record: RuntimeAgentRecord,
+    engine: EngineAdapter,
+    target: ChainTarget,
+    dispatch: () => Promise<T>,
+    renew: (() => Promise<void>) | null = async () => {}
+  ): Promise<T> {
+    for (;;) {
+      try {
+        return await dispatch();
+      } catch (error) {
+        if (this.#closed || renew === null || !this.#withdrawRefused(record, engine, target, error)) throw error;
+        await this.#recordUnhonoured(record);
+        await renew();
+      }
+    }
+  }
+
+  /** Withdraws the option `error` refuses, and says whether there was one to withdraw. */
+  #withdrawRefused(record: RuntimeAgentRecord, engine: EngineAdapter, target: ChainTarget, error: unknown): boolean {
+    if (error instanceof CapabilityStripUnsupportedError && target.strip.length > 0) {
+      const named = target.strip.filter((capability) => error.capabilities.includes(capability));
+      this.#withdraw(record, target, "strip", error.detail, named.length > 0 ? named : target.strip);
+      return true;
+    }
+    if (error instanceof LeanStartUnsupportedError && target.lean) {
+      this.#withdraw(record, target, "lean", error.detail);
+      return true;
+    }
+    if (error instanceof InvalidAgentOptionValueError && error.option === "effort" && this.#effortCanGo(engine, target)) {
+      this.#withdraw(record, target, "effort", `expected ${error.expected}`);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * As `#withdrawRefused`, for an attempt that failed over an option once a
+   * worker had been asked. The attempt stays on the record, and the next one
+   * goes to a fresh worker without the option.
+   */
+  #withdrawFailed(record: RuntimeAgentRecord, { target, redispatch }: TargetAttempts, failure: { kind: string; message: string }): boolean {
+    if (redispatch === undefined || this.#closed) return false;
+    const engine = this.#engineFor(target.engine);
+    if (failure.kind === "effort-rejected" && this.#effortCanGo(engine, target)) {
+      this.#withdraw(record, target, "effort", failure.message);
+    } else if (failure.kind === "agy-strip-refused" && target.strip.includes("skills")) {
+      this.#withdraw(record, target, "strip", failure.message, ["skills"]);
+    } else {
+      return false;
+    }
+    redispatch();
+    return true;
+  }
+
+  /** Whether the target can run at its model's default instead: the machine's bounds admit only a level they can be compared with. */
+  #effortCanGo(engine: EngineAdapter, target: ChainTarget): boolean {
+    return target.effort !== undefined &&
+      this.#effortBoundKey(engine.name, this.#effortSubject(engine, target.model).model) === undefined;
+  }
+
+  /** Takes an option out of what a target is asked for, with a warning and its place on the record. */
+  #withdraw(
+    record: RuntimeAgentRecord,
+    target: ChainTarget,
+    option: Exclude<UnhonouredOption["option"], "compact" | "focus">,
+    reason: string,
+    capabilities: readonly StrippableCapability[] = []
+  ): void {
+    let requested: UnhonouredOption["requested"];
+    switch (option) {
+      case "strip":
+        requested = [...capabilities];
+        target.strip = target.strip.filter((capability) => !capabilities.includes(capability));
+        if (record.strip !== null) {
+          const kept = Object.entries(record.strip.enforcement).filter(([capability]) => target.strip.includes(capability as StrippableCapability));
+          record.strip = { ...record.strip, enforcement: Object.fromEntries(kept) };
+        }
+        break;
+      case "lean":
+        requested = true;
+        target.lean = false;
+        record.lean = { requested: true, route: "unsupported", detail: reason };
+        break;
+      case "effort":
+        requested = target.effort!;
+        target.effort = undefined;
+        target.effortResolution = null;
+        record.effortResolution = null;
+        break;
+      default: {
+        const setting = option === "compaction.atTokens" ? "atTokens" : "prompt";
+        const { [setting]: dropped, ...kept } = target.compaction!;
+        requested = dropped!;
+        target.compaction = kept;
+      }
+    }
+    this.#noteUnhonoured(record, target, option, requested, reason);
+  }
+
+  /** Puts an option a target runs without on the record, and says so on the run's notices. */
+  #noteUnhonoured(
+    record: RuntimeAgentRecord,
+    target: ChainTarget,
+    option: UnhonouredOption["option"],
+    requested: UnhonouredOption["requested"],
+    reason: string
+  ): void {
+    const unhonoured: UnhonouredOption = {
+      option, requested, entry: target.entry, engine: target.engine, model: target.model ?? null, reason
+    };
+    record.unhonouredOptions = [...(record.unhonouredOptions ?? []), unhonoured];
+    this.#emitEvent({
+      method: "dispatch/optionUnhonoured",
+      params: { agentId: record.id, label: record.label, ...unhonoured },
+      receivedAt: Date.now()
+    });
+  }
+
+  /** Archives a record that has just gained an unhonoured option, so a reader of the live run sees it as stderr does. */
+  async #recordUnhonoured(record: RuntimeAgentRecord): Promise<void> {
+    if (record.unhonouredOptions !== undefined) await this.#recordSettlementSafely(record.id, record);
   }
 
   async #prepareStripFor(
@@ -3639,48 +4040,8 @@ export class EnsembleRuntime {
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.lean === true ? { lean: true } : {})
     });
-    record.strip = { requested: [...options.strip], enforcement: prepared.enforcement };
+    record.strip = { requested: record.strip?.requested ?? [...options.strip], enforcement: prepared.enforcement };
     return prepared;
-  }
-
-  /**
-   * The strip enforcement routes the archive records are the *dispatching*
-   * engine's: a chain step onto another engine re-resolves them against
-   * that engine's table (every chain engine was judged enforceable
-   * pre-spawn, so this cannot newly throw) and rewrites the record, so a
-   * Claude worker is never archived under Codex's routes.
-   */
-  #recordStripRoutesFor(
-    record: RuntimeAgentRecord,
-    engine: EngineAdapter,
-    strip: readonly StrippableCapability[] | undefined
-  ): Partial<Record<StrippableCapability, DischargedEnforcement>> | null {
-    if (strip === undefined || strip.length === 0) {
-      return null;
-    }
-    const enforcement = this.#stripRoutesFor(engine, strip);
-    record.strip = { requested: [...strip], enforcement };
-    return enforcement;
-  }
-
-  /** A declared live route is not evidence that preparation has discharged it. */
-  #stripRoutesFor(engine: EngineAdapter, strip: readonly StrippableCapability[]): Partial<Record<StrippableCapability, DischargedEnforcement>> {
-    const declared = resolveStripEnforcement(engine.name, engine.capabilities, strip);
-    return engine.prepareStrip === undefined ? declared : {};
-  }
-
-  /**
-   * The lean route the archive records is the *dispatching* engine's, as
-   * the strip routes are: a chain step onto another engine re-resolves it
-   * (judged enforceable pre-spawn, so this cannot newly throw).
-   */
-  #recordLeanRouteFor(record: RuntimeAgentRecord, engine: EngineAdapter, lean: boolean | undefined): DischargedLeanStart | null {
-    if (lean !== true) {
-      return null;
-    }
-    const route = resolveLeanStart(engine.name, engine.leanStart);
-    record.lean = { requested: true, ...route };
-    return route;
   }
 
   /** One classification call for every failed attempt, so the archive's class always came from the same table. */
@@ -3710,13 +4071,15 @@ export class EnsembleRuntime {
     }
   }
 
-  /** The operator's own chain, so each entry and reason is said once a run and not for every call it touches. */
-  #announceLeftOut(source: FallbackSource, leftOut: readonly FallbackEntryLeftOut[]): void {
+  /** Each entry and reason is said once a run and not for every call it touches, save a call's own chain, which is that call's alone. */
+  #announceLeftOut(record: RuntimeAgentRecord, leftOut: readonly FallbackEntryLeftOut[]): void {
+    const source = record.fallbackSource;
+    const owner = source.kind === "call" ? { agentId: record.id, label: record.label } : {};
     for (const entry of leftOut) {
-      const key = JSON.stringify([source, entry]);
+      const key = JSON.stringify([source, owner, entry]);
       if (this.#announcedLeftOut.has(key)) continue;
       this.#announcedLeftOut.add(key);
-      this.#emitEvent({ method: "fallback/entryLeftOut", params: { source, ...entry }, receivedAt: Date.now() });
+      this.#emitEvent({ method: "fallback/entryLeftOut", params: { source, ...owner, ...entry }, receivedAt: Date.now() });
     }
   }
 
@@ -3793,21 +4156,19 @@ export class EnsembleRuntime {
         engine: effective.engine,
         model: effective.model
       }, this.#machineFallback?.chains);
-    // The author of a chain wrote it for this call, so an entry that cannot
-    // run is theirs to correct before anything is paid for. A chain from the
-    // machine's configuration never saw the call: the entry is left out, and
-    // the first target keeps what it would have had without it.
-    const authored = fallback.source.kind === "call" || fallback.source.kind === "defaults";
+    // An entry the machine's own limits rule out can never run, so the call
+    // goes on without it, as if its chain did not hold it.
     const chain: DispatchChainEntry[] = [];
     const leftOut: FallbackEntryLeftOut[] = [];
     for (const [index, declared] of settleChain(this.#namedTargets, fallback.chain, passed).entries()) {
       const move = resolve(declared);
       const entry = move === undefined ? declared : { ...declared, engine: move.target.engine, model: move.target.model, remap: move };
       try {
-        chain.push({ ...entry, index, ...this.#settleEntryEffort(entry, effective.effort) });
+        const effort = entry.effort ?? effective.effort;
+        this.#assertEntryWithinEffortBounds(entry, effort);
+        chain.push({ ...entry, index, effort });
       } catch (error) {
         if (!isEffortRefusal(error)) throw error;
-        if (authored) throw entryEffortRefusal(index, entry, error as Error);
         leftOut.push({ entry: index, engine: entry.engine, model: entry.model ?? null, reason: (error as Error).message });
       }
     }
@@ -3845,7 +4206,7 @@ export class EnsembleRuntime {
    */
   #validateModelTarget(
     engine: EngineAdapter | undefined,
-    options: { model?: string | undefined; effort?: string | undefined }
+    options: { model?: string | undefined }
   ): void {
     if (engine?.name === "zcode") {
       parseZCodeModel(options.model);
@@ -3853,13 +4214,10 @@ export class EnsembleRuntime {
     }
     if (!(engine instanceof OpenCodeEngineAdapter)) return;
     if (options.model === undefined) throw new OpenCodeModelRequiredError(engine.modelRegistry);
-    validateEngineDefaults(engine.name, {
-      model: options.model,
-      ...(options.effort === undefined ? {} : { effort: options.effort })
-    }, engine.modelRegistry);
+    requireRegisteredOpenCodeModel(options.model, engine.modelRegistry);
   }
 
-  #engineTurnOptions(options: Partial<AgentOptions>, cwd: string): EngineTurnOptions {
+  #engineTurnOptions(options: Partial<AgentOptions> & Pick<LiteralWorkerSessionOptions, "compaction">, cwd: string): EngineTurnOptions {
     const resolvedTimeoutMs = options.timeoutMs ?? this.#defaultTurnTimeoutMs;
     return {
       ...(resolvedTimeoutMs !== undefined ? { timeoutMs: resolvedTimeoutMs } : {}),
@@ -3868,6 +4226,7 @@ export class EnsembleRuntime {
       ...(options.effort !== undefined ? { effort: options.effort } : {}),
       ...(options.strip !== undefined && options.strip.length > 0 ? { strip: options.strip } : {}),
       ...(options.lean === true ? { lean: true } : {}),
+      ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
       cwd
     };
   }
@@ -3879,12 +4238,10 @@ export class EnsembleRuntime {
     options: Partial<AgentOptions>,
     fallback: SelectedFallback,
     namedTarget: NamedTargetResolution | null,
-    stripRoutes: Partial<Record<StrippableCapability, DischargedEnforcement>> | null = null,
-    leanRoute: DischargedLeanStart | null = null,
+    honoured: HonouredOptions,
     remap?: RemapMatch,
     leftOut: readonly FallbackEntryLeftOut[] = []
   ): RuntimeAgentRecord {
-    this.#announceLeftOut(fallback.source, leftOut);
     const record: RuntimeAgentRecord = {
       id,
       engine,
@@ -3916,12 +4273,10 @@ export class EnsembleRuntime {
       creationOrder: id,
       concurrencyGroup: engine,
       schema: options.schema ?? null,
-      strip:
-        stripRoutes === null || options.strip === undefined
-          ? null
-          : { requested: [...options.strip], enforcement: stripRoutes },
-      lean: leanRoute === null ? null : { requested: true, ...leanRoute },
+      ...honoured,
       session: null,
+      compaction: null,
+      context: null,
       transcriptCapture: null,
       parseRoute: null,
       decodeFailure: null,
@@ -3932,6 +4287,7 @@ export class EnsembleRuntime {
       attempts: []
     };
     this.#openedAgentRecords.push(record);
+    this.#announceLeftOut(record, leftOut);
     return record;
   }
 }
@@ -3967,11 +4323,44 @@ function boundRemains(ledger: AttemptLedger): boolean {
   return ledger.answered < ledger.maxAttempts;
 }
 
-/** An author's chain entry refused for its effort, naming the entry and what would let it run. */
-function entryEffortRefusal(index: number, entry: SettledChainEntry, refusal: Error): FallbackTargetRejectedError {
-  return new FallbackTargetRejectedError(
-    `entry ${index} (${entry.engine}${entry.model === undefined ? "" : ` ${JSON.stringify(entry.model)}`}) cannot run at the effort it would take: ${refusal.message}`
-  );
+/**
+ * What a session's next record opens with, from the turn `record` holds:
+ * what the worker `target` stands for is known to run without. By then that
+ * target is the session's own.
+ */
+function carriedOptions(record: RuntimeAgentRecord, target: ChainTarget): HonouredOptions {
+  const unhonoured = record.unhonouredOptions
+    ?.filter(({ entry, option }) => entry === target.entry && option !== "focus")
+    .map((option) => ({ ...option, entry: -1 }));
+  return {
+    strip: record.strip, lean: record.lean,
+    ...(unhonoured === undefined || unhonoured.length === 0 ? {} : { unhonouredOptions: unhonoured })
+  };
+}
+
+/** Readies a held worker to be asked again for what its target still stands at, or null where its engine settles that only as it opens. */
+function relaxing(session: EngineWorkerSession | null, target: ChainTarget): (() => Promise<void>) | null {
+  return session?.relax === undefined ? null : async () => session.relax!({ strip: [...target.strip], lean: target.lean });
+}
+
+/**
+ * What an agent record opens with for a strip and lean start: what was
+ * asked, and the routes `engine` declares for the part of the strip still in
+ * force. A strip the engine prepares live is not enforced until then.
+ */
+function declaredRoutes(
+  engine: EngineAdapter,
+  asked: readonly StrippableCapability[],
+  inForce: readonly StrippableCapability[],
+  lean: boolean
+): Pick<RuntimeAgentRecord, "strip" | "lean"> {
+  return {
+    strip: asked.length === 0 ? null : {
+      requested: [...asked],
+      enforcement: engine.prepareStrip === undefined ? judgeStrip(engine.capabilities, inForce).enforcement : {}
+    },
+    lean: lean ? { requested: true, ...resolveLeanStart(engine.leanStart) } : null
+  };
 }
 
 /**

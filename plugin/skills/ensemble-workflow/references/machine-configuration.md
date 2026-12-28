@@ -62,6 +62,7 @@ thing, keep the rest byte for byte, and confirm with a small run.
 | `concurrency.<engine>` | The most workers running at once on that engine |
 | `worker_scope` | `"worker"` or `"run"`: how worker processes are grouped under systemd |
 | `run_record.enabled`, `run_record.dir` | Whether runs are archived, and the data home the archive goes under |
+| `run_record.retention_days` | The days a finished run's record is kept, or `"off"` to keep every record; 30 when unset. See *When records expire* |
 | `status.enabled`, `status.dir` | Whether runs publish a live status file, and where |
 | `worker_environment.<engine>` | Environment variables given to that engine's workers and to no other engine's, each a string or `{ "file": "<path>" }` naming the file that holds the value |
 | `opencode_models` | The models `opencode` workers may name |
@@ -72,7 +73,8 @@ thing, keep the rest byte for byte, and confirm with a small run.
 | `zcode_providers` | Per ZCode provider, the idle minutes after which a held session is marked stale |
 | `single_family_notice` | `false` silences the end-of-run notice that every worker ran on one family |
 
-Numeric values are integers of at least 1.
+Numeric values are integers of at least 1. `run_record.retention_days` also
+takes the string `"off"`.
 
 ## How a setting resolves
 
@@ -101,6 +103,7 @@ supplies a chain where the script declares none.
 | `ENSEMBLE_CALLER_IDENTITY` | An identity for the invoking session, kept in the run record; `--caller-identity` overrides it |
 | `ENSEMBLE_RUN_RECORD` | Turns the durable run record on or off |
 | `ENSEMBLE_RUN_RECORD_DIR` | The data home the archive goes under |
+| `ENSEMBLE_RUN_RECORD_RETENTION_DAYS` | The days a finished run's record is kept, a whole number of at least 1, or `off` to keep every record |
 | `ENSEMBLE_STATUS` | Turns the live status file on or off |
 | `ENSEMBLE_STATUS_DIR` | The directory for live status files, which must already exist |
 | `ENSEMBLE_WORKER_SCOPE` | `worker` or `run`; `--worker-scope` overrides it |
@@ -190,7 +193,8 @@ it.
 
 One consequence for nested runs: the run's own settings
 (`ENSEMBLE_AGENT_CEILING`, the five concurrency variables,
-`ENSEMBLE_RUN_RECORD`, `ENSEMBLE_RUN_RECORD_DIR`, `ENSEMBLE_STATUS`,
+`ENSEMBLE_RUN_RECORD`, `ENSEMBLE_RUN_RECORD_DIR`,
+`ENSEMBLE_RUN_RECORD_RETENTION_DAYS`, `ENSEMBLE_STATUS`,
 `ENSEMBLE_STATUS_DIR`, `ENSEMBLE_CALLER_IDENTITY`, `ENSEMBLE_WORKER_SCOPE`)
 are withheld from Claude workers. A launcher that a Claude worker starts
 resolves them from this file and the defaults. The hold scope is passed
@@ -329,4 +333,50 @@ saved workflows under `workflows/`.
   directory that already exists; `ENSEMBLE_STATUS=off` turns them off.
 
 The archive is unredacted: prompts, transcripts and outputs are stored as
-they were. Keep it out of any directory the task will delete or publish.
+they were. Keep it, and any copy of it, out of any directory the task will
+delete or publish.
+
+### When records expire
+
+A finished run's directory, which holds its archive and its completion
+sentinel, is deleted once nothing has been written to it for 30 days, or for
+the period the machine sets. Where a run ended longer ago than that and its
+archive is missing, the archive has expired and nothing is broken. To keep
+one run's evidence for longer, copy its directory out of the store once the
+run has ended; that needs no change of setting.
+
+A run that is still open, one waiting on a hold included, is never removed,
+and neither is one that cannot be shown to have ended. An old record still
+in the store is therefore no fault either.
+
+Every run started with the launcher clears the whole store it writes to,
+every project's records alike, whether or not it is archived itself and
+wherever the store has been moved. It does this beside its own work and
+leaves what it does not reach to the next run.
+
+`run_record.retention_days` or `ENSEMBLE_RUN_RECORD_RETENTION_DAYS` sets
+another number of days, or `off` to keep every record.
+
+- **To keep records longer, or for good,** set it in the file. The variable
+  reaches only the launch it is set on and what inherits it, which Claude
+  workers do not, and any run without it clears the store by the file's
+  period or the default. An Ensemble too old to know the key refuses every
+  run over a file that has it, so before adding it have every copy on the
+  machine updated, each tool's copy of the plugin and any npm installation
+  included.
+- **A shorter period** deletes records for good, from the first run that has
+  it, even when set on a single launch: that run clears every project's
+  records by it. Set one only when the user asks for it.
+
+A run that removed records, or failed to, says so on stderr:
+
+```text
+[run-record-expiry] removed <n> records of finished runs, older than <period>, from <store>; …
+[run-record-expiry] could not clear <path> while removing records older than <period>: <reason>
+```
+
+Neither line affects the run's outcome or its result. The first is routine,
+and the settings named at its end are there for a user who wants records
+kept longer, not a step to take. The second names the first thing that could
+not be removed or read. Later runs try it again, so tell the user the path
+and the reason if it keeps coming back.

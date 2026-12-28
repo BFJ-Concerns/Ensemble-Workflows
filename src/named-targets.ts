@@ -1,4 +1,3 @@
-import { assertValidFallbackEffort } from "./engine-option-validation.js";
 import { NamedTargetRejectedError } from "./errors.js";
 import { handOffFallbackSource } from "./fallback-source.js";
 import { withOptionOverrides } from "./option-overrides.js";
@@ -177,7 +176,6 @@ export function settleChain(targets: NamedTargets | null, chain: readonly Fallba
       );
     }
     const binding = bindingFor(targets, entry.target, `fallback entry ${index}: `);
-    assertValidFallbackEffort(entry.effort, binding.engine, index);
     return {
       engine: binding.engine,
       model: binding.model ?? declaredModelFor(passed, binding.engine),

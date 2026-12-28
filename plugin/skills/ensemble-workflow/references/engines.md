@@ -33,13 +33,15 @@ admitted in the order they asked.
 | `effort` with none given | Engine default | Engine default | Engine default | Engine default | The highest `effort` level the model lists; its last listed level where it lists none of them |
 | `schema` | Enforced by the backend, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked | Sent in the prompt, then checked |
 | `strip` | Yes | Yes | Yes | Yes | Yes |
-| `lean` | Refused | Yes | Yes | Refused | Refused |
+| `lean` | No | Yes | Yes | No | No |
+| `effort` variants | No | No | Yes | No | No |
 | `session()` | Yes | Yes | Yes | Yes | Yes |
 | Fallback chain entry | Yes | Yes | Yes | Yes | Yes |
 | Prompt size | Sent as given; the runtime sets no limit | Sent as given; the runtime sets no limit | Sent as given, on standard input; the runtime sets no limit | A worker is shown at most 192,000 bytes of one message; a longer task is sent as a file for it to read | One command-line argument (128 KiB on Linux); a longer task is sent as a file for the worker to read |
 
-"Refused" means the call throws before its worker spawns. A task sent as a
-file is one the worker is told to read, and nothing checks that it read all
+"No" means the worker runs without it, as *`strip` and `lean`* describes, or
+at its model's default where it was asked for an `effort` variant, one of a
+model's own names beside the canonical levels. A task sent as a file is one the worker is told to read, and nothing checks that it read all
 of it; see *Prompt size* under `agy` and `zcode`.
 
 ## `codex`
@@ -59,9 +61,9 @@ Workers are threads of one Codex app-server that the run starts and shares.
   worker's thread. Once the thread has started, the runtime reads
   `multi_agent_v2` back from it. It reads `agents.enabled` from the
   configuration of the worker's directory, with the layer that set it, and
-  judges whether that layer outranks the thread's own settings. The call is
-  refused where an administrator's managed Codex configuration keeps the
-  agent tools on. A `skills` strip denies every skill installed as the worker
+  judges whether that layer outranks the thread's own settings. The worker
+  runs without the strip where an administrator's managed Codex configuration
+  keeps the agent tools on. A `skills` strip denies every skill installed as the worker
   starts. Codex does not report which skills a worker has, so that strip is
   set and not read back.
 - **One process for the run.** If the app-server dies, the runtime does not
@@ -243,17 +245,17 @@ Each attempt is one run of the opencode CLI.
   killed the worker or its server, and the runtime could not make its
   session safe, stderr names the session and gives the same command.
   opencode 1 has no such service and resumes nothing.
-- **`strip`:** the call is refused before the worker spawns where a
+- **`strip`:** the worker runs without the strip where a
   permission rule in the operator's opencode configuration overrides the
-  denial. On opencode 1 it is refused as well where an external plugin is
+  denial. On opencode 1 it does so as well where an external plugin is
   active, because a plugin there can change the permissions after the
   runtime has checked them; a worker that is also `lean` loads no plugins
-  and is not refused for one. The refusal says what it found. That
+  and keeps its strip. The warning says what was found. That
   configuration is the operator's: ask the user, or put the leg on another
   engine. On opencode 2 an `agents` strip also withholds the tools that
   drive other opencode sessions and the tools that schedule prompts. A
-  refusal that names an opencode command and how it ended is about
-  neither a rule nor a plugin: read *A refused start that names an
+  warning that names an opencode command and how it ended is about
+  neither a rule nor a plugin: read *A warning that names an
   opencode command* below.
 - **`lean`:** on both releases a lean worker leaves out the providers and
   models defined in the project's opencode configuration, the one in the
@@ -268,57 +270,56 @@ Each attempt is one run of the opencode CLI.
   none that only the project's opencode configuration or an external
   plugin supplies.
 
-  A lean call can fail in ways an ordinary call does not:
+  In the first four cases below the lean start cannot be arranged. The
+  worker then starts as an ordinary one, and the warning says why. In the
+  last, a lean call fails in a way an ordinary call does not:
 
-  - **opencode does not list the model for the lean worker.** The call
-    is refused before the worker spawns, as a `LeanStartUnsupportedError`
-    saying that the isolated configuration cannot reach the registered
+  - **opencode does not list the model for the lean worker.** The warning
+    says that the isolated configuration cannot reach the registered
     model, because opencode does not list it there. Where opencode could
-    not parse a configuration file, the refusal names the file. opencode 2
+    not parse a configuration file, the warning names the file. opencode 2
     names such a file only in its log. Where the command that shows the log
-    failed, the refusal says that whether opencode passed over a file is
+    failed, the warning says that whether opencode passed over a file is
     not known, and names the command and how it ended. A file it names is
-    not always why the model is missing. The refusal cannot tell which of
+    not always why the model is missing. The warning cannot tell which of
     two things it met:
 
     - The lean start left the model out. Only the project's opencode
       configuration or an external plugin supplies the provider, the
-      model or the provider's credential, and the same call without
-      `lean` reaches the model.
+      model or the provider's credential, and the ordinary worker
+      reaches the model.
     - No opencode worker on this machine can reach the model. The
       provider no longer offers it, has no credential, is turned off in
       opencode's configuration or, on opencode 2, is defined in a
       configuration file opencode cannot read. opencode 2 passes over
-      such a file, so what the file defines is missing. The same call
-      without `lean` fails too. On opencode 2 its failure names a file
+      such a file, so what the file defines is missing. The ordinary
+      worker fails too. On opencode 2 its failure names a file
       opencode could not parse where the log shows one, and says that
       whether there is one is not known where the command that shows the
       log failed. On opencode 1 it says neither. A failure that says
       neither leaves the other causes.
 
-    A short call to the same model without `lean` tells the two apart:
-    it answers in the first case and fails in the second. The second is
-    the operator's to repair. Give the user the refusal and those four
+    How the call ends tells the two apart: it answers in the first case
+    and fails in the second. The second is
+    the operator's to repair. Give the user the warning and those four
     causes, or use another declared model.
 
-    A refusal saying that it *is not known* whether the isolated
+    A warning saying that it *is not known* whether the isolated
     configuration reaches the model is a different one: opencode's model
-    listing failed. Read *A refused start that names an opencode
+    listing failed. Read *A warning that names an opencode
     command* below.
   - **On opencode 1, the operator's configuration cannot be read, or a
     key in it is masked.** opencode 1 masks keys in the configuration it
     prints, so the runtime reads the operator's from an opencode server
-    it starts for that one read. The call is refused before the worker
-    spawns, as a `LeanStartUnsupportedError`, where that read fails or
+    it starts for that one read. The worker cannot start lean where that
+    read fails or
     where a key in the provider settings it returns is still masked.
   - **opencode still loads instructions, skills or MCP servers in the
     isolated configuration**, as an organisation's managed settings can
-    make it. The call is refused before the worker spawns, as a
-    `LeanStartUnsupportedError` that says so.
+    make it.
   - **The system has no Linux `/proc`, as macOS has none, and the
     operator's opencode configuration has provider settings or, on
-    opencode 2, `identities`.** The call is refused before the worker
-    spawns, as a `LeanStartUnsupportedError` that names `/proc`. Either
+    opencode 2, `identities`.** The warning names `/proc`. Either
     can hold a key, and without `/proc` the runtime cannot pass them to
     the worker without leaving the key on disk if the runtime is killed.
     Where that configuration has neither, a lean worker starts there as
@@ -347,9 +348,10 @@ Each attempt is one run of the opencode CLI.
     of nothing but whitespace, or an answer that is empty or fails its
     schema.
 
-  The remedy for each of these is to drop `lean` from the call, which
-  under a run-wide `--lean` means running without the flag. Two can
-  outlast it: a model no opencode worker can reach, and an opencode 1
+  The remedy for the last of these is to drop `lean` from the call, which
+  under a run-wide `--lean` means running without the flag. Two of the
+  others can stop the ordinary worker as well: a model no opencode worker can
+  reach, and an opencode 1
   configuration that could not be read. An ordinary worker reads the
   operator's and the project's configuration itself and loads the operator's
   plugins, as opencode does when the user runs it, and signing in supplies
@@ -362,34 +364,31 @@ Each attempt is one run of the opencode CLI.
   Where the leg has to stay lean, its provider, its model and that
   provider's credential have to come from the operator's own
   configuration, sign-in or environment, and on a system without `/proc`
-  it cannot start on `opencode` while the operator's configuration has
+  it cannot start lean on `opencode` while the operator's configuration has
   provider settings or, on opencode 2, `identities`. Those are the operator's
   to change: ask the user, or put the leg on `claude`, the other engine that
   starts a worker lean.
-- **A refused start that names an opencode command:** before a worker
+- **A warning that names an opencode command:** before a worker
   with a `strip` or `lean` starts, the runtime asks opencode itself for
   its configuration and its agents, and for a lean start its models too.
-  Where one of those commands fails, the call is refused before the worker
-  spawns, as a `LeanStartUnsupportedError` for a lean worker and a
-  `CapabilityStripUnsupportedError` for any other. The refusal names the
+  Where one of those commands fails, the worker runs without the lean start
+  or the strip. The warning names the
   command and how it ended: its exit code, the signal that ended it, or the
-  deadline it was stopped at. A refusal that says what was wrong with a
+  deadline it was stopped at. A warning that says what was wrong with a
   command's answer, and gives no ending, is the other case: opencode ran, and
   the runtime could not use what it answered.
 
   Either way it is opencode or its configuration that failed, and no
-  fault in the call. A refusal over a command that failed does not say to
-  remove the request; one over an answer the runtime could not use still
-  does. Removing the request may not help in either case, because an
-  ordinary opencode worker can fail on the same thing. A refusal over a
-  model opencode does not list can name a failed command as well, and says
-  when removing `lean` helps. The repair is the operator's: give
-  the user the refusal as it reads. To carry on meanwhile, put the leg
+  fault in the call. The
+  ordinary opencode worker can fail on the same thing. A warning over a
+  model opencode does not list can name a failed command as well. The repair
+  is the operator's: give
+  the user the warning as it reads. To carry on meanwhile, put the leg
   on another engine.
 
   Where the command's standard error begins with an opening known to hold
   nothing from the configuration, such as the path of a file that is not
-  valid JSON, the refusal shows that opening and does not mention any
+  valid JSON, the warning shows that opening and does not mention any
   text after it. Any other text there it withholds whole, and says so,
   because opencode can quote a configuration there, keys included. It
   then also names the directory to run the command in, where running it
@@ -429,13 +428,14 @@ Each worker is one session of Google's Antigravity CLI.
   what `agy` offers. It throws where the call has had no worker. On a
   fallback entry reached after an earlier entry had one, the call resolves
   `null`.
-- **No `lean`:** it is refused before the worker spawns.
-- **`strip`:** a `skills` strip is refused where `agy` still lists a skill
-  its exclusions do not reach: one in `~/.gemini/antigravity-cli/skills`,
-  `~/.gemini/skills` or a plugin. The error names the skill. The strip is
+- **No `lean`:** the worker starts as usual.
+- **`strip`:** a worker runs without a `skills` strip where `agy` still lists
+  a skill its exclusions do not reach: one in `~/.gemini/antigravity-cli/skills`,
+  `~/.gemini/skills` or a plugin. The warning names the skill. The strip is
   confirmed again as each turn starts, `agy`'s automatic follow-ups and
   subagents included, which adds about a second. A skill added during the
-  run is hidden, or the attempt fails if `agy` cannot hide it. The attempt
+  run is hidden, or the attempt fails if `agy` cannot hide it, and a new
+  worker is asked without the strip, except on a session's later turn. The attempt
   also fails, and the answer is dropped, where `agy`'s own record cannot be
   read or shows a turn that ran without the check. Where the
   check could not be completed as a turn started, a remaining fallback entry
@@ -554,17 +554,16 @@ Each turn is one headless run of the ZCode CLI.
 | Claude's bypass-permissions consent is missing | Give the user the command the refusal names |
 | `model-not-found` | The engine does not serve that model name. Choose one it lists |
 | A model is not declared in `opencode_models` | Use a declared model, or ask the user to declare this one |
-| A lean `opencode` call is refused because the isolated configuration cannot reach the registered model | Make a short call to the same model without `lean`. Where it answers, drop `lean` from the call. Where it fails too, no opencode worker reaches the model: ask the user, or use another declared model. A configuration file the refusal names is one opencode could not parse. It is the user's to correct, and may not be why the model is missing, which the short call still shows. See `lean` under `opencode` |
-| A `strip` or `lean` call on `opencode` is refused, and the refusal names an opencode command and how it ended | opencode or its configuration failed. Give the user the refusal, with the command it names, and the directory where it names one. Do not run that command yourself. See *A refused start that names an opencode command* under `opencode` |
+| An `opencode` worker ran without its lean start because the isolated configuration cannot reach the registered model | Where the worker answered, drop `lean` from the call. Where it failed too, no opencode worker reaches the model: ask the user, or use another declared model. A configuration file the warning names is one opencode could not parse. It is the user's to correct, and may not be why the model is missing, which the worker's answer still shows. See `lean` under `opencode` |
+| An `opencode` worker ran without its `strip` or `lean`, and the warning names an opencode command and how it ended | opencode or its configuration failed. Give the user the warning, with the command it names, and the directory where it names one. Do not run that command yourself. See *A warning that names an opencode command* under `opencode` |
 | `ResourcePreflightRefusedError` | The launching process cannot use a directory the engine needs. The error names the directory, the setting that moves it, and any sandbox it identified |
 | A `…SubstrateRefusedError`, or `ClaudeDispatchError` | The engine could not start or refused the dispatch itself. The message carries the engine's own account |
 | `claude-prompt-editor` | A Claude session started, but its opening prompt was never submitted and the session was stopped. The runtime has already attached again and failed again, or could not close another editor that was still open; the message says which. Stop whatever attaches terminals to workers' sessions; where nothing does, a restart of Claude Code's daemon is the user's to do or to approve. Read *Another terminal on a worker's session* under `claude` first |
 
 A bad model name is the script's to correct: `model-not-found` is retried
 in place, and an undeclared opencode model throws before the worker spawns.
-The two refused `opencode` starts throw there as well, whatever fallback
-chain the call has, unless an earlier entry of that chain had a worker: the
-call then resolves `null`. The other rows are availability failures. A fallback
+The two rows about an `opencode` worker without its `strip` or `lean` stop no
+call. The other rows are availability failures. A fallback
 chain with an entry remaining moves past one, and with none the call fails
 or throws as [failures.md](failures.md) describes. When the user cannot
 repair an engine now and the run should proceed on another, move the
@@ -587,11 +586,12 @@ shown no skill listing, and on `codex` a `$name` mention loads no skill.
   prompt, on every engine.
 - It removes the tool, not the ability: a worker stripped of `agents` can
   still start processes from its shell.
-- Where the runtime cannot confirm the capability is gone, the call is
-  refused before the worker spawns. On `agy` a `skills` strip can also be
+- Where the runtime cannot confirm the capability is gone, the worker runs
+  with it. On `agy` a `skills` strip can also be
   found not to hold after the worker has started, which fails the attempt,
   and the worker may then have done some work. It never runs unstripped in
-  silence. A `skills` strip on `codex` is the
+  silence: stderr carries a line starting `[unsupported]` with the reason, and
+  the agent record's `unhonoured_options` lists the strip. A `skills` strip on `codex` is the
   exception: see its section above.
 - A run-wide `--strip` and a call's own `strip` add together. A call cannot
   lift a run-wide strip.
@@ -604,7 +604,8 @@ weighs down, and for a check that should not inherit the operator's
 conventions.
 
 - `claude` and `opencode` arrange it; on both, the project's own instruction
-  files are left out as well. `codex`, `agy` and `zcode` refuse it.
+  files are left out as well. A worker on `codex`, `agy` or `zcode` starts
+  with its usual context, warned of and recorded as a strip is.
 - A lean worker knows none of the project's conventions. Put what it needs
   in the prompt.
 - `--lean` applies to every worker in the run, and a call cannot lift it.

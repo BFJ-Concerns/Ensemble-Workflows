@@ -12,7 +12,7 @@
 //     modelLists?: { lists: name[][], opened: path }, keyringSignIn?: true | "unanswered",
 //     agentsFail?: true | "signed-in", stillOffers?: name[], hooks?: "never" | "unheeded" | "signed-out",
 //     unhooked?: number[], unhookedOnce?: path, keepsNoRecord?: true,
-//     addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
+//     commands?: name[], addsFirst?: path, launches?: path, afterReply?: Step[], onCancel?: Step[] }
 // `afterReply` and `onCancel` hold `update` steps, sent 50 ms after a turn's
 // custom `result` and at each session/cancel: a background command's end.
 // `unanswered` leaves session/new without a reply.
@@ -67,6 +67,7 @@
 // run none, and `unhookedOnce` has only the first turn across processes run
 // none, which leaves that file. A cancel kills the hook a turn waits on. `addsFirst` is a skill directory a session without a
 // gateway creates just before its first prompt.
+// `commands` are listed just after a session opens beside those it has.
 // `launches` is a file that gains one JSON line per start: its arguments, whether a
 // gateway was set, and whether an SSH variable was.
 //   { update: {...} }           send one session/update
@@ -75,6 +76,7 @@
 //   { turn: true }              start an automatic turn in the same conversation
 //   { turn: path }              start a subagent's turn, working in that directory too
 //   { add: path }               create a skill directory
+//   { checkpoint: text }        add the step agy records a compaction in (agy 1.6.4), holding the summary
 //   { listSkills: true }        send the names of the skills listed this turn
 //   { echo: true }              send the prompt's text back as a message chunk
 //   { raw: "..." }              write a line as it stands
@@ -290,7 +292,8 @@ async function playTurn(id, sessionId, prompt, steps) {
   };
   let gathered = await startTurn(sessionId);
   if (gathered === null) return leave(steps);
-  recordResponse(sessionId);
+  // agy 1.6.4 ends a bare /compact with no response of its model's.
+  if (!(prompt?.length === 1 && prompt[0].text === "/compact")) recordResponse(sessionId);
   for (const [index, step] of steps.entries()) {
     if (step.add !== undefined) mkdirSync(step.add, { recursive: true });
     if (step.turn !== undefined) {
@@ -305,6 +308,7 @@ async function playTurn(id, sessionId, prompt, steps) {
       record(conversation, "SYSTEM", "SYSTEM_MESSAGE", "The following is a <SYSTEM_MESSAGE> not actually sent by the user.");
       recordResponse(conversation);
     }
+    if (step.checkpoint !== undefined) record(sessionId, "SYSTEM", "CHECKPOINT", step.checkpoint);
     if (step.log !== undefined) {
       serverLog(step.log);
     }
@@ -384,8 +388,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return process.stdout.write(
       frame({ id, result: { sessionId, configOptions: configOptions(session), _meta: { scripted: { cwd: params.cwd } } } }) +
       update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 }) +
-      (argument("--add-dir") === undefined ? "" :
-        update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: surface.commands.map((name) => ({ name, description: name })) }))
+      (argument("--add-dir") === undefined && script.commands === undefined ? "" :
+        update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [...surface.commands, ...(script.commands ?? [])].map((name) => ({ name, description: name })) }))
     );
   }
   const session = sessions.get(params?.sessionId);

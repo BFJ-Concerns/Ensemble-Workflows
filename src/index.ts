@@ -113,6 +113,7 @@ export {
   WORKER_SCOPE_ENV,
   RUN_RECORD_ENV,
   RUN_RECORD_DIR_ENV,
+  RUN_RECORD_RETENTION_ENV,
   resolveAmbientSettings,
   resolveRunRecordDir,
   resolveStatusDir
@@ -164,6 +165,7 @@ export type {
   AgentWaitSnapshot,
   BackgroundTaskWaitSnapshot,
   Budget,
+  ContextOccupancy,
   EngineBudgetCeilings,
   EngineConcurrencyCaps,
   EngineName,
@@ -187,6 +189,7 @@ export type {
   WorkerVariable
 } from "./types.js";
 export { WorkerSession } from "./runtime.js";
+export type { CompactionControl, CompactionGaps, CompactionReport, CompactionSettings } from "./compaction.js";
 export type {
   EngineAdapter,
   EngineAttemptContext,
@@ -202,7 +205,9 @@ export type {
 } from "./engines.js";
 export { STRIPPABLE_CAPABILITIES } from "./capability-stripping.js";
 export { effectiveLean, resolveLeanStart } from "./lean-start.js";
-export type { DischargedLeanStart, LeanStartSupport } from "./lean-start.js";
+export type { LeanStartSupport } from "./lean-start.js";
+export { ENGINE_SUPPORT } from "./engine-capabilities.js";
+export type { EngineSupport, UnhonouredOption } from "./engine-capabilities.js";
 export type { CapabilityEnforcement, EngineCapabilityTable, StrippableCapability } from "./capability-stripping.js";
 export { classifyAttemptFailure } from "./failure-classification.js";
 export type { AttemptFailureEvidence, FailureClass, FailureClassification } from "./failure-classification.js";

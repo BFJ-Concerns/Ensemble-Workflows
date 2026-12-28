@@ -80,7 +80,7 @@ test("an effort bounds refusal is a pre-spawn rejection naming each bound's key,
 
 async function resolution(overrides: Partial<EffortDispatch> = {}) {
   const { resolveEffort } = await import("../../src/effort-resolution.js");
-  const resolved = await resolveEffort({ requested: "minimal", inherited: false, engine: "codex", model: "gpt-6-luna", identity: "gpt-6-luna", policy: null,
+  const resolved = await resolveEffort({ requested: "minimal", engine: "codex", model: "gpt-6-luna", identity: "gpt-6-luna", policy: null,
     engineReport: async () => { throw new Error("known model must not read the listing"); }, ...overrides });
   assert.ok(resolved !== null, "a level the dispatch asked for itself always resolves");
   return resolved;

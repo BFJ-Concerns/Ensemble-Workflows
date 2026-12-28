@@ -8,6 +8,7 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { claudeConfigDirectory, claudeValveDirectory, temporaryDirectory } from "./engine-resources.js";
+import { arrangeClaudeCompaction, compactionPromptReadFile } from "./claude-compaction.js";
 import { cleanedCharacters, cleanedPromptAccount, holdsUnseenCharacter } from "./claude-prompt-cleaning.js";
 import { launchEnvironment, SANDBOXED_WORKSPACE_VARIABLE } from "./engine-environment.js";
 import { attachFailedTurnResult, ClaudeDispatchError, ClaudePromptAlteredError, ClaudePromptEditorError, ClaudeRegistrationTimeoutError, EngineShutdownError, markUndispatched, SubstrateRefusedError, untilDispatched } from "./errors.js";
@@ -19,6 +20,7 @@ import { claudeToolSurfaceProbePrompt, readClaudeToolSurface, type ClaudeToolSur
 import { startCaptureProvider } from "./provider-capture.js";
 import { DEFAULT_COMMAND_BOUNDS, runOwnedCommand, type CommandBounds, type CommandResult } from "./owned-command.js";
 import type { JsonObject, RuntimeEvent, WorkerVariable } from "./types.js";
+import type { CompactionSettings } from "./compaction.js";
 import type { EngineSessionLoss } from "./engines.js";
 import { readWorkerVariables } from "./worker-variables.js";
 import { NoWorkerScopes, RUN_SCOPE_GROUP, processTree, type WorkerScopeGrouping, type ScopePlacement, type WorkerScopes } from "./worker-scopes.js";
@@ -155,6 +157,8 @@ export interface ClaudeControlPlane {
    * a turn nobody wants is followed to its end.
    */
   interrupt?(handle: ClaudeSessionHandle): Promise<void>;
+  /** Whether a compaction of the session has been given its dispatch's compaction prompt. Optional: without it, none is taken to have been. */
+  compactionPromptRead?(handle: ClaudeSessionHandle): Promise<boolean>;
   /** Tear the session down (stop + remove). Best-effort; never throws. */
   stop(handle: ClaudeSessionHandle): Promise<void>;
   /** Whether the tmux valve is usable; gates in-session correction and blocked recovery. */
@@ -290,6 +294,8 @@ export interface ClaudeDispatchOptions {
    * declaration can give a stripped worker the tool back.
    */
   settingsEnv?: Readonly<Record<string, string>>;
+  /** How Claude Code compacts the session by itself (`arrangeClaudeCompaction`). */
+  compaction?: CompactionSettings;
   /** Disable custom context while keeping permissions and built-in tools at launch. */
   lean?: boolean;
   /**
@@ -737,7 +743,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     // share the first one's sweep.
     this.#orphanSweep ??= this.#sweepOrphanedSettingsDirs();
     await this.#orphanSweep;
-    const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv);
+    const settingsDir = await this.#writeWorkerSettings(options.name, workerEnv, options.permissionDenyRules, options.settingsEnv, options.compaction);
     args.push("--settings", path.join(settingsDir, "settings.json"));
     let registered: ClaudeSessionHandle | null = null;
     let candidate: { handle: ClaudeSessionHandle; pid: number | null; row: RosterRow } | null = null;
@@ -953,7 +959,8 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     dispatchName: string,
     workerEnv: Readonly<Record<string, string>>,
     permissionDenyRules?: readonly string[],
-    stripEnv?: Readonly<Record<string, string>>
+    stripEnv?: Readonly<Record<string, string>>,
+    compaction: CompactionSettings = {}
   ): Promise<string> {
     // The ownership tag is harness bookkeeping and always lands last.
     // The hold scope is per-lead coordination state whose contract is
@@ -967,8 +974,7 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     const env = {
       ...(this.#holdScope !== null ? { [HOLD_SCOPE_ENV]: this.#holdScope } : {}),
       ...workerEnv,
-      ...stripEnv,
-      [WORKER_MARKER_VARIABLE]: dispatchName
+      ...stripEnv
     };
     // The deny block joins the same single-purpose file rather than a second
     // artefact. The measured additive layering (2026-08-07) covered the
@@ -978,7 +984,6 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
     // way the file carries only this dispatch's rules and never touches the
     // operator's own permission configuration.
     const settings = {
-      env,
       // Ensemble owns placement: cwd is the caller's checkout, or the
       // worktree Ensemble created for isolation. Claude's default background
       // isolation would move edits into a second, hidden worktree instead.
@@ -1003,7 +1008,9 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       // launcher can judge the directory abandoned after an ending this one
       // could not handle (the same evidence the run manifest carries).
       await writeFile(path.join(dir, OWNER_FILENAME), owner, { mode: 0o600 });
-      await writeFile(path.join(dir, "settings.json"), `${JSON.stringify(settings)}\n`, {
+      const arranged = await arrangeClaudeCompaction(compaction, dir);
+      const written = { env: { ...env, ...arranged.env, [WORKER_MARKER_VARIABLE]: dispatchName }, ...settings, ...arranged.settings };
+      await writeFile(path.join(dir, "settings.json"), `${JSON.stringify(written)}\n`, {
         mode: 0o600
       });
     } catch (error) {
@@ -1014,6 +1021,11 @@ export class ClaudeCliControlPlane implements ClaudeControlPlane {
       throw error;
     }
     return dir;
+  }
+
+  async compactionPromptRead(handle: ClaudeSessionHandle): Promise<boolean> {
+    const settingsDir = this.#settingsDirs.get(handle.sessionId);
+    return settingsDir !== undefined && await access(compactionPromptReadFile(settingsDir)).then(() => true, () => false);
   }
 
   async #removeSettingsDir(dir: string): Promise<void> {

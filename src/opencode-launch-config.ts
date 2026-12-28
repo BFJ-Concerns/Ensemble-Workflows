@@ -32,21 +32,15 @@ export interface OpenCodeLaunchRequest {
   serve: (request: string, env: NodeJS.ProcessEnv) => Promise<OpenCodeAnswer>;
 }
 
-/**
- * Refuse the worker before its prompt is sent, naming what it asked for.
- * `advice` replaces the refusal's own, which is to take that request away.
- */
-export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string, advice?: string): never {
-  if (lean) throw new LeanStartUnsupportedError("opencode", detail, advice);
-  throw new CapabilityStripUnsupportedError("opencode", strip[0]!, detail, advice);
+/** Refuse the launch before its prompt is sent, naming what cannot be arranged: a lean start first, then the strips. */
+export function refuseOpenCodeLaunch({ lean, strip }: Pick<OpenCodeLaunchRequest, "lean" | "strip">, detail: string): never {
+  if (lean) throw new LeanStartUnsupportedError("opencode", detail);
+  throw new CapabilityStripUnsupportedError("opencode", strip, detail);
 }
 
-/** An ordinary worker can meet the same fault, so no change to the call is offered as its remedy. */
-const NO_CALL_CHANGE_HELPS = "";
-
-/** The text of an answer. A command that failed refuses the worker with how it ended. */
+/** The text of an answer. A command that failed refuses the launch with how it ended. */
 export function openCodeAnswerText(request: OpenCodeLaunchRequest, answer: OpenCodeAnswer): string {
-  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure, NO_CALL_CHANGE_HELPS) : answer.stdout;
+  return "failure" in answer ? refuseOpenCodeLaunch(request, answer.failure) : answer.stdout;
 }
 
 /**
@@ -60,18 +54,17 @@ export async function requireListedModel(
   const model = JSON.stringify(request.providerModel);
   if ("failure" in listing) {
     refuseOpenCodeLaunch(request, `whether the isolated configuration reaches the registered model ${model} is not known, ` +
-      `because opencode's model listing failed: ${listing.failure}`, NO_CALL_CHANGE_HELPS);
+      `because opencode's model listing failed: ${listing.failure}`);
   }
   if (listing.stdout.split(/\r?\n/).some((line) => line.trim() === request.providerModel)) return;
   const unreached = `the isolated configuration cannot reach the registered model ${model}: opencode does not list it there. `;
   const passedOver = await readPassedOver();
   const account = passedOverAccount(passedOver);
-  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account, NO_CALL_CHANGE_HELPS);
+  if (account !== null && "files" in passedOver) refuseOpenCodeLaunch(request, unreached + account);
   refuseOpenCodeLaunch(request, unreached +
     "Either only the project's opencode configuration or an external plugin supplies its provider, definition or credential, which a lean worker is not given; " +
     "or no opencode worker can reach it, because the provider no longer offers it, has no credential, is turned off in opencode's configuration, " +
-    "or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`),
-  "Removing the lean request helps only in the first case.");
+    "or is defined in a configuration file opencode could not read" + (account === null ? "" : `. ${account}`));
 }
 
 /** Whether a permission rule's pattern (`*` and `?` wildcards) covers a tool. */
@@ -255,14 +248,14 @@ function verifyStrips(config: JsonObject, strip: readonly StrippableCapability[]
       if (action === "deny") continue;
       const patterns = Object.entries(object(action));
       if (patterns.length === 1 && patterns[0]?.[0] === "*" && patterns[0]?.[1] === "deny") continue;
-      throw new CapabilityStripUnsupportedError("opencode", capability,
+      throw new CapabilityStripUnsupportedError("opencode", [capability],
         `opencode's resolved configuration does not grant a blanket deny of ${tool}`);
     }
   }
 }
 
 /** Preserve JSONC strings while removing comments and trailing commas. */
-function parseConfigContent(text: string): JsonObject | null {
+export function parseConfigContent(text: string): JsonObject | null {
   const string = /"(?:[^"\\]|\\.)*"/g.source;
   const comments = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g.source;
   const uncommented = text.replace(new RegExp(`(${string})|${comments}`, "g"), (_match, quoted?: string) => quoted ?? "");

@@ -208,13 +208,12 @@ test("call, defaults and binding policy take precedence over the machine fallbac
 
 test("dispatch lookup checks machine chain entries unless fallback is switched off", async (t) => {
   const { runtime, codex, claude } = recordingRuntime(null, {}, {
-    "codex:primary": [{ engine: "claude", model: "backup" }]
+    "codex:primary": [{ engine: "opencode", model: "backup" }]
   });
   t.after(() => runtime.close());
-  Object.assign(codex, { capabilities: { skills: { route: "absent", detail: "test engine has no skills" } } });
   const hooks = hooksFor(runtime, { codex: { model: "primary" } });
-  assert.throws(() => hooks.lookupDispatch({ engine: "codex", strip: ["skills"] }), /claude.*skills|skills.*claude/);
-  assert.equal(hooks.lookupDispatch({ engine: "codex", strip: ["skills"], fallback: false }).model, "primary");
+  assert.throws(() => hooks.lookupDispatch({ engine: "codex" }), /opencode/, "this run has no opencode");
+  assert.equal(hooks.lookupDispatch({ engine: "codex", fallback: false }).model, "primary");
   assert.equal(codex.dispatches.length + claude.dispatches.length, 0);
 });
 
@@ -285,7 +284,7 @@ test("named chain-entry mistakes are refused before any worker spawns", async ()
     { fallback: [{ target: "doer", model: "x" }], pattern: /fallback entry 0 names target "doer" beside model "x"/ },
     { fallback: [{ target: "local" }], pattern: /the opencode engine is not available to this run/ },
     { fallback: [{ target: "" }], pattern: /entry 0 target must be a non-empty string/ },
-    { fallback: [{ target: "doer", effort: "extreme" }], pattern: /entry 0 effort must be one of/ }
+    { fallback: [{ target: "doer", effort: "ultra" }], pattern: /entry 0 effort must be one of/ }
   ];
   for (const entry of cases) {
     const { runtime, codex, claude, records } = recordingRuntime(bindings);
@@ -552,13 +551,18 @@ test("machine fallback validates all map keys and entries before dispatch", asyn
     return resolveAmbientSettings({ env: { XDG_CONFIG_HOME: directory }, cwd: directory });
   };
 
-  const chains = { "opencode:provider/model:variant": [{ target: "backup" }], codex: [{ engine: "claude", model: "backup" }] };
+  const chains = {
+    "opencode:provider/model:variant": [{ target: "backup", effort: "thinking" }],
+    codex: [{ engine: "claude", model: "backup" }, { engine: "zcode", model: "z/glm", effort: "thinking" }]
+  };
   assert.deepEqual((await read(chains)).machineFallback, { chains, source: configFile });
   for (const [key, chain, reason] of [
     ["*", chains.codex, "key must name an engine or engine:model"],
     ["codex:", chains.codex, "key must name an engine or engine:model"],
     ["codex", false, "the chain must be an array"],
     ["codex", [], "the chain must not be empty"],
+    ["codex", [{ engine: "claude", model: "backup", effort: "ultra" }], "entry 0 effort must be one of"],
+    ["codex", [{ target: "backup", effort: " " }], "entry 0 effort must be one of"],
     ["codex", [{ target: "missing" }], 'names target "missing", which this file does not bind']
   ] as const) {
     await assert.rejects(read({ [key]: chain }), (error) => {

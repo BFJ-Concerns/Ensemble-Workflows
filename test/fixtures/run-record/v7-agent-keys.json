@@ -1,7 +1,9 @@
 [
   "answered_by",
   "attempts",
+  "compaction",
   "concurrency_group",
+  "context",
   "creation_order",
   "decode_failure",
   "effort",

@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { EngineRegistry, OpenCodeEngineAdapter, type EngineAdapter } from "../../src/engines.js";
 import { SubstrateRefusedError } from "../../src/errors.js";
-import type { OpenCodeRunner, OpenCodeRunOptions, OpenCodeRunResult } from "../../src/opencode-engine.js";
+import type { OpenCodeCompactOptions, OpenCodeCompactResult, OpenCodeRunner, OpenCodeRunOptions, OpenCodeRunResult } from "../../src/opencode-engine.js";
 import { createOpenCodeModelRegistry } from "../../src/opencode-model-registry.js";
 import { EnsembleRuntime } from "../../src/runtime.js";
 import {
@@ -12,7 +12,7 @@ import {
 import { testOpenCodeModels } from "../fixtures/opencode/models.js";
 import { transcriptText } from "../transcript-text.js";
 
-import type { RunRecordWriter, RuntimeAgentRecord } from "../../src/run-record.js";
+import type { RunRecordWriter, RuntimeAgentRecord, SessionEventRecord } from "../../src/run-record.js";
 import type { JsonObject, RuntimeEvent, RuntimeOptions, WorkerSessionOptions } from "../../src/types.js";
 
 const MODEL = testOpenCodeModels[0]!;
@@ -33,6 +33,8 @@ interface Turn {
   unnamed?: boolean;
   /** The run stands until it is cancelled. */
   untilCancelled?: boolean;
+  /** opencode compacts the session by itself once the worker has given this text, and `text` follows the summary. */
+  compactedAfter?: { text: string; finish: "stop" | "tool-calls"; tokens: Tokens };
   run?: Partial<OpenCodeRunResult>;
 }
 
@@ -50,6 +52,9 @@ class ScriptedOpenCode implements OpenCodeRunner {
   onExport: ((nth: number) => Awaited<ReturnType<OpenCodeRunner["exportSession"]>> | undefined) | undefined;
   undeletable = false;
   atWork: (() => void) | undefined;
+  readonly compactions: OpenCodeCompactOptions[] = [];
+  /** What each compaction asked for comes to, in turn. */
+  readonly outcomes: Array<Partial<OpenCodeCompactResult> & { made?: boolean; error?: string }> = [];
   #exports = 0;
   #ids = 0;
 
@@ -60,6 +65,34 @@ class ScriptedOpenCode implements OpenCodeRunner {
     const parts = [...(tool === undefined ? [] : [{ type: "tool", ...(this.release === 1 ? { tool } : { name: tool }) }]), { type: "text", text }];
     if (this.release === 1) return { info: { id, role, ...fields }, parts };
     return role === "user" ? { id, type: role, text } : { id, type: role, content: parts, ...fields };
+  }
+
+  /** What a compaction leaves in the session: the request, and the summary, which release 2 keeps as one message of its own. */
+  #compaction(reason: "manual" | "auto", tokens: Tokens, error?: string): JsonObject[] {
+    const failure = error === undefined ? {} : { error: { name: "APIError", data: { message: error } } };
+    if (this.release === 1) {
+      const request = this.#message("user", "");
+      return [{ ...request, parts: [{ type: "compaction", auto: reason === "auto" }] },
+        this.#message("assistant", "## Goal", { summary: true, tokens: counted(tokens), ...(error === undefined ? { finish: "stop" } : failure) })];
+    }
+    return [{ id: `msg_${++this.#ids}`, type: "compaction", reason, status: error === undefined ? "completed" : "failed", summary: "## Goal",
+      tokens: counted(tokens), ...(error === undefined ? {} : { error: { type: "unknown", message: error } }) }];
+  }
+
+  #spend(session: { tokens: Tokens }, tokens: Tokens): void {
+    for (const key of ["input", "output", "read", "write"] as const) session.tokens[key] = (session.tokens[key] ?? 0) + (tokens[key] ?? 0);
+  }
+
+  async compactSession(options: OpenCodeCompactOptions): Promise<OpenCodeCompactResult> {
+    this.compactions.push(options);
+    const { made = true, error, ...outcome } = this.outcomes.shift() ?? {};
+    const session = this.sessions.get(options.sessionId) ?? assert.fail("there is no such session to compact");
+    if (made || error !== undefined) {
+      const tokens = { input: 900, output: 100 };
+      session.messages.push(...this.#compaction("manual", tokens, error));
+      this.#spend(session, tokens);
+    }
+    return { failure: null, durationMs: 1, deadlineExpired: false, ...outcome };
   }
 
   async run(options: OpenCodeRunOptions): Promise<OpenCodeRunResult> {
@@ -83,10 +116,21 @@ class ScriptedOpenCode implements OpenCodeRunner {
       if (turn.untilCancelled) await new Promise<void>((resolve) => options.signal!.addEventListener("abort", () => resolve(), { once: true }));
       return { ...ended, stdout };
     }
+    let earlier = "";
+    if (turn.compactedAfter !== undefined) {
+      const { text: before, finish, tokens: held } = turn.compactedAfter;
+      const summary = { input: 800, output: 100 };
+      session.messages.push(this.#message("assistant", before, { finish, tokens: counted(held) }), ...this.#compaction("auto", summary));
+      this.#spend(session, held);
+      this.#spend(session, summary);
+      earlier = line("text", { text: before }) + line("step_finish", { reason: finish, tokens: counted(held), cost: 0 });
+    }
     session.messages.push(this.#message("assistant", text, { finish: "stop", tokens: counted(tokens) }, tool));
-    for (const key of ["input", "output", "read", "write"] as const) session.tokens[key] = (session.tokens[key] ?? 0) + (tokens[key] ?? 0);
+    this.#spend(session, tokens);
     session.cost += cost;
-    return { ...ended, stdout: stdout + line("step_finish", { reason: "stop", tokens: counted(tokens), cost }) };
+    const whole = earlier + stdout + line("step_finish", { reason: "stop", tokens: counted(tokens), cost });
+    options.onData?.(whole);
+    return { ...ended, stdout: whole };
   }
 
   async exportSession(id: string) {
@@ -119,6 +163,7 @@ async function held(
   opencode: ScriptedOpenCode,
   body: (worker: {
     session: ReturnType<EnsembleRuntime["createWorkerSession"]>; records: RuntimeAgentRecord[]; events: RuntimeEvent[]; runtime: EnsembleRuntime;
+    sessionEvents: SessionEventRecord[];
   }) => Promise<void>,
   { session: declared = {}, runtime: options = {}, engines = [] }: {
     session?: Partial<WorkerSessionOptions>; runtime?: Partial<RuntimeOptions> & { now?: () => number }; engines?: EngineAdapter[];
@@ -133,15 +178,17 @@ async function held(
     ...options
   });
   const records: RuntimeAgentRecord[] = [];
+  const sessionEvents: SessionEventRecord[] = [];
   runtime.setRunRecorder({
-    recordAttemptStart: async () => undefined, recordAttemptEnd: async () => undefined, recordSessionEvent: async () => undefined,
+    recordAttemptStart: async () => undefined, recordAttemptEnd: async () => undefined,
+    recordSessionEvent: async (event: SessionEventRecord) => { sessionEvents.push(event); },
     recordAgent: async (record: RuntimeAgentRecord) => { records[record.id] = structuredClone(record); }
   } as unknown as RunRecordWriter);
   const events: RuntimeEvent[] = [];
   runtime.onEvent((event) => events.push(event));
   try {
     const session = runtime.createWorkerSession({ engine: "opencode", model: MODEL.key, ...declared } as WorkerSessionOptions);
-    await body({ session, records, events, runtime });
+    await body({ session, records, events, runtime, sessionEvents });
   } finally {
     await runtime.close();
   }
@@ -161,7 +208,9 @@ for (const release of [1, 2] as const) {
     const schema = { type: "object", required: ["n"] };
     await held(opencode, async ({ session, records, runtime }) => {
       assert.equal(await session.send("one"), "first");
+      assert.equal(session.contextTokens, 145, "the last step's own tokens, those written to the cache among them");
       assert.deepEqual(await session.send("two", { schema }), { n: 2 });
+      assert.equal(session.contextTokens, 156);
       assert.equal(await session.send("three"), "third");
       assert.deepEqual(opencode.runs.map(({ sessionId }) => sessionId), [undefined, "ses_1", "ses_1"]);
       assert.deepEqual(opencode.runs.map(({ prompt }) => prompt), [
@@ -221,7 +270,108 @@ for (const release of [1, 2] as const) {
       assert.deepEqual(events.filter(({ method }) => method === "session/lost").map(({ params }) => [params.nativeSession, params.turnInFlight]), [["ses_1", 2]]);
     });
   });
+
+  test(`a held worker's opencode ${release} session compacts when asked, under the worker's own configuration, and its spend is counted`, async () => {
+    const opencode = new ScriptedOpenCode(release, [
+      { text: "first", tokens: { input: 60_000, output: 5 } }, { text: "second", tokens: { input: 7_000, output: 5 } }
+    ]);
+    opencode.outcomes.push({}, { made: false, failure: "Nothing to compact yet" }, { made: false, error: "the provider is overloaded" });
+    const compaction = { atTokens: 50_000, prompt: "Keep the plan." };
+    await held(opencode, async ({ session, records, runtime, sessionEvents }) => {
+      assert.equal(await session.compact(), false);
+      assert.equal(opencode.asked.length, 0);
+      assert.equal(await session.send("one"), "first");
+      const spentBefore = runtime.budget.spent("opencode");
+      assert.equal(await session.compact("the plan"), true);
+      const [{ sessionId, cwd, providerModel, focus, strip, lean, timeoutMs, compaction: settings }] = opencode.compactions as [OpenCodeCompactOptions];
+      assert.deepEqual({ sessionId, cwd, providerModel, focus, strip, lean, timeoutMs, settings },
+        { sessionId: "ses_1", cwd: "/work", providerModel: MODEL.providerModel, focus: "the plan", strip: ["skills"], lean: true, timeoutMs: 60_000, settings: compaction });
+      assert.equal(session.contextTokens, null);
+      assert.equal(runtime.budget.spent("opencode") - spentBefore, 1_000);
+      assert.equal(await session.send("two"), "second", "the summary is no turn's answer");
+      assert.equal(session.contextTokens, 7_005);
+      assert.equal(await session.compact(), false);
+      assert.equal(await session.compact(), false);
+      assert.equal(session.contextTokens, 7_005);
+      assert.deepEqual(opencode.runs.map((run) => run.compaction), [compaction, compaction]);
+      assert.deepEqual(sessionEvents.map((event) => event.event === "compacted" && [event.trigger, event.tokensBefore, event.tokensAfter]), [["requested", 60_005, null]]);
+      const [, , , unmade, failed] = settled(records).map(({ attempts }) => attempts.at(-1)?.failure?.message ?? null);
+      assert.match(unmade!, /did not compact the session: Nothing to compact yet/);
+      assert.match(failed!, /did not compact the session: the provider is overloaded/);
+      opencode.sessions.clear();
+      assert.equal(await session.compact(), false);
+      assert.equal(session.lost, true);
+    }, { session: { strip: ["skills"], lean: true, timeoutMs: 60_000, compaction } });
+  });
+
+  test(`a compaction opencode ${release} makes by itself is recorded against its turn, whose answer it leaves as the worker gave it`, async () => {
+    const opencode = new ScriptedOpenCode(release, [
+      { compactedAfter: { text: "Looking.", finish: "tool-calls", tokens: { input: 80_000, output: 5 } }, text: "found it", tokens: { input: 9_000, output: 5 } },
+      ...(release === 1 ? [{ compactedAfter: { text: "The answer.", finish: "stop" as const, tokens: { input: 70_000, output: 5 } }, text: "Nothing is left to do." }] : [])
+    ]);
+    await held(opencode, async ({ session, sessionEvents }) => {
+      assert.equal(await session.send("one"), "found it");
+      assert.equal(session.contextTokens, 9_005);
+      // Release 1 asks a worker that had finished whether anything is left.
+      if (release === 1) assert.equal(await session.send("two"), "The answer.");
+      assert.deepEqual(sessionEvents.map((event) => event.event === "compacted" && [event.trigger, event.tokensBefore]),
+        [["automatic", 80_005], ["automatic", 70_005]].slice(0, release === 1 ? 2 : 1));
+    });
+  });
 }
+
+for (const release of [1, 2] as const) {
+  for (const stop of [{ deadlineExpired: true }, { whitespaceLimitReached: true }, { brokenRetryPromise: "went silent" }] as const) {
+    test(`opencode ${release} keeps an unavailable threshold off after ${Object.keys(stop)[0]}`, async () => {
+      const reason = "the model limits could not be read";
+      const opencode = new ScriptedOpenCode(release, [
+        { text: "partial", run: { exitCode: 143, ...stop, compactionUnapplied: { atTokens: reason } } },
+        { text: "second" }
+      ]);
+      await held(opencode, async ({ session, records, events }) => {
+        assert.equal(await session.send("one"), null);
+        assert.equal(await session.send("two"), "second");
+        assert.deepEqual(opencode.runs.map(run => run.compaction?.atTokens), [50_000, undefined]);
+        assert.deepEqual(settled(records).map(record => record.unhonouredOptions?.find(({ option }) => option === "compaction.atTokens")?.reason), [reason, reason]);
+        assert.equal(events.filter(event => event.method === "dispatch/optionUnhonoured").length, 1);
+      }, { runtime: { defaultMaxAttempts: 1 }, session: { timeoutMs: 350, compaction: { atTokens: 50_000 } } });
+    });
+  }
+}
+
+test("a compaction setting opencode did not apply is reported once, and the session goes on", async () => {
+  const opencode = new ScriptedOpenCode(2, [
+    { text: "first", run: { compactionUnapplied: { atTokens: "the limits could not be read" } } }, { text: "second" }
+  ]);
+  opencode.outcomes.push({ compactionInstructed: false }, { compactionInstructed: false });
+  await held(opencode, async ({ session, records, events }) => {
+    assert.equal(await session.send("one"), "first");
+    assert.equal(await session.compact(), true);
+    assert.equal(await session.compact(), true);
+    assert.equal(await session.send("two"), "second");
+    assert.deepEqual(opencode.runs.map(run => run.compaction), [
+      { atTokens: 50_000, prompt: "Keep the plan." }, { prompt: "Keep the plan." }
+    ], "a later launch must not apply the threshold reported unavailable for this session");
+    const unhonoured = records.at(-1)?.unhonouredOptions ?? [];
+    assert.deepEqual(unhonoured.map(({ option }) => option), ["compaction.atTokens", "compaction.prompt"]);
+    assert.match(unhonoured[0]!.reason, /the limits could not be read/);
+    assert.match(unhonoured[1]!.reason, /refuses plugins/);
+    assert.equal(events.filter(({ method }) => method === "dispatch/optionUnhonoured").length, 2);
+  }, { session: { compaction: { atTokens: 50_000, prompt: "Keep the plan." } } });
+});
+
+test("a focus opencode left out of a summary is reported, and the compaction still counts as made", async () => {
+  for (const compaction of [undefined, { prompt: "Keep the plan." }]) {
+    const opencode = new ScriptedOpenCode(2, [{ text: "first" }]);
+    opencode.outcomes.push({ compactionInstructed: false });
+    await held(opencode, async ({ session, records }) => {
+      assert.equal(await session.send("one"), "first");
+      assert.equal(await session.compact("the plan"), true);
+      const reported = (records.at(-1)?.unhonouredOptions ?? []).map(({ option }) => option);
+      assert.deepEqual(reported, compaction === undefined ? ["focus"] : ["compaction.prompt", "focus"]);
+    }, { session: compaction === undefined ? {} : { compaction } });
+  }
+});
 
 test("a held worker is told again whatever its session does not hold", async () => {
   const failure = { run: { exitCode: 1 } };

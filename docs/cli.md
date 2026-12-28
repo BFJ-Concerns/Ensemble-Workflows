@@ -63,7 +63,9 @@ Run `node /opt/ensemble.mjs --help` for orientation;
 ```
 
 `--help` and `--version` print text on stdout, and each subcommand answers its
-own `--help`.
+own `--help`. `--help` and `agent --help` also print which engine supports
+`strip`, `lean` and effort variants, the table under
+[Unsupported options](workflow-scripts.md#unsupported-options).
 
 ## Running a workflow
 
@@ -90,7 +92,7 @@ a script argument spelled like a run option, put `--` before the script path:
 | `--worker-scope worker\|run` | Systemd scope grouping for workers. Overrides environment and configuration (see [Configuration](configuration.md)) |
 | `--hold-scope <scope>` | Scope for decision holds raised during the run. Overrides `ENSEMBLE_HOLD_SCOPE` |
 | `--remap key=engine[:model]` | Repeatable [dispatch remap](workflow-scripts.md#dispatch-remap) rule. The flag list overrides `ENSEMBLE_DISPATCH_REMAP` |
-| `--lean` | Start every worker in the run without the operator's interactive context; an engine that cannot arrange it refuses the dispatch before the worker spawns (see [Lean workers](workflow-scripts.md#lean-workers)) |
+| `--lean` | Start every worker in the run without the operator's interactive context (see [Lean workers](workflow-scripts.md#lean-workers)). On an engine that [cannot arrange it](workflow-scripts.md#unsupported-options) the worker starts as usual, with a warning |
 
 `--budget`, `--concurrency`, `--strip` and `--remap` may be repeated.
 Every other option may appear once. `--worker-scope`, `--concurrency` and `--agent-ceiling` sit on top of the
@@ -116,7 +118,7 @@ the prompt.
 | `--engine <engine>` | `codex`, `claude`, `opencode`, `agy`, or `zcode`. Required unless `--target` is given |
 | `--target <name>` | A named target from the machine configuration's [`targets`](configuration.md#targets) section, in place of `--engine` and `--model`. Given beside either, it fails the run before the worker spawns, naming the configuration file, as does a name the file does not bind |
 | `--model <model>` | Model to run. Required for opencode, and for zcode as `provider/model` |
-| `--effort <effort>` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; resolved against known served levels and [machine bounds](configuration.md#effort). On opencode, a declared raw variant is also accepted when no machine bound applies |
+| `--effort <effort>` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; resolved against known served levels and [machine bounds](configuration.md#effort). On opencode, a declared raw variant is also taken when no machine bound applies. An effort the engine or model does not take is [dropped with a warning](workflow-scripts.md#unsupported-options) |
 | `--schema '<json>'`, `--schema @file` | JSON Schema the answer must satisfy; the validated value is printed. A schema Ensemble cannot compile is a usage error (exit 2), naming the inline argument or resolved file path, the invalid location and a correction |
 | `--identity` | Print the identified result `{ label, phase, output, failure, answeredBy }` instead of the bare output |
 | `--fallback '<json>'`, `--fallback @file` | An ordered array of `{ engine, model, effort? }` or `{ target, effort? }` entries, or `false` to disable fallback. Invalid values are refused before any worker starts |
@@ -265,6 +267,11 @@ Logs and diagnostics go to stderr. These lines are written there:
   overrides and disablement. The file is removed at shutdown.
 - `[run-record-archive] {"run_id":…,"archive_path":…}` — the run's archive,
   when recording is enabled.
+- `[run-record-expiry] removed <n> records of finished runs, older than <period>, from <store>; …`
+  — this run removed records past their
+  [retention period](configuration.md#run-record-retention). `could not clear
+  <path> …` names the first thing it could not remove or read. Neither affects
+  the run's outcome.
 - `[<engine>] agent <id> (<label>) failed after N attempts — <cause>` — a
   workflow worker that failed, with its cause. A single `ensemble agent` run
   reports its failure in its own final diagnostic instead, and has this line
@@ -286,13 +293,23 @@ Logs and diagnostics go to stderr. These lines are written there:
   an unclassified failure (including a recognised client refusal), or a final
   output failure, left declared entries untried. The line names the failure's
   class and matching rule, if any. Neither kind of failure advances the chain.
-- `[effort] agent <id> (<label>) fallback entry <n> (<engine>/<model>) runs at its model's default: …`
-  — the entry took the call's effort and its model has no level for it (see
-  [Fallback chains](workflow-scripts.md#fallback-chains)).
-- `[fallback] entry <n> (<engine>/<model>) of the machine's chain <key> is left out where a call's effort rules it out: <reason>`
-  — an entry in the machine configuration cannot run at the effort it would
-  take, so calls go without it. `<key>` is where the file declares the chain.
-  Each entry and reason is said once a run.
+- `[unsupported] agent <id> (<label>) on <engine>/<model> runs …: <reason>` —
+  the worker runs without an option it was asked for, because its engine or
+  model does not support it. The line reads `runs without the lean start it
+  asked for`, `runs with its skills, which it asked to strip`, `runs at its
+  model's default effort, not "<effort>"`, or, for a held session's
+  [compaction](workflow-scripts.md#multi-turn-sessions), `runs without its
+  compaction threshold of <n> tokens`, `… its compaction prompt`, `… the
+  compaction that compact() asked for` or `… the focus given to compact()`. For
+  a fallback entry, `fallback entry <n> (<engine>/<model>)` replaces `on <engine>/<model>`. The run goes on: stop
+  it if the option mattered (see
+  [Unsupported options](workflow-scripts.md#unsupported-options)).
+- `[fallback] entry <n> (<engine>/<model>) of <chain> is left out where the machine's effort bounds rule it out: <reason>`
+  — an entry cannot run at the effort it would
+  take, so the call goes without it. `<chain>` names the call, the script's
+  `defaults` or the place in the machine's file that declares the chain.
+  Each entry and reason is said once a run, or once a call for a call's own
+  chain.
 - `[codex] app-server (pid <pid>) scope placement refused: <reason>` — the
   app-server could not be moved into its scope. Placement is best-effort: a
   live app-server can still dispatch threads, but the process may have exited
@@ -447,12 +464,18 @@ had. Any other error writing to either stream remains a failure.
   had made of it is removed, the processes they started are ended, and the
   worker counts as cut short.
   A signal that arrives after the script has returned changes
-  nothing: the printed result stands and the run ends `complete`.
+  nothing: the run ends `complete`, and the launcher stays until its result has
+  been read, however long the reader takes, or until the reader has gone.
+  The same holds for the partial-result envelope of a run that did not
+  complete. SIGKILL ends a launcher whose reader has stalled.
 - **Hangups.** Closing the terminal a run was started from sends it SIGHUP,
   so the run ends as an interruption. Its envelope has nowhere to be printed
   then, and is in the archive's `result.json`. A run whose caller asked for
   hangups to be ignored goes on, workers and all: start it with
-  `nohup node <launcher> …`, or from a script that has run `trap '' HUP`. Node
+  `nohup node <launcher> …`, or from a script that has run `trap '' HUP` and
+  stays the launcher's parent. `exec node <launcher> …` in that script loses the
+  protection, and so does `bash -c "trap '' HUP; node <launcher> …"`, where bash
+  replaces itself with its last command. Node
   does not keep that request, so the launcher works it out at startup from
   what `nohup` and the shell leave to see. Where stdin is not a terminal it can
   tell only a `nohup` that bash or zsh ran directly before `node`, so
@@ -471,7 +494,7 @@ had. Any other error writing to either stream remains a failure.
   saying the result stands. An uncaught exception after that means the run did
   not end cleanly: the printed result stands, but the sentinel and the exit
   code report `failed`. An exception that lands while the sentinel itself is
-  being written is not reported.
+  being written, or later, is not reported.
 - **Unawaited workers.** A script that returns while a worker it started is
   still running has ended its run. A worker already dispatched is stopped
   unless it finishes first; a stopped worker's record reads `interrupted` with

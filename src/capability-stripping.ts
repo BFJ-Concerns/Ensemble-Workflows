@@ -1,4 +1,4 @@
-import { CapabilityStripUnsupportedError, InvalidAgentOptionValueError } from "./errors.js";
+import { InvalidAgentOptionValueError } from "./errors.js";
 
 import type { EngineName } from "./types.js";
 
@@ -23,9 +23,9 @@ export const STRIPPABLE_CAPABILITIES: readonly StrippableCapability[] = ["skills
  *   is a stated judgement, never a silent skip: it is recorded on the
  *   agent's durable record like any other route.
  * - `unsupported` — the engine has (or may have) the capability but the
- *   harness cannot strip it; the request fails loud before the worker
- *   spawns. A restriction asked for and not delivered is exactly the
- *   silent no-op the options invariant exists to prevent.
+ *   harness cannot strip it. The worker runs with the capability, and the
+ *   runtime warns and records the strip as unhonoured, so a restriction
+ *   asked for and not delivered is never silent.
  */
 export type CapabilityEnforcement =
   | { route: "config"; detail: string }
@@ -83,30 +83,28 @@ export interface PreparedStrip {
   readonly enforcement: Readonly<Partial<Record<StrippableCapability, DischargedEnforcement>>>;
 }
 
+/** A requested strip judged against one engine's declared table. */
+export interface JudgedStrip {
+  /** The route and its detail for each capability the engine strips, for the durable record. */
+  enforcement: Partial<Record<StrippableCapability, DischargedEnforcement>>;
+  /** The capabilities it does not, with why. */
+  unsupported: { capability: StrippableCapability; detail: string }[];
+}
+
 /**
- * Pre-spawn enforcement check: every requested capability must resolve to a
- * `config` or `absent` route on the target engine's declared table. An
- * engine with no table cannot enforce anything — fail closed, same as an
- * `unsupported` entry. Returns each capability's route *and* the table's
- * detail string for the durable record, so the archive carries the
- * judgement an `absent` route rests on, not just the word.
+ * Judges a strip against an engine's declared table. An engine with no
+ * table supports nothing, as with an `unsupported` entry: an adapter that
+ * never considered stripping must not read as having stripped.
  */
-export function resolveStripEnforcement(
-  engine: EngineName,
-  table: EngineCapabilityTable | undefined,
-  strip: readonly StrippableCapability[]
-): Partial<Record<StrippableCapability, DischargedEnforcement>> {
-  const routes: Partial<Record<StrippableCapability, DischargedEnforcement>> = {};
+export function judgeStrip(table: EngineCapabilityTable | undefined, strip: readonly StrippableCapability[]): JudgedStrip {
+  const judged: JudgedStrip = { enforcement: {}, unsupported: [] };
   for (const capability of strip) {
-    const enforcement = table?.[capability];
-    if (enforcement === undefined || enforcement.route === "unsupported") {
-      throw new CapabilityStripUnsupportedError(
-        engine,
-        capability,
-        enforcement?.detail ?? "the engine declares no capability-stripping surface"
-      );
+    const declared = table?.[capability];
+    if (declared === undefined || declared.route === "unsupported") {
+      judged.unsupported.push({ capability, detail: declared?.detail ?? "the engine declares no capability-stripping surface" });
+    } else {
+      judged.enforcement[capability] = { route: declared.route, detail: declared.detail };
     }
-    routes[capability] = { route: enforcement.route, detail: enforcement.detail };
   }
-  return routes;
+  return judged;
 }

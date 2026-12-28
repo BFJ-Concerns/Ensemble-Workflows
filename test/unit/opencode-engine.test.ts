@@ -1219,6 +1219,16 @@ test("a defaults fallback is checked against the model it dispatches after remap
 
 const unavailableOpenCodeRuns: Array<{ rule: string; run: Partial<OpenCodeRunResult> }> = [
   {
+    rule: "opencode.usage-limit",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_refused",
+        error: { code: "insufficient_quota", type: "provider.unknown", message: "Invalid API key" }
+      })
+    }
+  },
+  {
     rule: "opencode.rate-limit",
     run: {
       exitCode: 1,
@@ -1228,11 +1238,52 @@ const unavailableOpenCodeRuns: Array<{ rule: string; run: Partial<OpenCodeRunRes
       })
     }
   },
+  {
+    rule: "opencode.authentication-failure",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_refused",
+        error: { name: "APIError", data: { message: "Denied", responseBody: '{"error":{"code":401}}' } }
+      })
+    }
+  },
+  {
+    rule: "opencode.usage-limit",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_limit",
+        error: { data: { type: "provider.quota", statusCode: 403, message: "Denied" } }
+      })
+    }
+  },
+  {
+    rule: "opencode.usage-limit",
+    run: {
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: "error", sessionID: "ses_limit",
+        error: { message: "Denied", responseBody: { errors: ["Individual quota reached"] } }
+      })
+    }
+  },
   { rule: "opencode.worker-lost", run: { exitCode: null, signal: "SIGKILL", stdout: "" } }
 ];
 
-for (const { rule, run } of unavailableOpenCodeRuns) {
-  test(`an opencode failure classed as ${rule} advances a same-engine fallback`, async () => {
+for (const type of [
+  "provider.quota", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit", "provider.go-limit",
+  "provider.go-active", "provider.free-limit", "provider.budget-limit", "provider.model-budget-limit", "provider.rate-limit"
+]) {
+  const error = { type, status: 403, message: "Denied" };
+  unavailableOpenCodeRuns.push({
+    rule: type === "provider.rate-limit" ? "opencode.rate-limit" : "opencode.usage-limit",
+    run: { exitCode: 1, stdout: JSON.stringify({ type: "error", sessionID: "ses_limit", error }) }
+  });
+}
+
+for (const [index, { rule, run }] of unavailableOpenCodeRuns.entries()) {
+  test(`an opencode failure classed as ${rule} advances a same-engine fallback (case ${index + 1})`, async () => {
     const runner = new FakeOpenCodeRunner({
       runResults: [run],
       exportText: null,
@@ -1258,7 +1309,7 @@ for (const { rule, run } of unavailableOpenCodeRuns) {
   });
 }
 
-test("a provider's 403 advances the chain of a lean opencode worker and not of an ordinary one", async () => {
+test("a bare 403 stays on the same provider and a lean worker still gives recovery advice", async () => {
   for (const lean of [true, false]) {
     const runner = new FakeOpenCodeRunner({
       runResults: [{
@@ -1275,10 +1326,67 @@ test("a provider's 403 advances the chain of a lean opencode worker and not of a
     try {
       assert.equal(await runtime.agent("fallback", {
         engine: "opencode", model: "glm-5.2", lean, fallback: [{ engine: "opencode", model: "glm-5.2" }]
-      }), lean ? "backup answered" : null);
+      }), null);
       const refused = runtime.lastAgentRecord()?.attempts[0];
-      assert.equal(refused?.failure?.kind, lean ? "authentication-failure" : "opencode-run-error");
-      assert.equal(/Drop `lean` from the call/.test(refused?.failure?.message ?? ""), lean);
+      assert.equal(refused?.failure?.kind, "opencode-run-error");
+      assert.equal(/drop `lean` from the call/i.test(refused?.failure?.message ?? ""), lean);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("opencode keeps named provider failures across the run boundary even when the message only says Denied", async () => {
+  const google = { code: 400, status: "INVALID_ARGUMENT", details: [
+    { reason: "API_KEY_INVALID", metadata: { key: "private-example" } }
+  ] };
+  const api = (body: unknown, statusCode: number) => ({
+    name: "APIError", data: { message: "Denied", statusCode, responseBody: JSON.stringify(body) }
+  });
+  for (const [error, auth] of [
+    [{ name: "ProviderAuthError", data: { message: "Denied" } }, true],
+    [{ name: "ProviderAuthError", message: "Denied" }, true],
+    [{ name: "ProviderAuthError" }, true],
+    [{ name: "APIError", data: { message: "Denied", code: "invalid_api_key" } }, true],
+    [api({ error: google }, 400), true],
+    [api({ error: { code: 400, status: "INVALID_ARGUMENT", message: "API key not valid. Please pass a valid API key." } }, 400), true],
+    [api({ errors: ["Invalid API key"] }, 400), true],
+    [{ data: { responseBody: { errors: ["Invalid API key"] } } }, true],
+    [api({ code: "invalid_api_key", error: { message: "Denied" } }, 400), true],
+    [{ message: "Denied", status: 403, responseBody: { message: "Incorrect API key provided: private-example" } }, true],
+    [api({ errors: ["Invalid API key"] }, 404), false],
+    [api({ error: { code: "context_length_exceeded", message: "Invalid API key" } }, 400), false],
+    [api({ input: { message: "Invalid API key" } }, 400), false],
+    [api({ error: "invalid_client", error_description: "Denied" }, 400), true],
+    [api({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, 400), true],
+    [api({ errors: [{ message: "Denied" }, { code: "invalid_grant" }] }, 400), true],
+    [api({ errors: [{ code: "context_length_exceeded" }] }, 500), false],
+    [{ type: "provider.internal", message: '{"error":{"code":"invalid_api_key"}}' }, true],
+    [{ type: "provider.transport", message: '{"error":{"code":"context_length_exceeded"}}' }, false],
+    [{ message: "Denied", ...google }, true],
+    [api({ error: { type: "Bad Request" } }, 500), false],
+    [api({ error: { code: "Error: Bad Request" } }, 500), false],
+    [api([{ error: { status: "INVALID ARGUMENT" } }], 500), false],
+    [{ message: "Denied", status: 500, type: "Bad Request" }, false]
+  ] as const) {
+    const runner = new FakeOpenCodeRunner({
+      runResults: [{ exitCode: 1, stdout: JSON.stringify({ type: "error", sessionID: "ses_refused", error }) }],
+      exportText: null,
+      runResult: { stdout: JSON.stringify({ type: "text", part: { type: "text", text: "backup answered" } }) }
+    });
+    const runtime = new EnsembleRuntime({
+      engines: new EngineRegistry([new OpenCodeEngineAdapter({ runner, modelRegistry: testOpenCodeModelRegistry })]),
+      defaultMaxAttempts: 1
+    });
+    try {
+      const answer = await runtime.agent("work", {
+        engine: "opencode", model: "glm-5.2", fallback: [{ engine: "opencode", model: "glm-5.2" }]
+      });
+      assert.equal(answer, auth ? "backup answered" : null, JSON.stringify(error));
+      const attempt = runtime.lastAgentRecord()?.attempts[0];
+      assert.equal(attempt?.classification?.rule, auth ? "opencode.authentication-failure" : "opencode.run-error");
+      if (auth) assert.match(attempt?.failure?.message ?? "", /opencode auth login/);
+      assert.doesNotMatch(JSON.stringify([attempt?.diagnostics, attempt?.failure]), /private-example|Please pass a valid API key/);
     } finally {
       await runtime.close();
     }

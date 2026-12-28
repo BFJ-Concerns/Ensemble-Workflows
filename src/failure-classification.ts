@@ -1,8 +1,7 @@
 import { agyNoticeFailureWords, agyReportedError, type AgyReportedError } from "./agy-server-log.js";
 import type { EngineName, JsonObject } from "./types.js";
 import type { DeclaredCredential } from "./worker-variables.js";
-import { refusesCredential, reportsCredentialRefused } from "./credential-refusal.js";
-import { namesRequestFault } from "./request-fault.js";
+import { claudeConnectionFault, providerCause, providerFields, type ProviderCause } from "./provider-error.js";
 
 /**
  * The three classes every failed attempt lands in, and what each one
@@ -124,37 +123,9 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
-  // ZCode names a credential failure by its own reason or code, or in its
-  // listing. The first also class it availability, so it is diagnosed
-  // before that return.
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(failure.message, diagnostics)) {
-    return authenticationFailure(evidence);
-  }
-  if (isLeanCredentialRefusal(evidence)) {
-    // The lean start may have withheld a credential whatever the words, but a declared one was sent: it is at fault only where it was refused.
-    const refused = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
-    return authenticationFailure(refused ? evidence : { ...evidence, credentials: [] });
-  }
-  // opencode 2 names one too, where no request went out to be refused.
-  if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(evidence);
-  }
-  const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const agyError = agyProviderError(evidence);
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ??
-    agyError?.status;
-  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) &&
-      saysCredentialRefused(evidence)) {
-    return authenticationFailure(evidence);
-  }
-  // Substrate failures may quote credential errors from recent stderr.
-  // Words alone must not override availability. An explicit provider 401
-  // identifies authentication even when retry-promise bounds wrap the error.
-  // agy's notice can refuse a credential in words alone, under a server
-  // error's status, an overload's included, or none, so those words are read below.
-  if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
-    return failure;
-  }
+  const classification = classifyAttemptFailure(evidence);
+  if (classification.rule === engine + ".authentication-failure") return authenticationFailure(evidence);
+  if (classification.class === "availability") return failure;
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null
     ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== undefined)
     : undefined;
@@ -168,22 +139,13 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  // An explicit status outranks incidental error words in a gateway message.
-  // agy's notice can refuse a credential under a server error's status, and
-  // where agy's log shows no error its status is one more word of the notice.
-  const wordsCount = status == null || (engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null));
-  const authentication = status === 401 || (wordsCount && (
-    apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" ||
-    saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence))));
-  if (authentication) {
-    return authenticationFailure(evidence);
-  }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeUnlistedRefusal(failure.message)) {
     return { kind: "model-not-found", message: `ZCode does not list the model: name a provider and model as \`zcode models\` prints them, spelt provider/model. Engine diagnostic: ${failure.message}` };
   }
+  const status = claudeApiErrorOf(diagnostics)?.status;
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic" &&
       (status == null || status === 400 || status === 404) &&
       /\bunknown provider for model\s+\S+/i.test(failure.message)) {
@@ -193,36 +155,10 @@ function diagnosedCause(evidence: AttemptFailureEvidence): AttemptFailureEvidenc
 }
 
 /**
- * The statuses a provider gives a refused credential other than 401, and
- * gives other refusals too: a bad request, a model the account may not use.
- */
-const AMBIGUOUS_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 403, 407, 422]);
-
-/**
  * Codex's refusal of a turn whose model provider names a variable (`env_key`)
  * that holds nothing. It comes from Codex itself, before any request.
  */
 const CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
-
-/** Whether the provider's own words, or the names its response gives the error, say that the credential itself is refused. */
-function saysCredentialRefused(evidence: AttemptFailureEvidence): boolean {
-  const { engine, diagnostics } = evidence;
-  const agyError = agyProviderError(evidence);
-  if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
-  return refusesCredential(
-    refusalAccounts(evidence),
-    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
-  );
-}
-
-/** The engine's account of the failure, less what Ensemble puts around it where that can be told apart. */
-function refusalAccounts(evidence: AttemptFailureEvidence): string[] {
-  const { engine, failure } = evidence;
-  if (engine === "codex") return codexErrorMessages(evidence);
-  if (engine !== "agy") return [failure.message];
-  const logged = agyLoggedError(evidence);
-  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...(logged === null ? [] : [logged.message])];
-}
 
 /** Codex's own error words: the structured turn error when present, else the RPC error message, else the failure message. */
 function codexErrorMessages(evidence: AttemptFailureEvidence): string[] {
@@ -232,13 +168,10 @@ function codexErrorMessages(evidence: AttemptFailureEvidence): string[] {
   return [evidence.failure.message];
 }
 
-/** The provider's error behind an agy notice: from agy's log first (`diagnostics.agy.logged_error`), else parsed from the notice itself. */
-function agyProviderError(evidence: AttemptFailureEvidence): AgyReportedError | null {
-  const logged = agyLoggedError(evidence);
-  if (logged !== null) return logged;
-  if (evidence.engine !== "agy") return null;
-  const words = agyNoticeFailureWords(evidence.failure.message);
-  return words === null ? null : agyReportedError(words);
+/** The log can cut a long response whose full JSON the notice still carries. */
+export function agyNoticeCause(words: string, error: AgyReportedError | null): ProviderCause | undefined {
+  const messages = error ? [error.message, agyReportedError(words)?.message ?? words] : [words];
+  return providerCause(error?.status, [error?.name], messages);
 }
 
 /** The provider's error agy's server logged behind the notice that ended the turn (`diagnostics.agy.logged_error`), or null. */
@@ -309,34 +242,14 @@ const OUTPUT_FAILURE_KINDS = new Set([
  * the table lists only those whose meaning is settled; an unlisted name is
  * left `unclassified` with `rule: null` rather than guessed.
  */
-const CODEX_AVAILABILITY_CODES = new Map<string, string>([
-  ["usageLimitExceeded", "codex.usage-limit"],
-  ["rateLimitExceeded", "codex.rate-limit"],
-  ["serverOverloaded", "codex.server-overloaded"],
-  ["httpConnectionFailed", "codex.provider-unreachable"],
-  ["responseStreamConnectionFailed", "codex.provider-unreachable"],
-  ["internalServerError", "codex.provider-internal-error"]
+const CODEX_AVAILABILITY_CODES = new Map<string, ProviderCause>([
+  ["usageLimitExceeded", "usage-limit"],
+  ["rateLimitExceeded", "rate-limit"],
+  ["serverOverloaded", "overloaded"],
+  ["httpConnectionFailed", "provider-unreachable"],
+  ["responseStreamConnectionFailed", "provider-unreachable"],
+  ["internalServerError", "provider-internal-error"]
 ]);
-
-/**
- * Codex conditions that report a failure past its own retries without
- * naming its cause, forwarding the provider's last HTTP status instead
- * (`responseTooManyFailedAttempts`: "exceeded retry limit, last status:
- * 429 Too Many Requests"). The status decides the class: a rate limit or a
- * provider-side 5xx is availability; any other status, or none, is left
- * `unclassified` with `rule: null`.
- */
-const CODEX_STATUS_FORWARDING_CODES = new Set(["responseTooManyFailedAttempts"]);
-
-function codexRuleForHttpStatus(status: number | null | undefined): string | undefined {
-  if (status === 429) {
-    return "codex.rate-limit";
-  }
-  if (isServerErrorStatus(status)) {
-    return "codex.provider-internal-error";
-  }
-  return undefined;
-}
 
 /** Thrown error classes (the attempt's `failure.kind`) whose meaning is fixed by this harness. */
 const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
@@ -359,43 +272,6 @@ const CODEX_ERROR_CLASSES = new Map<string, FailureClassification>([
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
 
-export function isServerErrorStatus(status: number | null | undefined): boolean {
-  return typeof status === "number" && status >= 500 && status <= 599;
-}
-
-/**
- * Claude Code writes a synthetic assistant entry when the API refused the
- * request, carrying the HTTP status, a code of Claude Code's own and, where
- * the response named one, the API's error type. A 5xx has the code
- * `server_error` whatever the type (2.1.357: `apiErrorStatus: 500`,
- * `error: "server_error"`, `apiErrorType: "api_error"`), unless Claude Code
- * recognises its words: a prompt too long is `invalid_request`. The entry is
- * written once Claude Code's own retries are spent. The engine surfaces all
- * three as attempt diagnostics; `classifyClaudeFailure` reads them. A 5xx
- * with no row here is `claude.provider-internal-error`, unless it is
- * named as the request's own fault (`namesRequestFault`).
- */
-const CLAUDE_AVAILABILITY_STATUSES = new Map<number, string>([
-  [429, "claude.rate-limit"],
-  [503, "claude.service-unavailable"],
-  [529, "claude.overloaded"]
-]);
-const CLAUDE_AVAILABILITY_CODES = new Map<string, string>([
-  ["rate_limit", "claude.rate-limit"],
-  ["rate_limit_error", "claude.rate-limit"],
-  ["overloaded_error", "claude.overloaded"]
-]);
-
-/**
- * How a lost connection to the API reads once Claude Code's own retries are
- * spent: the code `server_error` with no status, since nothing answered, and
- * the system's name for the fault in the words, as in "API Error: Connection
- * refused … (ECONNREFUSED)", or "Request timed out" where the API took the
- * request and never replied (driven on 2.1.357).
- */
-const CLAUDE_CONNECTION_FAULT =
-  /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
-
 /**
  * The availability class moves a call down its fallback chain, where the
  * same prompt is launched on another target. A kind the engine raises may
@@ -404,7 +280,7 @@ const CLAUDE_CONNECTION_FAULT =
  * arrive as sent is a delivery failure. It can retry on the same target
  * once the engine has stopped the session or followed its turn to the end.
  * (A refusal by the API is classed from the
- * status the transcript records, in `classifyClaudeFailure`: the provider
+ * status the transcript records, in `providerRule`: the provider
  * declined the turn, whatever the session held.)
  */
 const CLAUDE_FAILURE_KINDS = new Map<string, FailureClassification>([
@@ -438,29 +314,6 @@ const CLAUDE_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["claude-collection-error", { class: "unclassified", rule: "claude.collection" }]
 ]);
 
-/**
- * ZCode reports why a turn failed in its `turn.failed` event, whose error
- * carries the model layer's code and the attribution's reason (read from
- * the fork's contracts at 0.17.1: `ModelErrorCode`, `ModelFailureReason`).
- * The engine records both under `diagnostics.zcode.turn_error`. ZCode has
- * already spent its own request retries before a turn fails on any of
- * these, so a rate limit or overload here outlasted them.
- */
-const ZCODE_AVAILABILITY_REASONS = new Map<string, string>([
-  ["rate_limited", "zcode.rate-limit"],
-  ["provider_overloaded", "zcode.overloaded"],
-  ["server_error", "zcode.provider-internal-error"],
-  ["network_error", "zcode.provider-unreachable"],
-  ["auth_failed", "zcode.authentication-failure"],
-  ["provider_not_configured", "zcode.provider-not-configured"]
-]);
-const ZCODE_AVAILABILITY_CODES = new Map<string, string>([
-  ["model_rate_limited", "zcode.rate-limit"],
-  ["model_request_auth_missing", "zcode.authentication-failure"],
-  ["provider_not_configured", "zcode.provider-not-configured"],
-  ["insufficient_quota", "zcode.quota"]
-]);
-
 /** Whether zcode refused a run because it lists no such provider, or no such model for it. */
 export function isZCodeUnlistedRefusal(message: string): boolean {
   return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
@@ -473,38 +326,17 @@ export function isZCodeUnlistedRefusal(message: string): boolean {
  * listing failure's HTTP status or transport reason says whether the
  * provider itself was unavailable or refused credentials.
  */
-function zcodeListingFailureRule(message: string, diagnostics: JsonObject | undefined): string | undefined {
-  if (!isZCodeUnlistedRefusal(message)) return undefined;
+function zcodeListingFailureRule(diagnostics: JsonObject | undefined): string | undefined {
   const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
   if (typeof reason !== "string") return undefined;
   const http = /^HTTP (\d{3})\b/.exec(reason);
   if (http !== null) {
-    const status = Number(http[1]);
-    if (status === 401) return "zcode.authentication-failure";
-    if (status === 429) return "zcode.rate-limit";
-    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
-    return undefined;
+    return availabilityRule("zcode", providerCause(Number(http[1]), [], []));
   }
   if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
     return "zcode.provider-unreachable";
   }
   return undefined;
-}
-
-/**
- * Whether zcode reported a missing or rejected credential: in its
- * `turn.failed`, or, for a run it refused as unlisted, in the 401 that
- * failed the provider's own listing.
- */
-function isZCodeCredentialFailure(message: string, diagnostics: JsonObject | undefined): boolean {
-  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
-    return true;
-  }
-  const turnError = objectField(diagnostics?.zcode, "turn_error");
-  const reason = objectField(turnError, "reason");
-  const code = objectField(turnError, "code");
-  return (typeof reason === "string" && ZCODE_AVAILABILITY_REASONS.get(reason) === "zcode.authentication-failure") ||
-    (typeof code === "string" && ZCODE_AVAILABILITY_CODES.get(code) === "zcode.authentication-failure");
 }
 
 const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
@@ -519,21 +351,6 @@ const ZCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
   ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
-
-function classifyZCodeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
-  if (kind === "zcode-run-error") {
-    const turnError = objectField(diagnostics?.zcode, "turn_error");
-    const reason = objectField(turnError, "reason");
-    const code = objectField(turnError, "code");
-    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : undefined) ??
-      (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : undefined) ??
-      zcodeListingFailureRule(message, diagnostics);
-    if (rule !== undefined) {
-      return { class: "availability", rule };
-    }
-  }
-  return ZCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
-}
 
 // The opencode runner's failure kinds: a run that exited in error, and the
 // harness's own bounds ending the subprocess.
@@ -555,18 +372,18 @@ const OPENCODE_FAILURE_KINDS = new Map<string, FailureClassification>([
  * opencode has already spent its own request retries on a rate limit, an
  * internal error or a lost connection before the run fails on it.
  */
-const OPENCODE_AVAILABILITY_TYPES = new Map<string, string>([
-  ["provider.quota", "opencode.usage-limit"],
-  ["provider.chatgpt-limit", "opencode.usage-limit"],
-  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
-  ["provider.go-limit", "opencode.usage-limit"],
-  ["provider.go-active", "opencode.usage-limit"],
-  ["provider.free-limit", "opencode.usage-limit"],
-  ["provider.budget-limit", "opencode.usage-limit"],
-  ["provider.model-budget-limit", "opencode.usage-limit"],
-  ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"],
-  ["provider.transport", "opencode.provider-unreachable"]
+const OPENCODE_AVAILABILITY_TYPES = new Map<string, ProviderCause>([
+  ["provider.quota", "usage-limit"],
+  ["provider.chatgpt-limit", "usage-limit"],
+  ["provider.chatgpt-workspace-limit", "usage-limit"],
+  ["provider.go-limit", "usage-limit"],
+  ["provider.go-active", "usage-limit"],
+  ["provider.free-limit", "usage-limit"],
+  ["provider.budget-limit", "usage-limit"],
+  ["provider.model-budget-limit", "usage-limit"],
+  ["provider.rate-limit", "rate-limit"],
+  ["provider.internal", "provider-internal-error"],
+  ["provider.transport", "provider-unreachable"]
 ]);
 
 /**
@@ -665,44 +482,118 @@ export function classifyAttemptFailure(evidence: AttemptFailureEvidence): Failur
   if (kind === SESSION_LOST_KIND) {
     return { class: "unclassified", rule: "session.lost" };
   }
+  if (evidence.engine === "codex") return classifyCodex(evidence);
+  const rule = providerRule(evidence);
+  if (rule !== undefined) return { class: "availability", rule };
+  const unknown: FailureClassification = { class: "unclassified", rule: null };
   switch (evidence.engine) {
-    case "codex":
-      return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
-    case "opencode": {
-      const rule = openCodeProviderRule(evidence);
-      if (rule !== undefined) return { class: "availability", rule };
-      return OPENCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
-    }
-    case "agy":
-      return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
-    case "zcode":
-      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
+      return kind === "claude-worker-diagnostic"
+        ? { class: "unclassified", rule: claudeApiErrorOf(evidence.diagnostics) ? "claude.api-refusal" : "claude.client-diagnostic" }
+        : CLAUDE_FAILURE_KINDS.get(kind) ?? unknown;
+    case "opencode": return OPENCODE_FAILURE_KINDS.get(kind) ?? unknown;
+    case "agy": return AGY_FAILURE_KINDS.get(kind) ?? unknown;
+    case "zcode": return ZCODE_FAILURE_KINDS.get(kind) ?? unknown;
   }
 }
 
-/** The rule for a run the provider refused or failed, from the condition's name and its HTTP status. */
-function openCodeProviderRule(evidence: AttemptFailureEvidence): string | undefined {
-  if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return undefined;
-  const type = objectField(evidence.diagnostics?.opencode, "error_type");
-  const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : undefined;
-  if (named !== undefined) return named;
-  const status = openCodeHttpStatus(evidence);
-  // `provider.auth` covers a missing credential, which has no status, and a
-  // 403, which can refuse the one request rather than the credential.
-  if (status === 401 || (status === undefined && type === "provider.auth")) return "opencode.authentication-failure";
-  if (status === 402) return "opencode.usage-limit";
-  if (status === 429) return "opencode.rate-limit";
-  if (isServerErrorStatus(status)) return "opencode.provider-internal-error";
-  return undefined;
+/** Keep the rule names consumers of existing records use. */
+function availabilityRule(engine: EngineName, cause: ProviderCause | undefined): string | undefined {
+  if (!cause || cause === "request") return undefined;
+  if (cause === "usage-limit" && engine === "agy") return "agy.quota-reached";
+  if (cause === "usage-limit" && engine === "zcode") return "zcode.quota";
+  if (cause === "overloaded" && engine === "codex") return "codex.server-overloaded";
+  return engine + "." + cause;
+}
+
+function classifyCodex(evidence: AttemptFailureEvidence): FailureClassification {
+  const kind = evidence.failure.kind;
+  const known = CODEX_ERROR_CLASSES.get(kind);
+  const { code, httpStatusCode, payload } = evidence.appServerDiagnostic ?? {};
+  if (known && kind !== "AppServerRetryPromiseBrokenError") return known;
+  const named = typeof code === "string" ? CODEX_AVAILABILITY_CODES.get(code) : undefined;
+  const fields = providerFields(payload);
+  const status = httpStatusCode ?? fields.status;
+  const codes = [code, ...fields.codes];
+  // A broken retry promise can quote the previous request in the harness
+  // summary. A failed request itself can carry its response in the message.
+  const summaryOnly = known && status == null && evidence.appServerDiagnostic?.message == null && payload == null;
+  const messages = summaryOnly ? [] : codexErrorMessages(evidence);
+  const cause = providerCause(status, codes, [...new Set([...messages, ...fields.words])], named);
+  const rule = availabilityRule("codex", cause);
+  if (rule) return { class: "availability", rule };
+  if (known) return known;
+  if (cause === "request" && (code === "other" || named || code === "responseTooManyFailedAttempts")) {
+    return { class: "unclassified", rule: "codex.provider-request-rejected" };
+  }
+  if (code === "other" && status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
+  return { class: "unclassified", rule: null };
+}
+
+/** The provider fields recorded separately from opencode's and ZCode's messages. */
+function reportedCause(error: unknown, names: unknown[], messages: string[], named?: ProviderCause) {
+  const status = objectField(error, "http_status");
+  const codes = objectField(error, "provider_codes");
+  return providerCause(typeof status === "number" ? status : null,
+    [...names, ...(Array.isArray(codes) ? codes : [])], messages, named, objectField(error, "provider_wording"));
+}
+
+/** Read provider fields only on failed requests. Harness errors can carry unrelated stderr. */
+function providerRule(evidence: AttemptFailureEvidence): string | undefined {
+  const { engine, diagnostics, failure: { kind, message } } = evidence;
+  const rule = (cause: ProviderCause | undefined) => availabilityRule(engine, cause);
+  switch (engine) {
+    case "claude": {
+      if (kind !== "claude-worker-diagnostic" && kind !== "engine-error") return undefined;
+      const api = claudeApiErrorOf(diagnostics);
+      const status = api?.status;
+      // Claude Code labels every 403 authentication_failed, including permission refusals.
+      // Its server_error without a status can also mean that nothing answered.
+      const code = api?.code;
+      const generic = code === "server_error" || (status != null && code === "authentication_failed");
+      const cause = providerCause(status, [api?.type, generic ? null : code], [message]);
+      if (cause === "provider-internal-error" && status === 503) return "claude.service-unavailable";
+      if (cause === "provider-internal-error" && status === 529) return "claude.overloaded";
+      if (!cause && status == null && code === "server_error" && claudeConnectionFault(message)) return "claude.provider-unreachable";
+      return rule(cause);
+    }
+    case "opencode": {
+      if (!OPENCODE_CONDITION_KINDS.has(kind) && kind !== "engine-error") return undefined;
+      if (isOpenCodeToolFailure(evidence) || isProviderEffortRejection(evidence)) return undefined;
+      const error = diagnostics?.opencode;
+      const type = objectField(error, "error_type");
+      const status = objectField(error, "http_status");
+      const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : undefined;
+      const retry = kind === "opencode-retry-promise-broken";
+      const account = message.replace(/^opencode (?:run failed|was silent for \d+ms after a promised retry|promised \d+ retries in a row without progress): /, "");
+      const cause = reportedCause(error, [type], [account], named);
+      if (cause === "authentication-failure" || (!cause && status == null && type === "provider.auth")) return "opencode.authentication-failure";
+      return retry ? undefined : rule(cause);
+    }
+    case "zcode": {
+      if ((kind !== "zcode-run-error" && kind !== "engine-error") || isProviderEffortRejection(evidence)) return undefined;
+      if (isZCodeUnlistedRefusal(message)) return zcodeListingFailureRule(diagnostics);
+      const error = objectField(diagnostics?.zcode, "turn_error");
+      const names = ["reason", "code", "type"].map((key) => objectField(error, key));
+      if (names.includes("provider_not_configured")) return "zcode.provider-not-configured";
+      const text = objectField(error, "message");
+      return rule(reportedCause(error, names,
+        [message.replace(/^zcode run failed: /, ""), ...(typeof text === "string" ? [text] : [])]));
+    }
+    case "agy": {
+      const notice = agyNoticeFailureWords(message);
+      if (kind !== "agy-turn-error" && kind !== "engine-error") return undefined;
+      const words = notice ?? message;
+      const error = agyLoggedError(evidence) ?? agyReportedError(words);
+      return rule(agyNoticeCause(words, error));
+    }
+  }
 }
 
 /** The failures whose diagnostics carry the condition the provider reported. */
 const OPENCODE_CONDITION_KINDS = new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
-
-/** How providers and their client libraries speak of a credential that is missing or refused. */
-const CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\bauth\b|\baccess denied\b|\bforbidden\b/i;
 
 function isLeanOpenCodeCondition({ engine, lean, failure }: AttemptFailureEvidence): boolean {
   return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
@@ -719,77 +610,6 @@ export function failedToolOf(engine: EngineName, failure: { kind: string; messag
 }
 
 /**
- * Whether a lean opencode worker's failure reads as a missing or refused
- * credential: a 401, a 403 or 407, a 400 or a gateway's 500 that says so in
- * words, or no answer where the client library finds nothing to send. For an
- * ordinary worker those are weaker evidence, since its credential was sent.
- */
-function isLeanCredentialRefusal(evidence: AttemptFailureEvidence): boolean {
-  // The refusal of a variant quotes the provider, the model and the variant, whose names can hold a credential's words.
-  if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
-  const status = openCodeHttpStatus(evidence);
-  if (status === 401 || status === 403 || status === 407) return true;
-  // An account refused for its allowance or its rate is not refused for its credential.
-  const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });
-  if (condition === "opencode.usage-limit" || condition === "opencode.rate-limit") return false;
-  return objectField(evidence.diagnostics?.opencode, "error_type") === "provider.auth" || CREDENTIAL_WORDS.test(evidence.failure.message);
-}
-
-function openCodeHttpStatus(evidence: AttemptFailureEvidence): number | undefined {
-  if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return undefined;
-  const status = objectField(evidence.diagnostics?.opencode, "http_status");
-  return typeof status === "number" ? status : undefined;
-}
-
-/** The error codes in the provider's response to opencode, which its message can leave out. */
-function openCodeProviderCodes(evidence: AttemptFailureEvidence): unknown[] {
-  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : undefined;
-  return Array.isArray(codes) ? codes : [];
-}
-
-function classifyCodexFailure(
-  kind: string,
-  diagnostic: AttemptFailureEvidence["appServerDiagnostic"]
-): FailureClassification {
-  // The app-server's own code outranks the harness's error class: the
-  // class says how the failure reached us, the code says what the provider
-  // reported, and the provider's word is the classification's evidence.
-  const code = diagnostic?.code;
-  if (typeof code === "string") {
-    const rule = CODEX_STATUS_FORWARDING_CODES.has(code)
-      ? codexRuleForHttpStatus(diagnostic?.httpStatusCode)
-      : CODEX_AVAILABILITY_CODES.get(code);
-    if (rule !== undefined) {
-      return { class: "availability", rule };
-    }
-  }
-  // A catch-all provider envelope must not replace a more specific known
-  // failure, especially a schema rejection that settles before generation.
-  const knownFailure = CODEX_ERROR_CLASSES.get(kind);
-  if (knownFailure !== undefined) {
-    return knownFailure;
-  }
-  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
-    return { class: "availability", rule: "codex.provider-unreachable" };
-  }
-  if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
-    return { class: "unclassified", rule: "codex.provider-request-rejected" };
-  }
-  return { class: "unclassified", rule: null };
-}
-
-/** The message of the error a Codex notification carries, or undefined where the payload holds none. */
-function codexNotifiedMessage(payload: string | null | undefined): string | undefined {
-  if (payload == null) return undefined;
-  try {
-    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
-    return typeof message === "string" ? message : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * How Codex words a connection to its provider that failed or broke off, once
  * its own retries are spent. It names the condition only `other` by then
  * (driven on codex-cli 0.177.1). A reply the provider itself ended early
@@ -797,56 +617,9 @@ function codexNotifiedMessage(payload: string | null | undefined): string | unde
  */
 const CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
 
-function codexLostProvider(payload: string | null | undefined): boolean {
-  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
-}
-
-/**
- * Codex forwards a provider's invalid_request_error as `other`, with the
- * provider JSON in the notification's error.message. Read that typed cause,
- * not incidental words in the diagnostic or the catch-all `other` alone.
- */
-function codexProviderRejectedRequest(payload: string | null | undefined): boolean {
-  const message = codexNotifiedMessage(payload);
-  if (message === undefined) {
-    return false;
-  }
-  try {
-    const provider: unknown = JSON.parse(message);
-    return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
-  } catch {
-    // Non-JSON diagnostics are outside this rule; retain their unknown status.
-    return false;
-  }
-}
-
 function objectField(value: unknown, key: string): unknown {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)[key] : undefined;
-}
-
-function classifyClaudeFailure({ kind, message }: AttemptFailureEvidence["failure"], diagnostics: JsonObject | undefined): FailureClassification {
-  if (kind === "claude-worker-diagnostic") {
-    const apiError = claudeApiErrorOf(diagnostics);
-    if (apiError !== null) {
-      const byStatus = apiError.status === null ? undefined : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
-      const byCode = apiError.code === null ? undefined : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message)
-        ? "claude.provider-unreachable" : undefined;
-      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message)
-        ? "claude.provider-internal-error" : undefined;
-      const rule = byStatus ?? byCode ?? unreachable ?? serverError;
-      if (rule !== undefined) {
-        return { class: "availability", rule };
-      }
-      // The API answered with a status the table does not read as
-      // availability (a 400 for a bad model name, say): recognised as a
-      // client-side refusal, judged neither class.
-      return { class: "unclassified", rule: "claude.api-refusal" };
-    }
-    return { class: "unclassified", rule: "claude.client-diagnostic" };
-  }
-  return CLAUDE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
 }
 
 /** The `{ status, code }` the Claude engine records under `diagnostics.apiError`, when the transcript carried one. */

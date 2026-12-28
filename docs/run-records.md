@@ -1215,9 +1215,14 @@ The fields present throughout a record's lifetime are:
     `unusable` where the session could not be read before the turn, so that
     the turn's part of it is unknown), and on a failure
     the provider's `http_status`, opencode 2's `error_type` (such
-    as `provider.quota`) and `provider_codes`, the names the provider's own
-    response gives the error (such as `invalid_api_key`), where the error
-    carried them. `subagent_sessions`
+    as `provider.quota`) and `provider_codes`, the names opencode or the provider
+    gives the error (such as `ProviderAuthError` or Google's `API_KEY_INVALID`
+    detail reason). A labelled request fault such as `Error: Bad Request`
+    is stored as `bad_request`. Cloudflare's authentication error 10000 in a
+    failed response is stored as `authentication_error`. Where a separate
+    response body contains a recognised message, `provider_wording` records
+    the match (`credential`, `google-key` or `quota`) without copying the body
+    into the diagnostics. `subagent_sessions`
     says whether the attempt's usage takes in the sessions of the worker's
     subagents: `{ status: "counted", sessions }`, with how many there were;
     `{ status: "incomplete", sessions, unread }` where the spend of some could
@@ -1234,12 +1239,13 @@ The fields present throughout a record's lifetime are:
     attempt stopped in any of these ways, or for a broken retry promise; what
     it had not told by then is disclosed as above. One stopped for a broken
     [retry promise](workflow-scripts.md#retry-promises) has no
-    `session_export`; its `http_status`, `error_type` and `provider_codes` are those of the
+    `session_export`; its `http_status`, `error_type`, `provider_codes` and `provider_wording` are those of the
     error opencode was retrying on.
     A zcode attempt supplies `diagnostics.zcode`: the run's `outcome`
     (`finished`, `failed` or `cancelled`, `null` without a closing result),
     its `error` where it gave one, `turn_error` (the `turn.failed` event's
-    `code`, `type`, `message` and attribution `reason` and `source`, or
+    `code`, `type`, `message`, attribution `reason` and `source`, and where
+    supplied `http_status`, additional `provider_codes` and `provider_wording` as above, or
     `null`), `session_id`, `exit_code`, `signal`, the tail of `stderr`
     where there was any, `listing_failure` (the `provider` and zcode's
     `reason`, such as `HTTP 401`) where zcode called the run's provider or
@@ -1331,19 +1337,11 @@ The fields present throughout a record's lifetime are:
   diagnostic and add a recovery step to `failure.message`, which for a
   refused credential names any
   [declared in the machine configuration](configuration.md#when-a-declared-key-is-refused)
-  first. An explicit
-  provider HTTP 401 is always `authentication-failure`, and a 400, 403, 407 or
-  422 is one where the provider's words or error code say that the credential
-  itself is refused, as in `Invalid API key`. Where the engine gives no status,
-  a refusal stated anywhere in its own words is one too, as in `zcode run
-  failed: HTTP 401: Unauthorized` or `OpenAI API key is missing`. A credential that lacks a
-  permission, and a refusal that quotes such words from the prompt, are not.
-  Codex hands on a 400's body, JSON or plain text, without its status, and it
-  is read the same way. An authentication failure is still one when the
-  retry-promise bound of Codex or opencode wraps that diagnostic. For a lean
-  opencode worker, whose credential may have been withheld, an HTTP 403 or 407
-  is one too, and so is any other refusal that speaks of a credential, save an
-  exhausted allowance or a rate limit. Every other failure of a lean opencode run,
+  first. An HTTP 401 or a recognised credential code identifies an
+  authentication failure even when the retry-promise bound of Codex or
+  opencode wraps it. Where the cause is unclear, Ensemble recognises a few
+  engine messages such as `OpenAI API key is missing`. A bare 403 leaves
+  the cause open even on a lean worker. Every other failure of a lean opencode run,
   its deadline included, keeps its kind and rule and ends with the advice to
   drop `lean`, save a failed tool, a refused variant and a whitespace stream. `rule` names
   the classifier rule that matched (see
@@ -1465,6 +1463,20 @@ Only the `availability` rules advance a fallback chain, and only while a later
 entry remains. A rule marked *settles* ends its call at once, with no retry
 on the same target.
 
+Across engines, provider codes for credentials, quota, rate limits,
+overload and connection loss give the corresponding availability rule.
+A generic transport or server label can carry a more specific HTTP
+response. Ensemble reads statuses and codes from the response, its nested
+`error` and entries in an `errors` list. A three-digit status counts
+equally as text or a number. For a plain-text response, Ensemble checks
+the wording after the HTTP prefix. OAuth `invalid_client` and `invalid_grant` identify a
+credential refusal. System codes such as `ENOTFOUND` and `EPIPE` identify
+an unreachable provider.
+HTTP 408 and 5xx give `<engine>.provider-internal-error` unless a more
+specific code or rule below applies. A named request fault such as
+`context_length_exceeded` keeps the call on the same target. The table
+also lists engine-specific sources of these rules.
+
 | Rule | Class | Meaning |
 |---|---|---|
 | `output` | `output` | Empty output, unparseable JSON, an answer that fails its schema, or a stream that exceeded the [whitespace bound](workflow-scripts.md#whitespace-streams). `ClaudeHeldWhitespaceStreamError` *settles* because the worker had to stop |
@@ -1476,8 +1488,9 @@ on the same target.
 | `session.lost` | `unclassified` | A held session's worker is gone; *settles* |
 | `engine-shutdown` | `unclassified` | A local engine or session close ended the attempt |
 | `run-settlement` | `unclassified` | The run ended under the worker; such an attempt's `chain_decision` is `null` |
-| `codex.usage-limit` | `availability` | Codex reported `usageLimitExceeded` |
-| `codex.rate-limit` | `availability` | Codex reported `rateLimitExceeded`, or `responseTooManyFailedAttempts` with a last status of 429 |
+| `<engine>.usage-limit` | `availability` | HTTP 402 or exhausted quota, including Codex's `usageLimitExceeded`. ZCode uses `zcode.quota` and agy uses `agy.quota-reached` |
+| `<engine>.rate-limit` | `availability` | HTTP 429 or a rate-limit code, including Codex's `rateLimitExceeded`, unless the engine identifies exhausted quota |
+| `<engine>.overloaded` | `availability` | A provider overload code. Codex uses `codex.server-overloaded` |
 | `codex.server-overloaded` | `availability` | Codex reported `serverOverloaded` |
 | `codex.provider-unreachable` | `availability` | Codex reported `httpConnectionFailed` or `responseStreamConnectionFailed`, or, once its own retries were spent, a request it could not send or a reply whose connection broke off (`other`, worded `stream disconnected before completion: …`) |
 | `codex.provider-internal-error` | `availability` | Codex reported `internalServerError`, or `responseTooManyFailedAttempts` with a last status in the 5xx range |
@@ -1512,7 +1525,7 @@ on the same target.
 | `claude.transcript` | `unclassified` | The session's transcript could not be found or read |
 | `claude.collection` | `unclassified` | The session settled, but its transcript holds no completed turn or final text to collect |
 | `opencode.worker-lost` | `availability` | A signal ended the worker's process before its turn completed or reported a failure, or its private opencode 2 server died or never became ready (kind `opencode-worker-lost`). The message says which, and the attempt keeps the text the worker had written |
-| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. A condition opencode 2 names in this row or the two below decides the rule before the HTTP status does |
+| `opencode.usage-limit` | `availability` | The provider reported HTTP 402, or opencode 2 named an exhausted quota, plan limit or budget: `provider.quota`, `provider.go-active`, or the `provider.` types `chatgpt-limit`, `chatgpt-workspace-limit`, `go-limit`, `free-limit`, `budget-limit` and `model-budget-limit`. An explicit quota or rate limit settles an ambiguous status such as HTTP 403. Generic server and transport labels yield to a more specific provider response |
 | `opencode.rate-limit` | `availability` | The provider reported HTTP 429, or opencode 2 named `provider.rate-limit`, after its own retries |
 | `opencode.provider-internal-error` | `availability` | The provider reported HTTP 5xx, or opencode 2 named `provider.internal`, after its own retries |
 | `opencode.provider-unreachable` | `availability` | opencode 2 lost its connection to the provider (`provider.transport`), after its own retries |
@@ -1535,10 +1548,10 @@ on the same target.
 | `opencode.deadline` | `unclassified` | The call's `timeoutMs` ended the run |
 | `agy.substrate-refused` | `availability` | `agy acp` would not start or initialise, was not signed in, opened no session, or did not answer while a strip was prepared, so no prompt was sent |
 | `agy.sign-in-required` | `availability` | agy refused a prompt for want of a sign-in. Where its log shows that the provider was out of reach, or answered with an error, when agy tried to renew the one it has, the rule is `agy.provider-unreachable`, before the prompt and at it |
-| `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`). A notice that only quotes such words, or whose error's name puts the fault on the request, such as `INVALID_ARGUMENT`, is not one |
+| `agy.quota-reached` | `availability` | agy ended the turn in its own notice that the account's quota or prepaid balance is used up (kind `agy-quota-reached`). A specific request fault takes precedence over the wording of the notice |
 | `agy.rate-limit` | `availability` | agy ended the turn in its own notice, and its log or notice gives the provider's status as 429, past agy's own retries (kind `agy-rate-limited`). A notice that says a quota is used up is `agy.quota-reached` |
-| `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded, past its own retries (kind `agy-overloaded`): by the status 503 under the exact name `UNAVAILABLE`, in the log agy's server keeps or in the notice, or — where no provider error was parsed — in agy's own words that the servers are experiencing high traffic. The provider's own message is not read for it, so a 503 under another name (such as `SERVICE UNAVAILABLE`), a quoted `UNAVAILABLE (code 503)`, or another 5xx whose message says "overloaded", is never `agy.overloaded`. One whose words refuse a credential is `agy.authentication-failure` |
-| `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx or 408 that is not `agy.overloaded`, or of a provider that timed out, past its own retries (kind `agy-provider-error`). Ensemble reads the status, and the name of the error, from the log agy's server keeps, since the notice can leave them out, as it does for a model gateway's JSON error, and otherwise from the notice. Only where neither gives a status do the notice's words count: agy's own for a timeout, or the standard words of a 5xx (such as `Internal server error` or `Bad Gateway`). One whose error has a name that puts the fault on the request, such as `INVALID_ARGUMENT`, or `invalid_request_error` in a response agy passes on whole, is `agy.turn-error`; its words are not read for that. One whose words refuse a credential is `agy.authentication-failure` |
+| `agy.overloaded` | `availability` | agy ended the turn in its own notice that the provider is overloaded, past its own retries (kind `agy-overloaded`): by the status 503 under the exact name `UNAVAILABLE`, in the log agy's server keeps or in the notice, or — where no provider error was parsed — in agy's own words that the servers are experiencing high traffic. The provider's own message is not read for it, so a 503 under another name (such as `SERVICE UNAVAILABLE`), a quoted `UNAVAILABLE (code 503)`, or another 5xx whose message says "overloaded", is never `agy.overloaded`. One with a credential refusal code is `agy.authentication-failure` |
+| `agy.provider-internal-error` | `availability` | agy ended the turn in its own notice of a provider's 5xx or 408 that is not `agy.overloaded`, or of a provider that timed out, past its own retries (kind `agy-provider-error`). Ensemble reads the status, and the name of the error, from the log agy's server keeps, since the notice can leave them out, as it does for a model gateway's JSON error, and otherwise from the notice. Only where neither gives a status do the notice's words count: agy's own for a timeout, or the standard words of a 5xx (such as `Internal server error` or `Bad Gateway`). One whose error has a name that puts the fault on the request, such as `INVALID_ARGUMENT`, or `invalid_request_error` in a response agy passes on whole, is `agy.turn-error`; its words are not read for that. One with a credential refusal code is `agy.authentication-failure` |
 | `agy.provider-unreachable` | `availability` | agy ended the turn in its own notice of a connection to its provider that failed past its own retries, or could not fetch its model list and so had no model to run on, or left the model the call names out of its list for about a minute though its earlier lists in the run show that list to be short, or could not renew an expired sign-in because the provider was out of reach or answered with an error, as its log shows. The list can fail for a provider that cannot be reached or one that answers with an error: agy does not say which. The kind is `agy-provider-unreachable`, or `AgyProviderUnreachableError` where agy opened no session for want of the renewed sign-in, or the call names a model its list leaves out, or there was no list and the call names a model or an effort, which is *pre-spawn* |
 | `agy.turn-error` | `unclassified` | agy ended the turn in any other notice of its own in place of an answer (kind `agy-turn-error`), unless its words show a failure the runtime knows on every engine, such as a refused sign-in. The failure's message ends with the status and name agy's log gives the provider's error, where the notice leaves them out, as it does under every rule read from a notice. A 401 in agy's log or notice, or a 400, 403, 407 or 422 whose words or name refuse the credential itself, is `agy.authentication-failure`; words that only speak of a credential or quote a refusal are not read as a refusal under any status or with none |
 | `agy.invalid-prompt-reply` | `output` | agy returned a malformed prompt result |

@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { unestablishedStopDiagnostics, type CommandContainment, type CommandStop } from "./contained-command.js";
 import { compactionNotMade } from "./compaction.js";
-import { providerErrorCodes } from "./credential-refusal.js";
+import { providerDiagnostics } from "./provider-error.js";
 import { launchEnvironmentReader } from "./engine-environment.js";
 import { isOpenCodeVariantRefusal, LEAN_OPENCODE_ADVICE } from "./failure-classification.js";
 import {
@@ -1999,21 +1999,13 @@ function openCodeFailureMessage(run: OpenCodeRunResult, events: unknown[], messa
 
 interface OpenCodeReportedFailure {
   message: string;
-  /** The provider's HTTP status. */
-  status?: number;
   /** opencode 2's name for the condition, such as `provider.quota`. */
   type?: string;
-  /** The names the provider's own response gives the error, such as `invalid_api_key`, which its message need not repeat. */
-  providerCodes?: string[];
+  provider?: ReturnType<typeof providerDiagnostics>;
 }
 
-/** What an attempt records of the condition a failure names, which decides how it is classed. */
-function conditionDiagnostics({ status, type, providerCodes }: OpenCodeReportedFailure): { http_status?: number; error_type?: string; provider_codes?: string[] } {
-  return {
-    ...(status === undefined ? {} : { http_status: status }),
-    ...(type === undefined ? {} : { error_type: type }),
-    ...(providerCodes === undefined ? {} : { provider_codes: providerCodes })
-  };
+function conditionDiagnostics({ provider, type }: OpenCodeReportedFailure) {
+  return { ...provider, ...(type === undefined ? {} : { error_type: type }) };
 }
 
 /** A `retry` event carries the error opencode is about to try again after, which the run may recover from. */
@@ -2119,25 +2111,16 @@ function carriedError(event: unknown): OpenCodeReportedFailure | null {
     return { message: error };
   }
   if (isRecord(error)) {
-    const data = error.data;
-    if (isRecord(data) && typeof data.message === "string") {
-      const providerCodes = error.name === "APIError" ? providerErrorCodes(data.responseBody) : [];
-      return {
-        message: data.message,
-        ...(error.name === "APIError" && typeof data.statusCode === "number" ? { status: data.statusCode } : {}),
-        ...(providerCodes.length === 0 ? {} : { providerCodes })
-      };
-    }
-    if (typeof error.message === "string") {
-      return {
-        message: error.message,
-        ...(typeof error.status === "number" ? { status: error.status } : {}),
-        ...(typeof error.type === "string" ? { type: error.type } : {})
-      };
-    }
-    if (typeof error.name === "string") {
-      return { message: error.name };
-    }
+    const data = isRecord(error.data) ? error.data : undefined;
+    const type = typeof error.type === "string" ? error.type : data?.type;
+    const provider = providerDiagnostics(error, [type], data);
+    const message = [data?.message, error.message, error.name, type].find((text) => typeof text === "string");
+    if (message === undefined && Object.keys(provider).length === 0) return null;
+    return {
+      message: message ?? "no diagnostic reported",
+      provider,
+      ...(typeof type === "string" ? { type } : {})
+    };
   }
   return null;
 }

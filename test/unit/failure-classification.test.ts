@@ -376,26 +376,210 @@ function refusalOf(engine: "codex" | "claude" | "opencode" | "agy", status: numb
   });
 }
 
-test("a provider that says the credential itself is refused is believed on 400, 403, 407 and 422 alone", () => {
-  for (const engine of ["codex", "claude", "opencode", "agy"] as const) {
-    for (const said of [
-      "Invalid API key", "API key not valid. Please pass a valid API key.", "Incorrect API key provided: x. Find yours online.", "Your access token has expired",
-      "OAuth token has been revoked", "The API key is disabled", "Missing API key", "No API key provided", "Missing API key in request headers", "Invalid token", "invalid_token",
-      "authentication_error: no", "Unauthorized: invalid bearer token", "OpenAIException - Incorrect API key provided: x", "Invalid authentication credentials",
-      "Request denied. Your API key is invalid.", JSON.stringify({ type: "error", error: { type: "authentication_error", message: "no" } }),
-      JSON.stringify({ error: { message: "invalid x-api-key" } }), JSON.stringify({ code: "invalid_token", message: "denied" })
+test("Codex forwards the status and body of a failed stream even without a separate HTTP field", () => {
+  for (const [message, rule] of [
+    ["HTTP 401", "codex.authentication-failure"],
+    ["unexpected status 429 Too Many Requests", "codex.rate-limit"],
+    ["unexpected status 502 Bad Gateway", "codex.provider-internal-error"],
+    ['unexpected status 403 Forbidden: {"error":{"code":"invalid_api_key"}}', "codex.authentication-failure"],
+    ['unexpected status 500: {"error":{"type":"Bad Request"}}', "codex.provider-request-rejected"],
+    ['unexpected HTTP status 429: {"error":{"code":"insufficient_quota"}}', "codex.usage-limit"]
+  ]) {
+    for (const code of ["other", "httpConnectionFailed", "responseStreamConnectionFailed", "internalServerError"]) {
+      for (const prefix of ["", "stream error: "]) {
+        const text = prefix + message;
+        const error = appServerErrorFromPayload("turn notification", {
+          code, message: text, data: { error: { message: text, codexErrorInfo: code } }
+        });
+        const input = evidence({
+          engine: "codex", failure: { kind: error.name, message: error.message }, appServerDiagnostic: appServerDiagnosticOf(error)
+        });
+        const messageOnly = evidence({
+          engine: "codex", failure: { kind: error.name, message: text }, appServerDiagnostic: { code }
+        });
+        for (const attempt of [input, messageOnly]) {
+          const failure = diagnoseAttemptFailure(attempt);
+          assert.equal(classifyAttemptFailure({ ...attempt, failure }).rule, rule, code + text);
+          if (rule === "codex.authentication-failure") assert.match(failure.message, /codex login/);
+        }
+      }
+    }
+  }
+});
+
+test("a specific response inside an opencode transport or server error decides the fallback", () => {
+  for (const type of ["provider.internal", "provider.transport"]) {
+    for (const [code, expected] of [
+      ["context_length_exceeded", "opencode.run-error"], ["invalid_api_key", "opencode.authentication-failure"],
+      ["insufficient_quota", "opencode.usage-limit"], ["rate_limit_exceeded", "opencode.rate-limit"],
+      ["ENOTFOUND", "opencode.provider-unreachable"]
     ]) {
-      for (const status of [400, 403, 407, 422]) {
-        const input = refusalOf(engine, status, said);
+      const body = JSON.stringify({ error: { code, message: "Denied" } });
+      const input = { ...unstatusedFailure("opencode", body), diagnostics: { opencode: { error_type: type } } };
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(classifyAttemptFailure({ ...input, failure }).rule, expected, type + body);
+      if (code === "invalid_api_key") assert.match(failure.message, /opencode auth login/);
+    }
+  }
+});
+
+test("all provider connection codes advance the chain, including those Claude prints in parentheses", () => {
+  for (const code of ["ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "ENETDOWN", "EHOSTUNREACH", "ECONNABORTED",
+    "EPIPE", "ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"]) {
+    for (const engine of ENGINES) {
+      const input = unstatusedFailure(engine, JSON.stringify({ error: { code, message: "Denied" } }));
+      assert.deepEqual(classifyAttemptFailure(input), { class: "availability", rule: engine + ".provider-unreachable" }, engine + code);
+    }
+    const claude = unstatusedFailure("claude", `API Error: Connection failed (${code})`);
+    assert.equal(classifyAttemptFailure({ ...claude, diagnostics: { apiError: { code: "server_error" } } }).rule, "claude.provider-unreachable");
+  }
+});
+
+test("OAuth refusals and provider error lists retain the sign-in remedy on each engine", () => {
+  for (const engine of ENGINES) {
+    for (const body of [
+      { error: "invalid_client", error_description: "Denied" },
+      { error: "invalid_grant", error_description: "Denied" },
+      { error: { code: "invalid_grant", message: "Denied" } },
+      { success: false, errors: [{ code: 10000, message: "Authentication error" }] },
+      { errors: [null, { message: "Authentication error" }] },
+      { errors: ["Invalid API key"] },
+      { error: { errors: [{ code: "invalid_grant" }] } },
+      [{ message: "Denied" }, { error: { code: "invalid_client" } }]
+    ]) {
+      for (const prefix of ["", "HTTP 400: "]) {
+        const input = unstatusedFailure(engine, prefix + JSON.stringify(body));
         const failure = diagnoseAttemptFailure(input);
-        assert.equal(failure.kind, "authentication-failure", `${engine} ${status} ${said}`);
-        assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
-        assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
+        assert.equal(failure.kind, "authentication-failure", engine + input.failure.message);
+        assert.match(failure.message, /login|sign in|Configure the provider's credentials/);
+        assert.equal(classifyAttemptFailure({ ...input, failure }).rule, engine + ".authentication-failure");
       }
-      for (const status of [404, 429, 503]) {
-        // agy can end a turn for a refused credential under a server error's status.
-        assert.equal(diagnoseAttemptFailure(refusalOf(engine, status, said)).kind === "authentication-failure", engine === "agy" && status === 503, `${engine} ${status} ${said}`);
+    }
+    for (const body of [
+      { error: "invalid_scope" }, { error: "temporarily_unavailable" },
+      { errors: [{ input: { code: "invalid_grant", message: "Authentication error" } }] },
+      { error: { input: { errors: ["Invalid API key"] } } }
+    ]) {
+      const input = unstatusedFailure(engine, "HTTP 400: " + JSON.stringify(body));
+      assert.deepEqual(diagnoseAttemptFailure(input), input.failure);
+    }
+    const outage = unstatusedFailure(engine, 'HTTP 503: {"errors":[{"message":"Authentication error"}]}');
+    assert.deepEqual(diagnoseAttemptFailure(outage), outage.failure);
+  }
+});
+
+test("Google's error detail identifies a rejected key independently of the language of the message", () => {
+  for (const engine of ENGINES) {
+    const input = (details: unknown[]) => unstatusedFailure(engine, JSON.stringify({
+      error: { code: 400, status: "INVALID_ARGUMENT", message: "Requête refusée", details }
+    }));
+    const reason = { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID" };
+    const failure = diagnoseAttemptFailure(input([null, { locale: "fr" }, reason]));
+    assert.equal(failure.kind, "authentication-failure", engine);
+    for (const unrelated of [{ input: reason }, { metadata: reason }, { reason: "API_KEY_SERVICE_BLOCKED" }]) {
+      const other = input([unrelated]);
+      assert.deepEqual(diagnoseAttemptFailure(other), other.failure, engine);
+    }
+  }
+});
+
+test("outer and inner provider fields both count, including in lists", () => {
+  for (const engine of ENGINES) {
+    for (const [code, rule] of [
+      ["invalid_api_key", "authentication-failure"], ["insufficient_quota", "quota"],
+      ["ENOTFOUND", "provider-unreachable"], ["rate_limit_error", "rate-limit"]
+    ] as const) {
+      for (const body of [
+        { code, error: { message: "Denied" } },
+        { type: code, error: { message: "Denied" } },
+        { status: code, error: { message: "Denied" } },
+        { reason: code, error: { message: "Denied" } },
+        { details: [{ reason: code }], error: { message: "Denied" } },
+        { errors: [{ code, error: { message: "Denied" } }] },
+        { error: { errors: [{ code }] }, errors: [{ message: "Denied" }] },
+        { message: "Denied", error: { code } }
+      ]) {
+        const input = unstatusedFailure(engine, JSON.stringify(body));
+        const failure = diagnoseAttemptFailure(input);
+        const result = classifyAttemptFailure({ ...input, failure });
+        assert.equal(result.class, "availability", engine + input.failure.message);
+        if (rule === "quota") assert.match(result.rule ?? "", /quota|usage-limit/);
+        else assert.equal(result.rule, engine + "." + rule);
+        if (rule === "authentication-failure") assert.match(failure.message, /login|sign in|Configure the provider's credentials/);
       }
+    }
+  }
+});
+
+test("Codex reads a provider error list alongside the turn message", () => {
+  for (const [body, rule] of [
+    [{ errors: ["Invalid API key"] }, "codex.authentication-failure"],
+    [{ errors: [{ message: "Individual quota reached" }] }, "codex.usage-limit"],
+    [{ input: { message: "Invalid API key" } }, null]
+  ] as const) {
+    const payload = JSON.stringify({ error: { message: "Denied", ...body } });
+    const input = { ...unstatusedFailure("codex", "Denied"), appServerDiagnostic: { code: "other", payload } };
+    assert.equal(classifyAttemptFailure(input).rule, rule);
+  }
+});
+
+test("a named limit or overload decides when a status alone leaves the cause open", () => {
+  for (const status of [400, 403, 407, 422]) {
+    for (const [code, rule] of [
+      ["usageLimitExceeded", "codex.usage-limit"], ["rateLimitExceeded", "codex.rate-limit"], ["serverOverloaded", "codex.server-overloaded"]
+    ] as const) {
+      const input = { ...unstatusedFailure("codex", "Denied"), appServerDiagnostic: { code, httpStatusCode: status } };
+      assert.equal(classifyAttemptFailure(input).rule, rule);
+    }
+    for (const [type, rule] of [["provider.quota", "opencode.usage-limit"], ["provider.rate-limit", "opencode.rate-limit"]] as const) {
+      const input = refusalOf("opencode", status, "Invalid API key");
+      const diagnostics = { opencode: { error_type: type, http_status: status } };
+      assert.equal(classifyAttemptFailure({ ...input, diagnostics }).rule, rule);
+    }
+  }
+});
+
+test("the same provider responses give the same fallback decision across transports", () => {
+  for (const engine of ENGINES) {
+    for (const [text, rule] of [
+      ['{"errors":[{"status":"401","title":"Denied"}]}', /authentication-failure$/],
+      ['{"error":{"statusCode":"402"}}', /quota|usage-limit/],
+      ['{"status":"429"}', /rate-limit$/],
+      ['{"error":{"code":"503"}}', /provider-internal-error$/],
+      ["HTTP 429: Individual quota reached", /quota|usage-limit/]
+    ] as const) {
+      const input = unstatusedFailure(engine, text);
+      const failure = diagnoseAttemptFailure(input);
+      const result = classifyAttemptFailure({ ...input, failure });
+      assert.equal(result.class, "availability", engine + text);
+      assert.match(result.rule ?? "", rule, engine + text);
+    }
+    for (const [code, expected] of [
+      ["invalid_api_key", "authentication-failure"], ["insufficient_quota", "quota"],
+      ["rate_limit_exceeded", "rate-limit"], ["network_error", "provider-unreachable"],
+      ["context_length_exceeded", null]
+    ] as const) {
+      const input = unstatusedFailure(engine, JSON.stringify({ error: { code, message: "Invalid API key" } }));
+      const failure = diagnoseAttemptFailure(input);
+      const result = classifyAttemptFailure({ ...input, failure });
+      assert.equal(result.class, expected ? "availability" : "unclassified", engine + code);
+      if (expected === "quota") assert.match(result.rule ?? "", /quota|usage-limit/);
+      else if (expected) assert.equal(result.rule, engine + "." + expected);
+    }
+  }
+});
+
+test("a specific provider code decides even when the error type is generic", () => {
+  for (const engine of ["codex", "claude", "opencode", "agy"] as const) {
+    for (const status of [400, 403, 407, 422, 500]) {
+      const input = refusalOf(engine, status, JSON.stringify({ error: { code: "invalid_api_key", type: "invalid_request_error" } }));
+      const failure = diagnoseAttemptFailure(input);
+      assert.equal(failure.kind, "authentication-failure", engine + status);
+      assert.match(failure.message, /DEMO_KEY \(read from \/keys\/demo\)/);
+    }
+    for (const status of [404, 429, 503]) {
+      const input = refusalOf(engine, status, "Invalid API key");
+      assert.deepEqual(diagnoseAttemptFailure(input), input.failure, engine + status);
     }
   }
   const typed = (type: string) => {
@@ -414,12 +598,7 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     "Your API key is missing the required permissions for this model", "Your API key does not have access to this model", "API key is not valid for this model",
     "Invalid token count", "Invalid token count: 9000", "Invalid token in JSON", "Invalid token in JSON at position 4", "Invalid token: unexpected end of input",
     "missing required parameter: api_key", "Invalid parameter api_key", "blocked", "maximum context length is 8192 tokens",
-    'The prompt holds "invalid_api_key"', "The prompt holds `Invalid API key`", "Your prompt mentions invalid_api_key, which is not allowed",
-    'Prompt refused: "Missing bearer or basic authentication"', 'Prompt refused: "HTTP 401"', 'Prompt refused: "401 Unauthorized"',
-    'Content refused: "x. Invalid API key. y"', 'Prompt refused: "x. Invalid API key. y', 'Prompt refused: "a \\"b\\" c. Invalid API key. d"', "Prompt rejected: invalid_api_key",
-    'Prompt refused: `{"error":{"code":"invalid_api_key"}}`', 'Prompt refused: {"error":{"code":"invalid_api_key"}}', 'Prompt refused.\n{"error":{"message":"Invalid API key"}}',
-    "Prompt refused: '[{\"error\":{\"type\":\"authentication_error\"}}]'", 'Prompt rejected: ```\n{"code":"invalid_token"}\n```',
-    JSON.stringify({ error: { message: 'Prompt refused: `{"error":{"code":"invalid_api_key"}}`' } }),
+    "The parameter invalid_api_key is not supported",
     JSON.stringify({ error: { type: "invalid_request_error", message: 'Prompt refused: "invalid_api_key"' } }),
     JSON.stringify({ error: { type: "permission_error", message: "Your API key is missing the required permissions for this model" } })
   ]) {
@@ -440,16 +619,6 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     }
   }
   assert.notEqual(diagnoseAttemptFailure(refusalOf("opencode", 403, "denied", ["insufficient_permissions"])).kind, "authentication-failure");
-  // A provider's 401 that a gateway hands on under a status of its own.
-  for (const [status, kind] of [[500, "authentication-failure"], [404, "agy-turn-error"]] as const) {
-    assert.equal(diagnoseAttemptFailure(refusalOf("agy", status, "upstream answered HTTP 401")).kind, kind);
-  }
-  // Notice-only agy 503 refusing a credential is diagnosed from the parsed notice error even when nothing was logged.
-  const noticeOnly503 = evidence({
-    engine: "agy",
-    failure: { kind: "agy-overloaded", message: "agy reported a failure in place of an answer: ⚠ UNAVAILABLE (code 503): API key not valid. Please pass a valid API key." }
-  });
-  assert.equal(diagnoseAttemptFailure(noticeOnly503).kind, "authentication-failure");
   // Unquoted "Missing bearer or basic authentication" without a structured status still diagnoses as authentication-failure.
   assert.equal(
     diagnoseAttemptFailure(evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Missing bearer or basic authentication" } })).kind,
@@ -460,7 +629,6 @@ test("a refusal that speaks of a credential without refusing it keeps its own ki
     ["HTTP 401: denied", "authentication-failure"],
     ["Missing bearer or basic authentication", "authentication-failure"],
     ["Invalid API key", "authentication-failure"],
-    ['Prompt refused: "HTTP 401"', "AppServerRequestError"],
     ["Your API key is missing the required permissions for this model", "AppServerRequestError"]
   ] as const) {
     const error = appServerErrorFromPayload("turn/start", { code: -32000, message });
@@ -546,9 +714,9 @@ test("a refused credential the machine declares is named before any sign-in, and
     [403, "Invalid token count", false], [407, "Invalid token in JSON", false], [403, 'Prompt refused: "invalid_api_key"', false], [403, "blocked", false]
   ] as const) {
     const { kind, message } = diagnoseAttemptFailure({ ...refusalOf("opencode", status, said), lean: true });
-    assert.equal(kind, "authentication-failure", said);
+    assert.equal(kind, named ? "authentication-failure" : "opencode-run-error", said);
     assert.equal(message.includes("DEMO_KEY"), named, `${status} ${said}`);
-    assert.match(message, /Drop `lean` from the call/);
+    assert.match(message, /drop `lean` from the call/i);
   }
 });
 
@@ -561,11 +729,7 @@ test("a lean opencode worker's credential failure names lean, and not a sign-in,
     ["Missing API key", { error_type: "provider.auth" }],
     ["Missing API key", { http_status: 403 }],
     ["API key is missing", { http_status: 403 }],
-    ["Forbidden", { error_type: "provider.auth", http_status: 403 }],
-    ["blocked", { http_status: 403 }],
-    ["Proxy Authentication Required", { http_status: 407 }],
     ["API key not valid. Please pass a valid API key.", { http_status: 400 }],
-    ["No api_key passed in", { http_status: 500 }],
     ["Missing auth header", { http_status: 400 }],
     ["Could not load the default credentials.", undefined],
     ["The security token included in the request is invalid.", undefined]
@@ -581,12 +745,14 @@ test("a lean opencode worker's credential failure names lean, and not a sign-in,
       assert.doesNotMatch(diagnoseAttemptFailure({ ...input, lean: false }).message, /lean/);
     }
   }
-  // Read as a credential failure on any worker, whatever ended the attempt.
-  assert.match(diagnoseAttemptFailure(lean("API key is missing", undefined, "TurnTimeoutError")).message, /Drop `lean` from the call/);
   const tool = lean("opencode run failed: tool bash failed: 403 Forbidden, API key is missing", undefined);
   assert.deepEqual(diagnoseAttemptFailure(tool), tool.failure, "a tool's failure is not the provider's");
-  // Nothing here reads as a credential, but a provider can say anything to a request without one.
+  const deadline = lean("API key is missing", undefined, "TurnTimeoutError");
+  assert.equal(diagnoseAttemptFailure(deadline).kind, "TurnTimeoutError");
+  // A lean worker still gets recovery advice when the evidence does not establish a bad key.
   for (const input of [
+    lean("opencode run failed: Forbidden", { error_type: "provider.auth", http_status: 403 }),
+    lean("opencode run failed: No api_key passed in", { http_status: 500 }),
     lean("opencode run failed: Missing header", { http_status: 400 }),
     lean("opencode run failed: Not Found", { http_status: 404 }),
     lean("opencode run failed: exit code 1", undefined),
@@ -645,12 +811,14 @@ test("a missing or refused credential an engine reports with no status is an aut
     "Invalid API key · Please run /login", "Invalid API key · Fix external API key", "AWS authentication failed", "Microsoft Foundry authentication failed · Fix it",
     // Codex 0.177.1's.
     "Gateway OAuth authentication failed; check the gateway configuration and credential store.", "stream error: unexpected status 401 Unauthorized",
-    // Statuses in words, and responses passed on inside them, whole or not.
+    // Statuses in words and JSON error responses.
+    "API Error: 403 Invalid token", "stream error: unexpected status 403 Forbidden: Invalid token",
+    "API Error: 403 Missing auth header", "unexpected status 403 Forbidden: invalid_api_key",
     "Invalid API key", "Missing API key", "Your access token has expired", "HTTP 401: Unauthorized", "HTTP 401 denied", "Request failed with status code 401", "POST http://127.0.0.1/v1: 401 Unauthorized",
-    'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}', 'upstream: {"error":{"message":"Invalid API key',
-    '{"errors":["Invalid API key"]}', '{"name":"ProviderAuthError","data":{"message":"Invalid API key"}}', '{"error":{"input":{"message":"x"},"message":"Invalid API key"}}',
-    '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}', "Error code: 401 - {'error': {'message': 'Invalid API key'}}",
-    JSON.stringify({ error: { message: JSON.stringify({ error: { message: "Invalid API key" } }) } }),
+    'Error from provider: {"error":{"message":"denied","code":"invalid_api_key"}}',
+    '{"name":"ProviderAuthError","data":{"message":"Denied"}}',
+    '{"error":{"input":{"message":"x"},"message":"Invalid API key"}}',
+    "Gateway said so: Your access token has expired",
     "Failed to send the prompt: HTTP 401", "Error message: access denied: Invalid API key"
   ]) {
     for (const engine of ENGINES) {
@@ -660,19 +828,17 @@ test("a missing or refused credential an engine reports with no status is an aut
       assert.ok(failure.message.endsWith(input.failure.message));
       assert.deepEqual(classifyAttemptFailure({ ...input, failure }), { class: "availability", rule: `${engine}.authentication-failure` });
     }
-    // A status agy's notice gives, with nothing in its log, is only what the notice says.
+    // A generic 400 does not identify the cause.
     assert.equal(diagnoseAttemptFailure(unstatusedFailure("agy", `request failed (code 400): ${said}`)).kind, "authentication-failure", said);
   }
 });
 
-test("a credential's refusal that is quoted, or that the sentence places in the prompt, is no refusal without a status either", () => {
+test("an error response's input field cannot supply a credential failure", () => {
   for (const said of [
-    'Prompt refused: "OpenAI API key is missing"', "Prompt rejected: HTTP 401", "Content blocked: it quotes Invalid API key", "HTTP 401 appears in your prompt", "HTTP 401 Unauthorized appears in your prompt",
-    "The API key is missing the required permissions", "OpenAI API key is missing a scope", 'Prompt refused: {"message":"Invalid API key"}',
-    'Refused: `{"message":"Invalid API key"}`', '{"error":{"message":"bad value","input":"Invalid API key"}}',
+    '{"error":{"message":"bad value","input":"Invalid API key"}}',
     // What a validation error repeats of the request.
     '{"error":{"message":"Invalid request","input":{"message":"Invalid API key"}}}', '{"error":{"message":"bad","input":{"error":{"code":"invalid_api_key"}}}}',
-    '{"detail":[{"msg":"Field required","type":"missing","input":[{"message":"Invalid API key"}]}]}', "{'error': {'message': 'bad', 'input': {'message': 'Invalid API key'}}}",
+    '{"detail":[{"msg":"Field required","type":"missing","input":[{"message":"Invalid API key"}]}]}',
     'Unknown model "invalid_api_key" for provider "gateway".'
   ]) {
     for (const engine of ENGINES) {
@@ -687,7 +853,7 @@ test("credential words do not override an established availability diagnosis", (
     [evidence({ engine: "codex", failure: { kind: "CodexSubstrateRefusedError", message: "Recent stderr: HTTP 401" } }), "codex.substrate-refused"],
     [evidence({ engine: "claude", failure: { kind: "ClaudeDispatchError", message: "authentication failed" } }), "claude.dispatch-refused"],
     [evidence({ engine: "claude", failure: { kind: "claude-registration-timeout", message: "invalid_api_key" } }), "claude.no-registration"],
-    [evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "HTTP 401" }, appServerDiagnostic: { code: "httpConnectionFailed" } }), "codex.provider-unreachable"]
+    [evidence({ engine: "codex", failure: { kind: "AppServerRequestError", message: "Recent stderr: HTTP 401" }, appServerDiagnostic: { code: "httpConnectionFailed" } }), "codex.provider-unreachable"]
   ];
   for (const [input, rule] of cases) {
     const failure = diagnoseAttemptFailure(input);
@@ -845,6 +1011,14 @@ test("an opencode run error is classed by the condition opencode names, then by 
     [{ http_status: 503 }, [kept, "opencode.provider-internal-error"]]
   ] as const) {
     assert.deepEqual(classed(diagnostic), expected, JSON.stringify(diagnostic));
+  }
+});
+
+test("both opencode retry bounds preserve the provider's refusal inside a generic failure", () => {
+  for (const reason of ["was silent for 900000ms after a promised retry", "promised 5 retries in a row without progress"]) {
+    const failure = { kind: "opencode-retry-promise-broken", message: `opencode ${reason}: {"error":"invalid_grant"}` };
+    const input = evidence({ engine: "opencode", failure, diagnostics: { opencode: { error_type: "provider.internal" } } });
+    assert.match(diagnoseAttemptFailure(input).message, /opencode auth login/);
   }
 });
 

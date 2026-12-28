@@ -19,6 +19,7 @@ import {
   partialWorkerTextOf,
   untilDispatched
 } from "./errors.js";
+import { providerDiagnostics } from "./provider-error.js";
 import { isZCodeUnlistedRefusal } from "./failure-classification.js";
 import { Scheduler } from "./scheduler.js";
 import { fitsOneArgument, MAX_ARGUMENT_BYTES, runStreamedCommand, type StreamedCommandResult } from "./streamed-command.js";
@@ -1208,6 +1209,7 @@ class ZCodeStream {
         outcome: typeof result?.outcome === "string" ? result.outcome : null,
         ...(typeof result?.error === "string" ? { error: result.error } : {}),
         turn_error: turnError === null ? null : {
+          ...providerDiagnostics(turnError, [turnError.code, turnError.type]),
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),

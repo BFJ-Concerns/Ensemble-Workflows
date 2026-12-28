@@ -4059,11 +4059,11 @@ var require_fast_uri = __commonJS({
     var URI_PARSE = /^(?:([^#/:?]+):)?(?:\/\/((?:([^#/?@]*)@)?(\[[^#/?\]]+\]|[^#/:?]*)(?::(\d*))?))?([^#?]*)(?:\?([^#]*))?(?:#((?:.|[\n\r])*))?/u;
     var AUTHORITY_PREFIX = /^(?:[^#/:?]+:)?\/\/([^/?#]*)/;
     var AUTHORITY_INTRODUCER_REGION = /^(?:[^#/:?]+:)?([/\\\t\n\r]*)/;
-    function getParseError(parsed2, matches) {
-      if (matches[2] !== void 0 && parsed2.path && parsed2.path[0] !== "/") {
+    function getParseError(parsed, matches) {
+      if (matches[2] !== void 0 && parsed.path && parsed.path[0] !== "/") {
         return 'URI path must start with "/" when authority is present.';
       }
-      if (typeof parsed2.port === "number" && (parsed2.port < 0 || parsed2.port > 65535)) {
+      if (typeof parsed.port === "number" && (parsed.port < 0 || parsed.port > 65535)) {
         return "URI port is malformed.";
       }
       return void 0;
@@ -4086,30 +4086,30 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed2, options, schemeHandler, isIP) {
-      if (hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP)) {
-        parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
+    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
+      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
+        parsed.error = parsed.error || MALFORMED_HOST_ERROR;
         return true;
       }
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed2.host && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed2.host)) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
         let url;
         try {
-          url = new URL("http://" + parsed2.host);
+          url = new URL("http://" + parsed.host);
         } catch (e) {
-          parsed2.error = parsed2.error || "Host's domain name can not be converted to ASCII: " + e;
+          parsed.error = parsed.error || "Host's domain name can not be converted to ASCII: " + e;
           return true;
         }
         if (!isHostOnlyURL(url)) {
-          parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
+          parsed.error = parsed.error || MALFORMED_HOST_ERROR;
           return true;
         }
-        parsed2.host = url.hostname;
+        parsed.host = url.hostname;
       }
       return false;
     }
-    function hasForbiddenDomainHost(parsed2, options, schemeHandler, isIP) {
+    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
       return Boolean(
-        parsed2.host && isIP === false && !isIPLiteral(parsed2.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed2.host)
+        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
       );
     }
     function isHostOnlyURL(url) {
@@ -4117,7 +4117,7 @@ var require_fast_uri = __commonJS({
     }
     function parseWithStatus(uri, opts) {
       const options = Object.assign({}, opts);
-      const parsed2 = {
+      const parsed = {
         scheme: void 0,
         userinfo: void 0,
         host: "",
@@ -4142,7 +4142,7 @@ var require_fast_uri = __commonJS({
       }
       const authorityMatch = uri.match(AUTHORITY_PREFIX);
       if (authorityMatch !== null && authorityMatch[1].indexOf("\\") !== -1) {
-        parsed2.error = "URI authority must not contain a literal backslash.";
+        parsed.error = "URI authority must not contain a literal backslash.";
         malformedAuthorityOrPort = true;
       }
       const introducerMatch = uri.match(AUTHORITY_INTRODUCER_REGION);
@@ -4151,104 +4151,104 @@ var require_fast_uri = __commonJS({
         const normalizedRegion = region.replace(/[\t\n\r]/g, "");
         if (normalizedRegion.length >= 2) {
           if (normalizedRegion.slice(0, 2) !== "//") {
-            parsed2.error = parsed2.error || "URI authority must not contain a literal backslash.";
+            parsed.error = parsed.error || "URI authority must not contain a literal backslash.";
             malformedAuthorityOrPort = true;
           } else if (region.length !== normalizedRegion.length) {
-            parsed2.error = parsed2.error || "URI authority introducer must not contain whitespace.";
+            parsed.error = parsed.error || "URI authority introducer must not contain whitespace.";
             malformedAuthorityOrPort = true;
           }
         }
       }
       const matches = uri.match(URI_PARSE);
       if (matches) {
-        parsed2.scheme = matches[1];
-        parsed2.userinfo = matches[3];
-        parsed2.host = matches[4];
-        parsed2.port = parseInt(matches[5], 10);
-        parsed2.path = matches[6] || "";
-        parsed2.query = matches[7];
-        parsed2.fragment = matches[8];
-        if (parsed2.scheme !== void 0) {
-          if (VALID_SCHEME.test(parsed2.scheme)) {
-            parsed2.scheme = parsed2.scheme.toLowerCase();
+        parsed.scheme = matches[1];
+        parsed.userinfo = matches[3];
+        parsed.host = matches[4];
+        parsed.port = parseInt(matches[5], 10);
+        parsed.path = matches[6] || "";
+        parsed.query = matches[7];
+        parsed.fragment = matches[8];
+        if (parsed.scheme !== void 0) {
+          if (VALID_SCHEME.test(parsed.scheme)) {
+            parsed.scheme = parsed.scheme.toLowerCase();
           } else {
-            parsed2.error = parsed2.error || MALFORMED_SCHEME_ERROR;
+            parsed.error = parsed.error || MALFORMED_SCHEME_ERROR;
             malformedScheme = true;
           }
         }
         malformedPercentEncoding = hasMalformedComponentPercentEncoding(matches);
         if (malformedPercentEncoding) {
-          parsed2.error = parsed2.error || "URI contains malformed percent-encoding.";
+          parsed.error = parsed.error || "URI contains malformed percent-encoding.";
         }
-        if (isNaN(parsed2.port)) {
-          parsed2.port = matches[5];
+        if (isNaN(parsed.port)) {
+          parsed.port = matches[5];
         }
-        const parseError = getParseError(parsed2, matches);
+        const parseError = getParseError(parsed, matches);
         if (parseError !== void 0) {
-          parsed2.error = parsed2.error || parseError;
+          parsed.error = parsed.error || parseError;
           malformedAuthorityOrPort = true;
         }
-        if (parsed2.host) {
-          const ipv4result = isIPv4(parsed2.host);
+        if (parsed.host) {
+          const ipv4result = isIPv4(parsed.host);
           if (ipv4result === false) {
-            const bracketedIPLiteral = isIPLiteral(parsed2.host);
-            const hasIPLiteralBracket = parsed2.host.indexOf("[") !== -1 || parsed2.host.indexOf("]") !== -1;
-            const ipv6result = normalizeIPv6(parsed2.host);
+            const bracketedIPLiteral = isIPLiteral(parsed.host);
+            const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
+            const ipv6result = normalizeIPv6(parsed.host);
             isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed2.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
-              parsed2.error = parsed2.error || MALFORMED_HOST_ERROR;
+              parsed.error = parsed.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
             isIP = true;
           }
         }
-        if (parsed2.scheme === void 0 && parsed2.userinfo === void 0 && parsed2.host === void 0 && parsed2.port === void 0 && parsed2.query === void 0 && !parsed2.path) {
-          parsed2.reference = "same-document";
-        } else if (parsed2.scheme === void 0) {
-          parsed2.reference = "relative";
-        } else if (parsed2.fragment === void 0) {
-          parsed2.reference = "absolute";
+        if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
+          parsed.reference = "same-document";
+        } else if (parsed.scheme === void 0) {
+          parsed.reference = "relative";
+        } else if (parsed.fragment === void 0) {
+          parsed.reference = "absolute";
         } else {
-          parsed2.reference = "uri";
+          parsed.reference = "uri";
         }
-        if (options.reference && options.reference !== "suffix" && options.reference !== parsed2.reference) {
-          parsed2.error = parsed2.error || "URI is not a " + options.reference + " reference.";
+        if (options.reference && options.reference !== "suffix" && options.reference !== parsed.reference) {
+          parsed.error = parsed.error || "URI is not a " + options.reference + " reference.";
         }
-        const schemeHandler = getSchemeHandler(options.scheme || parsed2.scheme);
+        const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed2, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
         }
-        if (uri.indexOf("%") !== -1 && parsed2.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed2.host : normalizePercentEncoding(parsed2.host, true);
+        if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
+          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
           if (!isIP) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed2.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
-          if (parsed2.path) {
-            parsed2.path = normalizePathEncoding(parsed2.path);
+          if (parsed.path) {
+            parsed.path = normalizePathEncoding(parsed.path);
           }
-          if (parsed2.query) {
-            parsed2.query = normalizeQueryFragmentEncoding(parsed2.query);
+          if (parsed.query) {
+            parsed.query = normalizeQueryFragmentEncoding(parsed.query);
           }
-          if (parsed2.fragment) {
-            parsed2.fragment = normalizeQueryFragmentEncoding(parsed2.fragment);
+          if (parsed.fragment) {
+            parsed.fragment = normalizeQueryFragmentEncoding(parsed.fragment);
           }
         }
         if (schemeHandler && schemeHandler.parse) {
-          schemeHandler.parse(parsed2, options);
-          if (schemeHandler === SCHEMES.urn && parsed2.nid === void 0) {
+          schemeHandler.parse(parsed, options);
+          if (schemeHandler === SCHEMES.urn && parsed.nid === void 0) {
             malformedSchemeSpecific = true;
           }
         }
       } else {
-        parsed2.error = parsed2.error || "URI can not be parsed.";
+        parsed.error = parsed.error || "URI can not be parsed.";
       }
-      return { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
+      return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
     function parse4(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
@@ -4257,9 +4257,9 @@ var require_fast_uri = __commonJS({
       return normalizeStringWithStatus(uri, opts).normalized;
     }
     function normalizeStringWithStatus(uri, opts) {
-      const { parsed: parsed2, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
+      const { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
       return {
-        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed2, opts),
+        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed, opts),
         malformedAuthorityOrPort,
         malformedPercentEncoding,
         malformedSchemeSpecific,
@@ -14417,9 +14417,9 @@ function appServerDiagnosticOf(error) {
 }
 var CODEX_SCHEMA_REJECTION_REMEDY = "Use a schema within Codex's outputSchema subset, or run this agent on engine 'claude', 'opencode', 'agy' or 'zcode', which validate the full JSON Schema client-side.";
 function payloadBesideMessage(diagnostic) {
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = JSON.parse(diagnostic.payload);
+    parsed = JSON.parse(diagnostic.payload);
   } catch {
     return diagnostic.payload;
   }
@@ -14442,7 +14442,7 @@ function payloadBesideMessage(diagnostic) {
     }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, depth + 1)]));
   };
-  const rendered = walk(parsed2, 0);
+  const rendered = walk(parsed, 0);
   if (!replaced) {
     return diagnostic.payload;
   }
@@ -15833,23 +15833,23 @@ var HoldManager = class {
     let rejection = null;
     let decision = null;
     try {
-      const parsed2 = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
       grace.lastUnparseable = null;
-      if (parsed2.nonce !== record.nonce) {
-        rejection = rejectedAnswer("stale-nonce", parsed2.verdict, this.#now());
-      } else if (typeof parsed2.verdict !== "string" || !record.verdicts.includes(parsed2.verdict)) {
-        rejection = rejectedAnswer("invalid-verdict", parsed2.verdict, this.#now());
+      if (parsed.nonce !== record.nonce) {
+        rejection = rejectedAnswer("stale-nonce", parsed.verdict, this.#now());
+      } else if (typeof parsed.verdict !== "string" || !record.verdicts.includes(parsed.verdict)) {
+        rejection = rejectedAnswer("invalid-verdict", parsed.verdict, this.#now());
       } else {
         decision = {
-          verdict: parsed2.verdict,
-          note: typeof parsed2.note === "string" ? parsed2.note : null,
+          verdict: parsed.verdict,
+          note: typeof parsed.note === "string" ? parsed.note : null,
           // Read from the decision file as written: a hand-authored answer
           // that names no answerer records none — never a guess.
-          answeredBy: typeof parsed2.answered_by === "string" ? parsed2.answered_by : null
+          answeredBy: typeof parsed.answered_by === "string" ? parsed.answered_by : null
         };
       }
       if (rejection !== null) {
-        rejection.answered_by = typeof parsed2.answered_by === "string" ? parsed2.answered_by : null;
+        rejection.answered_by = typeof parsed.answered_by === "string" ? parsed.answered_by : null;
       }
     } catch {
       if (grace.lastUnparseable !== raw) {
@@ -16240,50 +16240,50 @@ function readMachineConfig(configFile) {
     }
     throw new AmbientConfigError(`Cannot read machine configuration ${configFile}: ${errorMessage(error)}`);
   }
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = JSON.parse(source);
+    parsed = JSON.parse(source);
   } catch (error) {
     throw new AmbientConfigError(`Cannot parse JSON machine configuration ${configFile}: ${jsonFaultWithoutSource(errorMessage(error))}`);
   }
-  if (!isObject(parsed2) || Array.isArray(parsed2)) {
+  if (!isObject(parsed) || Array.isArray(parsed)) {
     throw fileValueError(configFile, "<root>", "must be a JSON object");
   }
-  const newer = typeof parsed2.schema_version === "number" && parsed2.schema_version > CONFIG_SCHEMA_VERSION;
+  const newer = typeof parsed.schema_version === "number" && parsed.schema_version > CONFIG_SCHEMA_VERSION;
   if (!newer) {
     assertKnownKeys(
-      parsed2,
+      parsed,
       ["schema_version", "worker_scope", "agent_ceiling", "concurrency", "run_record", "status", "worker_environment", "opencode_models", "targets", "fallback", "effort", "model_families", "zcode_providers", "single_family_notice"],
       configFile
     );
   }
-  if (parsed2.schema_version !== CONFIG_SCHEMA_VERSION) {
+  if (parsed.schema_version !== CONFIG_SCHEMA_VERSION) {
     throw new AmbientConfigError(
-      `Unsupported schema_version ${JSON.stringify(parsed2.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
+      `Unsupported schema_version ${JSON.stringify(parsed.schema_version)} in ${configFile}; understood versions: ${CONFIG_SCHEMA_VERSION}` + (newer ? "; this file was written for a newer Ensemble. Upgrade Ensemble to read it." : "")
     );
   }
-  if (parsed2.worker_scope !== void 0) {
-    parseWorkerScopeGrouping(parsed2.worker_scope, `worker_scope in ${configFile}`);
+  if (parsed.worker_scope !== void 0) {
+    parseWorkerScopeGrouping(parsed.worker_scope, `worker_scope in ${configFile}`);
   }
-  validateOptionalPositiveInteger(parsed2, "agent_ceiling", configFile);
-  validateSection(parsed2, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
-  validateSection(parsed2, "run_record", ["enabled", "dir", "retention_days"], configFile, validateRunSetting);
-  validateSection(parsed2, "status", ["enabled", "dir"], configFile, validateRunSetting);
-  validateWorkerEnvironment(parsed2, configFile);
-  validateOpenCodeModels(parsed2, configFile);
-  validateModelFamilies(parsed2, configFile);
-  validateZCodeProviders(parsed2, configFile);
-  if (parsed2.single_family_notice !== void 0 && typeof parsed2.single_family_notice !== "boolean") {
+  validateOptionalPositiveInteger(parsed, "agent_ceiling", configFile);
+  validateSection(parsed, "concurrency", ENGINES, configFile, validateOptionalPositiveInteger);
+  validateSection(parsed, "run_record", ["enabled", "dir", "retention_days"], configFile, validateRunSetting);
+  validateSection(parsed, "status", ["enabled", "dir"], configFile, validateRunSetting);
+  validateWorkerEnvironment(parsed, configFile);
+  validateOpenCodeModels(parsed, configFile);
+  validateModelFamilies(parsed, configFile);
+  validateZCodeProviders(parsed, configFile);
+  if (parsed.single_family_notice !== void 0 && typeof parsed.single_family_notice !== "boolean") {
     throw fileValueError(configFile, "single_family_notice", "must be a boolean");
   }
-  validateNamedTargetBindings(parsed2.targets, configFile);
-  validateMachineFallback(parsed2.fallback, parsed2.targets, configFile);
-  if (parsed2.effort !== void 0) {
-    assertEffortSection(parsed2.effort, (key, detail) => {
+  validateNamedTargetBindings(parsed.targets, configFile);
+  validateMachineFallback(parsed.fallback, parsed.targets, configFile);
+  if (parsed.effort !== void 0) {
+    assertEffortSection(parsed.effort, (key, detail) => {
       throw fileValueError(configFile, `effort${key ? `.${key}` : ""}`, detail);
     });
   }
-  return parsed2;
+  return parsed;
 }
 function validateSection(root, key, knownKeys, configFile, validate) {
   const value = root[key];
@@ -16546,8 +16546,8 @@ function resolveNumber(input) {
     return { value: input.flag, layer: "flag" };
   }
   if (input.env !== void 0) {
-    const parsed2 = parseEnvironmentInteger(input.env, input.envKey);
-    return { value: parsed2, layer: "env" };
+    const parsed = parseEnvironmentInteger(input.env, input.envKey);
+    return { value: parsed, layer: "env" };
   }
   if (input.file !== void 0) {
     return { value: input.file, layer: "config-file" };
@@ -16681,11 +16681,11 @@ function resolveDirectory(envValue, envKey, fileValue, fallback) {
   return { value: fallback, layer: "default" };
 }
 function parseEnvironmentInteger(value, key) {
-  const parsed2 = Number(value.trim());
-  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed2) || parsed2 < 1) {
+  const parsed = Number(value.trim());
+  if (!/^[0-9]+$/.test(value.trim()) || !Number.isSafeInteger(parsed) || parsed < 1) {
     throw new AmbientConfigError(`Invalid value for ${key}: expected an integer of at least 1; got ${JSON.stringify(value)}`);
   }
-  return parsed2;
+  return parsed;
 }
 function assertPositiveInteger(value, key, source) {
   if (!Number.isInteger(value) || value < 1) {
@@ -17002,12 +17002,12 @@ function transcriptContent(events) {
 
 // src/opencode-json.ts
 function parseObject(text) {
-  const parsed2 = parseJson(text);
-  return isObject2(parsed2) ? parsed2 : null;
+  const parsed = parseJson(text);
+  return isObject2(parsed) ? parsed : null;
 }
 function parseList(text) {
-  const parsed2 = parseJson(text);
-  return Array.isArray(parsed2) ? parsed2 : null;
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? parsed : null;
 }
 function parseJson(text) {
   try {
@@ -18622,10 +18622,10 @@ async function readGitState(cwd, diffPath, archiveDir) {
 async function readPackageInfo(cwd) {
   try {
     const text = await readFile4(path8.join(cwd, "package.json"), "utf8");
-    const parsed2 = JSON.parse(text);
+    const parsed = JSON.parse(text);
     return {
-      name: typeof parsed2.name === "string" ? parsed2.name : "ensemble-workflows",
-      version: typeof parsed2.version === "string" ? parsed2.version : harnessVersion()
+      name: typeof parsed.name === "string" ? parsed.name : "ensemble-workflows",
+      version: typeof parsed.version === "string" ? parsed.version : harnessVersion()
     };
   } catch {
     return { name: "ensemble-workflows", version: harnessVersion() };
@@ -18636,8 +18636,8 @@ async function findHarnessRoot() {
   for (; ; ) {
     try {
       const text = await readFile4(path8.join(current2, "package.json"), "utf8");
-      const parsed2 = JSON.parse(text);
-      if (parsed2.name === "ensemble-workflows") {
+      const parsed = JSON.parse(text);
+      if (parsed.name === "ensemble-workflows") {
         return current2;
       }
     } catch {
@@ -21468,180 +21468,8 @@ var AgyServerLog = class {
   }
 };
 
-// src/own-words.ts
-var QUOTATION = /"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*(?:`|$)|“[^”]*(?:”|$)|(?<!\w)'[^']*'(?!\w)/gs;
-var SENTENCE_END = /(?<=[.!?;])\s+|\n+/;
-var SENT_TEXT = "(?:prompts?|contents?(?![- ]type)|instructions?|(?:the|your) (?:input|message|text|document))";
-var INTRODUCES_MENTION = new RegExp(
-  `\\b${SENT_TEXT}\\b[^:]*\\b(?:refused|rejected|blocked|flagged|denied|mentions?|contains?|holds?|includes?|quotes?|reads?|says?)\\b|\\b(?:refused|rejected|blocked|flagged|denied) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b|\\b(?:mentions?|mentioned|quotes?|quoted|printed|wrote)\\b`,
-  "i"
-);
-var PLACES_MENTION = new RegExp(
-  `^\\W*(?:(?:is|was|appears?|appeared|found|mentioned|quoted) )*(?:in|within|from) (?:(?:the|your|this|a) (?:user )?)?${SENT_TEXT}\\b`,
-  "i"
-);
-var ERROR_FIELDS = /* @__PURE__ */ new Set([
-  "message",
-  "msg",
-  "error",
-  "errors",
-  "error_description",
-  "detail",
-  "details",
-  "title",
-  "code",
-  "type",
-  "status"
-]);
-var ERROR_HOLDERS = /* @__PURE__ */ new Set(["error", "errors", "detail", "details", "cause", "data", "response"]);
-var RESPONSE_TOKEN = /("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$))(\s*:)?|[{}[\],]/gs;
-function errorFieldsOf(response) {
-  const values = [];
-  const open4 = [];
-  let field = null;
-  for (const [token, string, colon] of response.matchAll(RESPONSE_TOKEN)) {
-    const within = open4.at(-1);
-    if (string !== void 0) {
-      const value = unquoted(string);
-      const name = field ?? within?.list ?? null;
-      if (colon !== void 0) field = value;
-      else if (within?.counts === true && name !== null && ERROR_FIELDS.has(name)) values.push(value);
-    } else if (token === "{" || token === "[") {
-      const under = field ?? within?.list ?? null;
-      open4.push({ list: token === "[" ? under : null, counts: within === void 0 || within.counts && (under === null || ERROR_HOLDERS.has(under)) });
-      field = null;
-    } else {
-      if (token !== ",") open4.pop();
-      field = null;
-    }
-  }
-  return values;
-}
-function unquoted(string) {
-  return string.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n").replace(/\\(["'\\/])/g, "$1");
-}
-function saysOutright(text, pattern) {
-  const blanked = text.replace(QUOTATION, (quotation) => '"'.repeat(quotation.length));
-  if (blanked.split(SENTENCE_END).some((sentence) => saysIn(sentence, pattern))) return true;
-  const response = blanked.indexOf("{");
-  if (response === -1 || INTRODUCES_MENTION.test(blanked.slice(0, response))) return false;
-  return errorFieldsOf(text.slice(response)).some((value) => saysOutright(value, pattern));
-}
-function saysIn(sentence, pattern) {
-  const said = pattern.exec(sentence);
-  return said !== null && !INTRODUCES_MENTION.test(sentence.slice(0, said.index)) && !PLACES_MENTION.test(sentence.slice(said.index + said[0].length));
-}
-
-// src/credential-refusal.ts
-function refusesCredential(messages, codes = []) {
-  return codes.some(isRefusalCode) || messages.some((message) => {
-    const body = jsonIn(message);
-    if (body === null) return saysRefused(message);
-    return providerErrorCodes(body.text).some(isRefusalCode) || [body.before, ...providerMessages(body.value)].some(saysRefused);
-  });
-}
-function reportsCredentialRefused(messages) {
-  return messages.some((message) => saysOutright(message, REPORTED_REFUSAL));
-}
-var REPORTED_REFUSAL = new RegExp([
-  String.raw`\b(?:HTTP(?: status)?|status(?: code)?)[: ]+401\b(?: Unauthorized)?`,
-  String.raw`\b401 Unauthorized\b`,
-  "Missing bearer or basic authentication",
-  String.raw`\bAPI key is missing\b(?! (?:[\w-]+ ){0,4}(?:permission|scope|access|role|entitlement|privilege)s?\b)`,
-  "invalid[_ -]api[_ -]key",
-  "authentication[_ -](?:error|failed)"
-].join("|"), "i");
-function isRefusalCode(code) {
-  return typeof code === "string" && REFUSAL_CODE.test(code);
-}
-function saysRefused(text) {
-  return sentencesOf(text).some((sentence) => REFUSAL.test(sentence));
-}
-function providerErrorCodes(responseBody) {
-  const response = typeof responseBody === "string" ? errorResponse(parsed(responseBody)) : null;
-  if (response === null) return [];
-  return [...new Set([...namingFields(response), response.error].filter(isCode))];
-}
-function responseErrorNames(message) {
-  const response = errorResponse(jsonIn(message)?.value);
-  if (response === null) return [];
-  return [...namingFields(response).filter((name) => typeof name === "string"), ...[response.error].filter(isCode)];
-}
-function namingFields(response) {
-  const error = isRecord(response.error) ? response.error : response;
-  return [error.code, error.type, error.status];
-}
-function isCode(value) {
-  return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
-}
-var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|unauthenticated)$/i;
-var REFUSAL = (() => {
-  const credential = "(?:x-)?(?:api[ _-]?key|(?:access|auth|authentication|oauth|bearer|security)[ _-]token|credentials?)";
-  const end = "(?=$|[.,:!(]|,? or )";
-  const sent = "(?: (?:was |were )?(?:provided|supplied|given|sent|found))?(?: (?:in|from) (?:the |your )?(?:request|(?:authorization |request )?headers?))?";
-  const refused2 = "(?:not valid|invalid|incorrect|expired|revoked|disabled|deactivated|missing|malformed|rejected|wrong|not recogni[sz]ed)";
-  const determiner = "(?:(?:the|your|this|an?|provided|supplied|given|specified) )*";
-  return new RegExp(`^(?:${[
-    `(?:no|${determiner}(?:invalid|incorrect|expired|revoked|missing|malformed|wrong))(?: or (?:invalid|incorrect|expired|revoked|missing|malformed))? (?:(?!parameter|param|field|argument|property|prompt)[\\w-]+ )?${credential}${sent}${end}`,
-    `${determiner}${credential}(?: (?:you )?(?:provided|supplied))?(?: (?:is|are|was|were|has|have)(?: been)?)? ${refused2}${sent}(?: (?:on|at|since) .*)?${end}`,
-    `${determiner}token (?:is |was |has |has been )?(?:expired|revoked)${end}`,
-    // A bare "invalid token" can be a word of the prompt or the body, unless it is all that is said.
-    `${determiner}invalid token(?: provided| supplied)?\\.?$`,
-    `authentication (?:error|failed|required)${end}`,
-    `missing (?:bearer|basic)(?: or (?:bearer|basic))? authentication${sent}${end}`,
-    `(?:(?:unexpected |upstream (?:returned |answered )?)?(?:HTTP(?: status)?|status(?: code)?)[: ]+401(?: Unauthorized)?|401 Unauthorized)(?=$|[.:!(])`,
-    `${REFUSAL_CODE.source.slice(1, -1)}(?=$|[.,:])`
-  ].join("|")})`, "i");
-})();
-var LABEL = new RegExp("^(?:" + [
-  "opencode was silent for \\d+ms after a promised retry: ",
-  String.raw`Failed to authenticate\. `,
-  String.raw`Reconnecting\.\.\. `,
-  String.raw`\d+/\d+: `,
-  String.raw`unexpected status \d{3}[^:]*: `,
-  String.raw`(?:HTTP(?: status)?|status(?: code)?):? (?=\d{3}\b)`,
-  String.raw`\d{3}:? `,
-  String.raw`(?:(?:opencode|zcode) run|request) (?:failed|rejected)(?: \([^)]*\))?: `,
-  String.raw`(?:API )?[\w.]*(?:error|exception|unauthorized|forbidden|denied|bad request|unauthenticated)(?: \(\w+\))?(?::| -) `
-].join("|") + ")", "i");
-function sentencesOf(text) {
-  return text.replace(/, url: \S+.*$/s, "").replace(QUOTATION, '""').split(SENTENCE_END).flatMap((sentence) => withoutLabels(sentence.trim().replace(/;$/, "")));
-}
-function withoutLabels(text) {
-  const readings = [text];
-  for (let rest = text; LABEL.test(rest); readings.push(rest)) rest = rest.replace(LABEL, "");
-  return readings;
-}
-function jsonIn(message) {
-  const start = message.search(/[{[]/);
-  if (start === -1 || withoutLabels(`${message.slice(0, start)}{`).at(-1) !== "{") return null;
-  const text = message.slice(start, Math.max(message.lastIndexOf("}"), message.lastIndexOf("]")) + 1);
-  const value = parsed(text);
-  return value === void 0 ? null : { text, value, before: message.slice(0, start) };
-}
-function providerMessages(value) {
-  const response = errorResponse(value);
-  if (response === null) return [];
-  const error = isRecord(response.error) ? response.error : response;
-  return [error.message, response.error_description, response.error, response.detail].filter((text) => typeof text === "string");
-}
-function errorResponse(body) {
-  const response = Array.isArray(body) ? body[0] : body;
-  return isRecord(response) ? response : null;
-}
-function parsed(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return void 0;
-  }
-}
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 // src/request-fault.ts
-var REQUEST_FAULTS = new Set([
+var REQUEST_FAULTS = new Map([
   // Anthropic's error types, and Claude Code's own code.
   "invalid_request_error",
   "not_found_error",
@@ -21663,15 +21491,161 @@ var REQUEST_FAULTS = new Set([
   "invalid_argument",
   "out_of_range",
   "not_found"
-].map(letters));
-function isRequestFault(name) {
-  return name.split(":").some((part) => REQUEST_FAULTS.has(letters(part)));
+].map((name) => [letters(name), name]));
+function requestFaultCode(name) {
+  for (const part of name.split(":")) {
+    const code = REQUEST_FAULTS.get(letters(part));
+    if (code) return code;
+  }
+  return void 0;
 }
 function letters(name) {
   return name.toLowerCase().replace(/[^a-z]/g, "");
 }
-function namesRequestFault(names, message) {
-  return [...names, ...responseErrorNames(message)].some((name) => name !== null && isRequestFault(name));
+
+// src/provider-error.ts
+var HTTP_FAILURE = /^(?:(?:unexpected )?HTTP(?: status)?|(?:unexpected |Request failed with )?status(?: code)?|API Error)[: ]+([45]\d\d)\b/i;
+function response(body) {
+  if (!body.startsWith("{") && !body.startsWith("[")) return void 0;
+  try {
+    return JSON.parse(body.slice(0, body.lastIndexOf(body.startsWith("[") ? "]" : "}") + 1));
+  } catch {
+    return void 0;
+  }
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function responseStatus(error) {
+  for (const value of [error.status, error.statusCode, error.code]) {
+    if ((typeof value === "number" || typeof value === "string") && /^[45]\d\d$/.test(String(value))) return Number(value);
+  }
+  return void 0;
+}
+function providerFields(...values) {
+  let status;
+  const codes = /* @__PURE__ */ new Set();
+  const words = [];
+  function readFields(error) {
+    status ??= responseStatus(error);
+    for (const field of [error.code, error.type, error.status, error.reason]) {
+      if (typeof field !== "string" || field === "error") continue;
+      const code = isCode(field) ? field : requestFaultCode(field);
+      if (code) codes.add(code);
+    }
+    if (error.name === "ProviderAuthError") codes.add(error.name);
+    if (isCode(error.error)) codes.add(error.error);
+    for (const word of [error.message, error.error_description, error.error]) {
+      if (typeof word === "string") words.push(word);
+    }
+    if (Array.isArray(error.details)) {
+      for (const detail of error.details) {
+        if (isRecord(detail) && isCode(detail.reason)) codes.add(detail.reason);
+      }
+    }
+  }
+  for (const value of values) {
+    let body = value;
+    if (typeof value === "string") {
+      const text = value.trim().replace(/^stream error:\s*/i, "");
+      const http = HTTP_FAILURE.exec(text);
+      if (http) status ??= Number(http[1]);
+      const content = http ? text.slice(http[0].length).replace(/^[^:{[\n]*:\s*/, "").trimStart() : text.replace(/^Error from provider:\s*/i, "");
+      body = response(content) ?? content;
+    }
+    for (const entry of Array.isArray(body) ? body : [body]) {
+      if (typeof entry === "string") words.push(entry);
+      if (!isRecord(entry)) continue;
+      for (const part of [entry, entry.error]) {
+        if (!isRecord(part)) continue;
+        readFields(part);
+        if (!Array.isArray(part.errors)) continue;
+        for (const item of part.errors) {
+          if (typeof item === "string") words.push(item);
+          if (!isRecord(item)) continue;
+          if (part.success === false && item.code === 1e4) codes.add("authentication_error");
+          readFields(item);
+          if (isRecord(item.error)) readFields(item.error);
+        }
+      }
+    }
+  }
+  return { status, codes: [...codes], words };
+}
+function isCode(value) {
+  return typeof value === "string" && /^[\w.-]{1,64}$/.test(value);
+}
+var REFUSAL_CODE = /^(?:(?:invalid|incorrect|expired|revoked|missing)[_-](?:api[_-]key|token|credentials?)|api[_-]key[_-](?:invalid|expired|revoked|disabled)|token[_-](?:expired|revoked)|authentication[_-](?:error|failed|required)|invalid_client|invalid_grant|unauthenticated|ProviderAuthError|auth_failed|model_request_auth_missing)$/i;
+var REFUSALS = [
+  /\b(?:HTTP|status code) 401\b|\b401 Unauthorized\b/i,
+  /\b(?:invalid (?:x-)?api key|incorrect api key provided|missing api key|no api key provided|missing bearer or basic authentication)\b/i,
+  /\bapi key is missing(?:$|[.,]| or not configured)|\bapi key not valid\./i,
+  /\baccess token has expired\b|\bauthentication (?:failed|error)\b|^invalid token\.?$/i,
+  /^(?:Missing auth header|Could not load the default credentials|The security token included in the request is invalid)\b/i
+];
+var QUOTA_REACHED = /^(?:(?:individual|third-party) quota reached|you have exhausted your (?:quota|capacity)|your (?:organization's )?prepaid balance is insufficient|resource has been used up)\b/i;
+function wording(words) {
+  if (words.some((text) => text.startsWith("API key not valid. Please pass a valid API key."))) return "google-key";
+  if (words.some((text) => QUOTA_REACHED.test(text))) return "quota";
+  if (words.some((text) => REFUSAL_CODE.test(text) || REFUSALS.some((phrase) => phrase.test(text)))) return "credential";
+  return void 0;
+}
+function providerDiagnostics(error, recorded, data2) {
+  const envelope = providerFields(error, data2);
+  const body = providerFields(data2?.responseBody, error.responseBody);
+  const status = envelope.status ?? body.status;
+  const codes = [.../* @__PURE__ */ new Set([...envelope.codes, ...body.codes])].filter((code) => !recorded.includes(code));
+  const match = wording(body.words);
+  return {
+    ...status === void 0 ? {} : { http_status: status },
+    ...codes.length ? { provider_codes: codes } : {},
+    ...match === void 0 ? {} : { provider_wording: match }
+  };
+}
+var CONNECTION_CODES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "EPIPE"
+]);
+function claudeConnectionFault(message) {
+  for (const [, code] of message.matchAll(/\((E[A-Z_]+)\)/g)) {
+    if (code && CONNECTION_CODES.has(code)) return true;
+  }
+  return /\bRequest timed out\b/.test(message);
+}
+var AMBIGUOUS_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
+function providerCause(status, codes, messages, fallback, bodyWording) {
+  const fields = providerFields(...messages);
+  if (status == null || AMBIGUOUS_STATUSES.has(status)) status = fields.status ?? status;
+  const match = wording(fields.words);
+  const names = [...codes, ...fields.codes].filter((code) => typeof code === "string");
+  if (status === 401) return "authentication-failure";
+  const quotaNotice = match === "quota" || bodyWording === "quota";
+  if (status === 429 && (quotaNotice || fallback === "usage-limit")) return "usage-limit";
+  if (status === 402 || names.some((name) => /^(?:insufficient_quota|quota_exceeded|usage_limit_exceeded|billing_error)$/i.test(name))) return "usage-limit";
+  if (status === 429 || names.some((name) => /^(?:rate_limit(?:ed|_error|_exceeded)?|model_rate_limited|resource_exhausted)$/i.test(name))) return "rate-limit";
+  if (names.some((name) => REFUSAL_CODE.test(name))) return "authentication-failure";
+  if (fallback === "overloaded" || fallback === "usage-limit" || fallback === "rate-limit") return fallback;
+  const googleKey = match === "google-key" || bodyWording === "google-key";
+  if (status === 400 && names.includes("INVALID_ARGUMENT") && googleKey) return "authentication-failure";
+  if (names.some(requestFaultCode)) return "request";
+  if (names.some((name) => CONNECTION_CODES.has(name.toUpperCase()) || /^(?:network_error|connection_error)$/i.test(name))) return "provider-unreachable";
+  if (names.some((name) => /^(?:overloaded_error|provider_overloaded)$/i.test(name))) return "overloaded";
+  if (status == null && names.includes("server_error")) return "provider-internal-error";
+  if (status === 408 || status != null && status >= 500 && status <= 599) return "provider-internal-error";
+  if (status != null && !AMBIGUOUS_STATUSES.has(status)) return void 0;
+  if (names.some((name) => /^(?:permission_error|permission_denied|insufficient_permissions)$/i.test(name))) return "request";
+  if (status == null && fallback) return fallback;
+  if (quotaNotice && (status == null || names.includes("FAILED_PRECONDITION"))) return "usage-limit";
+  if (googleKey || match === "credential" || bodyWording === "credential") return "authentication-failure";
+  return void 0;
 }
 
 // src/failure-classification.ts
@@ -21714,25 +21688,9 @@ function diagnosedCause(evidence) {
   if (isOpenCodeToolFailure(evidence)) {
     return failure;
   }
-  if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeCredentialFailure(failure.message, diagnostics)) {
-    return authenticationFailure(evidence);
-  }
-  if (isLeanCredentialRefusal(evidence)) {
-    const refused2 = openCodeHttpStatus(evidence) === 401 || saysCredentialRefused(evidence);
-    return authenticationFailure(refused2 ? evidence : { ...evidence, credentials: [] });
-  }
-  if (openCodeProviderRule(evidence) === "opencode.authentication-failure") {
-    return authenticationFailure(evidence);
-  }
-  const apiError = engine === "claude" ? claudeApiErrorOf(diagnostics) : null;
-  const agyError = agyProviderError(evidence);
-  const status = appServerDiagnostic?.httpStatusCode ?? apiError?.status ?? openCodeHttpStatus(evidence) ?? agyError?.status;
-  if (status != null && AMBIGUOUS_REFUSAL_STATUSES.has(status) && !isProviderEffortRejection(evidence) && saysCredentialRefused(evidence)) {
-    return authenticationFailure(evidence);
-  }
-  if (status !== 401 && failure.kind !== "agy-provider-error" && failure.kind !== "agy-overloaded" && classifyAttemptFailure(evidence).class === "availability") {
-    return failure;
-  }
+  const classification = classifyAttemptFailure(evidence);
+  if (classification.rule === engine + ".authentication-failure") return authenticationFailure(evidence);
+  if (classification.class === "availability") return failure;
   const unsetKey = engine === "codex" && appServerDiagnostic?.httpStatusCode == null ? codexErrorMessages(evidence).map((said) => CODEX_UNSET_KEY.exec(said)?.[1]).find((name) => name !== void 0) : void 0;
   if (unsetKey !== void 0) {
     return {
@@ -21743,52 +21701,28 @@ function diagnosedCause(evidence) {
   if (isProviderEffortRejection(evidence)) {
     return { kind: "effort-rejected", message: failure.message };
   }
-  const wordsCount = status == null || engine === "agy" && (isServerErrorStatus(status) || agyLoggedError(evidence) === null);
-  const authentication = status === 401 || wordsCount && (apiError?.code === "authentication_error" || apiError?.code === "authentication_failed" || apiError?.code === "invalid_api_key" || saysCredentialRefused(evidence) || reportsCredentialRefused(refusalAccounts(evidence)));
-  if (authentication) {
-    return authenticationFailure(evidence);
-  }
   if (engine === "codex" && appServerDiagnostic?.code === "modelNotFound") {
     return { kind: "model-not-found", message: `Codex modelNotFound: choose a model available to your account (run \`codex\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
   if (engine === "zcode" && failure.kind === "zcode-run-error" && isZCodeUnlistedRefusal(failure.message)) {
     return { kind: "model-not-found", message: `ZCode does not list the model: name a provider and model as \`zcode models\` prints them, spelt provider/model. Engine diagnostic: ${failure.message}` };
   }
+  const status = claudeApiErrorOf(diagnostics)?.status;
   if (engine === "claude" && failure.kind === "claude-worker-diagnostic" && (status == null || status === 400 || status === 404) && /\bunknown provider for model\s+\S+/i.test(failure.message)) {
     return { kind: "model-not-found", message: `Claude model not found: choose a model available to your account (run \`claude\` and use /model to list models), or correct the call's model option. Engine diagnostic: ${failure.message}` };
   }
   return failure;
 }
-var AMBIGUOUS_REFUSAL_STATUSES = /* @__PURE__ */ new Set([400, 403, 407, 422]);
 var CODEX_UNSET_KEY = /^Missing environment variable: `([^`]+)`/;
-function saysCredentialRefused(evidence) {
-  const { engine, diagnostics } = evidence;
-  const agyError = agyProviderError(evidence);
-  if (agyError !== null) return refusesCredential([agyError.message], [agyError.name]);
-  return refusesCredential(
-    refusalAccounts(evidence),
-    engine === "claude" ? [claudeApiErrorOf(diagnostics)?.type] : openCodeProviderCodes(evidence)
-  );
-}
-function refusalAccounts(evidence) {
-  const { engine, failure } = evidence;
-  if (engine === "codex") return codexErrorMessages(evidence);
-  if (engine !== "agy") return [failure.message];
-  const logged = agyLoggedError(evidence);
-  return [agyNoticeFailureWords(failure.message) ?? failure.message, ...logged === null ? [] : [logged.message]];
-}
 function codexErrorMessages(evidence) {
   const turnErrors = codexTurnErrorOf(evidence);
   if (turnErrors.length > 0) return turnErrors;
   if (typeof evidence.appServerDiagnostic?.message === "string") return [evidence.appServerDiagnostic.message];
   return [evidence.failure.message];
 }
-function agyProviderError(evidence) {
-  const logged = agyLoggedError(evidence);
-  if (logged !== null) return logged;
-  if (evidence.engine !== "agy") return null;
-  const words = agyNoticeFailureWords(evidence.failure.message);
-  return words === null ? null : agyReportedError(words);
+function agyNoticeCause(words, error) {
+  const messages = error ? [error.message, agyReportedError(words)?.message ?? words] : [words];
+  return providerCause(error?.status, [error?.name], messages);
 }
 function agyLoggedError({ engine, diagnostics }) {
   const logged = engine === "agy" ? objectField(diagnostics?.agy, "logged_error") : void 0;
@@ -21830,23 +21764,13 @@ var OUTPUT_FAILURE_KINDS = /* @__PURE__ */ new Set([
   "ClaudeHeldWhitespaceStreamError"
 ]);
 var CODEX_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
-  ["usageLimitExceeded", "codex.usage-limit"],
-  ["rateLimitExceeded", "codex.rate-limit"],
-  ["serverOverloaded", "codex.server-overloaded"],
-  ["httpConnectionFailed", "codex.provider-unreachable"],
-  ["responseStreamConnectionFailed", "codex.provider-unreachable"],
-  ["internalServerError", "codex.provider-internal-error"]
+  ["usageLimitExceeded", "usage-limit"],
+  ["rateLimitExceeded", "rate-limit"],
+  ["serverOverloaded", "overloaded"],
+  ["httpConnectionFailed", "provider-unreachable"],
+  ["responseStreamConnectionFailed", "provider-unreachable"],
+  ["internalServerError", "provider-internal-error"]
 ]);
-var CODEX_STATUS_FORWARDING_CODES = /* @__PURE__ */ new Set(["responseTooManyFailedAttempts"]);
-function codexRuleForHttpStatus(status) {
-  if (status === 429) {
-    return "codex.rate-limit";
-  }
-  if (isServerErrorStatus(status)) {
-    return "codex.provider-internal-error";
-  }
-  return void 0;
-}
 var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   // The substrate died or never came up: the worker was lost before answering.
   ["AppServerExitedError", { class: "availability", rule: "codex.substrate-dead" }],
@@ -21866,20 +21790,6 @@ var CODEX_ERROR_CLASSES = /* @__PURE__ */ new Map([
   ["AppServerTurnEndedError", { class: "unclassified", rule: "codex.turn-ended" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "codex.deadline" }]
 ]);
-function isServerErrorStatus(status) {
-  return typeof status === "number" && status >= 500 && status <= 599;
-}
-var CLAUDE_AVAILABILITY_STATUSES = /* @__PURE__ */ new Map([
-  [429, "claude.rate-limit"],
-  [503, "claude.service-unavailable"],
-  [529, "claude.overloaded"]
-]);
-var CLAUDE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
-  ["rate_limit", "claude.rate-limit"],
-  ["rate_limit_error", "claude.rate-limit"],
-  ["overloaded_error", "claude.overloaded"]
-]);
-var CLAUDE_CONNECTION_FAULT = /\bRequest timed out\b|\((?:ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\)/;
 var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The Claude dispatch command failed before a worker registered. The engine throws
   // it rather than returning a failed turn, so the kind is the thrown class
@@ -21910,48 +21820,20 @@ var CLAUDE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["claude-transcript-error", { class: "unclassified", rule: "claude.transcript" }],
   ["claude-collection-error", { class: "unclassified", rule: "claude.collection" }]
 ]);
-var ZCODE_AVAILABILITY_REASONS = /* @__PURE__ */ new Map([
-  ["rate_limited", "zcode.rate-limit"],
-  ["provider_overloaded", "zcode.overloaded"],
-  ["server_error", "zcode.provider-internal-error"],
-  ["network_error", "zcode.provider-unreachable"],
-  ["auth_failed", "zcode.authentication-failure"],
-  ["provider_not_configured", "zcode.provider-not-configured"]
-]);
-var ZCODE_AVAILABILITY_CODES = /* @__PURE__ */ new Map([
-  ["model_rate_limited", "zcode.rate-limit"],
-  ["model_request_auth_missing", "zcode.authentication-failure"],
-  ["provider_not_configured", "zcode.provider-not-configured"],
-  ["insufficient_quota", "zcode.quota"]
-]);
 function isZCodeUnlistedRefusal(message) {
   return /^zcode run failed: Unknown (?:model|provider) "/.test(message);
 }
-function zcodeListingFailureRule(message, diagnostics) {
-  if (!isZCodeUnlistedRefusal(message)) return void 0;
+function zcodeListingFailureRule(diagnostics) {
   const reason = objectField(objectField(diagnostics?.zcode, "listing_failure"), "reason");
   if (typeof reason !== "string") return void 0;
   const http = /^HTTP (\d{3})\b/.exec(reason);
   if (http !== null) {
-    const status = Number(http[1]);
-    if (status === 401) return "zcode.authentication-failure";
-    if (status === 429) return "zcode.rate-limit";
-    if (isServerErrorStatus(status) || status === 408) return "zcode.provider-internal-error";
-    return void 0;
+    return availabilityRule("zcode", providerCause(Number(http[1]), [], []));
   }
   if (/^Model listing timed out\b|^Model listing request failed\b/i.test(reason)) {
     return "zcode.provider-unreachable";
   }
   return void 0;
-}
-function isZCodeCredentialFailure(message, diagnostics) {
-  if (zcodeListingFailureRule(message, diagnostics) === "zcode.authentication-failure") {
-    return true;
-  }
-  const turnError = objectField(diagnostics?.zcode, "turn_error");
-  const reason = objectField(turnError, "reason");
-  const code = objectField(turnError, "code");
-  return typeof reason === "string" && ZCODE_AVAILABILITY_REASONS.get(reason) === "zcode.authentication-failure" || typeof code === "string" && ZCODE_AVAILABILITY_CODES.get(code) === "zcode.authentication-failure";
 }
 var ZCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   // The installed zcode cannot be driven (missing, or lacking per-run model
@@ -21965,18 +21847,6 @@ var ZCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["zcode-no-model-request", { class: "unclassified", rule: "zcode.no-model-request" }],
   ["TurnTimeoutError", { class: "unclassified", rule: "zcode.deadline" }]
 ]);
-function classifyZCodeFailure({ kind, message }, diagnostics) {
-  if (kind === "zcode-run-error") {
-    const turnError = objectField(diagnostics?.zcode, "turn_error");
-    const reason = objectField(turnError, "reason");
-    const code = objectField(turnError, "code");
-    const rule = (typeof reason === "string" ? ZCODE_AVAILABILITY_REASONS.get(reason) : void 0) ?? (typeof code === "string" ? ZCODE_AVAILABILITY_CODES.get(code) : void 0) ?? zcodeListingFailureRule(message, diagnostics);
-    if (rule !== void 0) {
-      return { class: "availability", rule };
-    }
-  }
-  return ZCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
-}
 var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["opencode-worker-lost", { class: "availability", rule: "opencode.worker-lost" }],
   // As on Codex, the broken promise is the failure, whatever condition
@@ -21989,17 +21859,17 @@ var OPENCODE_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["TurnTimeoutError", { class: "unclassified", rule: "opencode.deadline" }]
 ]);
 var OPENCODE_AVAILABILITY_TYPES = /* @__PURE__ */ new Map([
-  ["provider.quota", "opencode.usage-limit"],
-  ["provider.chatgpt-limit", "opencode.usage-limit"],
-  ["provider.chatgpt-workspace-limit", "opencode.usage-limit"],
-  ["provider.go-limit", "opencode.usage-limit"],
-  ["provider.go-active", "opencode.usage-limit"],
-  ["provider.free-limit", "opencode.usage-limit"],
-  ["provider.budget-limit", "opencode.usage-limit"],
-  ["provider.model-budget-limit", "opencode.usage-limit"],
-  ["provider.rate-limit", "opencode.rate-limit"],
-  ["provider.internal", "opencode.provider-internal-error"],
-  ["provider.transport", "opencode.provider-unreachable"]
+  ["provider.quota", "usage-limit"],
+  ["provider.chatgpt-limit", "usage-limit"],
+  ["provider.chatgpt-workspace-limit", "usage-limit"],
+  ["provider.go-limit", "usage-limit"],
+  ["provider.go-active", "usage-limit"],
+  ["provider.free-limit", "usage-limit"],
+  ["provider.budget-limit", "usage-limit"],
+  ["provider.model-budget-limit", "usage-limit"],
+  ["provider.rate-limit", "rate-limit"],
+  ["provider.internal", "provider-internal-error"],
+  ["provider.transport", "provider-unreachable"]
 ]);
 var AGY_FAILURE_KINDS = /* @__PURE__ */ new Map([
   ["AgySubstrateRefusedError", { class: "availability", rule: "agy.substrate-refused" }],
@@ -22064,36 +21934,114 @@ function classifyAttemptFailure(evidence) {
   if (kind === SESSION_LOST_KIND) {
     return { class: "unclassified", rule: "session.lost" };
   }
+  if (evidence.engine === "codex") return classifyCodex(evidence);
+  const rule = providerRule(evidence);
+  if (rule !== void 0) return { class: "availability", rule };
+  const unknown = { class: "unclassified", rule: null };
   switch (evidence.engine) {
-    case "codex":
-      return classifyCodexFailure(kind, evidence.appServerDiagnostic);
     case "claude":
-      return classifyClaudeFailure(evidence.failure, evidence.diagnostics);
-    case "opencode": {
-      const rule = openCodeProviderRule(evidence);
-      if (rule !== void 0) return { class: "availability", rule };
-      return OPENCODE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
-    }
+      return kind === "claude-worker-diagnostic" ? { class: "unclassified", rule: claudeApiErrorOf(evidence.diagnostics) ? "claude.api-refusal" : "claude.client-diagnostic" } : CLAUDE_FAILURE_KINDS.get(kind) ?? unknown;
+    case "opencode":
+      return OPENCODE_FAILURE_KINDS.get(kind) ?? unknown;
     case "agy":
-      return AGY_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
+      return AGY_FAILURE_KINDS.get(kind) ?? unknown;
     case "zcode":
-      return classifyZCodeFailure(evidence.failure, evidence.diagnostics);
+      return ZCODE_FAILURE_KINDS.get(kind) ?? unknown;
   }
 }
-function openCodeProviderRule(evidence) {
-  if (evidence.engine !== "opencode" || evidence.failure.kind !== "opencode-run-error") return void 0;
-  const type = objectField(evidence.diagnostics?.opencode, "error_type");
-  const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : void 0;
-  if (named !== void 0) return named;
-  const status = openCodeHttpStatus(evidence);
-  if (status === 401 || status === void 0 && type === "provider.auth") return "opencode.authentication-failure";
-  if (status === 402) return "opencode.usage-limit";
-  if (status === 429) return "opencode.rate-limit";
-  if (isServerErrorStatus(status)) return "opencode.provider-internal-error";
-  return void 0;
+function availabilityRule(engine, cause) {
+  if (!cause || cause === "request") return void 0;
+  if (cause === "usage-limit" && engine === "agy") return "agy.quota-reached";
+  if (cause === "usage-limit" && engine === "zcode") return "zcode.quota";
+  if (cause === "overloaded" && engine === "codex") return "codex.server-overloaded";
+  return engine + "." + cause;
+}
+function classifyCodex(evidence) {
+  const kind = evidence.failure.kind;
+  const known = CODEX_ERROR_CLASSES.get(kind);
+  const { code, httpStatusCode, payload } = evidence.appServerDiagnostic ?? {};
+  if (known && kind !== "AppServerRetryPromiseBrokenError") return known;
+  const named = typeof code === "string" ? CODEX_AVAILABILITY_CODES.get(code) : void 0;
+  const fields = providerFields(payload);
+  const status = httpStatusCode ?? fields.status;
+  const codes = [code, ...fields.codes];
+  const summaryOnly = known && status == null && evidence.appServerDiagnostic?.message == null && payload == null;
+  const messages = summaryOnly ? [] : codexErrorMessages(evidence);
+  const cause = providerCause(status, codes, [.../* @__PURE__ */ new Set([...messages, ...fields.words])], named);
+  const rule = availabilityRule("codex", cause);
+  if (rule) return { class: "availability", rule };
+  if (known) return known;
+  if (cause === "request" && (code === "other" || named || code === "responseTooManyFailedAttempts")) {
+    return { class: "unclassified", rule: "codex.provider-request-rejected" };
+  }
+  if (code === "other" && status == null && messages.some((text) => CODEX_CONNECTION_LOST.test(text))) {
+    return { class: "availability", rule: "codex.provider-unreachable" };
+  }
+  return { class: "unclassified", rule: null };
+}
+function reportedCause(error, names, messages, named) {
+  const status = objectField(error, "http_status");
+  const codes = objectField(error, "provider_codes");
+  return providerCause(
+    typeof status === "number" ? status : null,
+    [...names, ...Array.isArray(codes) ? codes : []],
+    messages,
+    named,
+    objectField(error, "provider_wording")
+  );
+}
+function providerRule(evidence) {
+  const { engine, diagnostics, failure: { kind, message } } = evidence;
+  const rule = (cause) => availabilityRule(engine, cause);
+  switch (engine) {
+    case "claude": {
+      if (kind !== "claude-worker-diagnostic" && kind !== "engine-error") return void 0;
+      const api = claudeApiErrorOf(diagnostics);
+      const status = api?.status;
+      const code = api?.code;
+      const generic = code === "server_error" || status != null && code === "authentication_failed";
+      const cause = providerCause(status, [api?.type, generic ? null : code], [message]);
+      if (cause === "provider-internal-error" && status === 503) return "claude.service-unavailable";
+      if (cause === "provider-internal-error" && status === 529) return "claude.overloaded";
+      if (!cause && status == null && code === "server_error" && claudeConnectionFault(message)) return "claude.provider-unreachable";
+      return rule(cause);
+    }
+    case "opencode": {
+      if (!OPENCODE_CONDITION_KINDS.has(kind) && kind !== "engine-error") return void 0;
+      if (isOpenCodeToolFailure(evidence) || isProviderEffortRejection(evidence)) return void 0;
+      const error = diagnostics?.opencode;
+      const type = objectField(error, "error_type");
+      const status = objectField(error, "http_status");
+      const named = typeof type === "string" ? OPENCODE_AVAILABILITY_TYPES.get(type) : void 0;
+      const retry = kind === "opencode-retry-promise-broken";
+      const account = message.replace(/^opencode (?:run failed|was silent for \d+ms after a promised retry|promised \d+ retries in a row without progress): /, "");
+      const cause = reportedCause(error, [type], [account], named);
+      if (cause === "authentication-failure" || !cause && status == null && type === "provider.auth") return "opencode.authentication-failure";
+      return retry ? void 0 : rule(cause);
+    }
+    case "zcode": {
+      if (kind !== "zcode-run-error" && kind !== "engine-error" || isProviderEffortRejection(evidence)) return void 0;
+      if (isZCodeUnlistedRefusal(message)) return zcodeListingFailureRule(diagnostics);
+      const error = objectField(diagnostics?.zcode, "turn_error");
+      const names = ["reason", "code", "type"].map((key) => objectField(error, key));
+      if (names.includes("provider_not_configured")) return "zcode.provider-not-configured";
+      const text = objectField(error, "message");
+      return rule(reportedCause(
+        error,
+        names,
+        [message.replace(/^zcode run failed: /, ""), ...typeof text === "string" ? [text] : []]
+      ));
+    }
+    case "agy": {
+      const notice = agyNoticeFailureWords(message);
+      if (kind !== "agy-turn-error" && kind !== "engine-error") return void 0;
+      const words = notice ?? message;
+      const error = agyLoggedError(evidence) ?? agyReportedError(words);
+      return rule(agyNoticeCause(words, error));
+    }
+  }
 }
 var OPENCODE_CONDITION_KINDS = /* @__PURE__ */ new Set(["opencode-run-error", "opencode-retry-promise-broken"]);
-var CREDENTIAL_WORDS = /\bapi[ _-]?key|\bcredentials?\b|\bauthenticat|\bauthori[sz]ation\b|\bunauthori[sz]ed\b|\bunauthenticated\b|\b(?:access|auth|bearer|security)[ _-]?token\b|\bauth\b|\baccess denied\b|\bforbidden\b/i;
 function isLeanOpenCodeCondition({ engine, lean, failure }) {
   return engine === "opencode" && lean === true && OPENCODE_CONDITION_KINDS.has(failure.kind);
 }
@@ -22104,88 +22052,9 @@ function failedToolOf(engine, failure) {
   if (engine !== "opencode" || failure.kind !== "opencode-run-error") return null;
   return /^opencode run failed: tool (\S+) failed:/.exec(failure.message)?.[1] ?? null;
 }
-function isLeanCredentialRefusal(evidence) {
-  if (!isLeanOpenCodeCondition(evidence) || isProviderEffortRejection(evidence)) return false;
-  const status = openCodeHttpStatus(evidence);
-  if (status === 401 || status === 403 || status === 407) return true;
-  const condition = openCodeProviderRule({ ...evidence, failure: { ...evidence.failure, kind: "opencode-run-error" } });
-  if (condition === "opencode.usage-limit" || condition === "opencode.rate-limit") return false;
-  return objectField(evidence.diagnostics?.opencode, "error_type") === "provider.auth" || CREDENTIAL_WORDS.test(evidence.failure.message);
-}
-function openCodeHttpStatus(evidence) {
-  if (evidence.engine !== "opencode" || !OPENCODE_CONDITION_KINDS.has(evidence.failure.kind)) return void 0;
-  const status = objectField(evidence.diagnostics?.opencode, "http_status");
-  return typeof status === "number" ? status : void 0;
-}
-function openCodeProviderCodes(evidence) {
-  const codes = evidence.engine === "opencode" ? objectField(evidence.diagnostics?.opencode, "provider_codes") : void 0;
-  return Array.isArray(codes) ? codes : [];
-}
-function classifyCodexFailure(kind, diagnostic) {
-  const code = diagnostic?.code;
-  if (typeof code === "string") {
-    const rule = CODEX_STATUS_FORWARDING_CODES.has(code) ? codexRuleForHttpStatus(diagnostic?.httpStatusCode) : CODEX_AVAILABILITY_CODES.get(code);
-    if (rule !== void 0) {
-      return { class: "availability", rule };
-    }
-  }
-  const knownFailure = CODEX_ERROR_CLASSES.get(kind);
-  if (knownFailure !== void 0) {
-    return knownFailure;
-  }
-  if (code === "other" && codexLostProvider(diagnostic?.payload)) {
-    return { class: "availability", rule: "codex.provider-unreachable" };
-  }
-  if (code === "other" && codexProviderRejectedRequest(diagnostic?.payload)) {
-    return { class: "unclassified", rule: "codex.provider-request-rejected" };
-  }
-  return { class: "unclassified", rule: null };
-}
-function codexNotifiedMessage(payload) {
-  if (payload == null) return void 0;
-  try {
-    const message = objectField(objectField(JSON.parse(payload), "error"), "message");
-    return typeof message === "string" ? message : void 0;
-  } catch {
-    return void 0;
-  }
-}
 var CODEX_CONNECTION_LOST = /^stream disconnected before completion: (?:error sending request|Transport error: network error)/;
-function codexLostProvider(payload) {
-  return CODEX_CONNECTION_LOST.test(codexNotifiedMessage(payload) ?? "");
-}
-function codexProviderRejectedRequest(payload) {
-  const message = codexNotifiedMessage(payload);
-  if (message === void 0) {
-    return false;
-  }
-  try {
-    const provider = JSON.parse(message);
-    return objectField(objectField(provider, "error"), "type") === "invalid_request_error";
-  } catch {
-    return false;
-  }
-}
 function objectField(value, key) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value[key] : void 0;
-}
-function classifyClaudeFailure({ kind, message }, diagnostics) {
-  if (kind === "claude-worker-diagnostic") {
-    const apiError = claudeApiErrorOf(diagnostics);
-    if (apiError !== null) {
-      const byStatus = apiError.status === null ? void 0 : CLAUDE_AVAILABILITY_STATUSES.get(apiError.status);
-      const byCode = apiError.code === null ? void 0 : CLAUDE_AVAILABILITY_CODES.get(apiError.code);
-      const unreachable = apiError.status === null && apiError.code === "server_error" && CLAUDE_CONNECTION_FAULT.test(message) ? "claude.provider-unreachable" : void 0;
-      const serverError = isServerErrorStatus(apiError.status) && !namesRequestFault([apiError.code, apiError.type], message) ? "claude.provider-internal-error" : void 0;
-      const rule = byStatus ?? byCode ?? unreachable ?? serverError;
-      if (rule !== void 0) {
-        return { class: "availability", rule };
-      }
-      return { class: "unclassified", rule: "claude.api-refusal" };
-    }
-    return { class: "unclassified", rule: "claude.client-diagnostic" };
-  }
-  return CLAUDE_FAILURE_KINDS.get(kind) ?? { class: "unclassified", rule: null };
 }
 function claudeApiErrorOf(diagnostics) {
   const apiError = diagnostics?.apiError;
@@ -23758,8 +23627,8 @@ function blockText(content) {
 function parseTranscriptLine(line) {
   if (line.trim().length === 0) return null;
   try {
-    const parsed2 = JSON.parse(line);
-    return asRecord(parsed2) === null ? null : parsed2;
+    const parsed = JSON.parse(line);
+    return asRecord(parsed) === null ? null : parsed;
   } catch {
     return null;
   }
@@ -24368,7 +24237,7 @@ import { createServer as createServer2 } from "node:http";
 var CREDENTIAL_HEADERS = /* @__PURE__ */ new Set(["authorization", "proxy-authorization", "cookie", "x-api-key", "x-goog-api-key", "api-key"]);
 async function startCaptureProvider() {
   const captured = [];
-  const server = createServer2((request, response) => {
+  const server = createServer2((request, response2) => {
     const chunks = [];
     request.on("data", (chunk) => chunks.push(chunk));
     request.on("end", () => {
@@ -24385,8 +24254,8 @@ async function startCaptureProvider() {
       } catch {
       }
       captured.push({ method: request.method ?? "", path: request.url ?? "", headers, body });
-      response.writeHead(400, { "content-type": "application/json" });
-      response.end(JSON.stringify({
+      response2.writeHead(400, { "content-type": "application/json" });
+      response2.end(JSON.stringify({
         type: "error",
         error: { type: "invalid_request_error", message: "capture provider: intentional stop" }
       }));
@@ -25684,16 +25553,16 @@ var ClaudeCliControlPlane = class {
     if (!result.ok || result.stdout.trim().length === 0) {
       return { ok: false, rows: [] };
     }
-    let parsed2;
+    let parsed;
     try {
-      parsed2 = JSON.parse(result.stdout);
+      parsed = JSON.parse(result.stdout);
     } catch {
       return { ok: false, rows: [] };
     }
-    if (!Array.isArray(parsed2)) {
+    if (!Array.isArray(parsed)) {
       return { ok: false, rows: [] };
     }
-    return { ok: true, rows: parsed2.filter((row) => typeof row === "object" && row !== null) };
+    return { ok: true, rows: parsed.filter((row) => typeof row === "object" && row !== null) };
   }
   #run(file, args, signal) {
     return this.#launch(file, args, { input: null, ...signal !== void 0 ? { signal } : {} });
@@ -28259,20 +28128,20 @@ ${standing}`;
     if (line.trim().length === 0) {
       return;
     }
-    const parsed2 = parseRpcMessage(line);
-    if (parsed2 === null) {
+    const parsed = parseRpcMessage(line);
+    if (parsed === null) {
       this.#reportDecodeFailure(Buffer.byteLength(line, "utf8"), line.slice(0, DECODE_FAILURE_LINE_PREFIX_CHARACTERS));
       return;
     }
-    const id = typeof parsed2.id === "number" ? parsed2.id : null;
-    const method = typeof parsed2.method === "string" ? parsed2.method : null;
+    const id = typeof parsed.id === "number" ? parsed.id : null;
+    const method = typeof parsed.method === "string" ? parsed.method : null;
     if (id !== null && method !== null) {
       this.#onEvent?.({
         method: "server/request/denied",
         params: { requestId: id, requestMethod: method },
         receivedAt: Date.now()
       });
-      const requestParams = asJsonObject(parsed2.params);
+      const requestParams = asJsonObject(parsed.params);
       if (requestParams !== null) {
         const turn = this.#turnCorrelatedBy(requestParams);
         if (turn !== void 0) {
@@ -28289,12 +28158,12 @@ ${standing}`;
       this.#sendApprovalDenial(id);
       return;
     }
-    if (id !== null && ("result" in parsed2 || "error" in parsed2)) {
-      this.#handleResponse(id, parsed2);
+    if (id !== null && ("result" in parsed || "error" in parsed)) {
+      this.#handleResponse(id, parsed);
       return;
     }
     if (method !== null) {
-      this.#handleNotification(method, asJsonObject(parsed2.params) ?? {});
+      this.#handleNotification(method, asJsonObject(parsed.params) ?? {});
     }
   }
   #reportDecodeFailure(byteLength, linePrefix) {
@@ -29136,8 +29005,8 @@ function payloadContainsInvalidJsonSchema(value, depth = 0) {
 }
 function parseRpcMessage(line) {
   try {
-    const parsed2 = JSON.parse(line);
-    return asJsonObject(parsed2);
+    const parsed = JSON.parse(line);
+    return asJsonObject(parsed);
   } catch {
     return null;
   }
@@ -29726,9 +29595,9 @@ var AcpSession = class {
       if (reply === null || typeof reply.stopReason !== "string") {
         throw new AcpProtocolError(`${this.#channel.name}: session/prompt answered without a stop reason`);
       }
-      const parsed2 = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
-      onReply?.(parsed2);
-      return parsed2;
+      const parsed = { stopReason: reply.stopReason, usage: usageOf(reply.usage), reply };
+      onReply?.(parsed);
+      return parsed;
     }, false);
   }
   /**
@@ -30048,8 +29917,8 @@ var AgyStripGuard = class {
       } catch (error) {
         return unreadable(recordOf(each), error);
       }
-      for (const response of calls?.responses ?? []) {
-        if (this.#passed.get(each)?.some((steps) => response.after < steps && steps <= response.step) !== true) return unchecked();
+      for (const response2 of calls?.responses ?? []) {
+        if (this.#passed.get(each)?.some((steps) => response2.after < steps && steps <= response2.step) !== true) return unchecked();
       }
       for (const started of calls?.started ?? []) conversations.add(started);
     }
@@ -31482,7 +31351,6 @@ function settleTurn(evidence, turn, sessionId, timeoutMs) {
     }
   }
 }
-var QUOTA_REACHED = /\bquota reached\b|\bexhausted your (?:quota|capacity)\b|\bprepaid balance is insufficient\b|\bresource_exhausted\b/i;
 var PROVIDER_HIGH_TRAFFIC = /^(?:our )?servers are experiencing high traffic\b/i;
 function isOverloadError(error) {
   return error.status === 503 && error.name.toUpperCase() === "UNAVAILABLE";
@@ -31496,9 +31364,6 @@ function signInNotRenewed(failed, outage) {
   const why = outage.startsWith("token refresh failed: oauth2: ") ? "answered with an error" : "could not be reached";
   return `agy could not renew its sign-in because its provider ${why}: ${failed.message} (in agy's log: ${outage})`;
 }
-function isProviderOutage(error, words) {
-  return (isServerErrorStatus(error.status) || error.status === 408) && ![error.message, agyReportedError(words)?.message ?? words].some((message) => namesRequestFault([error.name], message));
-}
 function noticeMessage(notice, logged) {
   const message = `${AGY_NOTICE_FAILURE_PREFIX}${notice}`;
   return logged === null || notice.includes(reportedStatus(logged)) ? message : `${message} (in agy's log: ${reportedStatus(logged)})`;
@@ -31510,13 +31375,15 @@ function noticeFailure(notice, logged, modelless) {
   const message = noticeMessage(notice, logged);
   const words = agyNoticeWords(notice);
   const error = logged ?? agyReportedError(words);
-  const refusesRequest = error !== null && error.status !== 429 && namesRequestFault([error.name], error.message);
-  if (!refusesRequest && saysOutright(words, QUOTA_REACHED)) return { kind: "agy-quota-reached", message };
-  if (error !== null) {
-    if (isOverloadError(error)) return { kind: "agy-overloaded", message };
-    if (error.status === 429) return { kind: "agy-rate-limited", message };
-    return { kind: isProviderOutage(error, words) ? "agy-provider-error" : "agy-turn-error", message };
+  const cause = agyNoticeCause(words, error);
+  if (cause === "usage-limit") {
+    return { kind: "agy-quota-reached", message };
   }
+  if (cause === "rate-limit") return { kind: "agy-rate-limited", message };
+  if (cause === "overloaded" || cause === "provider-internal-error" && error && isOverloadError(error)) return { kind: "agy-overloaded", message };
+  if (cause === "provider-internal-error") return { kind: "agy-provider-error", message };
+  if (cause === "provider-unreachable") return { kind: "agy-provider-unreachable", message };
+  if (error || cause) return { kind: "agy-turn-error", message };
   if (PROVIDER_HIGH_TRAFFIC.test(words)) return { kind: "agy-overloaded", message };
   if (PROVIDER_CONNECTION_LOST.test(notice)) return { kind: "agy-provider-unreachable", message };
   if (modelless && NO_MODEL_TO_RUN.test(notice)) return { kind: "agy-provider-unreachable", message: `${message} (${NO_MODEL_LIST})` };
@@ -32105,11 +31972,11 @@ var REJECTED_DOCUMENT = /\bsource=("(?:[^"\\]|\\.)*"|\S+) path=\$ kind=\S+ actio
 function passedOverConfigurations(log) {
   const sources = log.split(/\r?\n/).flatMap((line) => {
     const source = REJECTED_DOCUMENT.exec(line)?.[1];
-    return source === void 0 ? [] : [unquoted2(source)];
+    return source === void 0 ? [] : [unquoted(source)];
   });
   return [...new Set(sources)];
 }
-function unquoted2(value) {
+function unquoted(value) {
   if (!value.startsWith('"')) return value;
   try {
     return String(JSON.parse(value));
@@ -33077,14 +32944,14 @@ function askServer(url, headers, signal, body) {
       signal,
       method: body === void 0 ? "GET" : "POST",
       headers: { ...headers, ...body === void 0 ? {} : { "content-type": "application/json" } }
-    }, (response) => {
+    }, (response2) => {
       let text = "";
-      response.setEncoding("utf8");
-      response.on("data", (chunk) => {
+      response2.setEncoding("utf8");
+      response2.on("data", (chunk) => {
         text += chunk;
       });
-      response.on("end", () => resolve({ status: response.statusCode ?? 0, body: text }));
-      response.on("error", reject);
+      response2.on("end", () => resolve({ status: response2.statusCode ?? 0, body: text }));
+      response2.on("error", reject);
     });
     asked.on("error", reject);
     asked.end(body === void 0 ? void 0 : JSON.stringify(body));
@@ -33533,8 +33400,8 @@ var OpenCodeEngineInvocation = class {
         ...read.refusal === void 0 ? {} : { refusal: read.refusal }
       };
     }
-    const parsed2 = parseExport(read.stdout);
-    return parsed2.ok ? { session: parsed2.data, diagnostic: { status: "available" } } : { session: null, diagnostic: { status: "parse-failed", error: parsed2.error } };
+    const parsed = parseExport(read.stdout);
+    return parsed.ok ? { session: parsed.data, diagnostic: { status: "available" } } : { session: null, diagnostic: { status: "parse-failed", error: parsed.error } };
   }
   /**
    * The held worker's session as it stands before a run continues it: what the
@@ -34159,12 +34026,8 @@ function openCodeFailureMessage(run, events, messages) {
   }
   return `opencode run ${commandEnding(run)}`;
 }
-function conditionDiagnostics({ status, type, providerCodes }) {
-  return {
-    ...status === void 0 ? {} : { http_status: status },
-    ...type === void 0 ? {} : { error_type: type },
-    ...providerCodes === void 0 ? {} : { provider_codes: providerCodes }
-  };
+function conditionDiagnostics({ provider, type }) {
+  return { ...provider, ...type === void 0 ? {} : { error_type: type } };
 }
 function isRetryEvent(event) {
   return isRecord2(event) && event.type === "retry";
@@ -34237,25 +34100,16 @@ function carriedError(event) {
     return { message: error };
   }
   if (isRecord2(error)) {
-    const data2 = error.data;
-    if (isRecord2(data2) && typeof data2.message === "string") {
-      const providerCodes = error.name === "APIError" ? providerErrorCodes(data2.responseBody) : [];
-      return {
-        message: data2.message,
-        ...error.name === "APIError" && typeof data2.statusCode === "number" ? { status: data2.statusCode } : {},
-        ...providerCodes.length === 0 ? {} : { providerCodes }
-      };
-    }
-    if (typeof error.message === "string") {
-      return {
-        message: error.message,
-        ...typeof error.status === "number" ? { status: error.status } : {},
-        ...typeof error.type === "string" ? { type: error.type } : {}
-      };
-    }
-    if (typeof error.name === "string") {
-      return { message: error.name };
-    }
+    const data2 = isRecord2(error.data) ? error.data : void 0;
+    const type = typeof error.type === "string" ? error.type : data2?.type;
+    const provider = providerDiagnostics(error, [type], data2);
+    const message = [data2?.message, error.message, error.name, type].find((text) => typeof text === "string");
+    if (message === void 0 && Object.keys(provider).length === 0) return null;
+    return {
+      message: message ?? "no diagnostic reported",
+      provider,
+      ...typeof type === "string" ? { type } : {}
+    };
   }
   return null;
 }
@@ -34576,14 +34430,14 @@ var ZCodeListing = class {
   }
 };
 function parseZCodeListing(stdout) {
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = JSON.parse(stdout);
+    parsed = JSON.parse(stdout);
   } catch {
     return null;
   }
-  if (!isRecord3(parsed2) || !Array.isArray(parsed2.models)) return null;
-  const models = parsed2.models.flatMap(
+  if (!isRecord3(parsed) || !Array.isArray(parsed.models)) return null;
+  const models = parsed.models.flatMap(
     (entry) => isRecord3(entry) && typeof entry.provider === "string" && typeof entry.model === "string" ? [{
       provider: entry.provider,
       model: entry.model,
@@ -34591,7 +34445,7 @@ function parseZCodeListing(stdout) {
       ...isTokenCount(entry.contextWindow) && entry.contextWindow > 0 ? { contextWindow: entry.contextWindow } : {}
     }] : []
   );
-  const failures = (Array.isArray(parsed2.listings) ? parsed2.listings : []).flatMap((listing) => isRecord3(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string" ? [[listing.provider, listing.reason]] : []);
+  const failures = (Array.isArray(parsed.listings) ? parsed.listings : []).flatMap((listing) => isRecord3(listing) && listing.status === "failed" && typeof listing.provider === "string" && typeof listing.reason === "string" ? [[listing.provider, listing.reason]] : []);
   return new ZCodeListing(models, new Map(failures));
 }
 function defaultZCodeReasoningLevel(levels2) {
@@ -35301,14 +35155,14 @@ var ZCodeStream = class {
   }
   evidence() {
     const result = this.#result;
-    const response = typeof result?.response === "string" ? result.response : null;
+    const response2 = typeof result?.response === "string" ? result.response : null;
     const turnError = this.#turnError;
     const content = transcriptContent(this.#allEvents());
     return {
       /** The last message's text, as zcode's closing result gives it. */
-      answer: response ?? this.#messages.latest,
+      answer: response2 ?? this.#messages.latest,
       /** zcode's closing response where a model can have written it, else empty. */
-      modelResponse: this.#modelAsked ? response ?? "" : "",
+      modelResponse: this.#modelAsked ? response2 ?? "" : "",
       streamedText: this.#messages.all,
       firstTextAt: this.#firstTextAt,
       sessionId: this.#sessionId,
@@ -35327,6 +35181,7 @@ var ZCodeStream = class {
         outcome: typeof result?.outcome === "string" ? result.outcome : null,
         ...typeof result?.error === "string" ? { error: result.error } : {},
         turn_error: turnError === null ? null : {
+          ...providerDiagnostics(turnError, [turnError.code, turnError.type]),
           code: stringOrNull(turnError.code),
           type: stringOrNull(turnError.type),
           message: stringOrNull(turnError.message),
@@ -35360,7 +35215,7 @@ var ZCodeStream = class {
           if (this.#modelAsked) return null;
           return {
             kind: "zcode-no-model-request",
-            message: this.#blockReason !== null ? `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${this.#blockReason}` : `zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: ${response || "nothing"}`
+            message: this.#blockReason !== null ? `zcode's UserPromptSubmit hook blocked the prompt, so no model saw the task: ${this.#blockReason}` : `zcode finished without asking a model for anything, as it does where a hook blocks the prompt; it said: ${response2 || "nothing"}`
           };
         }
         const runError = (message) => ({ kind: "zcode-run-error", message: `zcode run failed: ${message}` });
@@ -35715,10 +35570,10 @@ function parseJsonCandidates(source) {
       continue;
     }
     const alreadyClassified = region.parsed !== void 0;
-    const parsed2 = parseRegion(trimmed, region);
-    if (parsed2.ok) {
+    const parsed = parseRegion(trimmed, region);
+    if (parsed.ok) {
       structures.push({
-        value: parsed2.value,
+        value: parsed.value,
         source: open4 === "{" ? "object-fallback" : "array-fallback",
         start: region.start,
         end: region.end
@@ -35756,9 +35611,9 @@ function scalarLineCandidates(trimmed, structures) {
       while (contentEnd > contentStart && isJsonWhitespace(trimmed[contentEnd - 1])) {
         contentEnd -= 1;
       }
-      const parsed2 = tryParse(trimmed.slice(contentStart, contentEnd));
-      if (parsed2.ok && (parsed2.value === null || typeof parsed2.value !== "object")) {
-        candidates.push({ value: parsed2.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
+      const parsed = tryParse(trimmed.slice(contentStart, contentEnd));
+      if (parsed.ok && (parsed.value === null || typeof parsed.value !== "object")) {
+        candidates.push({ value: parsed.value, source: "scalar-line", start: contentStart, end: contentEnd - 1 });
       }
     }
     lineStart = lineEnd + 1;
@@ -48212,9 +48067,9 @@ async function parseWorkflowInvocation(argv, cwd, program) {
   }
   const split = splitTuningFlags(argv, program);
   rejectDuplicateScalarFlags(split.tuningArgs);
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = parseArgs({
+    parsed = parseArgs({
       args: split.tuningArgs,
       options: WORKFLOW_TUNING_OPTIONS,
       strict: true,
@@ -48224,17 +48079,17 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     const message = error instanceof Error ? error.message : String(error);
     throw new CliUsageError(message);
   }
-  const jsonArgs = parsed2.values["json-args"];
+  const jsonArgs = parsed.values["json-args"];
   const positionalArgs = split.scriptArg === void 0 ? [] : split.scriptArgs;
   const args = jsonArgs === void 0 ? positionalArgs : await parseJsonArgs(jsonArgs, cwd);
-  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
-  const strip = parseStripList(parsed2.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
-  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
+  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
+  const strip = parseStripList(parsed.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
+  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
   return {
     kind: "workflow",
     scriptArg: split.scriptArg,
@@ -48248,8 +48103,8 @@ async function parseWorkflowInvocation(argv, cwd, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
-    ...parsed2.values.lean === true ? { lean: true } : {}
+    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
+    ...parsed.values.lean === true ? { lean: true } : {}
   };
 }
 async function parseAgentInvocation(argv, cwd, stdin, program) {
@@ -48265,9 +48120,9 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
   }
   rejectMisplacedAgentTuningFlags(argv, program);
   rejectDuplicateScalarFlags(argv);
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = parseArgs({
+    parsed = parseArgs({
       args: argv,
       options: AGENT_INVOCATION_OPTIONS,
       strict: true,
@@ -48279,56 +48134,56 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     const missing = error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" ? missingAgentOptionValue(argv) : void 0;
     throw new CliUsageError(unknown !== void 0 ? `${program} agent: ${unknownAgentOptionMessage(unknown)}` : missing !== void 0 ? `${program} agent: ${missing} requires a value; put a value immediately after ${missing}, or omit the option` : message);
   }
-  if (parsed2.positionals.length > 1) {
+  if (parsed.positionals.length > 1) {
     throw new CliUsageError(`${program} agent accepts exactly one prompt argument, or reads the prompt from stdin`);
   }
-  const prompt = parsed2.positionals[0] ?? await readPrompt(stdin);
+  const prompt = parsed.positionals[0] ?? await readPrompt(stdin);
   if (prompt.trim().length === 0) {
     throw new CliUsageError(`${program} agent requires a prompt argument or a non-empty prompt on stdin`);
   }
-  const rawEngine = parsed2.values.engine;
-  const target = parsed2.values.target;
+  const rawEngine = parsed.values.engine;
+  const target = parsed.values.target;
   if (rawEngine === void 0 && target === void 0) {
     throw new CliUsageError(`${program} agent requires --engine or --target`);
   }
   const engine = rawEngine === void 0 ? void 0 : parseEngineName(rawEngine, "--engine");
-  const isolation = parseIsolation(parsed2.values.isolation);
-  const schema = parsed2.values.schema === void 0 ? void 0 : await parseJsonValue(parsed2.values.schema, cwd, "--schema");
+  const isolation = parseIsolation(parsed.values.isolation);
+  const schema = parsed.values.schema === void 0 ? void 0 : await parseJsonValue(parsed.values.schema, cwd, "--schema");
   if (schema !== void 0) {
     try {
       assertCompilableSchema(schema);
     } catch (error) {
       if (!(error instanceof InvalidAgentSchemaError)) throw error;
-      const source = parsed2.values.schema.startsWith("@") ? path35.resolve(cwd, parsed2.values.schema.slice(1)) : "the inline argument";
+      const source = parsed.values.schema.startsWith("@") ? path35.resolve(cwd, parsed.values.schema.slice(1)) : "the inline argument";
       throw new CliUsageError(`--schema from ${source}: ${error.message}`);
     }
   }
-  const fallback = parsed2.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed2.values.fallback, cwd, "--fallback");
+  const fallback = parsed.values.fallback === void 0 ? void 0 : await parseJsonValue(parsed.values.fallback, cwd, "--fallback");
   try {
     assertValidFallbackOption(fallback);
   } catch (error) {
     throw new CliUsageError(`--fallback: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const agentTimeoutMs = parseTimeoutMs(parsed2.values["timeout-ms"], "--timeout-ms");
-  const budgetCeilings = parseEngineMap(parsed2.values.budget, parseBudgetCeiling, "--budget");
-  const agentCeiling = parseAgentCeiling(parsed2.values["agent-ceiling"]);
-  const concurrencyCaps = parseEngineMap(parsed2.values.concurrency, parseConcurrencyCap, "--concurrency");
-  const timeoutMs = parseTimeoutMs(parsed2.values.timeout);
-  const maxAttempts = parseMaxAttempts(parsed2.values["max-attempts"]);
-  const strip = parseStripList(parsed2.values.strip);
-  const callerIdentity = parseCallerIdentity(parsed2.values["caller-identity"]);
-  const holdScope = parseHoldScope(parsed2.values["hold-scope"]);
-  const workerScope = parsed2.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed2.values["worker-scope"], "--worker-scope");
+  const agentTimeoutMs = parseTimeoutMs(parsed.values["timeout-ms"], "--timeout-ms");
+  const budgetCeilings = parseEngineMap(parsed.values.budget, parseBudgetCeiling, "--budget");
+  const agentCeiling = parseAgentCeiling(parsed.values["agent-ceiling"]);
+  const concurrencyCaps = parseEngineMap(parsed.values.concurrency, parseConcurrencyCap, "--concurrency");
+  const timeoutMs = parseTimeoutMs(parsed.values.timeout);
+  const maxAttempts = parseMaxAttempts(parsed.values["max-attempts"]);
+  const strip = parseStripList(parsed.values.strip);
+  const callerIdentity = parseCallerIdentity(parsed.values["caller-identity"]);
+  const holdScope = parseHoldScope(parsed.values["hold-scope"]);
+  const workerScope = parsed.values["worker-scope"] === void 0 ? void 0 : parseWorkerScopeGrouping(parsed.values["worker-scope"], "--worker-scope");
   const agentOptions = {
     ...engine !== void 0 ? { engine } : {},
     ...target !== void 0 ? { target } : {},
-    ...parsed2.values.model !== void 0 ? { model: parsed2.values.model } : {},
-    ...parsed2.values.effort !== void 0 ? { effort: parsed2.values.effort } : {},
-    ...parsed2.values.label !== void 0 ? { label: parsed2.values.label } : {},
-    ...parsed2.values.phase !== void 0 ? { phase: parsed2.values.phase } : {},
-    ...parsed2.values.cwd !== void 0 ? { cwd: parsed2.values.cwd } : {},
+    ...parsed.values.model !== void 0 ? { model: parsed.values.model } : {},
+    ...parsed.values.effort !== void 0 ? { effort: parsed.values.effort } : {},
+    ...parsed.values.label !== void 0 ? { label: parsed.values.label } : {},
+    ...parsed.values.phase !== void 0 ? { phase: parsed.values.phase } : {},
+    ...parsed.values.cwd !== void 0 ? { cwd: parsed.values.cwd } : {},
     ...isolation !== void 0 ? { isolation } : {},
-    ...parsed2.values.identity === true ? { identity: true } : {},
+    ...parsed.values.identity === true ? { identity: true } : {},
     ...schema !== void 0 ? { schema } : {},
     ...fallback !== void 0 ? { fallback } : {},
     ...agentTimeoutMs !== void 0 ? { timeoutMs: agentTimeoutMs } : {},
@@ -48339,7 +48194,7 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     kind: "agent",
     prompt,
     agentOptions,
-    ...parsed2.values.task !== void 0 ? { task: parsed2.values.task } : {},
+    ...parsed.values.task !== void 0 ? { task: parsed.values.task } : {},
     ...budgetCeilings !== void 0 ? { budgetCeilings } : {},
     ...agentCeiling !== void 0 ? { agentCeiling } : {},
     ...concurrencyCaps !== void 0 ? { concurrencyCaps } : {},
@@ -48347,8 +48202,8 @@ async function parseAgentInvocation(argv, cwd, stdin, program) {
     ...callerIdentity !== void 0 ? { callerIdentity } : {},
     ...workerScope !== void 0 ? { workerScope } : {},
     ...holdScope !== void 0 ? { holdScope } : {},
-    ...parsed2.values.remap === void 0 ? {} : { remap: parsed2.values.remap },
-    ...parsed2.values.lean === true ? { lean: true } : {}
+    ...parsed.values.remap === void 0 ? {} : { remap: parsed.values.remap },
+    ...parsed.values.lean === true ? { lean: true } : {}
   };
 }
 function missingAgentOptionValue(argv) {
@@ -48597,18 +48452,18 @@ async function parseJsonValue(value, cwd, flagName) {
       throw new CliUsageError(`${flagName} could not read ${filePath}: ${message}`);
     }
   }
-  let parsed2;
+  let parsed;
   try {
-    parsed2 = JSON.parse(source);
+    parsed = JSON.parse(source);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const diagnosticPrefix = flagName === "--json-args" ? `${flagName}: ` : `${flagName} `;
     throw new CliUsageError(`${diagnosticPrefix}${sourceDescription} must contain valid JSON: ${message}`);
   }
   if (flagName === "--json-args") {
-    assertJsonArgsDepth(parsed2);
+    assertJsonArgsDepth(parsed);
   }
-  return parsed2;
+  return parsed;
 }
 function assertJsonArgsDepth(value) {
   const pending = [{ value, depth: 0 }];

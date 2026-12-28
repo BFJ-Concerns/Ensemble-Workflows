@@ -81,11 +81,9 @@ rule out, moves a call down its fallback chain. A bad
 answer is evidence about the prompt as much as about the model, so it is
 never passed down the chain.
 
-A provider's 5xx is read by its status and the name its error is given, and
-not by its words, so it is an availability failure even where the message
-blames the request. On `claude` and `agy`, a name that puts the fault on the
-request, such as `invalid_request_error` or `INVALID_ARGUMENT`, makes it
-unclassified instead, except under a 503 or 529 on `claude`.
+A provider's 5xx counts as an availability failure unless an error code
+puts the fault on the request, such as `invalid_request_error` or
+`INVALID_ARGUMENT`. This applies on all engines.
 
 These settle a call at once, with no retry:
 

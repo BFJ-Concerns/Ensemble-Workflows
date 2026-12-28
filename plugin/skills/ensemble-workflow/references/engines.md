@@ -325,9 +325,8 @@ Each attempt is one run of the opencode CLI.
     Where that configuration has neither, a lean worker starts there as
     it does on Linux.
   - **The provider needs a credential the lean worker was not given.**
-    The worker starts, and the provider refuses its request. A refusal
-    that reads as a credential failure (HTTP 401, 403 or 407, or words
-    about a key, a credential or authentication) fails the attempt as
+    The worker starts, and the provider refuses its request. A 401, a credential refusal
+    code or a recognised missing or refused key message fails the attempt as
     `authentication-failure`, with a message that says to drop `lean`.
     Where the machine configuration declares a key for `opencode`
     workers and the provider says that a key itself is refused, the

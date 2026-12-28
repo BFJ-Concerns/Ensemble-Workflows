@@ -781,8 +781,8 @@ test("agy's notice of a provider's server error, or of one out of reach, is avai
     ["INTERNAL (code 500): Invalid request: prompt is too long", outage],
     ["INVALID_ARGUMENT (code 500): The supplied data is incorrect.", other],
     ["request failed (code 500): {\"error\":{\"type\":\"server_error\",\"code\":\"context_length_exceeded\"}}", other],
-    // The words refuse a credential, which is read before the server error.
-    ["INTERNAL (code 500): authentication failed", { class: "availability", rule: "agy.authentication-failure" }],
+    // A server error stands even when its message mentions authentication.
+    ["INTERNAL (code 500): authentication failed", outage],
     ["INVALID_ARGUMENT (code 400): the tool answered INTERNAL (code 500)", other],
     // The session has a model here, so the words are not a missing list's.
     [NO_MODEL_NOTICE, other]
@@ -871,14 +871,14 @@ test("the provider's error in agy's log decides what a notice stands for, whatev
     ["Prompt refused: resource_exhausted", "request failed (code 400): Prompt refused: resource_exhausted", other],
     ["Individual quota reached", "INVALID_ARGUMENT (code 400): Individual quota reached", other],
     ['Slow down: "quota reached"', 'RESOURCE_EXHAUSTED (code 429): Slow down: "quota reached"', { class: "availability", rule: "agy.rate-limit" }],
-    ["authentication failed", "UNAVAILABLE (code 503): authentication failed", refused],
-    ["UNAVAILABLE (code 503): authentication failed", null, refused],
-    ["UNAVAILABLE (code 503): API key not valid. Please pass a valid API key.", null, refused],
+    ["authentication failed", "UNAVAILABLE (code 503): authentication failed", overloaded],
+    ["UNAVAILABLE (code 503): authentication failed", null, overloaded],
+    ["UNAVAILABLE (code 503): API key not valid. Please pass a valid API key.", null, overloaded],
     ["UNAUTHENTICATED (code 401): Who are you", null, refused],
     ["INVALID_ARGUMENT (code 400): API key not valid. Please pass a valid API key.", null, refused],
     ["request failed (code 429): Slow down", null, { class: "availability", rule: "agy.rate-limit" }],
     ["Your API key is missing the required permissions for this model", null, other],
-    ['Prompt refused: "Missing bearer or basic authentication"', null, other],
+    ['INVALID_ARGUMENT (code 400): Prompt refused: "Missing bearer or basic authentication"', null, other],
     ['Prompt refused: "invalid_api_key"', null, other],
     ['UNAVAILABLE (code 503): Prompt refused: "Missing bearer or basic authentication"', null, overloaded],
     ["The prompt is refused: it quotes INTERNAL (code 500)", null, other],
